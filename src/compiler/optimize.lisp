@@ -72,7 +72,7 @@
       :iadd :isub :imul :ineg :iand :ior :ixor :inot :ishl :ishl-imm :ishr :ishr-imm
       :iash :imod :icmp :icmp-bool :matrix-storage :integer-low-word :box-s64 :box-u64
       :simple-vector-limit :row-major-storage :word-ash :iushr-imm :f32-add :f32-sub :f32-mul :fmul-rounded
-      :fadd :fsub :fmul :fdiv :fmadd :fmsub :fneg :fabs :fsqrt :fsin :fcos :fcmp :fcmp-bool
+      :fadd :fsub :fmul :fdiv :fmadd :fmsub :fneg :fabs :fsqrt :fsin :fcos :fatan2 :fcmp :fcmp-bool
       :eq :eq-imm :nullp :fixnump :consp :listp :symbolp :funcp :instancep :otherp
       :subtag-eq :tag-of :widetag-of :hdr-data :box-char :unbox-char
       :sym-name :inst-layout :struct-layout :vlen :global-roots
@@ -862,6 +862,9 @@
                            ((and (eq sym 'cl:float) (= (length cargs) 2)
                                  (member (ir-val-type (second cargs)) '(:double-float :single-float)))
                             (setf new-ty (ir-val-type (second cargs))))
+                           ((and (eq sym 'cl:atan) (= (length cargs) 2)
+                                 (every (lambda (v) (eq (ir-val-type v) :double-float)) cargs))
+                            (setf new-ty :double-float))
                            ((and (member sym '(cl:sin cl:cos)) (= (length cargs) 1)
                                  (eq (ir-val-type (first cargs)) :double-float))
                             (setf new-ty :double-float))
@@ -948,7 +951,7 @@
                       :aref-bit :fx-mul :fx-div :fx-rem :fx-and :fx-ior :fx-xor :fx-not :fx-ash
                       :gc-count :obj-bits)
                      (setf new-ty :fixnum))
-                    ((:fadd :fsub :fmul :fdiv :fmadd :fmsub :fneg :fabs :fsqrt :fsin :fcos
+                    ((:fadd :fsub :fmul :fdiv :fmadd :fmsub :fneg :fabs :fsqrt :fsin :fcos :fatan2
                       :unbox-f64 :box-f64 :i64->f64 :aref-f64 :float-df-generic
                       :df-add :df-sub :df-mul :df-div :df-sqrt :df-abs :df-neg)
                      (setf new-ty :double-float)))
@@ -1067,7 +1070,7 @@
                                     (equal (ir-insn-aux def) '(setf sbit)))))
                       (:call-sym
                        (case (ir-insn-aux insn)
-                         ((cl:coerce cl:min cl:max cl:signum cl:sbit cl:eql cl:length cl:float cl:sin cl:cos cl:ash
+                         ((cl:coerce cl:min cl:max cl:signum cl:sbit cl:eql cl:length cl:float cl:sin cl:cos cl:atan cl:ash
                            cl:logand cl:logior cl:logxor cl:lognot cl:abs cl:rem cl:mod)
                           t)
                          (otherwise nil)))
@@ -1407,6 +1410,11 @@
                               (let ((fres (ir-new-val fn :rep :f64 :type :double-float)))
                                 (push-i :float-df-generic fres (list (first cargs)) nil)
                                 (push-i :box-f64 dst (list fres) nil))))
+                         ((and (eq sym 'cl:atan) (= (length cargs) 2)
+                               (every (lambda (v) (eq (ir-val-type v) :double-float)) cargs))
+                          (let ((raw (ir-new-val fn :rep :f64 :type :double-float)))
+                            (push-i :fatan2 raw (mapcar #'ensure-f64 cargs) nil)
+                            (push-i :box-f64 dst (list raw) nil)))
                          ((and (member sym '(cl:sin cl:cos)) (not (eq sym (ir-func-name fn)))
                                (= (length cargs) 1)
                                (eq (ir-val-type (first cargs)) :double-float))
@@ -2215,7 +2223,7 @@
                        (when local-cp
                          (case op
                            ((:call :call-sym :call-self :call-local :call-c :call-c-f64
-                             :fsin :fcos
+                             :fsin :fcos :fatan2
                              :apply-vec :tail-apply-vec :mv-call :mv-save-all :mv-restore-all
                              :div-generic :sqrt-generic :float-df-generic :rem-generic
                              :alloc-sized-sv :alloc-small-string :alloc-vec :alloc-instance :alloc-symbol :alloc-ratio
