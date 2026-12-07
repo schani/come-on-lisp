@@ -262,9 +262,17 @@
     (tagbody
      scan
        (unless (consp fast) (return-from %list-spine-length (values len fast)))
-       (setq fast (cdr fast) len (+ len 1))
-       (unless (consp fast) (return-from %list-spine-length (values len fast)))
-       (setq fast (cdr fast) slow (cdr slow) len (+ len 1))
+       (let ((tail (%strided-list-tail fast)))
+         (if tail
+             (setq fast tail)
+             (macrolet ((scan-eight ()
+                          `(progn
+                             ,@(loop for offset below 8 append
+                                     `((unless (consp fast)
+                                         (return-from %list-spine-length (values (+ len ,offset) fast)))
+                                       (setq fast (cdr fast)))))))
+               (scan-eight))))
+       (setq slow (cdr slow) len (+ len 8))
        (when (eq fast slow) (%type-error list 'list))
        (go scan))))
 

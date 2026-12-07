@@ -28,7 +28,7 @@
   "Does OP have a pure inline fast path with an out-of-line cold stub that preserves live caller-saved regs?"
   (declare (optimize (speed 3) (safety 0)))
   (case op
-    ((:sbit-set :sbit-ref :verify-product :fmul-checked :fdiv-checked :add-generic :sub-generic :mul-generic
+    ((:keywordp :sbit-set :sbit-ref :verify-product :fhypot :fmul-checked :fdiv-checked :add-generic :sub-generic :mul-generic
       :cmp-generic :br-cmp-generic
       :ash-imm-generic :ash-generic :checked-vector-ref :check-list
       :logand-generic :logior-generic :logxor-generic
@@ -45,7 +45,7 @@
   "Does OP do an inline bump-pointer allocation that may call _col_gc_alloc_trampoline?"
   (declare (optimize (speed 3) (safety 0)))
   (case op
-    ((:verify-product :fmul-checked :fdiv-checked :cons :box-f64 :box-s64 :box-u64 :cell-make :make-closure :fixnum->dfloat
+    ((:verify-product :fhypot :fmul-checked :fdiv-checked :cons :box-f64 :box-s64 :box-u64 :cell-make :make-closure :fixnum->dfloat
       :sfloat->dfloat :df-add :df-sub :df-mul :df-div
       :df-sqrt :df-abs :df-neg
       :alloc-small-string :alloc-instance :alloc-symbol :alloc-ratio :alloc-complex :alloc-func :short-list-vector
@@ -681,11 +681,11 @@
                                      (when (eq op :catch-val)
                                        (when (ir-insn-dst in)
                                          (mark-mv-val (ir-insn-dst in))))
-                                     (when (or (eq op :mv-ref) (eq op :mv-save-all) (eq op :ret) (eq op :throw))
+                                     (when (or (eq op :mv-ref) (member op '(:mv-save-all :mv-count)) (eq op :ret) (eq op :throw))
                                        (unless ht (setf ht (make-hash-table :test 'eq)))
                                        (when (ir-insn-dst in)
                                          (setf (gethash (ir-insn-dst in) ht) t))
-                                       (when (and (or (eq op :mv-save-all) (eq op :ret))
+                                       (when (and (or (member op '(:mv-save-all :mv-count)) (eq op :ret))
                                                   (ir-insn-args in))
                                          (mark-mv-val (first (ir-insn-args in))))
                                        (when (and (eq op :throw) (second (ir-insn-args in)))

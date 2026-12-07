@@ -361,7 +361,14 @@
       `(values ,form)))
 
 (defmacro nth-value (n form)
-  `(nth ,n (multiple-value-list ,form)))
+  (if (and (integerp n) (<= 0 n 7))
+      (let* ((vars (loop repeat (1+ n) collect (gensym)))
+             (result (car (last vars))))
+        `(locally
+             (multiple-value-bind ,vars ,form
+               (declare (ignore ,@(butlast vars)))
+               (values ,result))))
+      `(nth ,n (multiple-value-list ,form))))
 
 (defmacro destructuring-bind (lambda-list expr &body body)
   (multiple-value-bind (decls doc forms) (%split-decls body nil)

@@ -158,7 +158,7 @@
    #:emit-fadd-s #:emit-fsub-s #:emit-fmul-s #:emit-fdiv-s
    #:emit-fneg-s #:emit-fabs-s #:emit-fsqrt-s #:emit-fcmp-s
    #:emit-ldr-d-imm #:emit-str-d-imm #:emit-ldur-d #:emit-stur-d
-   #:emit-ldr-d-reg #:emit-str-d-reg #:emit-ldr-d-reg-lsl3 #:emit-str-d-reg-lsl3
+   #:emit-ldr-s-reg #:emit-str-s-reg #:emit-ldr-d-reg #:emit-str-d-reg #:emit-ldr-d-reg-lsl3 #:emit-str-d-reg-lsl3
    #:emit-ldr-s-imm #:emit-str-s-imm #:emit-ldur-s #:emit-stur-s
    #:emit-ldp-d #:emit-stp-d
    ;; Disassembler
