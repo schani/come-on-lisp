@@ -709,6 +709,17 @@
         (values q r))))
 
 (defun round (number &optional (divisor 1))
+  (when (and (fixnump number) (fixnump divisor) (> (the fixnum divisor) 0))
+    (let* ((q (%fixnum-div number divisor))
+           (r (%fixnum-rem number divisor))
+           (magnitude (if (< r 0) (- r) r))
+           (other (- divisor magnitude)))
+      (return-from round
+        (if (or (> magnitude other) (and (= magnitude other) (oddp q)))
+            (if (< r 0)
+                (values (1- q) (+ r divisor))
+                (values (1+ q) (- r divisor)))
+            (values q r)))))
   (%round-unit-float number divisor round)
   (multiple-value-bind (q r) (truncate number divisor)
     (when (zerop r) (return-from round (values q r)))
