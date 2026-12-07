@@ -151,6 +151,9 @@
 ;;; Sequence Creation, Concatenation, Filling, Mapping & Reducing
 ;;; ============================================================================
 
+(defun %sequence-type-specifier-p (type)
+  (subtypep type 'sequence))
+
 (defun %result-type-kind (type &optional (size nil size-p))
   "Classify sequence result-type -> (values kind et req-len); signal TYPE-ERROR for invalid sequence types."
   (let ((rt (if (fboundp '%expand-deftype) (%expand-deftype type) type)))
@@ -195,7 +198,7 @@
              (if (member cn '(list cons null string simple-string base-string simple-base-string
                               bit-vector simple-bit-vector vector simple-vector))
                  (%result-type-kind cn size)
-                 (%type-error type 'sequence))))
+                 (%type-error type '(satisfies %sequence-type-specifier-p)))))
           (t (%type-error type 'sequence)))
       (when (and size-p req-len (/= size req-len))
         (%type-error size type))
@@ -228,7 +231,14 @@
               (unless (or (eq result-type 'list) (typep (cdr head) result-type))
                 (%type-error (cdr head) result-type))
               (cdr head)))
-          (let ((res (make-array total :element-type et))
+          (let ((res (make-array total :element-type
+                                 (if (and (member result-type '(string simple-string))
+                                          (some (lambda (seq)
+                                                  (some (lambda (ch) (and (characterp ch)
+                                                                          (> (char-code ch) 255)))
+                                                        seq))
+                                                sequences))
+                                     'character et)))
                 (pos 0))
             (dolist (s sequences res)
               (if (listp s)

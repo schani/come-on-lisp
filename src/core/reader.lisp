@@ -618,6 +618,8 @@
               (when (or fast-fd fast-str)
                 (setq spos (%obj-ref stream 6) send (%obj-ref stream 7))))
              (t
+              (when (and (not *read-suppress*) (or (<= 8 code 13) (= code 32) (= code 127)))
+                (error 'reader-error :stream stream))
               (when (= code 58) ; #\:
                 (push len colon-pos))
               (let ((out-b (cond
@@ -726,11 +728,11 @@
                  (let* ((pn (%copy-buf-range buf 0 c1))
                         (sn (%copy-buf-range buf (+ c1 1) len))
                         (pkg (find-package pn)))
-                   (unless pkg (error 'reader-error))
+                   (unless pkg (error 'reader-error :stream *%reader-stream*))
                    (multiple-value-bind (sym status) (find-symbol sn pkg)
                      (if (eq status :external)
                          (return-from %interpret-token-buf sym)
-                         (error 'reader-error))))))
+                         (error 'reader-error :stream *%reader-stream*))))))
             ((and (null (cdr rest)) (= c1 0) (= (car rest) 1))
              (return-from %interpret-token-buf
                (intern (%copy-buf-range buf 2 len) *keyword-package*)))
@@ -738,15 +740,15 @@
              (let* ((pn (%copy-buf-range buf 0 c1))
                     (sn (%copy-buf-range buf (+ c1 2) len))
                     (pkg (find-package pn)))
-               (unless pkg (error 'reader-error))
+               (unless pkg (error 'reader-error :stream *%reader-stream*))
                (return-from %interpret-token-buf (intern sn pkg))))
-            (t (error 'reader-error))))))
+            (t (error 'reader-error :stream *%reader-stream*))))))
   ;; Numbers (only if no escape and no unescaped colons)
   (when (and (not escaped) (null colon-pos))
     (when (and (> len 0) (= (%raw-u8-ref buf 0) 46)
                (do ((i 1 (+ i 1))) ((>= i len) t)
                  (unless (= (%raw-u8-ref buf i) 46) (return nil))))
-      (error 'reader-error))
+      (error 'reader-error :stream *%reader-stream*))
     (multiple-value-bind (num ok) (%try-parse-number-range buf len)
       (when (eq num :invalid-number) (error 'reader-error :stream *%reader-stream*))
       (when ok (return-from %interpret-token-buf num))))
@@ -770,7 +772,7 @@
                    (if (eq status :external)
                        sym
                        (let ((sn (%copy-buf-range buf (+ c1 1) len)))
-                         (error 'reader-error)))))))
+                         (error 'reader-error :stream *%reader-stream*)))))))
           ((and (null (cdr rest)) (= c1 0) (= (the fixnum (car rest)) 1))
            ;; ::keyword
            (%intern-bstring-range buf 2 len *keyword-package*))
@@ -782,7 +784,7 @@
                  (error "Package ~S not found" pn)))
              (%intern-bstring-range buf (+ c1 2) len pkg)))
           (t
-           (error 'reader-error))))))
+           (error 'reader-error :stream *%reader-stream*))))))
 
 (defun %interpret-token (str escaped colon-pos)
   (%interpret-token-buf str (%hdr-data str) escaped colon-pos))
@@ -1203,9 +1205,10 @@
              (go lp))))))
 
 (defun %read-string (stream ch)
-  (declare (optimize (speed 3) (safety 0))
-           (ignore ch))
+  (declare (optimize (speed 3) (safety 0)))
   (let* ((buf (or *%read-string-buf* (setq *%read-string-buf* (%alloc-vec 9 256 1))))
+         (syntax (%rt-syntax (%current-readtable)))
+         (delimiter (%unbox-char ch))
          (wide-p nil)
          (cap (%hdr-data buf))
          (len 0)
@@ -1258,10 +1261,10 @@
                  (when (null c) (error 'end-of-file :stream stream))
                  (setq b (%unbox-char c))))
            (cond
-             ((= b 34) ; #\"
+             ((= b delimiter)
               (when (or fast-fd fast-str) (%obj-set stream 6 spos))
               (go dn))
-             ((= b 92) ; #\\
+             ((and (< b 128) (eq (svref syntax b) :single-escape))
               (when (or fast-fd fast-str) (%obj-set stream 6 spos))
               (let ((ec (%read-char-raw stream)))
                 (when (null ec) (error 'end-of-file :stream stream))
@@ -1380,7 +1383,8 @@
   (let ((ch (%read-char-raw stream)))
     (when (null ch) (error 'end-of-file :stream stream))
     (multiple-value-bind (str esc cols) (%read-token stream ch)
-      (declare (ignore esc cols))
+      (declare (ignore esc))
+      (when (and cols (not *read-suppress*)) (error 'reader-error :stream stream))
       (if *read-suppress* nil (make-symbol str)))))
 
 (defun %read-sharp-radix (stream base)
@@ -1585,9 +1589,9 @@
 
 (defun %read-sharp-equal (stream sub arg)
   (declare (ignore sub))
-  (unless arg (error "#= requires an integer label"))
   (when *read-suppress*
     (return-from %read-sharp-equal (read stream t nil t)))
+  (unless arg (error 'reader-error :stream stream))
   (unless *%read-labels*
     (setq *%read-labels* (make-hash-table :test 'eql)))
   (let ((ph (%make-sharp-placeholder arg)))

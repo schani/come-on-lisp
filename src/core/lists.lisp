@@ -431,7 +431,7 @@
     (tagbody
      lp
        (when (null cur) (return-from col::%memq nil))
-       (unless (consp cur) (%type-error list 'list))
+       (unless (consp cur) (%type-error cur 'list))
        (when (eq item (car cur)) (return-from col::%memq cur))
        (setq cur (cdr cur))
        (go lp))))
@@ -450,7 +450,7 @@
     (tagbody
      lp
        (when (null cur) (return-from col::%memeql nil))
-       (unless (consp cur) (%type-error list 'list))
+       (unless (consp cur) (%type-error cur 'list))
        (when (eql item (car cur)) (return-from col::%memeql cur))
        (setq cur (cdr cur))
        (go lp))))
@@ -516,7 +516,7 @@
     (tagbody
      lp
        (when (null cur) (return-from col::%assq nil))
-       (unless (consp cur) (%type-error alist 'list))
+       (unless (consp cur) (%type-error cur 'list))
        (let ((pair (car cur)))
          (when pair
            (unless (consp pair) (%type-error pair 'list))
@@ -539,7 +539,7 @@
     (tagbody
      lp
        (when (null cur) (return-from col::%asseql nil))
-       (unless (consp cur) (%type-error alist 'list))
+       (unless (consp cur) (%type-error cur 'list))
        (let ((pair (car cur)))
          (when pair
            (unless (consp pair) (%type-error pair 'list))
@@ -687,7 +687,7 @@
      (and (tree-equal (car t1) (car t2) :test test :test-not test-not)
           (tree-equal (cdr t1) (cdr t2) :test test :test-not test-not)))
     ((or (consp t1) (consp t2)) nil)
-    (test (funcall test t1 t2))
+    (test (values (funcall test t1 t2)))
     (test-not (not (funcall test-not t1 t2)))
     (t (eql t1 t2))))
 
@@ -708,7 +708,7 @@
     (tagbody
      lp
        (when (null cur) (return-from %check-proper-list lst))
-       (unless (consp cur) (%type-error lst 'list))
+       (unless (consp cur) (%type-error cur 'list))
        (setq cur (cdr cur))
        (go lp))))
 

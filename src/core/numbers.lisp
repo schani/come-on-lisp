@@ -114,8 +114,7 @@
 (defun imagpart (z)
   (cond
     ((complexp z) (%obj-ref z 1))
-    ((double-float-p z) 0.0d0)
-    ((single-float-p z) 0.0f0)
+    ((floatp z) (* 0 z))
     ((rationalp z) 0)
     (t (%type-error z 'number))))
 
@@ -576,6 +575,7 @@
 
 (defun round (number &optional (divisor 1))
   (multiple-value-bind (q r) (truncate number divisor)
+    (when (zerop r) (return-from round (values q r)))
     (let* ((half (/ (abs divisor) 2))
            (ar (abs r)))
       (cond
@@ -787,6 +787,8 @@
     ((zerop x) 0)
     (t
      (multiple-value-bind (sig exp sign) (%float-integer-parts x)
+       (when (>= exp 0)
+         (return-from rationalize (* sign (ash sig exp))))
        (let* ((digits (float-digits x))
               (min-exp (if (double-float-p x) -1074 -149))
               (unit (expt 2 exp))
@@ -1169,7 +1171,7 @@
       (%ret-float-like (%rt-call-f64 27 (%to-double z)) z)
       (let ((re (realpart z)))
         (multiple-value-bind (u v)
-            (%atanh-components (%to-double re) (%to-double (imagpart z)) 'atanh z)
+            (%atanh-components (%to-double re) (if (complexp z) (%to-double (imagpart z)) 0.0d0) 'atanh z)
           (%complex-like u v re)))))
 
 ;;; ============================================================================

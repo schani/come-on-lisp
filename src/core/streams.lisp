@@ -73,6 +73,12 @@
         ((and (consp type) (member (car type) '(signed-byte unsigned-byte))
               (integerp (second type)) (plusp (second type)))
          (list (car type) (* 8 (ceiling (second type) 8))))
+        ((and (consp type) (eq (car type) 'or))
+         (dolist (size '(8 16 32 64) type)
+           (dolist (kind '(unsigned-byte signed-byte))
+             (let ((candidate (list kind size)))
+               (when (subtypep type candidate)
+                 (return-from %file-element-type candidate))))))
         (t (let ((range (%canon-type type)))
              (if (and (consp range) (eq (car range) :int)
                       (integerp (second range)) (integerp (third range)))
@@ -328,10 +334,14 @@
   (multiple-value-bind (decls doc forms) (%split-decls body)
     (declare (ignore doc))
     (if string-form
-        `(let ((,var (%alloc-stream :string-out :output ,element-type nil ,string-form 0 0 nil nil)))
-           ,@decls
-           (unwind-protect (progn ,@forms)
-             (close ,var)))
+        (let ((str (gensym)))
+          `(let* ((,str ,string-form)
+                  (,var (progn ,element-type
+                               (%alloc-stream :string-out :output (array-element-type ,str)
+                                              nil ,str 0 0 nil nil))))
+             ,@decls
+             (unwind-protect (progn ,@forms)
+               (close ,var))))
         `(let ((,var (make-string-output-stream :element-type ,element-type)))
            ,@decls
            (unwind-protect
@@ -861,6 +871,9 @@
     (unless (%otherp-wt s 23)
       (return-from listen (%gray-call :listen s)))
     (or (not (null (%stream-unread s)))
+        (case (%stream-kind s)
+          (:echo (listen (car (%stream-extra s))))
+          (:concatenated (some #'listen (%stream-extra s))))
         (< (%stream-pos s) (%stream-end s))
         (and (eq (%stream-kind s) :fd)
              (> (%rt-call 74 (%stream-fd s) 1 0) 0)
