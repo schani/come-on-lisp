@@ -11,6 +11,14 @@
 ;; (CHECK-IGNORE-ERRORS and *RUN-TEST-TRUENAME*) are visible.
 (load (merge-pathnames "tests.lisp" *suite*))
 
+;; Upstream tests.lisp's SYMBOL-CLEANUP has #+CLISP/#+SBCL/#+CMU/... clauses to
+;; clear DEFCONSTANT status before MAKUNBOUND; supply COL's equivalent here.
+(let ((orig #'symbol-cleanup))
+  (defun symbol-cleanup (s)
+    (when (and (symbolp s) (not (keywordp s)) (not (eq s nil)) (not (eq s t)))
+      (cl-user::%sym-set-flags s (logand (cl-user::%sym-flags s) (lognot 2))))
+    (funcall orig s)))
+
 ;; Include mixed files and filter extension cases individually.
 ;; HASH and PATH have unguarded forms whose only answers are CLISP/XCL literals.
 (defparameter *tests*
