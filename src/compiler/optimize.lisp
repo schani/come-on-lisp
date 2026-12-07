@@ -572,6 +572,31 @@
              (nonnegative-double-p (first args) (1+ depth))
              (or (eq (first args) (second args)) (nonnegative-double-p (second args) (1+ depth)))))))
 
+(defun numeric-recurrence-type (phi)
+  ;; Prove a loop invariant by substituting the entry type on the back edge.
+  (let* ((dst (ir-insn-dst phi))
+         (pairs (ir-insn-aux phi))
+         (entry (find-if (lambda (p) (< (ir-block-rpo-num (car p))
+                                        (ir-block-rpo-num (ir-insn-block phi)))) pairs))
+         (seed (and entry (ir-val-type (cdr entry))))
+         (candidate (cond ((eq seed :double-float) seed)
+                          ((and seed (not (eq seed :bottom)) (type-subtypep seed :integer)) :integer))))
+    (labels ((infer (v depth)
+               (let ((ty (ir-val-type v)) (def (ir-val-def v)))
+                 (cond ((eq v dst) candidate)
+                       ((eq ty :bottom) nil)
+                       ((type-subtypep ty :integer) :integer)
+                       ((eq ty :double-float) ty)
+                       ((and (< depth 8) def
+                             (member (ir-insn-op def) '(:add-generic :sub-generic :mul-generic)))
+                        (let ((a (infer (first (ir-insn-args def)) (1+ depth)))
+                              (b (infer (second (ir-insn-args def)) (1+ depth))))
+                          (when (and a b)
+                            (if (or (eq a :double-float) (eq b :double-float))
+                                :double-float :integer))))))))
+      (when (and candidate (every (lambda (p) (eq candidate (infer (cdr p) 0))) pairs))
+        candidate))))
+
 (defun ir-propagate-types (fn)
   "Forward dataflow type & sound integer-interval inference until fixed point."
   ;; Seed constant ranges once
@@ -680,6 +705,8 @@
                           (multiple-value-bind (ilo ihi) (ir-phi-induction-range bb insn)
                             (when (and ilo ihi)
                               (setf new-lo ilo new-hi ihi)))))
+                       (when (and (not all-forward) (member j '(:top :real :number)))
+                         (setf j (or (numeric-recurrence-type insn) j)))
                        (unless (eq j :bottom)
                          ;; Only refine if current is :top or widen from :bottom
                          (when (or (eq old-ty :top) (eq old-ty :bottom)
@@ -1721,6 +1748,29 @@
                    (setf (ir-insn-op insn) :rest-length
                          (ir-insn-aux insn) (ir-insn-aux def)
                          (ir-insn-args insn) nil))))
+              ((:add-generic :sub-generic)
+               ;; Combine successive constant offsets only in exact integer arithmetic.
+               (let* ((inner (ir-val-def (first args)))
+                      (offset (word-literal fn (second args))))
+                 (when (and offset inner (not (ir-insn-dead-p inner))
+                            (member (ir-insn-op inner) '(:add-generic :sub-generic))
+                            (= (aref use-counts (ir-val-id (first args))) 1))
+                   (let* ((base (first (ir-insn-args inner)))
+                          (prior (word-literal fn (second (ir-insn-args inner))))
+                          (sum (and prior (+ (if (eq (ir-insn-op inner) :sub-generic) (- prior) prior)
+                                             (if (eq op :sub-generic) (- offset) offset)))))
+                     (when (and sum (type-subtypep (ir-val-type base) :integer)
+                                (<= +col-fixnum-min+ sum +col-fixnum-max+))
+                       (if (zerop sum)
+                           (setf (svref repl (ir-val-id dst)) base
+                                 (ir-insn-dead-p inner) t (ir-insn-dead-p insn) t has-repl t)
+                           (let ((literal (ir-insn-dst inner)))
+                             (setf (ir-insn-op inner) :const-tagged (ir-insn-args inner) nil
+                                   (ir-insn-aux inner) (box-fixnum sum)
+                                   (ir-val-type literal) :fixnum (ir-val-const-p literal) t
+                                   (ir-val-const-val literal) sum (ir-val-lo literal) sum (ir-val-hi literal) sum
+                                   (ir-insn-op insn) :add-generic
+                                   (ir-insn-args insn) (list base literal)))))))))
               ;; Constant fold unboxed i64 ops & strength reduction
               ((:iadd :isub :imul :iand :ior :ixor)
                (let ((a (first args)) (b (second args)))
@@ -2395,6 +2445,45 @@
             (setf (ir-insn-args insn) (list* (first (ir-insn-args insn)) offset (cddr (ir-insn-args insn)))
                   (ir-insn-op insn) (if (ir-insn-dst insn) :word-ref-indexed :word-set-indexed))))))))
 
+(defun group-product-checks (bb)
+  ;; A nonfinite operand stays nonfinite through IEEE add, subtract and multiply.
+  ;; One finite result can therefore certify several preceding products.
+  (let ((insns (ir-block-insns bb)) (output nil) (i 0))
+    (loop while (< i (length insns)) do
+      (let ((end nil) (checks nil))
+        (when (eq (ir-insn-op (aref insns i)) :fmul-checked)
+          (let ((deps nil) (products nil))
+            (loop for j from i below (length insns)
+                  for insn = (aref insns j) for op = (ir-insn-op insn)
+                  while (member op '(:fmul-checked :fmul-rounded :fadd :fsub :fmul
+                                     :const-f64)) do
+                    (let ((mask 0))
+                      (dolist (v (ir-insn-args insn))
+                        (setf mask (logior mask (or (cdr (assoc v deps)) 0))))
+                      (when (eq op :fmul-checked)
+                        (setf mask (logior mask (ash 1 (length products))))
+                        (push insn products))
+                      (when (plusp mask) (push (cons (ir-insn-dst insn) mask) deps))
+                      (when (and (cdr products) (= mask (1- (ash 1 (length products)))))
+                        (setf end j checks products)))
+                  until (>= (length products) 16))))
+        (if end
+            (let ((result (ir-insn-dst (aref insns end))))
+              (unless output
+                (setf output (make-array (length insns) :adjustable t :fill-pointer 0))
+                (loop for j below i do (vector-push-extend (aref insns j) output)))
+              (loop for j from i to end do (vector-push-extend (aref insns j) output))
+              (dolist (mul (reverse checks))
+                (setf (ir-insn-op mul) :fmul-rounded)
+                (vector-push-extend
+                 (%make-ir-insn :verify-product nil (cons result (ir-insn-args mul)) nil bb)
+                 output))
+              (setf i (1+ end)))
+            (progn
+              (when output (vector-push-extend (aref insns i) output))
+              (incf i)))))
+    (when output (setf (ir-block-insns bb) output))))
+
 (defun optimize-ir-func (fn)
   "Run the full SSA optimization pipeline on FN and all nested sub-funcs."
   (ir-mem2reg fn)
@@ -2414,7 +2503,8 @@
   (ir-gvn fn)
   (ir-dce fn)
   (loop for bb across (ir-func-blocks fn) do
-    (share-vector-offsets fn bb))
+    (share-vector-offsets fn bb)
+    (group-product-checks bb))
   (ir-sink-exit-boxes fn)
   (ir-specialize-single-value-calls fn)
   ;; Recurse into nested closures and lifted local functions!

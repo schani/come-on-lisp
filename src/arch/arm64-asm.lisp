@@ -780,7 +780,10 @@
 (defun emit-fmsub-d (buf dd dn dm da)
   (asm-emit32 buf (logior #x1F408000 (ash (logand dm 31) 16) (ash (logand da 31) 10)
                           (ash (logand dn 31) 5) (logand dd 31))))
-(defun emit-fmov-d  (buf dd dn) (unless (= dd dn) (%emit-fp-1op buf #x1E604000 dd dn)) buf)
+(defun emit-fmov-d (buf dd dn)
+  ;; MOV Vd.16B, Vn.16B is renameable on Apple Silicon. Only the low D is live.
+  (unless (= dd dn) (%emit-fp-2op buf #x4EA01C00 dd dn dn))
+  buf)
 (defun emit-fabs-d  (buf dd dn) (%emit-fp-1op buf #x1E60C000 dd dn))
 (defun emit-fneg-d  (buf dd dn) (%emit-fp-1op buf #x1E614000 dd dn))
 (defun emit-fsqrt-d (buf dd dn) (%emit-fp-1op buf #x1E61C000 dd dn))

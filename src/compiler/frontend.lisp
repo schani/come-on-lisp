@@ -1178,6 +1178,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
        (error "Compiler bug: uncaptured outer variable ~S in ~S" sym (ir-func-name fn)))
       ((keywordp sym)
        (emit-const-literal fn bb sym))
+      #+col
+      ((and *jit-runtime-mode* (constantp sym) (boundp sym)
+            (numberp (symbol-value sym)))
+       (emit-const-literal fn bb (symbol-value sym)))
       (t
        (multiple-value-bind (cval found) (gethash sym *compile-constants*)
          (if found

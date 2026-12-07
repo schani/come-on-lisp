@@ -449,6 +449,31 @@
                            (multiple-value-bind (x y) (* a b) (list x y))))))
     (check= (funcall f 4d0 2d0) '(8d0 nil))))
 
+(deftest compiled-loop-arithmetic
+  (let ((offset (compile nil '(lambda (n)
+                                (let ((s 3))
+                                  (dotimes (i n s)
+                                    (incf s most-positive-fixnum)
+                                    (setq s (- s most-positive-fixnum -2)))))))
+        (shift (compile nil '(lambda (x delta)
+                               (declare (integer x) (fixnum delta))
+                               (values (+ x delta) (- x delta)))))
+        (products (compile nil '(lambda (a b c d)
+                                  (declare (double-float a b c d))
+                                  (- (* a b) (* c d))))))
+    (check= (funcall offset 7) 17)
+    (check= (multiple-value-list (funcall shift #x4000000000000000 1))
+            '(#x4000000000000001 #x3fffffffffffffff))
+    (check= (multiple-value-list (funcall shift (- (ash 1 63)) -1))
+            '(-9223372036854775809 -9223372036854775807))
+    (check= (funcall products 3d0 4d0 2d0 8d0) -4d0)
+    (dolist (a (list 1d0 most-positive-double-float))
+      (check (handler-case
+                 (progn (funcall products a 2d0 most-positive-double-float 3d0) nil)
+               (floating-point-overflow (c)
+                 (equal (arithmetic-error-operands c)
+                        (list most-positive-double-float (if (= a 1d0) 3d0 2d0)))))))))
+
 (deftest compiled-numeric-arrays
   (let ((read-twice (compile nil '(lambda (a resize)
                                     (let ((first (row-major-aref a 1)))

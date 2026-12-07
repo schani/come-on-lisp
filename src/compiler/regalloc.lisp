@@ -28,7 +28,7 @@
   "Does OP have a pure inline fast path with an out-of-line cold stub that preserves live caller-saved regs?"
   (declare (optimize (speed 3) (safety 0)))
   (case op
-    ((:sbit-set :sbit-ref :fmul-checked :fdiv-checked :add-generic :sub-generic :mul-generic
+    ((:sbit-set :sbit-ref :verify-product :fmul-checked :fdiv-checked :add-generic :sub-generic :mul-generic
       :cmp-generic :br-cmp-generic
       :ash-imm-generic :ash-generic :checked-vector-ref :check-list
       :logand-generic :logior-generic :logxor-generic
@@ -37,16 +37,21 @@
      t)
     (otherwise nil)))
 
-(defun insn-inline-alloc-p (op)
+(defun integer-offset-p (args)
+  (and (type-subtypep (ir-val-type (first args)) :integer)
+       (eq (ir-val-type (second args)) :fixnum)))
+
+(defun insn-inline-alloc-p (op args)
   "Does OP do an inline bump-pointer allocation that may call _col_gc_alloc_trampoline?"
   (declare (optimize (speed 3) (safety 0)))
   (case op
-    ((:fmul-checked :fdiv-checked :cons :box-f64 :box-s64 :box-u64 :cell-make :make-closure :fixnum->dfloat
+    ((:verify-product :fmul-checked :fdiv-checked :cons :box-f64 :box-s64 :box-u64 :cell-make :make-closure :fixnum->dfloat
       :sfloat->dfloat :df-add :df-sub :df-mul :df-div
       :df-sqrt :df-abs :df-neg
       :alloc-small-string :alloc-instance :alloc-symbol :alloc-ratio :alloc-complex :alloc-func
       :rest-list :call-c-f64)
      t)
+    ((:add-generic :sub-generic) (integer-offset-p args))
     (otherwise nil)))
 
 (defun insn-skip-second-arg-p (op args)
@@ -219,7 +224,7 @@
                   (when (insn-clobbers-caller-saved-p op (ir-insn-args insn))
                     (push pos call-positions)
                     (setf (ir-func-has-calls-p fn) t))
-                  (when (insn-inline-alloc-p op)
+                  (when (insn-inline-alloc-p op (ir-insn-args insn))
                     (setf (ir-func-has-allocs-p fn) t))
                   (when (insn-cold-stub-p op)
                     (setf (ir-func-has-cold-stubs-p fn) t))
@@ -1068,7 +1073,7 @@
       (setf tagged-gp (nreverse tagged-gp))
       (loop for bb across (ir-func-blocks fn) do
         (loop for insn across (ir-block-insns bb) do
-          (when (insn-inline-alloc-p (ir-insn-op insn))
+          (when (insn-inline-alloc-p (ir-insn-op insn) (ir-insn-args insn))
             (let ((p (the fixnum (ir-insn-id insn)))
                   (mask 0))
               (declare (type fixnum p mask))
