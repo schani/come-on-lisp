@@ -36,6 +36,7 @@
 (defconstant +fasl-tag-ref+            25)
 (defconstant +fasl-tag-load-form+      26)
 (defconstant +fasl-tag-class+          27)
+(defconstant +fasl-tag-load-form-inits+ 28)
 
 (defconstant +fasl-op-eof+              0)
 (defconstant +fasl-op-exec+             1)
@@ -51,7 +52,8 @@
 (defstruct fasl-writer
   (buf (make-array 4096 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
   (seen (make-hash-table :test 'eq))
-  (next-id 0))
+  (next-id 0)
+  (load-forms (make-hash-table :test 'eq)))
 
 (defstruct fasl-reader
   bytes
@@ -200,10 +202,48 @@
 ;;; Object Graph Serializer (Write Side, COL Runtime)
 ;;; ============================================================================
 
+(defvar *fasl-creating* nil)
+(defvar *fasl-init-transaction* nil)
+
+#+col
+(defun fw-load-form-units (fw obj)
+  (or (gethash obj (fasl-writer-load-forms fw))
+      (multiple-value-bind (creation init) (make-load-form obj)
+        (setf (gethash obj (fasl-writer-load-forms fw))
+              (cons (compile-lambda-to-unit nil nil (list creation))
+                    (when init (compile-lambda-to-unit nil nil (list init))))))))
+
+#+col
+(defun fw-write-init (fw unit)
+  ;; Retry a dependent initializer once its enclosing creation has finished.
+  (if (null *fasl-creating*)
+      (progn (fw-u8 fw 1) (fw-write-obj fw unit))
+      (let* ((pos (fill-pointer (fasl-writer-buf fw)))
+             (id (fasl-writer-next-id fw))
+             (pending (mapcar #'cdr *fasl-creating*))
+             (parent *fasl-init-transaction*)
+             (*fasl-init-transaction* (list nil))
+             (blocked (catch 'fasl-init-blocked
+                        (fw-u8 fw 1)
+                        (fw-write-obj fw unit)
+                        nil)))
+        (cond
+          (blocked
+           (unless (member blocked *fasl-creating*)
+             (error "Circular MAKE-LOAD-FORM creation dependency"))
+           (dolist (obj (car *fasl-init-transaction*)) (remhash obj (fasl-writer-seen fw)))
+           (mapc #'rplacd *fasl-creating* pending)
+           (setf (fill-pointer (fasl-writer-buf fw)) pos
+                 (fasl-writer-next-id fw) id)
+           (push unit (cdr blocked)))
+          (parent
+           (setf (car parent) (nconc (car *fasl-init-transaction*) (car parent))))))))
+
 #+col
 (defun fw-alloc-id (fw obj)
   (let ((id (fasl-writer-next-id fw)))
     (setf (fasl-writer-next-id fw) (+ id 1))
+    (when *fasl-init-transaction* (push obj (car *fasl-init-transaction*)))
     (setf (gethash obj (fasl-writer-seen fw)) id)
     id))
 
@@ -266,6 +306,10 @@
      ;; Compound or uninterned object — check sharing/circularity table
      (let ((prev (gethash obj (fasl-writer-seen fw))))
        (when prev
+         (let ((blocked (assoc obj *fasl-creating* :test #'eq)))
+           (when blocked
+             (if *fasl-init-transaction* (throw 'fasl-init-blocked blocked)
+                 (error "Circular MAKE-LOAD-FORM creation dependency"))))
          (fw-u8 fw +fasl-tag-ref+)
          (fw-u32 fw prev)
          (return-from fw-write-obj nil)))
@@ -376,11 +420,15 @@
                   (dotimes (i nslots)
                     (fw-write-obj fw (cl-user::%inst-ref obj i))))
                 ;; CLOS instance or defstruct with custom make-load-form
-                (multiple-value-bind (creation init) (make-load-form obj)
-                  (fw-u8 fw +fasl-tag-load-form+)
+                (let ((units (fw-load-form-units fw obj))
+                      (entry (list obj)))
+                  (fw-u8 fw +fasl-tag-load-form-inits+)
                   (fw-u32 fw id)
-                  (fw-write-obj fw (compile-lambda-to-unit nil nil (list creation)))
-                  (fw-write-obj fw (when init (compile-lambda-to-unit nil nil (list init))))))))
+                  (let ((*fasl-creating* (cons entry *fasl-creating*)))
+                    (fw-write-obj fw (car units)))
+                  (when (cdr units) (fw-write-init fw (cdr units)))
+                  (dolist (unit (cdr entry)) (fw-write-init fw unit))
+                  (fw-u8 fw 0)))))
          (t
           (error "COMPILE-FILE: cannot serialize literal object ~S of type ~S"
                  obj (type-of obj))))))))
@@ -567,6 +615,14 @@
               (class (find-class (fr-read-obj fr))))
          (fr-store-id fr id class)
          class))
+      (#.+fasl-tag-load-form-inits+
+       (let* ((id (fr-u32 fr))
+              (code (fr-read-obj fr))
+              (obj (funcall (cl-user::%alloc-func code 'make-load-form))))
+         (fr-store-id fr id obj)
+         (loop while (= (fr-u8 fr) 1)
+               do (funcall (cl-user::%alloc-func (fr-read-obj fr) 'make-load-form-init)))
+         obj))
       (#.+fasl-tag-load-form+
        (let* ((id (fr-u32 fr))
               (c-code (fr-read-obj fr))

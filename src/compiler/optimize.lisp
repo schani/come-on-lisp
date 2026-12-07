@@ -1055,7 +1055,7 @@
                                        (push-i :ishl-imm ires (list ia) sh)
                                        (push-i :box-fixnum dst (list ires) nil)))))
                                 (if (= sh 0)
-                                    (push-i :copy dst (list a) nil)
+                                    (vector-push-extend insn new)
                                     (push-i :ash-imm-generic dst (list a) sh)))))
                          ((unbox-shift-p a b dst)
                           (let* ((ia (ensure-i64 a))
