@@ -731,7 +731,7 @@
 
 (defun %pprint-event (stream kind argument)
   (when (and *print-pretty* (eq stream *pprint-block-stream*))
-    (push (list (length (%stream-buf stream)) kind argument) *pprint-events*))
+    (push (list (%string-out-length stream) kind argument) *pprint-events*))
   nil)
 
 (defun pprint-newline (kind &optional stream)
@@ -784,9 +784,7 @@
                 (decf stop)))
             (%write-block-text buffer out pos stop per-line))
           (when (member kind '(:fill :linear :mandatory :miser)) (setq section-broken nil))
-          (cond (break (let ((line (%stream-buf out)))
-                         (do () ((or (zerop (length line)) (char/= (char line (1- (length line))) #\Space)))
-                           (decf (fill-pointer line))))
+          (cond (break (%string-out-trim-spaces out)
                        (terpri out)
                        (setq multiline t)
                        (unless (and (cdr tail) (= end (first (cadr tail)))
@@ -856,7 +854,7 @@
     (let ((text (get-output-stream-string buffer)))
       (if (eq out *pprint-block-stream*)
           (progn
-            (push (list (length (%stream-buf out)) :nested (list text events suffix per-line))
+            (push (list (%string-out-length out) :nested (list text events suffix per-line))
                   *pprint-events*)
             (write-string text out)
             (write-string suffix out))
