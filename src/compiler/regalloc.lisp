@@ -33,7 +33,7 @@
       :ash-imm-generic :ash-generic
       :logand-generic :logior-generic :logxor-generic
       :aref-generic :aset-generic :checked-char :length-generic
-      :vector-push-extend)
+      :vector-push-extend :checked-sym-val)
      t)
     (otherwise nil)))
 

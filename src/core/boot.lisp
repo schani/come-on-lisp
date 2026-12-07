@@ -215,9 +215,6 @@
 (defun %type-error (datum expected-type)
   (error 'type-error :datum datum :expected-type expected-type))
 
-(defun %unbound-variable-error (sym)
-  (error 'unbound-variable :name sym))
-
 (defun %unwind-error (kind tag)
   (error 'simple-control-error
          :format-control (if (= kind 1)
@@ -499,9 +496,7 @@
     ((null sym) nil)
     ((symbolp sym)
      (let ((v (%sym-val sym)))
-       (when (%unboundp v)
-         (%unbound-variable-error sym))
-       v))
+       (if (%unboundp v) (%unbound-variable-error sym) v)))
     (t (%type-error sym 'symbol))))
 
 (defun set (sym val)
@@ -969,6 +964,9 @@
          (remhash (cadr name) *%setf-compiler-macros*)
          (setf (gethash (cadr name) *%setf-compiler-macros*) fn))))
   fn)
+
+(defun %global-symbol-macros-p ()
+  (plusp (hash-table-count *%symbol-macros*)))
 
 (defun %symbol-macro-expansion (sym &optional env)
   "Return (values expansion found-p) for symbol macro SYM."

@@ -144,7 +144,6 @@
          (struct-type nil)
          (named nil)
          (initial-offset 0))
-    (declare (ignore doc))
     (dolist (opt options)
       (let ((k (if (consp opt) (car opt) opt))
             (args (if (consp opt) (cdr opt) nil)))
@@ -217,6 +216,9 @@
              (kw-ctor (let ((c (find-if (lambda (cs) (null (cdr cs))) constructors)))
                         (when c (car c))))
              (forms nil))
+        (do ((names slot-names (cdr names))) ((null names))
+          (when (member (car names) (cdr names) :test #'string=)
+            (error 'program-error)))
         ;; Record compile-time metadata immediately!
         (%record-struct-info name include all-slots)
         (push `(eval-when (:compile-toplevel :load-toplevel :execute)
@@ -229,6 +231,10 @@
                                       ',print-style
                                       ',kw-ctor)
                 forms))
+        (when doc
+          (push `(setf (documentation ',name 'structure) ,doc) forms)
+          (unless struct-type
+            (push `(setf (documentation ',name 'type) ,doc) forms)))
         ;; Predicate
         (when predicate
           (cond
@@ -255,15 +261,19 @@
           (let ((cname (car cspec)))
             (if (null (cdr cspec))
                 ;; Default keyword constructor
-                (let ((kparams (mapcar (lambda (s) (list (car s) (cadr s))) all-slots)))
+                (let* ((vars (mapcar (lambda (s) (gensym (symbol-name (car s)))) all-slots))
+                       (kparams (mapcar (lambda (s var)
+                                          (list (list (intern (symbol-name (car s)) :keyword) var)
+                                                (second s)))
+                                        all-slots vars)))
                   (cond
                     ((null struct-type)
                      (let ((obj (gensym "ST-")))
                        (push `(defun ,cname (&key ,@kparams)
                                 (let ((,obj (%alloc-instance (%get-struct-layout ',name) ,nslots)))
                                   ,@(let ((sets nil) (i 0))
-                                      (dolist (s all-slots (nreverse sets))
-                                        (push `(%inst-set ,obj ,i ,(car s)) sets)
+                                      (dolist (var vars (nreverse sets))
+                                        (push `(%inst-set ,obj ,i ,var) sets)
                                         (setq i (+ i 1))))
                                   ,obj))
                              forms)))
@@ -271,13 +281,13 @@
                      (push `(defun ,cname (&key ,@kparams)
                               (list ,@(make-list initial-offset :initial-element nil)
                                     ,@(when named `(',name))
-                                    ,@slot-names))
+                                    ,@vars))
                            forms))
                     (t
                      (push `(defun ,cname (&key ,@kparams)
                               (vector ,@(make-list initial-offset :initial-element nil)
                                       ,@(when named `(',name))
-                                      ,@slot-names))
+                                      ,@vars))
                            forms))))
                 ;; BOA constructor: (cname boa-ll)
                 (let* ((boa-ll (cadr cspec))

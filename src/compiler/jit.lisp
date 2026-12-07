@@ -32,7 +32,7 @@
         (cl-user::%svset cv i (if (compiled-unit-p el)
                                   (jit-materialize-code el)
                                   el))))
-    (let ((code (cl-user::%rt-jit-alloc-code bv cv (compiled-unit-name unit))))
+    (let ((code (cl-user::%rt-jit-alloc-code bv cv (compiled-unit-debug-info unit))))
       (setf (gethash code *jit-code-bytes*) bv)
       code)))
 
@@ -103,16 +103,6 @@
                    (setq cur (cdr cur))
                    (go lp)))))
 
-         (locally
-          (multiple-value-bind (decls doc forms) (split-declarations-and-body args)
-            (declare (ignore doc))
-            (dolist (d decls)
-              (when (and (consp d) (eq (car d) 'special))
-                (dolist (s (cdr d))
-                  (cl-user::%interp-mark-special s)
-                  (setf (gethash s *jit-specials*) t))))
-            (jit-eval-form (cons 'progn forms))))
-
          (eval-when
           (let ((sits (first args)))
             (when (or (member :execute sits) (member 'eval sits))
@@ -138,24 +128,7 @@
             (unless pkg (error 'package-error :package (first args)))
             (setq *package* pkg)))
 
-         (defvar
-          (let ((sym (first args)))
-            (cl-user::%interp-mark-special sym)
-            (setf (gethash sym *jit-specials*) t)
-            (when (and (cdr args) (cl-user::%unboundp (cl-user::%sym-val sym)))
-              (cl-user::%sym-set-val sym (jit-eval-form (second args))))
-            (when (cddr args)
-              (setf (documentation sym 'variable) (third args)))
-            sym))
-
-         (defparameter
-          (let ((sym (first args)))
-            (cl-user::%interp-mark-special sym)
-            (setf (gethash sym *jit-specials*) t)
-            (cl-user::%sym-set-val sym (jit-eval-form (second args)))
-            (when (cddr args)
-              (setf (documentation sym 'variable) (third args)))
-            sym))
+         ((defvar defparameter) (jit-eval-form (cl:macroexpand-1 form)))
 
          (defconstant
           (let ((sym (first args))
@@ -184,6 +157,7 @@
           (let* ((fname (first args))
                  (ll (second args))
                  (body (cddr args)))
+            (check-defun-name fname)
             (when (symbolp fname) (remhash fname *jit-key-fast-fns*))
             (let ((*compile-struct-accessors* *jit-struct-accessors*)
                   (*compile-struct-setters* *jit-struct-setters*)
@@ -198,9 +172,7 @@
                     (let* ((wbody (wrap-key-fast-worker-body fname body prelude))
                            (wfn (jit-compile-lambda wsym `(lambda ,wll ,@wbody) :raw))
                            (fn (jit-compile-lambda fname
-                                                   `(lambda ,ll
-                                                      (declare (optimize (speed 3) (safety 1)))
-                                                      (,wsym ,@wargs)))))
+                                                   `(lambda ,ll ,@(key-fast-wrapper-body body wsym wargs)))))
                       (cl-user::%sym-set-fn wsym wfn)
                       (cl-user::%sym-set-fn fname fn)
                       fname))
@@ -223,10 +195,12 @@
   "Disassemble a native ARM64 compiled function."
   (let ((fn (cond
               ((functionp fn-designator) fn-designator)
-              ((symbolp fn-designator) (symbol-function fn-designator))
-              ((and (consp fn-designator) (eq (car fn-designator) 'setf))
-               (fdefinition fn-designator))
-              (t (error "DISASSEMBLE: not a function designator: ~S" fn-designator)))))
+              ((cl-user::%valid-function-name-p fn-designator) (fdefinition fn-designator))
+              ((and (consp fn-designator) (eq (car fn-designator) 'lambda))
+               (compile nil fn-designator))
+              (t (error 'type-error :datum fn-designator
+                        :expected-type '(or function (satisfies cl-user::%valid-function-name-p)
+                                            (cons (eql lambda) list)))))))
     (let* ((code (cl-user::%obj-ref fn 1))
            (bv (gethash code *jit-code-bytes*)))
       (if bv
@@ -288,6 +262,7 @@
                        (second fname)
                        fname))
             (wrapped (wrap-defun-body bname body)))
+       (check-defun-name fname)
        `(progn
           (setf (fdefinition ',fname) (function (lambda ,ll ,@wrapped)))
           ',fname))))

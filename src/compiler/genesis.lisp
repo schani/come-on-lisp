@@ -260,7 +260,7 @@
          (cvals (make-array nc)))
     (dotimes (i nc)
       (setf (aref cvals i) (genesis-dump-literal img (aref consts i))))
-    (let ((dbg (genesis-dump-literal img (compiled-unit-name unit))))
+    (let ((dbg (genesis-dump-literal img (compiled-unit-debug-info unit))))
       (genesis-alloc-code-obj img (compiled-unit-bytes unit) cvals dbg))))
 
 (defun genesis-make-func-from-unit (img unit)

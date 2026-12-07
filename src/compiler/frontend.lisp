@@ -124,9 +124,14 @@
                                ((and (symbolp p)
                                      (not (member p '(&optional &rest &key &allow-other-keys &aux))))
                                 (push (list p (intern (symbol-name p) :keyword) t nil) pmap))
-                               ((and (consp p) (= (length p) 2) (symbolp (first p)))
+                               ((and (consp p) (= (length p) 2)
+                                     (or (symbolp (first p))
+                                         (and (consp (first p)) (= (length (first p)) 2)
+                                              (symbolp (caar p)) (symbolp (cadar p)))))
                                 (multiple-value-bind (cp cv) (const-initform-p (second p))
-                                  (push (list (first p) (intern (symbol-name (first p)) :keyword) cp cv)
+                                  (push (if (consp (first p))
+                                            (list (cadar p) (caar p) cp cv)
+                                            (list (first p) (intern (symbol-name (first p)) :keyword) cp cv))
                                         pmap)))
                                (t (setf kok nil))))
                            (when kok
@@ -356,6 +361,11 @@
            (symbolp sym)
            (/= (logand (cl-user::%sym-flags sym) 1) 0))))
 
+(defun check-symbol-macro-binding (name env decls)
+  (when (or (constantp name) (env-special-p env name)
+            (some (lambda (d) (and (consp d) (eq (car d) 'special) (member name (cdr d)))) decls))
+    (error 'program-error)))
+
 (defun env-var-type (env sym)
   (declare (optimize (speed 3) (safety 0)))
   (let ((types (comp-env-types env)))
@@ -444,12 +454,26 @@
 ;;; Macroexpansion
 ;;; ============================================================================
 
+(defun global-symbol-macros-p ()
+  #+col
+  (when *jit-runtime-mode*
+    (return-from global-symbol-macros-p (cl-user::%global-symbol-macros-p)))
+  (plusp (hash-table-count *compile-symbol-macros*)))
+
+(defun global-symbol-macro (name)
+  #+col
+  (when *jit-runtime-mode*
+    (return-from global-symbol-macro (cl-user::%symbol-macro-expansion name)))
+  (gethash name *compile-symbol-macros*))
+
 (defun env-has-symbol-macros-p (env)
   (declare (optimize (speed 3) (safety 0)))
   (when env
-    (dolist (vb (comp-env-vars env) nil)
-      (when (eq (var-binding-kind vb) :symbol-macro)
-        (return t)))))
+    (let ((globals (global-symbol-macros-p)))
+      (dolist (vb (comp-env-vars env) nil)
+        (when (or (eq (var-binding-kind vb) :symbol-macro)
+                  (and globals (nth-value 1 (global-symbol-macro (var-binding-name vb)))))
+          (return t))))))
 
 (defun comp-env->macro-env (env)
   "Convert compiler COMP-ENV into a runtime :%COL-ENV list understood by
@@ -517,10 +541,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
            (cond
              ((and vb (eq (var-binding-kind vb) :symbol-macro))
               (values (var-binding-expansion vb) t))
-             ((and (null vb) *jit-runtime-mode* (consp (get form 'cl-user::%symbol-macro)))
-              (values (car (get form 'cl-user::%symbol-macro)) t))
-             ((and (null vb) (> (hash-table-count *compile-symbol-macros*) 0))
-              (multiple-value-bind (sm found) (gethash form *compile-symbol-macros*)
+             ((null vb)
+              (multiple-value-bind (sm found) (global-symbol-macro form)
                 (if found (values sm t) (values form nil))))
              (t (values form nil))))))
     (t (values form nil))))
@@ -534,6 +556,12 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
     (when (eq (car pair) key) (return pair))))
 
 (defvar *macrolet-definition-env* nil)
+
+(defun shadow-function-macros (env defs)
+  (if (and env (comp-env-macros env))
+      (copy-env env :macros (remove-if (lambda (pair) (assoc (car pair) defs :test #'equal))
+                                       (comp-env-macros env)))
+      env))
 
 (defun macrolet-definition-env (env)
   (when (and env (or (comp-env-fns env) (comp-env-macros env)))
@@ -566,9 +594,12 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                    (mbody (cddr m))
                    (lform (make-macro-lambda-form mname mll mbody))
                    (wrapped (if sm-bindings
-                                `(lambda ,(second lform)
-                                   (symbol-macrolet ,sm-bindings
-                                     ,@(cddr lform)))
+                                (multiple-value-bind (decls doc forms)
+                                    (split-declarations-and-body (cddr lform) t)
+                                  `(lambda ,(second lform)
+                                     ,@(when doc (list doc))
+                                     ,@(when decls `((declare ,@decls)))
+                                     (symbol-macrolet ,sm-bindings ,@forms)))
                                 lform))
                    (expander (let ((*macrolet-definition-env* (macrolet-definition-env env)))
                                (compile nil wrapped))))
@@ -584,21 +615,18 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
   "Return a canonical alist of active (name . expansion) symbol-macros in ENV, or NIL if none."
   (declare (optimize (speed 3) (safety 0)))
   (when (and env (comp-env-vars env))
-    (let ((has-sm nil))
-      (dolist (vb (comp-env-vars env))
-        (when (eq (var-binding-kind vb) :symbol-macro)
-          (setf has-sm t)
-          (return)))
-      (when has-sm
-        (let ((seen nil)
-              (acc nil))
-          (dolist (vb (comp-env-vars env))
-            (let ((name (var-binding-name vb)))
-              (unless (member name seen :test #'eq)
-                (push name seen)
-                (when (eq (var-binding-kind vb) :symbol-macro)
-                  (push (cons name (var-binding-expansion vb)) acc)))))
-          (nreverse acc))))))
+    (when (env-has-symbol-macros-p env)
+      (let ((seen nil)
+            (acc nil))
+        (dolist (vb (comp-env-vars env))
+          (let ((name (var-binding-name vb)))
+            (unless (member name seen :test #'eq)
+              (push name seen)
+              (cond ((eq (var-binding-kind vb) :symbol-macro)
+                     (push (cons name (var-binding-expansion vb)) acc))
+                    ((nth-value 1 (global-symbol-macro name))
+                     (push (cons name :%shadowed) acc))))))
+        (nreverse acc)))))
 
 (defun macroexpand-cache-find-bucket (buckets macs sm-key)
   (declare (optimize (speed 3) (safety 0)))
@@ -696,33 +724,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                     (macroexpand-cache-put env form cur)
                     (return-from col-macroexpand (values cur t)))
                   (setf cur new)))))))
-      ;; Symbol (possible symbol-macro) or other atom
-      (if (symbolp form)
-          (let ((vb (and env (env-find-var env form))))
-            (cond
-              ((and vb (eq (var-binding-kind vb) :symbol-macro))
-               (let ((cur (var-binding-expansion vb)))
-                 (loop
-                   (multiple-value-bind (new ex) (col-macroexpand-1 cur env)
-                     (unless ex (return-from col-macroexpand (values cur t)))
-                     (setf cur new)))))
-              ((and (null vb) *jit-runtime-mode* (consp (get form 'cl-user::%symbol-macro)))
-               (let ((cur (car (get form 'cl-user::%symbol-macro))))
-                 (loop
-                   (multiple-value-bind (new ex) (col-macroexpand-1 cur env)
-                     (unless ex (return-from col-macroexpand (values cur t)))
-                     (setf cur new)))))
-              ((and (null vb) (> (hash-table-count *compile-symbol-macros*) 0))
-               (multiple-value-bind (sm found) (gethash form *compile-symbol-macros*)
-                 (if found
-                     (let ((cur sm))
-                       (loop
-                         (multiple-value-bind (new ex) (col-macroexpand-1 cur env)
-                           (unless ex (return-from col-macroexpand (values cur t)))
-                           (setf cur new))))
-                     (values form nil))))
-              (t (values form nil))))
-          (values form nil))))
+      (loop with cur = form
+            do (multiple-value-bind (next expanded) (col-macroexpand-1 cur env)
+                 (unless expanded (return (values cur (not (eq cur form)))))
+                 (setf cur next)))))
 
 (defvar *compiler-macro-depth* 0)
 (defvar *compiler-macro-cache* nil)
@@ -779,35 +784,54 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
 (defun parse-ordinary-lambda-list (ll)
   (let ((res (make-parsed-ll))
         (state :req))
-    (dolist (item ll)
-      (cond
-        ((sym-named-p item "&OPTIONAL") (setf state :opt))
-        ((or (sym-named-p item "&REST") (sym-named-p item "&BODY")) (setf state :rest))
-        ((sym-named-p item "&KEY") (setf state :key (parsed-ll-key-p res) t))
-        ((sym-named-p item "&ALLOW-OTHER-KEYS") (setf (parsed-ll-allow-other-keys-p res) t))
-        ((sym-named-p item "&AUX") (setf state :aux))
-        (t
-         (ecase state
-           (:req (push item (parsed-ll-req res)))
-           (:opt
-            (if (consp item)
-                (push (list (first item) (second item) (third item)) (parsed-ll-opt res))
-                (push (list item nil nil) (parsed-ll-opt res))))
-           (:rest
-            (setf (parsed-ll-rest res) item)
-            (setf state :after-rest))
-           (:key
-            (if (consp item)
-                (let* ((vspec (first item))
-                       (kw (if (consp vspec) (first vspec) (intern (symbol-name vspec) :keyword)))
-                       (var (if (consp vspec) (second vspec) vspec)))
-                  (push (list kw var (second item) (third item)) (parsed-ll-key res)))
-                (push (list (intern (symbol-name item) :keyword) item nil nil)
-                      (parsed-ll-key res))))
-           (:aux
-            (if (consp item)
-                (push (list (first item) (second item)) (parsed-ll-aux res))
-                (push (list item nil) (parsed-ll-aux res))))))))
+    (flet ((invalid () (error 'program-error))
+           (var-p (v) (and (symbolp v) v (not (eq v t)) (not (keywordp v))
+                           (not (member v lambda-list-keywords)))))
+      (do ((tail ll (cdr tail))) ((null tail))
+        (unless (consp tail) (invalid))
+        (let ((item (car tail)))
+          (cond
+            ((eq item '&optional)
+             (unless (eq state :req) (invalid))
+             (setf state :opt))
+            ((eq item '&rest)
+             (unless (member state '(:req :opt)) (invalid))
+             (setf state :rest))
+            ((eq item '&key)
+             (unless (member state '(:req :opt :after-rest)) (invalid))
+             (setf state :key (parsed-ll-key-p res) t))
+            ((eq item '&allow-other-keys)
+             (unless (eq state :key) (invalid))
+             (setf state :after-keys (parsed-ll-allow-other-keys-p res) t))
+            ((eq item '&aux)
+             (when (member state '(:rest :aux)) (invalid))
+             (setf state :aux))
+            (t
+             (when (member state '(:after-rest :after-keys)) (invalid))
+             (let* ((spec (if (consp item) item (list item)))
+                    (var (first spec)))
+               (when (and (consp item) (member state '(:req :rest))) (invalid))
+               (unless (and (listp (cdr spec))
+                            (listp (cddr spec))
+                            (or (null (cddr spec))
+                                (and (not (eq state :aux)) (null (cdddr spec))
+                                     (var-p (third spec)))))
+                 (invalid))
+               (let ((key (and (eq state :key)
+                               (if (consp var)
+                                   (progn
+                                     (unless (and (symbolp (first var)) (consp (cdr var))
+                                                  (null (cddr var))) (invalid))
+                                     (prog1 (first var) (setf var (second var))))
+                                   (when (symbolp var) (intern (symbol-name var) :keyword))))))
+                 (unless (var-p var) (invalid))
+                 (ecase state
+                   (:req (push var (parsed-ll-req res)))
+                   (:rest (setf (parsed-ll-rest res) var state :after-rest))
+                   (:opt (push (list var (second spec) (third spec)) (parsed-ll-opt res)))
+                   (:key (push (list key var (second spec) (third spec)) (parsed-ll-key res)))
+                   (:aux (push (list var (second spec)) (parsed-ll-aux res))))))))))
+      (when (eq state :rest) (invalid)))
     (setf (parsed-ll-req res) (nreverse (parsed-ll-req res))
           (parsed-ll-opt res) (nreverse (parsed-ll-opt res))
           (parsed-ll-key res) (nreverse (parsed-ll-key res))
@@ -838,9 +862,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                (if wenv (copy-env wenv :macros new-macs) (make-comp-env :macros new-macs)))
              (shadow-sym-macro-if-needed (wenv var)
                (let ((vb (and wenv (env-find-var wenv var))))
-                 (if (and vb (eq (var-binding-kind vb) :symbol-macro))
+                 (if (or (and vb (eq (var-binding-kind vb) :symbol-macro))
+                         (and (null vb) (nth-value 1 (global-symbol-macro var))))
                      (env-with-vars wenv (cons (make-var-binding :name var :kind :local)
-                                               (comp-env-vars wenv)))
+                                               (and wenv (comp-env-vars wenv))))
                      wenv)))
              (walk (form bound depth udepth active-blocks wenv)
                (declare (type fixnum depth udepth))
@@ -949,7 +974,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                   (new-fns (if wenv (comp-env-fns wenv) nil)))
                              (dolist (fd (second exp))
                                (push (make-fn-binding :name (first fd) :kind :local) new-fns))
-                             (let* ((body-wenv (env-with-fns wenv new-fns))
+                             (let* ((body-wenv (env-with-fns (shadow-function-macros wenv (second exp)) new-fns))
                                     (fn-wenv (if (eq op :labels) body-wenv wenv)))
                                (dolist (fd (second exp))
                                  (let ((fn-bname (if (consp (first fd)) (second (first fd)) (first fd))))
@@ -1059,7 +1084,9 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                    (declare (ignore decls doc))
                    (dolist (f b) (walk f inner depth 0 active-blocks nw))))))
       (let ((init-b nil))
-        (dolist (v initial-bound) (push (cons v 0) init-b))
+        (dolist (v initial-bound)
+          (push (cons v 0) init-b)
+          (setf env (shadow-sym-macro-if-needed env v)))
         (dolist (f forms) (walk f init-b 0 0 nil env)))
       (when (and mutated (or has-catch esc-blocks esc-tags))
         (unless captured (setf captured (make-hash-table :test 'eq)))
@@ -1142,8 +1169,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
              (emit-const-literal fn bb cval)
              ;; Dynamic/special variable lookup: sym->value
              (let ((sym-val (emit-const-literal fn bb sym)))
-               (ir-emit fn bb :sym-val :args (list sym-val)
-                        :aux (> (comp-env-safety env) 0)
+               (ir-emit fn bb (if (> (comp-env-safety env) 0) :checked-sym-val :sym-val)
+                        :args (list sym-val) :aux sym
                         :rep :tagged :type decl-ty))))))))
 
 (defun emit-var-write (env sym val)
@@ -2600,7 +2627,6 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                              (parsed-ll-key-p pll)
                              (and opt (or (null max-args) (> max-args 6))))))
     (multiple-value-bind (decls doc body-forms) (split-declarations-and-body body t)
-      (declare (ignore doc))
       ;; If top-level (no analysis active), run capture/mutation analysis!
       (let* ((run-analysis (not *analysis-active*))
              (inner-fn (make-ir-func name
@@ -2608,7 +2634,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                      :safety (comp-env-safety outer-env)
                                      :debug (comp-env-debug outer-env)))
              (entry-bb (ir-func-entry-block inner-fn)))
-        (setf (ir-func-lambda-list inner-fn) ll
+        (setf (ir-func-docstring inner-fn) doc
+              (ir-func-lambda-list inner-fn) ll
               (ir-func-min-args inner-fn) min-args
               (ir-func-max-args inner-fn) max-args
               (ir-func-has-varargs-p inner-fn) has-varargs
@@ -3795,6 +3822,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
               (let* ((test-form (first args))
                      (then-form (second args))
                      (else-form (third args)))
+                (when (or (eq test-form t) (null test-form))
+                  (return-from compile-form (compile-form (if test-form then-form else-form) env tail-p)))
                 (multiple-value-bind (mem-x mem-list) (match-eq-member-const-list test-form env)
                   (if mem-list
                       (multiple-value-bind (x-val cur-bb) (compile-form mem-x env nil)
@@ -3985,7 +4014,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                 (multiple-value-bind (decls doc body)
                     (split-declarations-and-body (cdr args))
                   (declare (ignore doc))
-                  (let* ((body-env (apply-declarations env decls))
+                  (let* ((inner-env (shadow-function-macros env fdefs))
+                         (body-env (apply-declarations inner-env decls))
                          (lifted-caps (unless (comp-env-specials body-env)
                                         (analyze-local-fdefs fdefs is-labels body env))))
                     (if lifted-caps
@@ -4023,11 +4053,11 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                             (dolist (entry (nreverse lf-entries))
                               (destructuring-bind (fd lf caps) entry
                                 (compile-local-lambda lf (first fd) (second fd) (cddr fd)
-                                                      (if is-labels (copy-env env :fns (comp-env-fns lifted-env)) env)
+                                                      (if is-labels (copy-env inner-env :fns (comp-env-fns lifted-env)) env)
                                                       caps)))
                             (compile-progn body lifted-env tail-p)))
                         ;; General path: heap-allocated closures (escaping / varargs / complex)
-                        (let ((cur-env env)
+                        (let ((cur-env inner-env)
                               (new-fns nil)
                               (cell-bindings nil))
                           ;; For LABELS, pre-allocate mutable cells for all mutually recursive closures!
@@ -4427,6 +4457,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                   (declare (ignore doc))
                   (let ((new-vars (comp-env-vars env)))
                     (dolist (b bindings)
+                      (check-symbol-macro-binding (first b) env decls)
                       (push (make-var-binding :name (first b) :kind :symbol-macro
                                               :expansion (second b))
                             new-vars))

@@ -9,6 +9,7 @@
 
 (defstruct compiled-unit
   name
+  debug-info
   bytes        ; (simple-array (unsigned-byte 8) (*))
   consts       ; simple-vector of host literal objects (and nested compiled-unit for closures!)
   env-count)
@@ -2538,7 +2539,7 @@ must materialize (x0=val, x6=1) before branching."
                (emit-stur buf rc +reg-tmp0+ 7)))))
 
       ;; ---- Symbols (Handles BOTH regular TAG_SYMBOL +7 and static NIL!) ----
-      (:sym-val
+      ((:sym-val :checked-sym-val)
        (let* ((sym-v (first args))
               (sym-def (ir-val-def sym-v))
               (sym-def2 (if (and sym-def (eq (ir-insn-op sym-def) :copy))
@@ -2564,25 +2565,21 @@ must materialize (x0=val, x6=1) before branching."
                (asm-bind-label buf nil-lbl)
                (emit-mov-reg buf rd +reg-nil+)
                (asm-bind-label buf done-lbl)))
-         (when aux
+         (when (eq op :checked-sym-val)
            (let ((unb-lbl (asm-make-label buf))
-                 (err-idx (ir-add-const fn 'cl-user::%unbound-variable-error))
-                 (sym-const-idx (and non-nil-sym-p (ir-insn-aux sym-def2))))
+                 (resume (asm-make-label buf))
+                 (sym-const-idx (ir-add-const fn aux)))
              (emit-cmp-imm buf rd +unbound+)
              (emit-b-cond buf +cc-eq+ unb-lbl)
              (push
               (lambda ()
                 (asm-bind-label buf unb-lbl)
-                (if sym-const-idx
-                    (emit-load-const ctx 0 sym-const-idx)
-                    (let ((rs (val-gp-reg ctx sym-v 0)))
-                      (unless (= rs 0) (emit-mov-reg buf 0 rs))))
-                (emit-mov-imm buf +reg-nargs+ 1)
-                (emit-load-const ctx +reg-fn+ err-idx)
-                (emit-ldur buf +reg-fn+ +reg-fn+ 9)
-                (emit-ldur buf +reg-tmp0+ +reg-fn+ 3)
-                (emit-blr buf +reg-tmp0+))
-              (cg-ctx-cold-stubs ctx))))
+                (emit-cold-stub-call ctx insn
+                                     (lambda () (emit-load-const ctx 0 sym-const-idx))
+                                     1 'cl-user::%unbound-variable-error rd)
+                (emit-b buf resume))
+              (cg-ctx-cold-stubs ctx))
+             (asm-bind-label buf resume)))
          (store-gp-dst ctx dst rd)))
       (:sym-set-val
        (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
@@ -4064,6 +4061,9 @@ must materialize (x0=val, x6=1) before branching."
     (emit-func-into-buf fn buf)
     ;; Finalize machine code bytes (consts includes all constants added by fn & lifted local funcs)!
     (make-compiled-unit :name (ir-func-name fn)
+                        :debug-info (if (ir-func-docstring fn)
+                                        (vector (ir-func-name fn) (ir-func-docstring fn))
+                                        (ir-func-name fn))
                         :bytes (asm-finalize buf)
                         :consts (copy-seq (ir-func-consts fn))
                         :env-count (ir-func-env-count fn))))

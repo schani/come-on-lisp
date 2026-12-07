@@ -199,7 +199,14 @@
       (let ((f (%sym-flags sym)))
         (and (fixnump f) (not (= (logand f 1) 0))))))
 
+(defun %unbound-variable-error (sym)
+  (restart-case (error 'unbound-variable :name sym)
+    (use-value (value) value)
+    (store-value (value) (set sym value))))
+
 (defun %interp-mark-special (sym)
+  (when (nth-value 1 (%symbol-macro-expansion sym))
+    (error 'program-error))
   (setf (gethash sym *%interp-specials*) t)
   (let ((f (%sym-flags sym)))
     (%sym-set-flags sym (logior (if (fixnump f) f 0) 1))))
@@ -769,25 +776,18 @@
       (%interp-eval form (%make-env))))
 
 (defun compile (name &optional definition)
-  (let ((def (or definition (when name (fdefinition name)))))
-    (cond
-      ((and *jit-compile-hook* (consp def) (eq (car def) 'lambda))
-       (let ((fn (funcall *jit-compile-hook* name def)))
-         (when name
-           (if (and (consp name) (eq (car name) 'setf))
-               (%sym-set-setf-fn (second name) fn)
-               (%sym-set-fn name fn)))
-         (values (or name fn) nil nil)))
-      ((and (consp def) (eq (car def) 'lambda))
-       (let ((fn (%interp-make-closure (second def) (cddr def) (%make-env) name)))
-         (when name
-           (if (and (consp name) (eq (car name) 'setf))
-               (%sym-set-setf-fn (second name) fn)
-               (%sym-set-fn name fn)))
-         (values (or name fn) nil nil)))
-      ((functionp def)
-       (values (or name def) nil nil))
-      (t (error "COMPILE: invalid definition ~S" def)))))
+  (let* ((def (or definition (when name (fdefinition name))))
+         (fn (cond ((functionp def) def)
+                   ((and (consp def) (eq (car def) 'lambda))
+                    (if *jit-compile-hook*
+                        (funcall *jit-compile-hook* name def)
+                        (%interp-make-closure (second def) (cddr def) (%make-env) name)))
+                   (t (error "COMPILE: invalid definition ~S" def)))))
+    (when (and name definition)
+      (if (and (symbolp name) (macro-function name))
+          (setf (macro-function name) fn)
+          (setf (fdefinition name) fn)))
+    (values (or name fn) nil nil)))
 
 (defun compile-file-pathname (input-file &key output-file &allow-other-keys)
   (let ((in (merge-pathnames input-file)))
@@ -927,19 +927,36 @@
   (if (%slot-def-p slot) (%svset slot 11 value) (%raw-set-slot-value value slot 'col-mop::%documentation))
   value)
 
+(defmethod documentation ((fn function) (doc-type (eql t)))
+  (multiple-value-bind (doc present) (gethash (cons fn t) *%documentation-table*)
+    (if present doc
+        (let ((info (%obj-ref (%obj-ref fn 1) 2)))
+          (when (simple-vector-p info) (svref info 1))))))
+
+(defmethod documentation ((fn function) (doc-type (eql 'function)))
+  (documentation fn t))
+
+(defmethod (setf documentation) (value (fn function) (doc-type (eql 'function)))
+  (setf (documentation fn t) value))
+
 (defmethod documentation ((gf generic-function) (doc-type (eql 'function)))
   (documentation gf t))
 
 (defmethod (setf documentation) (value (gf generic-function) (doc-type (eql 'function)))
   (setf (documentation gf t) value))
 
-(defmethod documentation ((name symbol) (doc-type (eql 'function)))
+(defun %documented-function (name)
   (let ((gf (gethash name *clos-generic-functions*)))
-    (if gf (documentation (svref gf 8) t) (call-next-method))))
+    (cond (gf (svref gf 8))
+          ((and (fboundp name) (not (special-operator-p name))) (fdefinition name)))))
+
+(defmethod documentation ((name symbol) (doc-type (eql 'function)))
+  (let ((fn (%documented-function name)))
+    (if fn (documentation fn t) (call-next-method))))
 
 (defmethod (setf documentation) (value (name symbol) (doc-type (eql 'function)))
-  (let ((gf (gethash name *clos-generic-functions*)))
-    (if gf (setf (documentation (svref gf 8) t) value) (call-next-method))))
+  (let ((fn (%documented-function name)))
+    (if fn (setf (documentation fn t) value) (call-next-method))))
 
 (defgeneric describe-object (object stream))
 (defmethod describe-object (obj stream)

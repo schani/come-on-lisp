@@ -284,8 +284,8 @@
     (setf clean-ll (nreverse clean-ll))
     (multiple-value-bind (decls doc body-forms)
         (split-declarations-and-body mbody t)
-      (declare (ignore doc))
       `(lambda (,form-sym ,env-sym)
+         ,@(when doc (list doc))
          ,@(unless env-var `((declare (ignore ,env-sym))))
          (let (,@(when whole-var `((,whole-var ,form-sym)))
                ,@(when env-var `((,env-var ,env-sym))))
@@ -315,14 +315,22 @@
        (dolist (fn-name (cdr spec))
          (setf (gethash fn-name *compile-inline-fns*) t))))))
 
+(defun check-defun-name (name)
+  (when (and (symbolp name) (special-operator-p name)) (error 'program-error)))
+
 (defun wrap-defun-body (name body)
   "Wrap DEFUN body in implicit (block <block-name> ...) preserving declarations and docstring."
   (multiple-value-bind (decls doc forms)
       (split-declarations-and-body body t)
-    (declare (ignore doc))
     (let ((bname (if (consp name) (second name) name)))
-      `(,@(when decls `((declare ,@decls)))
+      `(,@(when doc (list doc)) ,@(when decls `((declare ,@decls)))
         (block ,bname ,@forms)))))
+
+(defun key-fast-wrapper-body (body worker args)
+  (let ((doc (nth-value 1 (split-declarations-and-body body t))))
+    `(,@(when doc (list doc))
+      (declare (optimize (speed 3) (safety 1)))
+      (,worker ,@args))))
 
 (defun wrap-key-fast-worker-body (fname raw-body prelude)
   "Wrap a %KF- positional worker body, applying lazy non-constant default bindings when PRELUDE is non-nil."
@@ -394,8 +402,7 @@
                    (setf (gethash fname *compile-key-fast-fns*) kf-info)
                    (let* ((wbody (wrap-key-fast-worker-body fname raw-body prelude))
                           (wunit (compile-lambda-to-unit wsym wll wbody))
-                          (wrap-body `((declare (optimize (speed 3) (safety 1)))
-                                       (,wsym ,@wargs)))
+                          (wrap-body (key-fast-wrapper-body raw-body wsym wargs))
                           (unit (compile-lambda-to-unit fname ll wrap-body)))
                      (genesis-install-defun (cold-build-state-img state) wsym wunit)
                      (genesis-install-defun (cold-build-state-img state) fname unit)

@@ -302,7 +302,7 @@
          ((compiled-unit-p obj)
           (fw-u8 fw +fasl-tag-compiled-unit+)
           (fw-u32 fw id)
-          (fw-write-obj fw (compiled-unit-name obj))
+          (fw-write-obj fw (compiled-unit-debug-info obj))
           (fw-u32 fw (or (compiled-unit-env-count obj) 0))
           (fw-raw-bytes fw (compiled-unit-bytes obj))
           (let* ((consts (compiled-unit-consts obj))
@@ -482,7 +482,7 @@
          cell))
       (#.+fasl-tag-compiled-unit+
        (let* ((id (fr-u32 fr))
-              (name (fr-read-obj fr))
+              (debug-info (fr-read-obj fr))
               (env-count (fr-u32 fr))
               (nbytes (the fixnum (fr-u32 fr)))
               (p (the fixnum (fasl-reader-pos fr)))
@@ -496,7 +496,7 @@
                 (cv (cl-user::%alloc-vec +wt-simple-vector+ nc 8)))
            (dotimes (i nc)
              (cl-user::%svset cv i (fr-read-obj fr)))
-           (let ((code (cl-user::%rt-jit-alloc-code bv cv name)))
+           (let ((code (cl-user::%rt-jit-alloc-code bv cv debug-info)))
              (fr-store-id fr id code)))))
       (#.+fasl-tag-simple-vector+
        (let* ((id (fr-u32 fr))
@@ -574,15 +574,20 @@
 ;;; ============================================================================
 
 #+col
+(defvar *fasl-declarations* nil)
+
+#+col
+(defun fasl-environment (ct-macros ct-smacs)
+  (let ((vars (mapcar (lambda (pair)
+                        (make-var-binding :name (car pair) :kind :symbol-macro :expansion (cdr pair)))
+                      ct-smacs)))
+    (apply-declarations (make-comp-env :speed *compile-speed* :safety *compile-safety*
+                                       :debug *compile-debug* :vars vars :macros ct-macros)
+                        *fasl-declarations*)))
+
+#+col
 (defun fasl-compile-unit (name ll body ct-macros ct-smacs)
-  (let* ((sm-vars (mapcar (lambda (pair)
-                            (make-var-binding :name (car pair) :kind :sym-macro :val (cdr pair)))
-                          ct-smacs))
-         (env (make-comp-env :speed *compile-speed*
-                             :safety *compile-safety*
-                             :debug *compile-debug*
-                             :vars sm-vars
-                             :macros ct-macros))
+  (let* ((env (fasl-environment ct-macros ct-smacs))
          (*fasl-ltv-collector*
            (lambda (ltv-form)
              (let ((*fasl-ltv-collector* nil))
@@ -609,7 +614,7 @@
                             (let ((lcode (fasl-materialize-unit-with-ltv (fasl-ltv-unit el))))
                               (funcall (cl-user::%alloc-func lcode 'load-time-value))))
                            (t el)))))
-    (let ((code (cl-user::%rt-jit-alloc-code bv cv (compiled-unit-name unit))))
+    (let ((code (cl-user::%rt-jit-alloc-code bv cv (compiled-unit-debug-info unit))))
       (setf (gethash code *jit-code-bytes*) bv)
       code)))
 
@@ -619,23 +624,13 @@
 
 #+col
 (defun fasl-macroexpand-1 (form ct-macros ct-smacs)
-  (cond
-    ((symbolp form)
-     (let ((sm (assoc form ct-smacs :test #'eq)))
-       (if sm
-           (values (cdr sm) t)
-           (cl:macroexpand-1 form))))
-    ((and (consp form) (symbolp (car form)))
-     (let* ((op (car form))
-            (lm (assoc op ct-macros :test #'eq)))
-       (if lm
-           (values (funcall (cdr lm) form nil) t)
-           (cl:macroexpand-1 form))))
-    (t (values form nil))))
+  (if (or ct-macros ct-smacs)
+      (cl:macroexpand-1 form (comp-env->macro-env (fasl-environment ct-macros ct-smacs)))
+      (cl:macroexpand-1 form)))
 
 #+col
 (defun fasl-eval-ct (form ct-macros ct-smacs)
-  (if (and (null ct-macros) (null ct-smacs))
+  (if (and (null ct-macros) (null ct-smacs) (null *fasl-declarations*))
       (jit-eval-form form)
       (let ((unit (fasl-compile-unit nil nil (list form) ct-macros ct-smacs)))
         (funcall (fasl-materialize-func-ct unit)))))
@@ -667,13 +662,9 @@
       (locally
        (multiple-value-bind (decls doc body) (split-declarations-and-body args)
          (declare (ignore doc))
-         (dolist (d decls)
-           (when (and (consp d) (eq (car d) 'special))
-             (dolist (s (cdr d))
-               (cl-user::%interp-mark-special s)
-               (setf (gethash s *jit-specials*) t))))
-         (dolist (sub body)
-           (fasl-process-form fw sub ctp ct-macros ct-smacs))))
+         (let ((*fasl-declarations* (append *fasl-declarations* decls)))
+           (dolist (sub body)
+             (fasl-process-form fw sub ctp ct-macros ct-smacs)))))
 
       (macrolet
        (let ((defs (first args))
@@ -684,7 +675,8 @@
                   (mll (second d))
                   (mbody (cddr d))
                   (lform (make-macro-lambda-form mname mll mbody))
-                  (exp (jit-compile-lambda mname lform)))
+                  (exp (fasl-materialize-func-ct
+                         (fasl-compile-unit mname (second lform) (cddr lform) ct-macros ct-smacs))))
              (push (cons mname exp) new-macs)))
          (multiple-value-bind (decls doc forms) (split-declarations-and-body body)
            (declare (ignore decls doc))
@@ -695,10 +687,12 @@
        (let ((defs (first args))
              (body (cdr args))
              (new-sm ct-smacs))
-         (dolist (d defs)
-           (push (cons (first d) (second d)) new-sm))
          (multiple-value-bind (decls doc forms) (split-declarations-and-body body)
-           (declare (ignore decls doc))
+           (declare (ignore doc))
+           (let ((env (fasl-environment ct-macros ct-smacs)))
+             (dolist (d defs)
+               (check-symbol-macro-binding (first d) env decls)
+               (push (cons (first d) (second d)) new-sm)))
            (dolist (sub forms)
              (fasl-process-form fw sub ctp ct-macros new-sm)))))
 
@@ -806,6 +800,7 @@
        (let* ((fname (first args))
               (ll (second args))
               (body (cddr args)))
+         (check-defun-name fname)
          (when (symbolp fname) (remhash fname *jit-key-fast-fns*))
          (register-defun-inline-info fname ll body)
          (multiple-value-bind (wsym wll kf-info wargs prelude)
@@ -817,8 +812,7 @@
                       (unit (fasl-compile-unit fname ll
                                                (wrap-defun-body
                                                 fname
-                                                `((declare (optimize (speed 3) (safety 1)))
-                                                  (,wsym ,@wargs)))
+                                                (key-fast-wrapper-body body wsym wargs))
                                                ct-macros ct-smacs)))
                  (setf (gethash fname *jit-key-fast-fns*) kf-info)
                  (when ctp
@@ -871,6 +865,7 @@
       (format t "~&; Compiling ~A~%" (namestring in-true)))
     (let ((*package* *package*)
           (*readtable* *readtable*)
+          (*fasl-declarations* nil)
           (*compile-file-pathname* in-p)
           (*compile-file-truename* in-true)
           (*jit-runtime-mode* t)

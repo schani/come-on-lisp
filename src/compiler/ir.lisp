@@ -48,6 +48,7 @@
 (defstruct (ir-func (:constructor %make-ir-func (name)))
   (name nil)
   (lambda-list nil)
+  (docstring nil)
   (params nil)                ; list of ir-val for required/entry params
   (min-args 0 :type fixnum)
   (max-args 0)                ; fixnum or nil (if &rest/&key)
