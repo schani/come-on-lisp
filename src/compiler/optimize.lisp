@@ -69,7 +69,7 @@
       :const-pool :arg :opt-arg :nargs :rest-list :rest-length :arg-dyn-idx :env-ref :make-closure :phi :copy :mv-ref
       :cons :alloc-sized-sv :alloc-small-string :box-fixnum :unbox-fixnum :box-f64 :unbox-f64 :box-f32 :unbox-f32
       :fixnum-length :i64->f64 :i64->f32 :f64->i64 :f32->f64 :f64->f32
-      :iadd :isub :imul :ineg :iand :ior :ixor :inot :ishl :ishl-imm :ishr :ishr-imm
+      :umulh :imsub :iadd :isub :imul :ineg :iand :ior :ixor :inot :ishl :ishl-imm :ishr :ishr-imm
       :iash :imod :icmp :icmp-bool :matrix-storage :integer-low-word :box-s64 :box-u64
       :simple-vector-limit :row-major-storage :word-ash :iushr-imm :f32-add :f32-sub :f32-mul :fmul-rounded
       :fadd :fsub :fmul :fdiv :fmadd :fmsub :fneg :fabs :fsqrt :fsin :fcos :fatan2 :fexp :flog :fpow :fcmp :fcmp-bool
@@ -1569,6 +1569,22 @@
                                  (fres (ir-new-val fn :rep :f64 :type :double-float)))
                             (push-i :fabs fres (list fa) nil)
                             (push-i :box-f64 dst (list fres) nil)))
+                         ((and (member sym '(cl:mod cl:rem)) (= (length cargs) 2)
+                               (eq (ir-val-type (first cargs)) :fixnum)
+                               (ir-val-lo (first cargs)) (>= (ir-val-lo (first cargs)) 0)
+                               (ir-val-hi (first cargs)) (ir-val-const-p (second cargs))
+                               (eq (ir-val-type (second cargs)) :fixnum)
+                               (> (ir-val-const-val (second cargs)) 1)
+                               (< (* (ir-val-hi (first cargs)) (ir-val-const-val (second cargs)))
+                                  (ash 1 64)))
+                          (let* ((a (ensure-i64 (first cargs)))
+                                 (d (ir-val-const-val (second cargs)))
+                                 (inv (word-constant (ceiling (ash 1 64) d)))
+                                 (q (ir-new-val fn :rep :i64 :type :fixnum))
+                                 (r (ir-new-val fn :rep :i64 :type :fixnum)))
+                            (push-i :umulh q (list a inv) nil)
+                            (push-i :imsub r (list q (ensure-i64 (second cargs)) a) nil)
+                            (push-i :box-fixnum dst (list r) nil)))
                          ((and (eq sym 'cl:rem) (not (eq sym (ir-func-name fn)))
                                (= (length cargs) 2))
                           (let ((b (second cargs)))
