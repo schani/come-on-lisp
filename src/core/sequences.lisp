@@ -1528,15 +1528,24 @@
 
 (defun %list-mergesort (lst len pred key)
   (declare (type fixnum len))
-  (if (<= len 1)
-      lst
-      (let* ((half (%fixnum-ash len -1))
-             (mid (nthcdr (- half 1) lst))
-             (right (cdr mid)))
-        (rplacd mid nil)
-        (%list-merge (%list-mergesort lst half pred key)
-                     (%list-mergesort right (- len half) pred key)
-                     pred key))))
+  (cond
+    ((<= len 1) lst)
+    ((= len 2)
+     (let* ((second (cdr lst))
+            (a (car lst)) (b (car second))
+            (ka (if key (funcall key a) a))
+            (kb (if key (funcall key b) b)))
+       (if (%merge-before-p pred kb ka)
+           (progn (rplacd lst nil) (rplacd second lst) second)
+           lst)))
+    (t
+     (let* ((half (%fixnum-ash len -1))
+            (mid (nthcdr (- half 1) lst))
+            (right (cdr mid)))
+       (rplacd mid nil)
+       (%list-merge (%list-mergesort lst half pred key)
+                    (%list-mergesort right (- len half) pred key)
+                    pred key)))))
 
 (defun %vec-mergesort (vec buf lo hi pred key)
   (declare (type fixnum lo hi))
