@@ -3462,8 +3462,17 @@ must materialize (x0=val, x6=1) before branching."
          ;; Save x0..x3 into c_root_stack so GC traces them during rt_alloc_vec!
          (emit-sub-sp buf 48)
          (emit-ldr-imm buf +reg-tmp0+ +reg-thread+ +th-c-root-ptr+)
-         (emit-stp buf 0 1 +reg-tmp0+ 0)
-         (emit-stp buf 2 3 +reg-tmp0+ 16)
+         ;; Only the first x6 result registers contain tagged Lisp values.
+         (if mv-prod-p
+             (progn
+               (dotimes (r 4)
+                 (emit-cmp-imm buf +reg-nargs+ r)
+                 (emit-csel buf r r +reg-nil+ +cc-hi+))
+               (emit-stp buf 0 1 +reg-tmp0+ 0)
+               (emit-stp buf 2 3 +reg-tmp0+ 16))
+             (progn
+               (emit-stp buf 0 +reg-nil+ +reg-tmp0+ 0)
+               (emit-stp buf +reg-nil+ +reg-nil+ +reg-tmp0+ 16)))
          (emit-add-imm buf +reg-tmp0+ +reg-tmp0+ 32)
          (emit-str-imm buf +reg-tmp0+ +reg-thread+ +th-c-root-ptr+)
          (emit-str-imm buf +reg-nargs+ +reg-thread+ +th-mv-count+)
