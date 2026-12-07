@@ -228,6 +228,8 @@
 ;;; ============================================================================
 
 (defun %add2 (a b)
+  (unless (numberp a) (%type-error a 'number))
+  (unless (numberp b) (%type-error b 'number))
   (cond
     ;; Fast double-float
     ((and (double-float-p a) (double-float-p b))
@@ -352,11 +354,21 @@
     (t (%make-canonical-ratio (%mul2 (numerator a) (denominator b))
                              (%mul2 (denominator a) (numerator b))))))
 
-(defun + (&rest numbers)
-  (let ((acc (if numbers (car numbers) 0)))
-    (unless (numberp acc) (%type-error acc 'number))
-    (dolist (n (cdr numbers) acc)
-      (setq acc (%add2 acc n)))))
+(defun %sum-list (acc tail)
+  ;; APPLY can pass its last argument directly. Consume it read-only.
+  (declare (optimize (speed 3) (safety 0)))
+  (do ((remaining (- call-arguments-limit 2) (1- remaining))
+       (p tail (cdr p)))
+      ((not (consp p))
+       (when p (%type-error p 'list))
+       (unless (or (%fixnump acc) (numberp acc)) (%type-error acc 'number))
+       acc)
+    (declare (fixnum remaining))
+    (when (zerop remaining) (error 'program-error))
+    (setq acc (+ acc (car p)))))
+
+(defun + (&optional (first 0) &rest more)
+  (%sum-list first more))
 
 (defun - (number &rest more)
   (if (null more)
@@ -378,7 +390,7 @@
         (dolist (n more acc)
           (setq acc (%div2 acc n))))))
 
-(defun 1+ (n) (%add2 n 1))
+(defun 1+ (n) (+ n 1))
 (defun 1- (n) (%sub2 n 1))
 
 ;;; ============================================================================

@@ -866,6 +866,15 @@
            (%undefined-function-error fn-designator))))
     (t (%type-error fn-designator '(or function symbol)))))
 
+(defun %apply-list-length (tail leading)
+  (do ((n leading (1+ n))
+       (p tail (cdr p)))
+      ((not (consp p))
+       (when p (%type-error p 'list))
+       n)
+    (declare (fixnum n))
+    (when (>= n (1- call-arguments-limit)) (error 'program-error))))
+
 (defun %apply-list (fn args)
   (declare (type function fn))
   (block spread
@@ -883,7 +892,7 @@
                (f (next a b c d e)))
           (when (null tail)
             (return-from %apply-list (funcall fn a b c d e f)))))))
-  (let* ((vec (%alloc-vec 8 (length args) 8))
+  (let* ((vec (%alloc-vec 8 (%apply-list-length args 0) 8))
          (i 0))
     (dolist (arg args)
       (%svset vec i arg)
@@ -897,7 +906,9 @@
   (%apply-list (%coerce-fn fn) args))
 
 (defun %apply-one (fn arg args)
-  (%apply-list (%coerce-fn fn) (cons arg args)))
+  (if (eq fn #'+)
+      (%sum-list arg args)
+      (%apply-list (%coerce-fn fn) (cons arg args))))
 
 (defun apply (fn &rest args)
   (when (null args)
@@ -905,7 +916,7 @@
   (let ((f (%coerce-fn fn)))
     (cond
       ((null (cdr args)) (%apply-list f (car args)))
-      ((null (cddr args)) (%apply-list f (cons (car args) (cadr args))))
+      ((null (cddr args)) (%apply-one f (car args) (cadr args)))
       (t
         ;; Spread leading args + final list
         (let ((lead-len 0)
@@ -918,7 +929,7 @@
              (go lp1)
            dn1)
           (let* ((last-list (car cur))
-                 (total (+ lead-len (length last-list)))
+                 (total (%apply-list-length last-list lead-len))
                  (vec (%alloc-vec 8 total 8))
                  (i 0)
                  (p args))

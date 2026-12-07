@@ -345,12 +345,19 @@
 ;;; Inline Bump-Pointer Allocation Helper (6-insn Fast Path + Cold GC Stub!)
 ;;; ============================================================================
 
-(defun emit-inline-alloc (ctx raw-bytes reg-mask body-fn)
-  "Emit 16-byte aligned bump-pointer allocation of RAW-BYTES.
+(defun emit-rest-count (buf dst nargs start)
+  (if (<= start 4095)
+      (emit-subs-imm buf dst nargs start)
+      (progn
+        (emit-mov-imm buf +reg-tmp1+ start)
+        (emit-subs-reg buf dst nargs +reg-tmp1+))))
+
+(defun emit-inline-alloc (ctx raw-bytes reg-mask body-fn &optional size-reg)
+  "Allocate RAW-BYTES, or the aligned byte count in SIZE-REG.
    Calls BODY-FN with (raw-ptr-reg) where raw-ptr-reg holds the allocated address
    and x28 has ALREADY been advanced!"
   (let* ((buf (cg-ctx-buf ctx))
-         (sz (align16 raw-bytes))
+         (sz (and raw-bytes (align16 raw-bytes)))
          (slow-lbl (asm-make-label buf))
          (done-lbl (asm-make-label buf)))
     ;; Fast path:
@@ -360,11 +367,10 @@
     ;;   mov x17, x28
     ;;   mov x28, x16
     ;;   ; body uses x17!
-    (if (<= sz 4095)
-        (emit-add-imm buf +reg-tmp0+ +reg-alloc+ sz)
-        (progn
-          (emit-mov-imm buf +reg-tmp0+ sz)
-          (emit-add-reg buf +reg-tmp0+ +reg-alloc+ +reg-tmp0+)))
+    (cond (size-reg (emit-add-reg buf +reg-tmp0+ +reg-alloc+ size-reg))
+          ((<= sz 4095) (emit-add-imm buf +reg-tmp0+ +reg-alloc+ sz))
+          (t (emit-mov-imm buf +reg-tmp0+ sz)
+             (emit-add-reg buf +reg-tmp0+ +reg-alloc+ +reg-tmp0+)))
     (emit-cmp-reg buf +reg-tmp0+ +reg-alloc-end+)
     (emit-b-cond buf +cc-hi+ slow-lbl)
     (emit-mov-reg buf +reg-tmp1+ +reg-alloc+)
@@ -375,7 +381,8 @@
     ;; Out-of-line cold stub
     (push (lambda ()
             (asm-bind-label buf slow-lbl)
-            (emit-mov-imm buf +reg-tmp1+ (logior (ash (logand reg-mask #xFFFFFFFF) 32) sz))
+            (emit-mov-imm buf +reg-tmp1+ (logior (ash (logand reg-mask #xFFFFFFFF) 32) (or sz 0)))
+            (when size-reg (emit-orr-reg buf +reg-tmp1+ +reg-tmp1+ size-reg))
             (emit-ldr-imm buf +reg-tmp0+ +reg-thread+ +th-gc-tramp+)
             (emit-blr buf +reg-tmp0+)
             ;; _col_gc_alloc_trampoline returns raw ptr in x16; move to x17 and jump back!
@@ -1040,45 +1047,50 @@ must materialize (x0=val, x6=1) before branching."
          (asm-bind-label buf gl)
          (store-gp-dst ctx dst rd)))
 
+      (:rest-length
+       (let ((rd (dst-gp-reg dst +reg-tmp0+)))
+         (emit-ld-fp buf rd (cg-ctx-nargs-save-off ctx))
+         (when (plusp aux)
+           (emit-rest-count buf rd rd aux)
+           (emit-csel buf rd rd 31 +cc-gt+))
+         (emit-lsl-imm buf rd rd 1)
+         (store-gp-dst ctx dst rd)))
+
       (:rest-list
-       ;; Build list from runtime args[aux .. nargs-1]
-       (let* ((start-idx aux)
-              (rd (dst-gp-reg dst +reg-tmp0+))
-              (loop-lbl (asm-make-label buf))
-              (done-lbl (asm-make-label buf))
-              (reg-mask (fn-live-tagged-mask fn insn)))
-         ;; Use x8 = list acc (init NIL), x9 = idx (init nargs)
+       (let ((done (asm-make-label buf))
+             (lp (asm-make-label buf))
+             (stack (asm-make-label buf))
+             (got (asm-make-label buf)))
          (emit-mov-reg buf 8 +reg-nil+)
          (emit-ld-fp buf 9 (cg-ctx-nargs-save-off ctx))
-         (asm-bind-label buf loop-lbl)
-         (emit-cmp-imm buf 9 start-idx)
-         (emit-b-cond buf +cc-le+ done-lbl)
-         (emit-sub-imm buf 9 9 1)
-         ;; Load arg[x9] into x10
-         (let ((stack-lbl (asm-make-label buf))
-               (got-lbl (asm-make-label buf)))
-           (emit-cmp-imm buf 9 6)
-           (emit-b-cond buf +cc-ge+ stack-lbl)
-           ;; Saved reg arg: [fp + arg-save-base - 8*x9]
-           (emit-mov-imm buf +reg-tmp0+ (cg-ctx-arg-save-base ctx))
-           (emit-add-reg buf +reg-tmp0+ +reg-fp+ +reg-tmp0+)
-           (emit-sub-shifted buf +reg-tmp0+ +reg-tmp0+ 9 0 3) ; tmp0 = addr - 8*x9
-           (emit-ldr-imm buf 10 +reg-tmp0+ 0)
-           (emit-b buf got-lbl)
-           (asm-bind-label buf stack-lbl)
-           (emit-sub-imm buf +reg-tmp0+ 9 6)
-           (emit-add-imm buf +reg-tmp1+ +reg-fp+ 16)
-           (emit-ldr-reg-lsl3 buf 10 +reg-tmp1+ +reg-tmp0+)
-           (asm-bind-label buf got-lbl))
-         ;; Allocate cons(x10, x8) -> x8! Live tagged regs: callee-saved x19..x22 U x8 (bit 8) U x10 (bit 10)
-         (emit-inline-alloc ctx 16 (logior (logand reg-mask #x00780000) (ash 1 8) (ash 1 10))
+         (emit-rest-count buf 11 9 aux)
+         (emit-b-cond buf +cc-le+ done)
+         (emit-lsl-imm buf 11 11 4)
+         ;; Allocate the whole spine before loading any argument. The frame
+         ;; roots both saved register arguments and incoming stack arguments.
+         (emit-inline-alloc ctx nil (logand (fn-live-tagged-mask fn insn) #x00780000)
            (lambda (ptr)
-             (emit-stp buf 10 8 ptr 0)
-             (emit-add-imm buf 8 ptr +tag-cons+)))
-         (emit-b buf loop-lbl)
-         (asm-bind-label buf done-lbl)
-         (emit-mov-reg buf rd 8)
-         (store-gp-dst ctx dst rd)))
+             (emit-mov-imm buf 13 (cg-ctx-arg-save-base ctx))
+             (emit-add-reg buf 13 +reg-fp+ 13)
+             (emit-add-imm buf 14 +reg-fp+ 16)
+             (asm-bind-label buf lp)
+             (emit-sub-imm buf 9 9 1)
+             (emit-cmp-imm buf 9 6)
+             (emit-b-cond buf +cc-ge+ stack)
+             (emit-sub-shifted buf +reg-tmp0+ 13 9 0 3)
+             (emit-ldr-imm buf 10 +reg-tmp0+ 0)
+             (emit-b buf got)
+             (asm-bind-label buf stack)
+             (emit-sub-imm buf +reg-tmp0+ 9 6)
+             (emit-ldr-reg-lsl3 buf 10 14 +reg-tmp0+)
+             (asm-bind-label buf got)
+             (emit-stp-post buf 10 8 ptr 16)
+             (emit-sub-imm buf 8 ptr (- 16 +tag-cons+))
+             (emit-subs-imm buf 11 11 16)
+             (emit-b-cond buf +cc-ne+ lp))
+           11)
+         (asm-bind-label buf done)
+         (store-gp-dst ctx dst 8)))
 
       (:key-lookup
        ;; Search args[aux .. nargs-1] in steps of 2 for keyword (first args); return val or UNBOUND
@@ -1589,7 +1601,7 @@ must materialize (x0=val, x6=1) before branching."
               (rd (dst-gp-reg dst +reg-tmp0+))
               (slow-lbl (asm-make-label buf))
               (done-lbl (asm-make-label buf))
-              (sym (if (eq op :add-generic) 'cl:+ 'cl:-))
+              (sym (if (eq op :add-generic) 'cl-user::%add2 'cl:-))
               (b-const (and (ir-val-const-p b) (integerp (ir-val-const-val b))
                             (<= 0 (* 2 (ir-val-const-val b)) 4095)
                             (* 2 (ir-val-const-val b)))))

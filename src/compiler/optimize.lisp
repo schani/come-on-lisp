@@ -66,7 +66,7 @@
   (declare (optimize (speed 3) (safety 0)))
   (case op
     ((:const-nil :const-t :const-tagged :const-i64 :const-f64 :const-f32
-      :const-pool :arg :opt-arg :nargs :arg-dyn-idx :env-ref :phi :copy :mv-ref
+      :const-pool :arg :opt-arg :nargs :rest-list :rest-length :arg-dyn-idx :env-ref :phi :copy :mv-ref
       :box-fixnum :unbox-fixnum :box-f64 :unbox-f64 :box-f32 :unbox-f32
       :i64->f64 :f64->i64 :f32->f64 :f64->f32
       :iadd :isub :imul :ineg :iand :ior :ixor :inot :ishl :ishl-imm :ishr :ishr-imm
@@ -1713,6 +1713,14 @@
                 (dst (ir-insn-dst insn))
                 (args (ir-insn-args insn)))
             (case op
+              (:length-generic
+               (let* ((arg (first args)) (def (ir-val-def arg)))
+                 ;; A rest list observed only by LENGTH cannot have been mutated.
+                 (when (and def (eq (ir-insn-op def) :rest-list)
+                            (= (aref use-counts (ir-val-id arg)) 1))
+                   (setf (ir-insn-op insn) :rest-length
+                         (ir-insn-aux insn) (ir-insn-aux def)
+                         (ir-insn-args insn) nil))))
               ;; Constant fold unboxed i64 ops & strength reduction
               ((:iadd :isub :imul :iand :ior :ixor)
                (let ((a (first args)) (b (second args)))
