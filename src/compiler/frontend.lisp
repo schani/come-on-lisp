@@ -2518,6 +2518,17 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                               :aux (list (first args) (char-code (or (third args) #\Space)))
                               :type :simple-string) bb))))
       (:make-array
+       (when (and (eq op-sym 'cl:make-array) (= n 3)
+                  (eq (second args) :initial-contents)
+                  (not (member (ir-func-name fn) '(cl:make-array col::%make-sv-contents))))
+         (multiple-value-bind (vs bb)
+             (compile-args-list (list (first args) (third args)) env)
+           (let ((sym-v (emit-const-literal fn bb 'col::%make-sv-contents)))
+             (return-from try-compile-builtin
+               (values t (ir-emit fn bb (if tail-p :tail-call-sym :call-sym)
+                                  :args (cons sym-v vs)
+                                  :aux 'col::%make-sv-contents :rep :tagged :type :top)
+                       bb)))))
        (when (and (eq op-sym 'cl:make-array) (>= n 1) (oddp n)
                   (not (member (ir-func-name fn)
                                '(cl:make-array col::%make-sv-init col::%make-u8-init

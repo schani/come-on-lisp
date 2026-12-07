@@ -1177,6 +1177,12 @@
   (let ((list (append '(2 1 2 1 2) (make-list 32 :initial-element 3))))
     (check= (remove-duplicates list) '(1 2 3))
     (check= (remove-duplicates list :from-end t) '(2 1 3)))
+  (let ((doubles (make-array 4 :element-type 'double-float
+                             :initial-contents '(3d0 0d0 -0d0 -2d0))))
+    (check (eq doubles (stable-sort doubles #'<)))
+    (check= (aref doubles 0) -2d0)
+    (check (plusp (float-sign (aref doubles 1))))
+    (check (minusp (float-sign (aref doubles 2)))))
   (check= (maplist #'length '(a b c)) '(3 2 1)))
 
 #+col
