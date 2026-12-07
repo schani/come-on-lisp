@@ -780,7 +780,7 @@
   (let* ((s (%resolve-out-stream output-stream))
          (len (length string))
          (e (or end len)))
-    (%check-io-bounds start e len)
+    (unless (and (eql start 0) (null end)) (%check-io-bounds start e len))
     (%write-string-resolved string s start e)))
 
 (defun %fd-try-write-base-line (s string)
