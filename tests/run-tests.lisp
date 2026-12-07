@@ -120,6 +120,13 @@
   (check= (funcall (lambda (a b &aux (c (+ a b))) (* c 2)) 3 4) 14)
   (check= (apply #'+ 1 2 '(3 4 5)) 15)
   (check= (apply (lambda (a b c d e f g h) (+ a b c d e f g h)) '(1 2 3 4 5 6 7 8)) 36)
+  (dotimes (n 9)
+    (let ((args (loop for i below n collect i)))
+      (check= (multiple-value-list (apply 'values args)) args)
+      (check= (multiple-value-list (apply #'values :first args)) (cons :first args))))
+  (check (handler-case (progn (apply #'list 1 '(2 . 3)) nil) (type-error () t)))
+  (check= (multiple-value-call #'list (values (floor 9 2)) (values) (values 1 2)) '(4 1 2))
+  (check= (multiple-value-call #'list (floor 9 2) (values 1 2)) '(4 1 1 2))
   (check= (funcall (complement #'evenp) 3) t)
   (check= (funcall (constantly 77) 1 2 3) 77))
 
@@ -549,7 +556,11 @@
                                    (invoke-restart 'recover (+ (t-cond-code c) 1)))))
             (restart-case (error 't-cond :code 41)
               (recover (x) x)))
-          42))
+          42)
+  (check= (handler-case (error "boom ~A" 42)
+            (simple-error (e) (simple-condition-format-arguments e)))
+          '(42))
+  (check= (handler-bind ((warning #'muffle-warning)) (warn "hidden ~D" 42)) nil))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 14. Reader, Backquote, Printer & FORMAT
@@ -565,7 +576,15 @@
   (check= (format nil "~[a~;b~;c~]" 2) "c")
   (check= (format nil "~(~A~) ~:@(~A~)" "HeLLo" "world") "hello WORLD")
   (check= (format nil "~D item~:P" 1) "1 item")
-  (check= (format nil "~D item~:P" 3) "3 items"))
+  (check= (format nil "~D item~:P" 3) "3 items")
+  (flet ((render (args flag width)
+           (format nil "~{~A~^, ~} ~:[no~;yes~] ~vD ~#A" args flag width 7 "x")))
+    (check= (render '(1 2) t 3) "1, 2 yes   7 x")
+    (check= (render '(3) nil 1) "3 no 7 x"))
+  (let ((control (copy-seq "~A")))
+    (check= (format nil control 15) "15")
+    (setf (char control 1) #\X)
+    (check= (format nil control 15) "F")))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 15. LOOP
@@ -600,18 +619,47 @@
     (with-open-file (in tmp :direction :input)
       (check= (read-line in) "line1")
       (check= (read-line in) "line2"))
+    (with-open-file (out tmp :direction :output :if-exists :supersede)
+      (write-line (make-string 17000 :initial-element #\a) out)
+      (write-line "λ" out)
+      (write-string "last" out))
+    (with-open-file (in tmp)
+      (check= (length (read-line in)) 17000)
+      (check= (multiple-value-list (read-line in)) '("λ" nil))
+      (check= (multiple-value-list (read-line in)) '("last" t)))
+    (with-open-file (out tmp :direction :output :if-exists :supersede :element-type '(unsigned-byte 8))
+      (dotimes (i 16385) (write-byte (mod i 256) out)))
+    (with-open-file (in tmp :element-type '(unsigned-byte 8))
+      (dotimes (i 16385) (check= (read-byte in) (mod i 256)))
+      (check= (read-byte in nil :eof) :eof))
     (delete-file tmp)
     (check (null (probe-file tmp))))
   (let ((p (merge-pathnames "bar.lisp" "/tmp/foo/")))
     (check= (namestring p) "/tmp/foo/bar.lisp")
     (check= (pathname-name p) "bar")
-    (check= (pathname-type p) "lisp")))
+    (check= (pathname-type p) "lisp"))
+  (with-input-from-string (in (format nil "abc~%last"))
+    (unread-char (read-char in) in)
+    (check= (multiple-value-list (read-line in)) '("abc" nil))
+    (check= (multiple-value-list (read-line in)) '("last" t))
+    (check= (multiple-value-list (read-line in nil :eof)) '(:eof t))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 17. Runtime EVAL, COMPILE, MACROLET & SYMBOL-MACROLET
 ;;; ----------------------------------------------------------------------------
+(defvar *test-eval-special* 0)
+
 (deftest runtime-eval-compile-macros
   (check= (eval '(+ 10 (* 2 16))) 42)
+  (let ((*test-eval-special* 1))
+    (check= (multiple-value-list (eval '(progn (setq *test-eval-special* (+ *test-eval-special* 1))
+                                              (values *test-eval-special* :ok))))
+            '(2 :ok)))
+  (check= *test-eval-special* 0)
+  (check= (funcall (eval '(function 1+)) 41) 42)
+  (check= (eval '(let ((x 7)) (flet ((f (y) (* x y))) (f 6)))) 42)
+  (check= (eval '(progn (defmacro %test-eval-macro () ''ok) (%test-eval-macro))) 'ok)
+  (check= (eval '(progn (define-symbol-macro %test-eval-symbol 40) (+ %test-eval-symbol 2))) 42)
   (let ((f (compile nil '(lambda (x y) (declare (type fixnum x y)) (+ (* x x) (* y y))))))
     (check= (funcall f 3 4) 25)
     (check= (funcall f 5 12) 169))
@@ -621,6 +669,20 @@
   (check= (symbol-macrolet ((pi-approx 3))
             (+ pi-approx 4))
           7))
+
+(deftest literal-compound-typep
+  (flet ((matches (object) (typep object '(or (integer (0) 10) (vector t) (member b c))))
+         (custom (object) (typep object '(or %test-redefinable-type null))))
+    (check (matches 10))
+    (check (not (matches 0)))
+    (check (not (matches "a")))
+    (check (matches #(:a)))
+    (check (matches 'c))
+    (eval '(deftype %test-redefinable-type () 'integer))
+    (check (custom 1))
+    (eval '(deftype %test-redefinable-type () 'string))
+    (check (not (custom 1)))
+    (check (custom "a"))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 18. GC Stress Test (Heavy Allocation + Live Tree & Closure Integrity)

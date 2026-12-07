@@ -23,6 +23,8 @@
           (dotimes (i pad) (write-char padchar stream))))))
 
 (defun %fmt-int-string (n base colon-p at-p commachar commainterval)
+  (when (and (= base 10) (not colon-p) (not at-p))
+    (return-from %fmt-int-string (%int-to-bstring n)))
   (let* ((neg (< n 0))
          (an (if neg (- n) n))
          (raw (with-output-to-string (s) (%write-integer an s base nil)))
@@ -78,8 +80,15 @@
   (let* ((f (if (floatp x) x (float x)))
          (sign (cond ((%float-neg-bit-p f) "-") (at-p "+") (t "")))
          (implicit-d (null d))
-         (scale (or k 0))
-         (value (* (abs (rational f)) (expt 10 scale))))
+         (scale (or k 0)))
+    ;; Here half an ulp is below half a unit in the last decimal place.
+    ;; An already-short decimal therefore rounds to the same padded value.
+    (when (and (double-float-p f) (eql scale 0) (fixnump d)
+               (<= 0 (the fixnum d) 6) (< -1.0d8 f 1.0d8))
+      (return-from %fmt-fixed-float
+        (%fmt-fit-float sign
+                        (%decimal-string (round (* (abs (rational f)) (expt 10 d))) d)
+                        "" w padchar overflowchar)))
     (multiple-value-bind (coefficient place) (%float-decimal f)
       (let* ((places (if (zerop coefficient) 0 (- (+ place scale))))
              (mantissa (%decimal-string coefficient places)))
@@ -91,7 +100,8 @@
           (setq mantissa
                 (if (>= d places)
                     (%decimal-string (* coefficient (expt 10 (- d places))) d)
-                    (%decimal-string (round (* value (expt 10 d))) d))))
+                    (%decimal-string
+                     (round (* (abs (rational f)) (expt 10 scale) (expt 10 d))) d))))
         (when (and implicit-d (eql d 0) (= (position #\. mantissa) 1))
           (setq mantissa (concatenate 'string mantissa "0")))
         (%fmt-fit-float sign mantissa "" w padchar overflowchar)))))
@@ -211,7 +221,21 @@
           (say n ordinal-p)
           (with-output-to-string (s) (%write-integer n s 10 nil))))))
 
-(defun %fmt-find-matching (ctrl start end open-ch close-ch)
+(defvar *fmt-literal-caches* (make-array 64))
+(defvar *fmt-cache* nil)
+
+(defun %fmt-literal-cache (control)
+  (let* ((bits (%obj-bits control))
+         (slot (%fixnum-logand (%fixnum-logxor (%fixnum-ash bits -4) (%fixnum-ash bits -12)) 63))
+         (cache (svref *fmt-literal-caches* slot)))
+    (if (and cache (eq control (svref cache 0)))
+        cache
+        ;; Publish a complete entry at once, even if another thread runs
+        ;; while the entry is being built.
+        (setf (svref *fmt-literal-caches* slot)
+              (vector control (make-array (length control)) (make-array (1+ (length control))))))))
+
+(defun %fmt-scan-matching (ctrl start end open-ch close-ch)
   "Find index of matching ~close-ch and list of ~; clause boundaries at nesting depth 0.
    Returns (values close-idx clause-starts-and-ends colon-semi-idx close-colon-p)."
   (let ((i start)
@@ -253,7 +277,7 @@
                       (if (= depth 0)
                           (progn
                             (push dir-start clauses)
-                            (return-from %fmt-find-matching
+                            (return-from %fmt-scan-matching
                               (values (+ i 1) (nreverse clauses) colon-semi-idx colon)))
                           (setq depth (- depth 1))))
                      ((or (char= dc #\() (char= dc #\[) (char= dc #\{) (char= dc #\<))
@@ -266,6 +290,16 @@
                       (when colon (setq colon-semi-idx (- (floor (length clauses) 2) 1)))))))))))
        (setq i (+ i 1))
        (go lp))))
+
+(defun %fmt-find-matching (ctrl start end open-ch close-ch)
+  (let* ((cache (and *fmt-cache* (eq ctrl (svref *fmt-cache* 0)) (svref *fmt-cache* 2)))
+         (parsed (and cache (svref cache start))))
+    (if (and parsed (<= (first parsed) end))
+        (values (first parsed) (second parsed) (third parsed) (fourth parsed))
+        (multiple-value-bind (after clauses semi colon)
+            (%fmt-scan-matching ctrl start end open-ch close-ch)
+          (when cache (setf (svref cache start) (list after clauses semi colon)))
+          (values after clauses semi colon)))))
 
 (defvar *fmt-outer-rem* nil)
 
@@ -327,6 +361,7 @@
   "Execute format control string CTRL[start..end) with ARGS-VEC starting at ARG-IDX.
    Returns (values new-arg-idx up-and-out-p)."
   (let ((i start)
+        (cache (and *fmt-cache* (eq ctrl (svref *fmt-cache* 0)) (svref *fmt-cache* 1)))
         (argc (length args-vec))
         (idx arg-idx))
     (flet ((next-arg ()
@@ -350,60 +385,73 @@
              (go lp))
            ;; Parse directive starting at i+1
            (setq i (+ i 1))
-           (let ((params nil)
-                 (colon-p nil)
-                 (at-p nil))
-             ;; Parse comma-separated prefix parameters
+           (let* ((pos i)
+                  (parsed (and cache (< i end) (svref cache i)))
+                  (params nil)
+                  (colon-p nil)
+                  (at-p nil)
+                  (dynamic-p nil))
+             (when (and parsed (> (svref parsed 0) end)) (setq parsed nil))
              (tagbody
-              plp
-                (when (>= i end) (error "FORMAT: truncated directive in ~S" ctrl))
-                (let ((pc (char ctrl i)))
-                  (cond
-                    ((or (digit-char-p pc 10) (char= pc #\+) (char= pc #\-))
-                     (let ((neg (char= pc #\-))
-                           (val 0))
-                       (when (or (char= pc #\+) (char= pc #\-))
-                         (setq i (+ i 1)))
-                       (tagbody
-                        dlp
-                          (when (< i end)
-                            (let ((d (digit-char-p (char ctrl i) 10)))
-                              (when d
-                                (setq val (+ (* val 10) d) i (+ i 1))
-                                (go dlp)))))
-                       (push (if neg (- val) val) params)))
-                    ((char= pc #\')
-                     (setq i (+ i 1))
-                     (push (char ctrl i) params)
-                     (setq i (+ i 1)))
-                    ((or (char= pc #\v) (char= pc #\V))
-                     (push (next-arg) params)
-                     (setq i (+ i 1)))
-                    ((char= pc #\#)
-                     (push (- argc idx) params)
-                     (setq i (+ i 1)))
-                    ((char= pc #\,)
-                     (push nil params)
-                     (setq i (+ i 1))
-                     (go plp))
-                    (t (go pdn))))
-                (when (and (< i end) (char= (char ctrl i) #\,))
-                  (setq i (+ i 1))
-                  (go plp))
-              pdn)
-             (setq params (nreverse params))
-             ;; Parse : and @ modifiers
-             (tagbody
-              mlp
-                (when (< i end)
-                  (let ((mc (char ctrl i)))
+               (when parsed
+                 (setq i (1- (svref parsed 0)) params (svref parsed 1)
+                       colon-p (svref parsed 2) at-p (svref parsed 3))
+                 (go done))
+               ;; Parse comma-separated prefix parameters
+               (tagbody
+                plp
+                  (when (>= i end) (error "FORMAT: truncated directive in ~S" ctrl))
+                  (let ((pc (char ctrl i)))
                     (cond
-                      ((char= mc #\:) (setq colon-p t i (+ i 1)) (go mlp))
-                      ((char= mc #\@) (setq at-p t i (+ i 1)) (go mlp))))))
-             (when (>= i end) (error "FORMAT: missing directive character in ~S" ctrl))
-             (let ((dc (char-upcase (char ctrl i))))
-               (setq i (+ i 1))
-               (when (or (find dc "W_I") (and colon-p (char= dc #\T)))
+                      ((or (digit-char-p pc 10) (char= pc #\+) (char= pc #\-))
+                       (let ((neg (char= pc #\-))
+                             (val 0))
+                         (when (or (char= pc #\+) (char= pc #\-))
+                           (setq i (+ i 1)))
+                         (tagbody
+                          dlp
+                            (when (< i end)
+                              (let ((d (digit-char-p (char ctrl i) 10)))
+                                (when d
+                                  (setq val (+ (* val 10) d) i (+ i 1))
+                                  (go dlp)))))
+                         (push (if neg (- val) val) params)))
+                      ((char= pc #\')
+                       (setq i (+ i 1))
+                       (push (char ctrl i) params)
+                       (setq i (+ i 1)))
+                      ((or (char= pc #\v) (char= pc #\V))
+                       (push (next-arg) params)
+                       (setq i (+ i 1) dynamic-p t))
+                      ((char= pc #\#)
+                       (push (- argc idx) params)
+                       (setq i (+ i 1) dynamic-p t))
+                      ((char= pc #\,)
+                       (push nil params)
+                       (setq i (+ i 1))
+                       (go plp))
+                      (t (go pdn))))
+                  (when (and (< i end) (char= (char ctrl i) #\,))
+                    (setq i (+ i 1))
+                    (go plp))
+                pdn)
+               (setq params (nreverse params))
+               ;; Parse : and @ modifiers
+               (tagbody
+                mlp
+                  (when (< i end)
+                    (let ((mc (char ctrl i)))
+                      (cond
+                        ((char= mc #\:) (setq colon-p t i (+ i 1)) (go mlp))
+                        ((char= mc #\@) (setq at-p t i (+ i 1)) (go mlp))))))
+               (when (>= i end) (error "FORMAT: missing directive character in ~S" ctrl))
+              done)
+             (let ((dc (if parsed (svref parsed 4) (char-upcase (char ctrl i)))))
+               (incf i)
+               (when (and cache (not parsed) (not dynamic-p))
+                 (setf (svref cache pos) (vector i params colon-p at-p dc)))
+               (when (or (char= dc #\W) (char= dc #\_) (char= dc #\I)
+                         (and colon-p (char= dc #\T)))
                  (%fmt-note-pretty-directive))
                (cond
                  ((char= dc #\W)
@@ -411,6 +459,18 @@
                         (*print-level* (unless at-p *print-level*))
                         (*print-length* (unless at-p *print-length*)))
                     (write (next-arg) :stream stream)))
+                 ((and (not params) (not colon-p) (or (char= dc #\A) (char= dc #\S)))
+                  (let ((obj (next-arg)))
+                    (cond ((char= dc #\S) (prin1 obj stream))
+                          ((and (not *print-pretty*) (not *%print-circle-table*)
+                                (%otherp-wt stream 23) (eq (%stream-kind stream) :string-out)
+                                (stringp obj))
+                           (write-string obj stream))
+                          ((and (not *print-pretty*) (not *print-radix*)
+                                (%otherp-wt stream 23) (eq (%stream-kind stream) :string-out)
+                                (eql *print-base* 10) (integerp obj))
+                           (write-string (%int-to-bstring obj) stream))
+                          (t (princ obj stream)))))
                  ((or (char= dc #\A) (char= dc #\S))
                   (let ((obj (next-arg)))
                     (flet ((emit (s)
@@ -955,34 +1015,43 @@
                   (write-char dc stream)))))
          (go lp))))))
 
+(defun %fmt-argument-vector (args)
+  (let ((vec (%alloc-vec 8 (length args) 8))
+        (i 0))
+    (dolist (arg args vec)
+      (%svset vec i arg)
+      (incf i))))
+
+(defun %format (destination control args cache)
+  (let ((*fmt-cache* cache) (*format-pretty-directive* nil)
+        (*format-conditional-justification* nil) (*format-in-justification* nil))
+    (flet ((emit (stream)
+             (if (functionp control)
+                 (apply control stream args)
+                 (%fmt-run stream control 0 (length control) (%fmt-argument-vector args) 0))))
+      (cond
+        ((null destination) (with-output-to-string (s) (emit s)))
+        ((eq destination t) (emit (%pprint-output-stream *standard-output*)) nil)
+        ((streamp destination) (emit (%pprint-output-stream destination)) nil)
+        ((stringp destination)
+         (emit (%alloc-stream :string-out :output 'character nil destination 0 0 nil nil))
+         nil)
+        (t (error "FORMAT: invalid destination ~S" destination))))))
+
 (defun format (destination control-string &rest args)
-  (let ((args-vec (coerce args 'simple-vector)) (*format-pretty-directive* nil)
-             (*format-conditional-justification* nil) (*format-in-justification* nil))
-    (cond
-      ((null destination)
-       (with-output-to-string (s)
-         (if (functionp control-string)
-             (apply control-string s args)
-             (%fmt-run s control-string 0 (length control-string) args-vec 0))))
-      ((eq destination t)
-       (let ((s (%pprint-output-stream *standard-output*)))
-         (if (functionp control-string)
-             (apply control-string s args)
-             (%fmt-run s control-string 0 (length control-string) args-vec 0)))
-       nil)
-      ((streamp destination)
-       (setq destination (%pprint-output-stream destination))
-       (if (functionp control-string)
-           (apply control-string destination args)
-           (%fmt-run destination control-string 0 (length control-string) args-vec 0))
-       nil)
-      ((stringp destination)
-       (let ((s (%alloc-stream :string-out :output 'character nil destination 0 0 nil nil)))
-         (if (functionp control-string)
-             (apply control-string s args)
-             (%fmt-run s control-string 0 (length control-string) args-vec 0)))
-       nil)
-      (t (error "FORMAT: invalid destination ~S" destination)))))
+  (%format destination control-string args nil))
+
+(defun %format-literal (destination control &rest args)
+  (%format destination control args (%fmt-literal-cache control)))
+
+(defun %format-compiler-macro (form environment)
+  (declare (ignore environment))
+  (if (and (eq (car form) 'format) (consp (cdr form)) (consp (cddr form))
+           (stringp (third form)))
+      (cons '%format-literal (cdr form))
+      form))
+
+(setf (compiler-macro-function 'format) #'%format-compiler-macro)
 
 (defmacro formatter (control-string)
   (unless (stringp control-string) (%type-error control-string 'string))
@@ -992,7 +1061,8 @@
         (ni (gensym "NI-"))
         (up (gensym "UP-")))
     `(lambda (,s &rest ,args)
-       (let ((,vec (coerce ,args 'simple-vector)) (*format-pretty-directive* nil)
+       (let ((,vec (%fmt-argument-vector ,args)) (*fmt-cache* (%fmt-literal-cache ,control-string))
+             (*format-pretty-directive* nil)
              (*format-conditional-justification* nil) (*format-in-justification* nil))
          (multiple-value-bind (,ni ,up)
              (%fmt-run ,s ,control-string 0 ,(length control-string) ,vec 0)
