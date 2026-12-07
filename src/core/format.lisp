@@ -1288,6 +1288,28 @@
                                      ,(subseq control (+ next 1)))
                  (%format-literal nil ,control ,arg))))))))
 
+(defun %fmt-expand-radix-fields (control bindings pieces shifts)
+  (let ((out (gensym)) (pos 0) (ends nil) (writes nil))
+    (dolist (piece pieces)
+      (let ((end (gensym)))
+        (cond
+          ((stringp piece)
+           (push (list end `(+ ,pos ,(length piece))) ends)
+           (push (if (= (length piece) 1)
+                     `(%raw-u8-set ,out ,pos ,(char-code (char piece 0)))
+                     `(%rt-call 63 ,out ,pos ,piece 0 ,(length piece))) writes))
+          (t
+           (destructuring-bind (arg shift) (cdr (assoc piece shifts))
+             (push (list end `(%rt-call 128 ,pos ,arg ,shift)) ends)
+             (push `(%rt-call 129 ,out ,end ,arg ,shift) writes))))
+        (setq pos end)))
+    `(let ,bindings
+       (if (and ,@(mapcar (lambda (binding) `(%fixnump ,(car binding))) bindings))
+           (let* (,@(reverse ends) (,out (%alloc-vec 9 ,pos 1)))
+             ,@(reverse writes)
+             ,out)
+           (%format-literal nil ,control ,@(mapcar #'car bindings))))))
+
 (defun %fmt-expand-base-pieces (control args)
   ;; These directives are independent and a NIL destination has no
   ;; observable writes. Fall back if a piece needs the full printer.
@@ -1295,6 +1317,7 @@
         (start 0)
         (vars nil)
         (pieces nil)
+        (shifts nil)
         (bindings nil))
     (do ((i 0 (1+ i))) ((= i len))
       (when (char= (char control i) #\~)
@@ -1310,12 +1333,16 @@
                                 '%fmt-radix-base-piece)))
                (arg (gensym))
                (piece (gensym)))
+          (when base (push (list piece arg (integer-length (1- base))) shifts))
           (push (list arg (pop args)) bindings)
           (push (list piece (if base (list fn arg base) (list fn arg))) vars)
           (push piece pieces))
         (setq start (1+ i))))
     (when (and vars (not args))
       (when (< start len) (push (subseq control start) pieces))
+      (when (= (length vars) (length shifts))
+        (return-from %fmt-expand-base-pieces
+          (%fmt-expand-radix-fields control (reverse bindings) (reverse pieces) shifts)))
       `(let ,(reverse bindings)
          (let ,(reverse vars)
            (if (and ,@(mapcar #'car vars))

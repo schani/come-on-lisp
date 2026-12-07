@@ -226,12 +226,11 @@
   (when (and (%otherp a) (eq (%widetag-of a) 4)
              (%otherp b) (eq (%widetag-of b) 4))
     (return-from %add2 (%dfloat-add a b)))
+  (when (and (integerp a) (integerp b))
+    (return-from %add2 (%int-add a b)))
   (unless (numberp a) (%type-error a 'number))
   (unless (numberp b) (%type-error b 'number))
   (cond
-    ;; Integer + Integer (fixnum overflow or bignum)
-    ((and (integerp a) (integerp b))
-     (%int-add a b))
     ;; Complex
     ((or (complexp a) (complexp b))
      (complex (%add2 (realpart a) (realpart b))
@@ -376,6 +375,16 @@
       (let ((acc number))
         (dolist (n more acc)
           (setq acc (%sub2 acc n))))))
+
+(defun %minus-compiler-macro (form env)
+  (declare (ignore env))
+  (if (and (cdr form) (null (cddr form)))
+      (let ((n (gensym)))
+        `(let ((,n ,(second form)))
+           (if (%fixnump ,n) (- 0 (the fixnum ,n)) (%sub2 0 ,n))))
+      form))
+
+(setf (compiler-macro-function '-) #'%minus-compiler-macro)
 
 (defun * (&rest numbers)
   (let ((acc (if numbers (car numbers) 1)))
@@ -1012,6 +1021,9 @@
 (defun isqrt (n)
   (when (or (not (integerp n)) (minusp n))
     (%type-error n '(integer 0 *)))
+  (when (bignump n)
+    (let ((root (%rt-call 130 n)))
+      (when root (return-from isqrt root))))
   (let ((a (%isqrt-approx n (integer-length n))))
     (if (> (%int-mul a a) n) (1- a) a)))
 
@@ -1503,6 +1515,27 @@
              (setq v (logand v (- v 1)))
              (setq cnt (+ cnt 1))
              (go lp))))))
+
+(defun %logcount-compiler-macro (form env)
+  (let ((arg (second form)))
+    (if (and (null (cddr form)) (consp arg) (eq (car arg) 'logand)
+             (= (length arg) 3) (not (assoc 'logand (caddr env))))
+        (let* ((left (second arg))
+               (shifted (and (consp left) (eq (car left) 'ash) (= (length left) 3)
+                             (not (assoc 'ash (caddr env)))))
+               (a (gensym)) (b (gensym)) (shift (gensym)))
+          `(let* ((,a ,(if shifted (second left) left))
+                  (,shift ,(if shifted (third left) 0)))
+             ,@(when shifted
+                 `((unless (and (%fixnump ,shift) (<= ,shift 0) (integerp ,a))
+                     (setq ,a (ash ,a ,shift) ,shift 0))))
+             (let ((,b ,(third arg)))
+               (or (%rt-call 131 ,a ,b ,shift)
+                   (locally (declare (notinline logcount))
+                     (logcount (logand ,(if shifted `(ash ,a ,shift) a) ,b)))))))
+        form)))
+
+(setf (compiler-macro-function 'logcount) #'%logcount-compiler-macro)
 
 (defun boole (op a b)
   (unless (and (integerp op) (<= 0 op 15)) (%type-error op '(integer 0 15)))
