@@ -28,7 +28,7 @@
   "Does OP have a pure inline fast path with an out-of-line cold stub that preserves live caller-saved regs?"
   (declare (optimize (speed 3) (safety 0)))
   (case op
-    ((:sbit-set :sbit-ref :verify-product :fmul-checked :fdiv-checked :add-generic :sub-generic :mul-generic
+    ((:sbit-set :sbit-ref :verify-product :fhypot :fmul-checked :fdiv-checked :add-generic :sub-generic :mul-generic
       :cmp-generic :br-cmp-generic
       :ash-imm-generic :ash-generic :checked-vector-ref :check-list
       :logand-generic :logior-generic :logxor-generic
@@ -45,7 +45,7 @@
   "Does OP do an inline bump-pointer allocation that may call _col_gc_alloc_trampoline?"
   (declare (optimize (speed 3) (safety 0)))
   (case op
-    ((:verify-product :fmul-checked :fdiv-checked :cons :box-f64 :box-s64 :box-u64 :cell-make :make-closure :fixnum->dfloat
+    ((:verify-product :fhypot :fmul-checked :fdiv-checked :cons :box-f64 :box-s64 :box-u64 :cell-make :make-closure :fixnum->dfloat
       :sfloat->dfloat :df-add :df-sub :df-mul :df-div
       :df-sqrt :df-abs :df-neg
       :alloc-small-string :alloc-instance :alloc-symbol :alloc-ratio :alloc-complex :alloc-func :short-list-vector
