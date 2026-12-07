@@ -1263,19 +1263,21 @@
                         (progn (slot-missing lay inst slot-name 'slot-makunbound) inst))))))
              (error "SLOT-MAKUNBOUND: ~S is not a CLOS instance" inst)))))))
 
-(defun %cached-slot-value (inst name site)
+(defun %cached-slot-access (inst name site boundp)
   (unless *%clos-custom-svuc-p*
     (let ((entry (car site)))
       (when (and entry (%current-instance-layout-p inst (%svref entry 0) (%svref entry 1)))
         (let ((value (%svref (%inst-ref inst 0) (%svref entry 2))))
-          (return-from %cached-slot-value
-            (if (eq value *%clos-unbound-slot*) (values (slot-unbound (%svref entry 0) inst name)) value))))
+          (return-from %cached-slot-access
+            (cond (boundp (not (eq value *%clos-unbound-slot*)))
+                  ((eq value *%clos-unbound-slot*) (values (slot-unbound (%svref entry 0) inst name)))
+                  (t value)))))
       (when (%instancep inst)
         (let ((cls (%inst-layout inst)))
           (when (%clos-class-p cls)
             (let ((idx (gethash name (%cls-slot-map cls))))
               (when idx (setf (car site) (vector cls (%cls-eslots cls) idx)))))))))
-  (slot-value inst name))
+  (if boundp (slot-boundp inst name) (slot-value inst name)))
 
 (defun slot-value (inst slot-name)
   (if *%clos-custom-svuc-p*
@@ -2136,7 +2138,7 @@
              (slots (%cls-eslots class))
              (name (col-mop::slot-definition-name (%inst-ref method 7)))
              (index (gethash name (%cls-slot-map class))))
-        (when index
+        (if index
           (if reader
               (lambda (object)
                 (if (and (not *%clos-custom-svuc-p*) (%current-instance-layout-p object class slots))
@@ -2146,7 +2148,19 @@
               (lambda (v object)
                 (if (and (not *%clos-custom-svuc-p*) (%current-instance-layout-p object class slots))
                     (%svset (%inst-ref object 0) index v)
-                    (setf (slot-value object name) v)))))))))
+                    (setf (slot-value object name) v))))
+          (let ((cell (gethash name (%cls-class-slots class))))
+            (when cell
+              (if reader
+                  (lambda (object)
+                    (if (and (not *%clos-custom-svuc-p*) (%current-instance-layout-p object class slots))
+                        (let ((v (car cell)))
+                          (if (eq v *%clos-unbound-slot*) (values (slot-unbound class object name)) v))
+                        (slot-value object name)))
+                  (lambda (v object)
+                    (if (and (not *%clos-custom-svuc-p*) (%current-instance-layout-p object class slots))
+                        (progn (rplaca cell v) v)
+                        (setf (slot-value object name) v)))))))))))
 
 (defun %standard-effective-method (desc args classes)
   (let ((methods (%compute-applicable-methods-internal desc args classes)))
@@ -3709,10 +3723,12 @@
 (setq *%clos-protocol-ready* t)
 (setf (compiler-macro-function 'make-instance) #'%expand-literal-constructor)
 
-(setf (compiler-macro-function 'slot-value)
+(dolist (operator '(slot-value slot-boundp))
+  (setf (compiler-macro-function operator)
       (lambda (form env)
         (declare (ignore env))
-        (if (and (eq (car form) 'slot-value) (= (length form) 3)
+        (if (and (member (car form) '(slot-value slot-boundp)) (= (length form) 3)
                  (consp (third form)) (eq (car (third form)) 'quote) (symbolp (second (third form))))
-            `(%cached-slot-value ,(second form) ,(third form) (load-time-value (list nil)))
-            form)))
+            `(%cached-slot-access ,(second form) ,(third form) (load-time-value (list nil))
+                                  ,(eq (car form) 'slot-boundp))
+            form))))
