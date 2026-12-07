@@ -658,6 +658,11 @@
   (asm-emit32 buf (logior #x9A800000 (ash (logand rm 31) 16) (ash (logand cc 15) 12)
                           (ash (logand rn 31) 5) (logand rd 31))))
 
+(defun emit-cinc (buf rd rn cc)
+  (declare (optimize (speed 3) (safety 0)) (type fixnum rd rn cc))
+  (asm-emit32 buf (logior #x9A800400 (ash (logand rn 31) 16) (ash (logxor cc 1) 12)
+                          (ash (logand rn 31) 5) (logand rd 31))))
+
 (defun emit-cset (buf rd cc)
   (declare (optimize (speed 3) (safety 0)) (type fixnum rd cc))
   (asm-emit32 buf (logior #x9A9F07E0 (ash (logand (logxor cc 1) 15) 12) (logand rd 31))))

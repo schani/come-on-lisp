@@ -394,7 +394,10 @@
      (when (eq x y) (return-from equal t))
      (when (and (consp x) (consp y))
        (let ((ax (car x)) (ay (car y)))
-         (unless (or (eq ax ay) (equal ax ay))
+         (unless (or (eq ax ay)
+                     (and (consp ax) (consp ay)
+                          (eq (car ax) (car ay)) (eq (cdr ax) (cdr ay)))
+                     (equal ax ay))
            (return-from equal nil)))
        (setq x (cdr x) y (cdr y))
        (go lp)))
@@ -410,6 +413,10 @@
              (when (= lx ly)
                (let ((i 0))
                  (declare (type fixnum i))
+                 (dotimes (word (%fixnum-ash lx -2))
+                   (unless (= (%raw-u32-ref x word) (%raw-u32-ref y word))
+                     (return-from equal nil)))
+                 (setq i (%fixnum-logand lx -4))
                  (tagbody
                   slp
                     (when (>= i lx) (return-from equal t))

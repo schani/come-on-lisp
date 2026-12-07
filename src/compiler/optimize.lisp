@@ -1384,9 +1384,17 @@
                   (case op
                     (:checked-vector-ref
                      (let* ((vec (first args)) (idx (second args)) (def (ir-val-def vec))
-                            (size (when (and def (eq (ir-insn-op def) :call-sym)
-                                             (eq (ir-insn-aux def) 'cl:vector))
-                                    (length (cdr (ir-insn-args def))))))
+                            (size (and def
+                                       (case (ir-insn-op def)
+                                         (:call-sym
+                                          (when (eq (ir-insn-aux def) 'cl:vector)
+                                            (length (cdr (ir-insn-args def)))))
+                                         (:alloc-vec
+                                          (destructuring-bind (wt len width) (ir-insn-args def)
+                                            (declare (ignore width))
+                                            (when (and (ir-val-const-p wt) (eql (ir-val-const-val wt) 8)
+                                                       (ir-val-const-p len) (integerp (ir-val-const-val len)))
+                                              (ir-val-const-val len))))))))
                        (if (and size (eq (ir-val-type idx) :fixnum) (ir-val-lo idx) (ir-val-hi idx)
                                 (<= 0 (ir-val-lo idx)) (< (ir-val-hi idx) size))
                            (push-i :svref-raw dst (list vec (ensure-i64 idx)) nil)
@@ -1495,8 +1503,9 @@
                                (member tb '(:double-float :fixnum)))
                           (let ((fa (ensure-f64 a)) (fb (ensure-f64 b)))
                             (push-i :fcmp-bool dst (list fa fb) aux)))
-                         ((and (eq ta :fixnum) (eq tb :fixnum))
-                          (let ((ia (ensure-i64 a)) (ib (ensure-i64 b)))
+                         ((and (member ta '(:fixnum :s64)) (member tb '(:fixnum :s64)))
+                          (let ((ia (if (eq ta :fixnum) (ensure-i64 a) (ensure-word a)))
+                                (ib (if (eq tb :fixnum) (ensure-i64 b) (ensure-word b))))
                             (push-i :icmp-bool dst (list ia ib) aux)))
                          (t (vector-push-extend insn new)))))
 
@@ -2109,6 +2118,11 @@
 (defun power-of-two-shift (n)
   (when (and (integerp n) (> n 0) (= (logand n (1- n)) 0))
     (1- (integer-length n))))
+
+(defun shifted-add-multiply-shift (value)
+  (when (and (ir-val-const-p value)
+             (typep (ir-val-const-val value) '(integer 3 #x7fffffffffffffff)))
+    (power-of-two-shift (1- (ir-val-const-val value)))))
 
 (defun ir-const-fold-and-peephole (fn)
   (let* ((nvals (ir-func-next-val-id fn))
@@ -2872,10 +2886,16 @@
                     (setf (ir-insn-block i) bb)
                     (ir-insert-before-term bb i))
                   (setf (fill-pointer insns) 0)))
-              (let* ((args (append (ir-insn-args term)
-                                   (list (cdr (assoc yes (ir-insn-aux phi)))
-                                         (cdr (assoc no (ir-insn-aux phi))))))
-                     (select (%make-ir-insn :select-i64 (ir-insn-dst phi) args test bb)))
+              (let* ((a (cdr (assoc yes (ir-insn-aux phi))))
+                     (b (cdr (assoc no (ir-insn-aux phi))))
+                     (def (ir-val-def a))
+                     (inc-p (and def (eq (ir-insn-op def) :iadd)
+                                 (eq b (first (ir-insn-args def)))
+                                 (let ((step (second (ir-insn-args def))))
+                                   (and (ir-val-const-p step) (eql (ir-val-const-val step) 1)))))
+                     (args (append (ir-insn-args term) (if inc-p (list b) (list a b))))
+                     (select (%make-ir-insn (if inc-p :inc-if-i64 :select-i64)
+                                            (ir-insn-dst phi) args test bb)))
                 (setf (ir-val-def (ir-insn-dst phi)) select (ir-insn-dead-p phi) t)
                 (ir-insert-before-term bb select))
               (setf (ir-insn-op term) :br (ir-insn-args term) nil (ir-insn-aux term) join

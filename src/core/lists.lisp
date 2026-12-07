@@ -421,16 +421,20 @@
        (go lp))))
 
 (defun nreconc (list tail)
-  (let ((res tail)
-        (cur list))
-    (tagbody
-     lp
-       (when (null cur) (return-from nreconc res))
-       (let ((nxt (cdr cur)))
-         (rplacd cur res)
-         (setq res cur)
-         (setq cur nxt))
-       (go lp))))
+  (declare (optimize (speed 3) (safety 1)))
+  (let ((cur list) (res tail))
+    (macrolet ((reverse-cell ()
+                 '(progn
+                    (unless (consp cur)
+                      (when cur (%type-error cur 'list))
+                      (return-from nreconc res))
+                    (let ((next (cdr cur)))
+                      (rplacd cur res)
+                      (setq res cur cur next)))))
+      (tagbody
+       lp
+         (reverse-cell) (reverse-cell) (reverse-cell) (reverse-cell)
+         (go lp)))))
 
 ;;; ============================================================================
 ;;; Search, Membership, Association Lists, Trees & Sets
@@ -446,13 +450,17 @@
 (defun col::%memq (item list)
   (declare (optimize (speed 3) (safety 0)))
   (let ((cur list))
-    (tagbody
-     lp
-       (when (null cur) (return-from col::%memq nil))
-       (unless (consp cur) (%type-error cur 'list))
-       (when (eq item (car cur)) (return-from col::%memq cur))
-       (setq cur (cdr cur))
-       (go lp))))
+    (macrolet ((scan-cell ()
+                 '(progn
+                    (unless (consp cur)
+                      (when cur (%type-error cur 'list))
+                      (return-from col::%memq nil))
+                    (when (eq item (car cur)) (return-from col::%memq cur))
+                    (setq cur (cdr cur)))))
+      (tagbody
+       lp
+         (scan-cell) (scan-cell) (scan-cell) (scan-cell)
+         (go lp)))))
 
 (defun %memq (item list)
   (col::%memq item list))

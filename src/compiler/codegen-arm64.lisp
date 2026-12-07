@@ -1477,14 +1477,18 @@ must materialize (x0=val, x6=1) before branching."
               (b (second args))
               (ra (val-gp-reg ctx a +reg-tmp0+))
               (rd (dst-gp-reg dst +reg-tmp0+))
+              (mul-shift (and (eq op :imul) (shifted-add-multiply-shift b)))
               (b-imm (and (member op '(:iadd :isub))
                           (ir-val-const-p b) (integerp (ir-val-const-val b))
                           (<= 0 (ir-val-const-val b) 4095)
                           (ir-val-const-val b))))
-         (if b-imm
+         (cond
+           (mul-shift (emit-add-shifted buf rd ra ra 0 mul-shift))
+           (b-imm
              (ecase op
                (:iadd (emit-add-imm buf rd ra b-imm))
-               (:isub (emit-sub-imm buf rd ra b-imm)))
+               (:isub (emit-sub-imm buf rd ra b-imm))))
+           (t
              (let ((rb (val-gp-reg ctx b +reg-tmp1+)))
                (ecase op
                  (:iadd (emit-add-reg buf rd ra rb))
@@ -1493,7 +1497,7 @@ must materialize (x0=val, x6=1) before branching."
                  (:idiv (emit-sdiv buf rd ra rb))
                  (:iand (emit-and-reg buf rd ra rb))
                  (:ior  (emit-orr-reg buf rd ra rb))
-                 (:ixor (emit-eor-reg buf rd ra rb)))))
+                 (:ixor (emit-eor-reg buf rd ra rb))))))
          (store-gp-dst ctx dst rd)))
       (:copy
        (let ((src (first args)))
@@ -1636,6 +1640,15 @@ must materialize (x0=val, x6=1) before branching."
              (emit-cmp-imm buf ra b-imm)
              (emit-cmp-reg buf ra (val-gp-reg ctx b +reg-tmp1+)))
          (emit-cset buf rd (cmp-op-to-arm64-cc aux))
+         (store-gp-dst ctx dst rd)))
+      (:inc-if-i64
+       (let* ((a (val-gp-reg ctx (first args) 14))
+              (b (second args))
+              (rd (dst-gp-reg dst +reg-tmp0+)))
+         (if (insn-skip-second-arg-p op args)
+             (emit-cmp-imm buf a (* (ir-val-const-val b) (if (eq (ir-val-rep b) :i64) 1 2)))
+             (emit-cmp-reg buf a (val-gp-reg ctx b 15)))
+         (emit-cinc buf rd (val-gp-reg ctx (third args) 14) (cmp-op-to-arm64-cc aux))
          (store-gp-dst ctx dst rd)))
       (:select-i64
        (emit-cmp-reg buf (val-gp-reg ctx (first args) 14) (val-gp-reg ctx (second args) 15))
@@ -4696,6 +4709,16 @@ must materialize (x0=val, x6=1) before branching."
               (has-then-phi (fn-phi-moves fn bb then-bb))
               (has-else-phi (fn-phi-moves fn bb else-bb))
               (cc (cmp-op-to-arm64-cc cc-op)))
+         (when (and (eql b-imm 0) (or (= cc +cc-eq+) (= cc +cc-ne+))
+                    (not has-then-phi) (not has-else-phi))
+           (let* ((fall-then (eq then-bb nxt))
+                  (target (ir-block-asm-label (if fall-then else-bb then-bb))))
+             (if (eq fall-then (= cc +cc-ne+))
+                 (emit-cbz buf ra target)
+                 (emit-cbnz buf ra target))
+             (unless (or fall-then (eq else-bb nxt))
+               (emit-b buf (ir-block-asm-label else-bb))))
+           (return-from emit-insn nil))
          (if b-imm
              (emit-cmp-imm buf ra b-imm)
              (emit-cmp-reg buf ra (val-gp-reg ctx b +reg-tmp1+)))

@@ -262,8 +262,8 @@
     ((or (eq test 'equalp) (eq test #'equalp)) 'equalp)
     (t (error "MAKE-HASH-TABLE: unsupported test ~S" test))))
 
-(defmacro %ht-used-limit (capacity)
-  `(%fixnum-div (+ (* ,capacity 4) 4) 5))
+(defmacro %ht-used-limit (capacity test)
+  `(%fixnum-div (+ (* ,capacity (if (eq ,test 'equal) 3 4)) 4) 5))
 
 (defun col::%make-ht-fast (tn size)
   (declare (optimize (speed 3) (safety 0))
@@ -293,7 +293,7 @@
     (%obj-set ht 6 0.7)
     (%obj-set ht 7 (if (eq tn 'eq) (%gc-count) -1))
     (%obj-set ht 8 (- cap 1))
-    (%obj-set ht 9 (%ht-used-limit cap))
+    (%obj-set ht 9 (%ht-used-limit cap tn))
     ht))
 
 (defun make-hash-table (&key (test 'eql) (size 8) (rehash-size 2.0) (rehash-threshold 0.7) weakness)
@@ -507,7 +507,7 @@
         (when (%weak-entry-p (%svref keys i)) (incf count))))
     (%obj-set ht 1 count)
     (%obj-set ht 3 keys)
-    (%obj-set ht 9 (%ht-used-limit capacity))
+    (%obj-set ht 9 (%ht-used-limit capacity (%obj-ref ht 0)))
     (%obj-set ht 11 (%gc-count))
     keys))
 
@@ -647,7 +647,7 @@
      (%obj-set ht 4 new-vals)
      (%obj-set ht 7 (if is-eq gc-ep -1))
      (%obj-set ht 8 mask)
-     (%obj-set ht 9 (%ht-used-limit new-cap))
+     (%obj-set ht 9 (%ht-used-limit new-cap test))
      ht))
 
 (defun %hash-bstring-range (buf start end)

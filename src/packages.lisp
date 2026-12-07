@@ -137,7 +137,7 @@
    #:emit-lsl-imm #:emit-lsr-imm #:emit-asr-imm
    #:emit-lsl-reg #:emit-lsr-reg #:emit-asr-reg
    #:emit-ubfm #:emit-sbfm
-   #:emit-csel #:emit-cset
+   #:emit-csel #:emit-cset #:emit-cinc
    ;; Memory instructions
    #:emit-ldr-imm #:emit-str-imm #:emit-ldur #:emit-stur
    #:emit-ldr-w-imm #:emit-str-w-imm #:emit-ldur-w #:emit-stur-w

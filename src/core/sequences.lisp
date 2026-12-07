@@ -145,6 +145,10 @@
            (when (> n 0)
              (%rt-call 63 res 0 seq (%fixnum-ash start 2) (%fixnum-ash n 2)))
            res))
+        ((simple-vector-p seq)
+         (let ((res (%alloc-vec 8 n 8)))
+           (when (plusp n) (%rt-call 63 res 0 seq (%fixnum-ash start 3) (%fixnum-ash n 3)))
+           res))
         (t
          (let ((res (make-array n :element-type (array-element-type seq))))
            (dotimes (i n res)

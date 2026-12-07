@@ -1523,7 +1523,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                       unless (and def (eq (ir-insn-op def) :cons))
                         return (and v (ir-val-const-p v) (null (ir-val-const-val v)) i)))
          (name (standard-call-name fn env))
-         (callee (gensym "FUNCTION")) (rest (gensym "TAIL"))
+         (callee (if name fn (gensym "FUNCTION"))) (rest (gensym "TAIL"))
          (args-vars (loop repeat (length prefix) collect (gensym "ARG")))
          (done (gensym "SPREAD")) (check (gensym "CHECK")))
     (labels ((call (last-args)
@@ -1540,7 +1540,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                         (let ((,arg (car (the cons ,cell))) (,next (cdr (the cons ,cell))))
                           ,(spread (1- n) next (cons arg values))))))))
       (multiple-value-bind (literal list) (quoted-const-list-p tail)
-        (let ((bindings `((,callee ,fn) ,@(mapcar #'list args-vars prefix))))
+        (let ((bindings (append (unless name (list (list callee fn))) (mapcar #'list args-vars prefix))))
           (cond ((and literal (or (null tail) (eq (car tail) 'quote)) (<= (length list) 8))
                  `(let* ,bindings ,(call (mapcar (lambda (v) (list 'quote v)) list))))
                 ((and (consp tail) (eq (car tail) 'cl:list) (<= (length (cdr tail)) 8)
@@ -2581,6 +2581,15 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
            (values t (ir-emit fn bb :alloc-small-string
                               :aux (list (first args) (char-code (or (third args) #\Space)))
                               :type :simple-string) bb))))
+      (:vector
+       (when (and (eq op-sym 'cl:vector) (<= n 16) (not (env-notinline-p env op-sym)))
+         (multiple-value-bind (items bb) (compile-args-list args env)
+           (let* ((word (emit-const-literal fn bb 8))
+                  (size (emit-const-literal fn bb n))
+                  (vec (ir-emit fn bb :alloc-vec :args (list word size word) :type :simple-vector)))
+             (loop for item in items for i from 0 do
+               (ir-emit fn bb :svset :args (list vec (emit-const-literal fn bb i) item) :has-dst nil))
+             (values t vec bb)))))
       (:make-array
        (when (and (eq op-sym 'cl:make-array) (= n 3)
                   (eq (second args) :initial-contents)

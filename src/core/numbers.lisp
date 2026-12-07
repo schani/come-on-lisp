@@ -207,15 +207,16 @@
   (let ((g (%int-gcd da db)))
     (unless (eq g 1)
       (setq da (%int-trunc-q da g) db (%int-trunc-q db g)))
-    (let* ((left (* na db))
-           (right (* nb da))
+    (let* ((left (if (eq db 1) na (* na db)))
+           (right (if (eq nb 1) da (* nb da)))
            (num (if subtractp (- left right) (+ left right))))
       (when (eq num 0) (return-from %add-rationals 0))
       (unless (eq g 1)
         (let ((h (%int-gcd num g)))
           (unless (eq h 1)
             (setq num (%int-trunc-q num h) g (%int-trunc-q g h)))))
-      (let ((den (* da db g)))
+      (let* ((product (if (eq db 1) da (* da db)))
+             (den (if (eq g 1) product (* product g))))
         (if (eq den 1) num (%alloc-ratio num den))))))
 
 ;;; ============================================================================
@@ -289,7 +290,7 @@
     (unless (eq gb 1)
       (setq nb (%int-trunc-q nb gb) da (%int-trunc-q da gb)))
     (let ((num (cond ((eq na 1) nb) ((eq nb 1) na) (t (* na nb))))
-          (den (* da db)))
+          (den (cond ((eq db 1) da) ((eq da 1) db) (t (* da db)))))
       (if (or (eq num 0) (eq den 1)) num (%alloc-ratio num den)))))
 
 (defun %mul2 (a b)
