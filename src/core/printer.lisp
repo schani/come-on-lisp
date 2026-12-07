@@ -558,6 +558,17 @@
         (funcall printer stream obj)
         (return-from %write-object-inner obj))))
   (cond
+    ((%instancep obj)
+     (when (and *print-level* (>= level *print-level*))
+       (write-char #\# stream)
+       (return-from %write-object-inner obj))
+     (if *print-object-hook*
+         (funcall *print-object-hook* obj stream)
+         (let ((layout (%inst-layout obj)))
+           (if (and (simple-vector-p layout) (>= (length layout) 4)
+                    (not (eq (svref layout 0) :%clos-class)))
+               (%write-struct-default obj stream level)
+               (write-string "#<INSTANCE>" stream)))))
     ((random-state-p obj)
      (if *print-readably*
          (progn
@@ -702,17 +713,6 @@
      (write-char #\> stream))
     ((readtablep obj)
      (write-string "#<READTABLE>" stream))
-    ((%instancep obj)
-     (when (and *print-level* (>= level *print-level*))
-       (write-char #\# stream)
-       (return-from %write-object-inner obj))
-     (if *print-object-hook*
-         (funcall *print-object-hook* obj stream)
-         (let ((layout (%inst-layout obj)))
-           (if (and (simple-vector-p layout) (>= (length layout) 4)
-                    (not (eq (svref layout 0) :%clos-class)))
-               (%write-struct-default obj stream level)
-               (write-string "#<INSTANCE>" stream)))))
     (t (write-string "#<OBJECT>" stream))))
 
 (defun %write-object (obj stream level)
