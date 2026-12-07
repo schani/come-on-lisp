@@ -27,24 +27,24 @@
 
 (defun upper-case-p (c)
   (let ((n (char-code c)))
-    (and (>= n 65) (<= n 90))))
+    (or (<= 65 n 90) (<= #xC0 n #xD6) (<= #xD8 n #xDE))))
 
 (defun lower-case-p (c)
   (let ((n (char-code c)))
-    (and (>= n 97) (<= n 122))))
+    (or (<= 97 n 122) (<= #xE0 n #xF6) (<= #xF8 n #xFE))))
 
 (defun both-case-p (c)
   (or (upper-case-p c) (lower-case-p c)))
 
 (defun char-upcase (c)
   (let ((n (char-code c)))
-    (if (and (>= n 97) (<= n 122))
+    (if (lower-case-p c)
         (%box-char (- n 32))
         c)))
 
 (defun char-downcase (c)
   (let ((n (char-code c)))
-    (if (and (>= n 65) (<= n 90))
+    (if (upper-case-p c)
         (%box-char (+ n 32))
         c)))
 
@@ -88,7 +88,7 @@
 
 (defun %char-code-up (c)
   (let ((n (%unbox-char c)))
-    (if (and (>= n 97) (<= n 122)) (- n 32) n)))
+    (if (lower-case-p c) (- n 32) n)))
 
 ;;; Variadic character comparisons
 (defun %check-char-arguments (first more)

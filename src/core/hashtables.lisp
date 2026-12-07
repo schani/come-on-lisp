@@ -131,7 +131,8 @@
     ((numberp obj)
      (if (complexp obj)
          (logxor (%equalp-hash (realpart obj) 1) (%equalp-hash (imagpart obj) 1))
-         (%mix-hash (truncate (%to-double obj)))))
+         (%mix-hash (logand most-positive-fixnum
+                            (truncate (if (floatp obj) (rational obj) obj))))))
     ((stringp obj) (%hash-string obj t))
     ((consp obj)
      (if (<= depth 0)
@@ -766,7 +767,7 @@
        (flet ((,next ()
                 (tagbody
                  lp
-                   (when (>= ,idx ,cap) (return-from ,next (values nil nil nil)))
+                   (when (>= ,idx ,cap) (return-from ,next nil))
                    (let ((k (svref ,keys ,idx))
                          (v (svref ,vals ,idx)))
                      (setq ,idx (+ ,idx 1))

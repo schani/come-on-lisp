@@ -242,6 +242,7 @@
     ((subtypep typespec 'rational env) 'rational)
     ((subtypep typespec 'single-float env) 'single-float)
     ((subtypep typespec 'double-float env) 'double-float)
+    ((subtypep typespec 'float env) 'float)
     ((subtypep typespec 'real env) 'real)
     (t (%type-error typespec '(satisfies %real-type-specifier-p)))))
 
@@ -291,14 +292,17 @@
     ((arrayp obj) (list 'array (array-element-type obj) (array-dimensions obj)))
     ((hash-table-p obj) 'hash-table)
     ((packagep obj) 'package)
-    ((%otherp-wt obj 23) 'stream)
+    ((%otherp-wt obj 23)
+     (if (fboundp 'class-of) (class-name (class-of obj)) 'stream))
     ((readtablep obj) 'readtable)
     ((pathnamep obj) (if (stringp (%obj-ref obj 0)) 'logical-pathname 'pathname))
     ((random-state-p obj) 'random-state)
     ((%instancep obj)
      (let ((lay (%inst-layout obj)))
        (cond
-         ((and (simple-vector-p lay) (eq (svref lay 0) :%clos-class)) (svref lay 1))
+         ((and (simple-vector-p lay) (eq (svref lay 0) :%clos-class))
+          (let ((name (svref lay 1)))
+            (if (and name (eq (find-class name nil) lay)) name lay)))
          ((simple-vector-p lay) (svref lay 0))
          (t 'standard-object))))
     (t t)))
@@ -438,7 +442,7 @@
 
 (defun %canon-dims (dspec)
   (cond
-    ((or (null dspec) (eq dspec '*)) '*)
+    ((eq dspec '*) '*)
     ((integerp dspec)
      (let ((r nil))
        (dotimes (i dspec r) (push '* r))))
@@ -610,13 +614,16 @@
                 (let ((pt (car args)))
                   (if (null pt)
                       nil
-                      (list :complex (upgraded-complex-part-type pt))))))
+                      (let ((upgraded (upgraded-complex-part-type pt)))
+                        (if (eq upgraded 'float)
+                            '(:or (:complex single-float) (:complex double-float))
+                            (list :complex upgraded)))))))
            ((array simple-array)
             (let* ((simple-p (eq head 'simple-array))
                    (et (if (or (null args) (eq (car args) '*))
                            '*
                            (upgraded-array-element-type (car args))))
-                   (dims (%canon-dims (cadr args))))
+                   (dims (%canon-dims (if (cdr args) (cadr args) '*))))
               (list :arr simple-p et dims)))
            (vector
             (let ((et (if (or (null args) (eq (car args) '*))
@@ -975,11 +982,20 @@
               ((and c2 (not e2)) (values nil t))
               (t (values nil nil)))))))))
 
+(defun %same-canonical-type-p (a b)
+  (cond ((eq a b) t)
+        ((or (atom a) (atom b)) (eql a b))
+        ((and (eq (car a) :mem) (eq (car b) :mem))
+         (and (= (length (second a)) (length (second b)))
+              (every #'eql (second a) (second b))))
+        (t (and (%same-canonical-type-p (car a) (car b))
+                (%same-canonical-type-p (cdr a) (cdr b))))))
+
 (defun %conj-empty-p (pos neg depth)
   "Decide whether conjunction of positive literals POS and negated literals NEG is empty."
   ;; 1. Direct syntactic contradiction X and (not X)
   (dolist (p pos)
-    (when (member p neg :test #'equal)
+    (when (member p neg :test #'%same-canonical-type-p)
       (return-from %conj-empty-p (values t t))))
   ;; 2. Check if any :unknown or :sat is present
   (let ((has-unknown nil))
@@ -1081,10 +1097,13 @@
                             (:ratio (ratiop v))
                             (:sf (single-float-p v))
                             (:df (double-float-p v)))
-                      (let ((next nil))
-                        (dolist (iv ivs)
-                          (setq next (nconc (%cont-subtract-one iv (list part v t v t)) next)))
-                        (setq ivs next))))))
+                      ;; A numeric interval includes both signs of zero.
+                      (unless (and (floatp v) (zerop v)
+                                   (not (some (lambda (other) (%val-in-canon-p (- v) other)) neg)))
+                        (let ((next nil))
+                          (dolist (iv ivs)
+                            (setq next (nconc (%cont-subtract-one iv (list part v t v t)) next)))
+                          (setq ivs next)))))))
                (when (null ivs) (return-from %conj-empty-p (values t t))))
              (if has-unknown (values nil nil) (values nil t)))))
         (:cons
@@ -1277,7 +1296,7 @@
   (let ((c1 (%canon-type t1))
         (c2 (%canon-type t2)))
     (cond
-      ((equal c1 c2) (values t t))
+      ((%same-canonical-type-p c1 c2) (values t t))
       ((eq c2 t) (values t t))
       ((null c1) (values t t))
       (t (%type-empty-p (%make-and (list c1 (%make-not c2))) 0)))))

@@ -577,6 +577,7 @@
       (call col-alloc-sap th nt))))
 
 (defsysfun rt-thr-current (th)
+  (set-u64 th +th-pthread+ (got-call "_pthread_self"))
   (call col-alloc-sap th th))
 
 (defsysfun rt-thr-join (th thr-sap)

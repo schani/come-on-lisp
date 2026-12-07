@@ -188,10 +188,10 @@
              ((null (car args)) nil) ; (:constructor nil) suppresses default
              (t (push args constructors))))
           (:copier
-           (setq copier (if args (car args) nil)))
+           (when args (setq copier (car args))))
           (:predicate
            (setq predicate-specified t)
-           (setq predicate (if args (car args) nil)))
+           (when args (setq predicate (car args))))
           (:include
            (unless (and (symbolp (car args)) (car args)) (error "Invalid :INCLUDE ~S" args))
            (setq include (car args)
@@ -214,6 +214,9 @@
     (setq constructors (nreverse constructors))
     (when (and struct-type (not named) (not predicate-specified))
       (setq predicate nil))
+    (when (and struct-type predicate (not named)) (error "Structure predicate requires :NAMED"))
+    (when (and named (consp struct-type) (not (typep name (second struct-type))))
+      (error "Structure name is incompatible with ~S" struct-type))
     ;; Inherit slots from :include parent if present!
     (let* ((parent-info (when include (%get-struct-info include)))
            (parent-slots (if parent-info (copy-list (caddr parent-info)) nil))
@@ -334,7 +337,17 @@
                               ,(%typed-struct-constructor struct-type layout vars))
                            forms))))
                 ;; BOA constructor: (cname boa-ll)
-                (let* ((boa-ll (cadr cspec))
+                (let* ((mode nil)
+                       (boa-ll
+                         (mapcar (lambda (param)
+                                   (cond ((member param lambda-list-keywords) (setq mode param) param)
+                                         ((and (member mode '(&optional &key))
+                                               (or (symbolp param) (null (cdr param))))
+                                          (let* ((arg (if (consp param) (car param) param))
+                                                 (index (position (if (consp arg) (second arg) arg) slot-names)))
+                                            (if index (list arg (nth index defaults)) param)))
+                                         (t param)))
+                                 (cadr cspec)))
                        (bound-vars (%boa-arg-vars boa-ll))
                        (slot-exprs
                          (mapcar (lambda (s default)

@@ -127,7 +127,9 @@
   (quit code))
 
 (defun col::gc (&key full)
-  (gc :full full))
+  (gc :full full)
+  (col::run-finalizers)
+  nil)
 
 ;;; ============================================================================
 ;;; Pure-Lisp ARM64 Foreign Function Interface (SAPs, dlopen, mem-ref, ffi-call, callbacks)
@@ -428,7 +430,7 @@
          (wrapper
            (lambda ()
              (unwind-protect
-                  (let ((res (funcall function)))
+                  (let ((res (catch th-obj (funcall function))))
                     (setf (col::thread-result th-obj) res)
                     res)
                (setf (col::thread-alive-p th-obj) nil))))
@@ -452,6 +454,7 @@
 
 (defun col::thread-yield ()
   (%rt-call 98)
+  (col::check-pending-interrupt)
   nil)
 
 (defun col::interrupt-thread (thread function)
@@ -465,13 +468,20 @@
 (defun col::destroy-thread (thread)
   (let ((sap (col::thread-sap thread)))
     (when sap
-      (%rt-call 100 sap)
-      (setf (col::thread-alive-p thread) nil)))
+      (col::interrupt-thread thread (lambda () (throw thread nil)))))
   t)
 
 (defun col::check-pending-interrupt ()
   (let ((fn (%rt-call 101)))
     (when fn (funcall fn))))
+
+(defun sleep (seconds)
+  (unless (and (realp seconds) (>= seconds 0)) (%type-error seconds '(real 0)))
+  (col::check-pending-interrupt)
+  (when (> seconds 0)
+    (%rt-call 56 (truncate (* (%to-double seconds) 1000000000.0d0)))
+    (col::check-pending-interrupt))
+  nil)
 
 (defun col::make-mutex (&key name recursive)
   (col::%make-mutex-obj :sap (%rt-call 102 recursive)
@@ -479,9 +489,7 @@
                         :recursive-p (not (null recursive))))
 
 (defun col::acquire-mutex (mutex &key (wait-p t))
-  (declare (ignore wait-p))
-  (%rt-call 103 (col::mutex-sap mutex))
-  t)
+  (%rt-call 103 (col::mutex-sap mutex) wait-p))
 
 (defun col::release-mutex (mutex)
   (%rt-call 104 (col::mutex-sap mutex))
@@ -520,20 +528,36 @@
   value)
 
 (defun col::make-weak-pointer (object)
-  (col::%make-wp :value object))
+  ;; A zero layout identifies the collector's private two-slot weak cell.
+  (let ((cell (%alloc-instance 0 2)))
+    (%inst-set cell 0 object)
+    (%inst-set cell 1 t)
+    (col::%make-wp :value cell)))
 
 (defun col::weak-pointer-value (wp)
-  (values (%col-wp-value wp) t))
+  (let ((cell (%col-wp-value wp)))
+    (values (%inst-ref cell 0) (%inst-ref cell 1))))
 
-(defvar col::*finalizers* (make-hash-table :test 'eq))
+(defvar col::*finalizers* nil)
 
 (defun col::finalize (object function)
-  (push function (gethash object col::*finalizers*))
+  (push (cons (col::make-weak-pointer object) function) col::*finalizers*)
   object)
 
 (defun col::cancel-finalization (object)
-  (remhash object col::*finalizers*)
+  (setq col::*finalizers*
+        (delete-if (lambda (entry)
+                     (multiple-value-bind (value live) (col::weak-pointer-value (car entry))
+                       (and live (eq value object))))
+                   col::*finalizers*))
   object)
+
+(defun col::run-finalizers ()
+  (dolist (entry col::*finalizers*)
+    (unless (nth-value 1 (col::weak-pointer-value (car entry)))
+      (when (member entry col::*finalizers*)
+        (setq col::*finalizers* (delete entry col::*finalizers*))
+        (funcall (cdr entry))))))
 
 ;;; ============================================================================
 ;;; Export all public COL system API symbols

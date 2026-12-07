@@ -287,9 +287,10 @@
       `(lambda (,form-sym ,env-sym)
          ,@(when doc (list doc))
          ,@(unless env-var `((declare (ignore ,env-sym))))
-         (let (,@(when whole-var `((,whole-var ,form-sym)))
+         (let (,@(when (and whole-var (symbolp whole-var)) `((,whole-var ,form-sym)))
                ,@(when env-var `((,env-var ,env-sym))))
-           (destructuring-bind ,clean-ll (cdr ,form-sym)
+           (destructuring-bind ,(if (consp whole-var) (cons whole-var clean-ll) clean-ll)
+               ,(if (consp whole-var) `(cons ,form-sym (cdr ,form-sym)) `(cdr ,form-sym))
              ,@(when decls `((declare ,@decls)))
              (block ,mname ,@body-forms)))))))
 

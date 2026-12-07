@@ -246,6 +246,13 @@
            (%type-error pathspec 'logical-pathname))))
     (t (%type-error pathspec 'logical-pathname))))
 
+(defun %pathname-designator-p (obj)
+  (or (pathnamep obj) (stringp obj)
+      (and (%otherp-wt obj 23)
+           (if (eq (%stream-kind obj) :synonym)
+               (%pathname-designator-p (symbol-value (%stream-extra obj)))
+               (%stream-pathname obj)))))
+
 (defun pathname (pathspec)
   (cond
     ((pathnamep pathspec) pathspec)
@@ -260,7 +267,7 @@
        (let ((p (and (%otherp-wt s 23) (%stream-pathname s))))
          (if p
              (pathname p)
-             (%type-error pathspec '(or pathname string file-stream synonym-stream))))))
+             (%type-error pathspec '(satisfies %pathname-designator-p))))))
     (t (%type-error pathspec '(or pathname string file-stream synonym-stream)))))
 
 (defun directory-namestring (pathspec)
@@ -325,10 +332,11 @@
                 (write-char #\: out)
                 (write-string d out)
                 (write-string f out)
-                (when (and v (not (eq v :unspecific)) (not (eq v :newest)) (not (null f)) (> (length f) 0))
+                (when (and v (not (eq v :unspecific)) (not (null f)) (> (length f) 0))
                   (write-char #\. out)
                   (cond
                     ((eq v :wild) (write-char #\* out))
+                    ((eq v :newest) (write-string "NEWEST" out))
                     ((integerp v) (princ v out))))))
             (%concat-bstrings d f)))))
 
@@ -381,7 +389,7 @@
      mdir
      (or (pathname-name p) (pathname-name d))
      (or (pathname-type p) (pathname-type d))
-     (or (pathname-version p) (pathname-version d) default-version))))
+     (or (pathname-version p) (and (null (pathname-name p)) (pathname-version d)) default-version))))
 
 (defun %wild-string-p (x)
   (and (stringp x) (not (null (find #\* x)))))
@@ -632,7 +640,9 @@ or a list of strings (for :wild-inferiors)."
 (defun delete-file (filespec)
   (let* ((p (merge-pathnames (%check-non-wild-pathname filespec)))
          (ns (%physical-namestring p))
-         (r (%rt-call 44 ns))) ; RT_OS_UNLINK
+         (r (if (and (pathname-directory p) (null (pathname-name p)) (null (pathname-type p)))
+                (%rt-call 69 ns)   ; RT_OS_RMDIR
+                (%rt-call 44 ns)))) ; RT_OS_UNLINK
     (when (< r 0)
       (error 'file-error :pathname p))
     t))
