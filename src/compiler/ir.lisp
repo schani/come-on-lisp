@@ -2,6 +2,12 @@
 
 (in-package #:col-comp)
 
+;; Thread ABI shared by compiled polls and the native runtime.
+(defconstant col-abi::+th-safepoint+ 256)
+(defconstant col-abi::+th-safepoint-tramp+ 264)
+(defconstant col-abi::+th-wait-cv+ 272)
+(defconstant col-abi::+th-size+ 280)
+
 (defconstant +col-fixnum-min+ (- (ash 1 62)))
 (defconstant +col-fixnum-max+ (1- (ash 1 62)))
 
@@ -42,6 +48,8 @@
   (df nil)
   (rpo-num -1 :type fixnum)
   (loop-depth 0 :type fixnum)
+  (safepoint-p nil)
+  (safepoint-roots nil)
   (asm-label nil)
   (terminated-p nil))
 

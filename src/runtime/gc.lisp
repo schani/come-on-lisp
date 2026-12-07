@@ -35,6 +35,10 @@
 (defsysvar g-heap-alloc-ptr 8)
 (defsysvar g-heap-alloc-end 8)
 (defsysvar g-lisp-lock      64) ; pthread_mutex_t on macOS ARM64
+(defsysvar g-gil-gate       64) ; protects the FIFO of contending acquirers
+(defsysvar g-gil-cond       48)
+(defsysvar g-gil-waiters    8)
+(defsysvar g-gil-serving    8)  ; next waiting ticket to admit
 (defsysvar g-ffi-cb-handler 8)  ; Lisp callback dispatcher fn (GC-traced)
 (defsysvar g-main-thread    8)
 (defsysvar g-gil-owner      8)
@@ -94,6 +98,8 @@
 
 (defsysfun col-gil-init (th)
   (got-call "_pthread_mutex_init" (addr g-lisp-lock) 0)
+  (got-call "_pthread_mutex_init" (addr g-gil-gate) 0)
+  (got-call "_pthread_cond_init" (addr g-gil-cond) 0)
   (got-call "_pthread_mutex_lock" (addr g-lisp-lock))
   (gset g-gil-owner th)
   (gset g-heap-alloc-ptr (u64 th +th-alloc-ptr+))
@@ -114,12 +120,38 @@
             (set-u64 sp +sym-value+ saved))))))
   (gset g-heap-alloc-ptr (u64 th +th-alloc-ptr+))
   (gset g-heap-alloc-end (u64 th +th-alloc-end+))
+  (got-call "_pthread_mutex_lock" (addr g-gil-gate))
   (gset g-gil-owner 0)
   (got-call "_pthread_mutex_unlock" (addr g-lisp-lock))
+  (when (/= (gref g-gil-waiters) 0)
+    (got-call "_pthread_cond_broadcast" (addr g-gil-cond)))
+  (got-call "_pthread_mutex_unlock" (addr g-gil-gate))
   0)
 
 (defsysfun col-gil-acquire (th)
-  (got-call "_pthread_mutex_lock" (addr g-lisp-lock))
+  (let ((rc (got-call "_pthread_mutex_trylock" (addr g-lisp-lock))))
+    (when (or (/= rc 0) (/= (gref g-gil-waiters) 0))
+      (got-call "_pthread_mutex_lock" (addr g-gil-gate))
+      ;; A successful trylock must still give way to previously queued tickets.
+      (when (= rc 0)
+        (got-call "_pthread_mutex_unlock" (addr g-lisp-lock))
+        (got-call "_pthread_cond_broadcast" (addr g-gil-cond)))
+      (let ((ticket (+ (gref g-gil-serving) (gref g-gil-waiters))))
+        (gset g-gil-waiters (+ (gref g-gil-waiters) 1))
+        (stack-buf slice 16
+          (set-u64 slice 0 0)
+          (set-u64 slice 8 1000000)
+          (while (or (/= ticket (gref g-gil-serving))
+                     (/= (got-call "_pthread_mutex_trylock" (addr g-lisp-lock)) 0))
+            ;; A compute-bound owner gets a millisecond before preemption.
+            (let ((wake (got-call "_pthread_cond_timedwait_relative_np"
+                                  (addr g-gil-cond) (addr g-gil-gate) slice)))
+              (when (and (= wake +etimedout+) (/= (gref g-gil-owner) 0))
+                (set-u64 (gref g-gil-owner) col-abi::+th-safepoint+ 1)))))
+        (gset g-gil-serving (+ ticket 1))
+        (gset g-gil-waiters (- (gref g-gil-waiters) 1)))
+      (got-call "_pthread_mutex_unlock" (addr g-gil-gate))))
+  (set-u64 th col-abi::+th-safepoint+ (/= (u64 th +th-pending-intr+) (u64 th +th-nil+)))
   (gset g-gil-owner th)
   (set-u64 th +th-alloc-ptr+ (gref g-heap-alloc-ptr))
   (set-u64 th +th-alloc-end+ (gref g-heap-alloc-end))
@@ -136,6 +168,16 @@
             (set-u64 sp +sym-value+ tval))))
       (incf bp 16)))
   0)
+
+(defsysfun col-safepoint-slow (th)
+  (got-call "_pthread_mutex_lock" (addr g-gil-gate))
+  (let ((waiting (gref g-gil-waiters)))
+    (set-u64 th col-abi::+th-safepoint+ 0)
+    (got-call "_pthread_mutex_unlock" (addr g-gil-gate))
+    (when waiting
+      (call col-gil-release th)
+      (call col-gil-acquire th)))
+  (call rt-thr-check-intr th))
 
 ;;; ============================================================================
 ;;; Object Size & Tag Helpers

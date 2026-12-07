@@ -156,7 +156,7 @@
          (nblocks (length blocks))
          (nvals (ir-func-next-val-id fn)))
     (declare (type fixnum nblocks nvals))
-    (when (or (= nblocks 0) (= nvals 0))
+    (when (= nblocks 0)
       (return-from compute-live-intervals nil))
     (let* ((bb-start (make-array nblocks :element-type '(signed-byte 64) :initial-element 0))
            (bb-end   (make-array nblocks :element-type '(signed-byte 64) :initial-element 0))
@@ -416,6 +416,15 @@
                      (boff (* bidx nw))
                      (landing-p (member bb landing-blocks :test #'eq)))
                 (declare (type fixnum bs be boff))
+                ;; Poll at the destination of a backward edge, after incoming phi moves.
+                (setf (ir-block-safepoint-p bb)
+                      (some (lambda (pred) (>= (ir-block-rpo-num pred) bidx))
+                            (ir-block-preds bb))
+                      (ir-block-safepoint-roots bb) nil)
+                (when (ir-block-safepoint-p bb)
+                  (setf (ir-func-has-cold-stubs-p fn) t)
+                  (dolist (phi (svref block-phis bidx))
+                    (push (ir-insn-dst phi) (ir-block-safepoint-roots bb))))
                 ;; Scan live-out and live-in global bitsets
                 (when (> nw 0)
                   (let ((lo live-out) (li live-in))
@@ -441,6 +450,8 @@
                                         (declare (type fixnum vid mask))
                                         (let ((in-p (/= (logand in-w mask) 0))
                                               (out-p (/= (logand out-w mask) 0)))
+                                          (when (and in-p (ir-block-safepoint-p bb))
+                                            (push (svref val-vec vid) (ir-block-safepoint-roots bb)))
                                           (when (and landing-p in-p)
                                             (setf (live-interval-live-at-landing-p (get-iv vid)) t))
                                           (cond

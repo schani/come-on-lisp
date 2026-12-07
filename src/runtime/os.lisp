@@ -36,7 +36,7 @@
 (defsysvar g-argc 8)
 (defsysvar g-argv 8)
 (defsysvar g-rt-table 896) ; 112 * 8 bytes
-(defsysvar g-thread 256)
+(defsysvar g-thread col-abi::+th-size+)
 
 ;;; ============================================================================
 ;;; JIT Code Memory & Non-Local Unwind (replaces runtime/jit.c)
@@ -59,6 +59,7 @@
       (set-u64 th +th-gc-tramp+     (func-addr col-gc-alloc-trampoline))
       (set-u64 th +th-call-c-tramp+ (func-addr col-call-c-trampoline))
       (set-u64 th +th-throw-tramp+  (func-addr col-throw-trampoline))
+      (set-u64 th col-abi::+th-safepoint-tramp+ (func-addr col-safepoint-trampoline))
       (set-u64 th +th-apply-tramp+  (func-addr col-apply-trampoline))
       0)))
 
@@ -839,7 +840,7 @@
     rt))
 
 (defsysfun init-thread (th heap-size)
-  (got-call "_memset" th 0 256)
+  (got-call "_memset" th 0 col-abi::+th-size+)
   (call col-gc-init th heap-size)
   (call col-jit-init th (* 256 1024 1024))
   (let ((bs (got-call "_calloc" 65536 8)))

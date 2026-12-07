@@ -458,11 +458,13 @@
   nil)
 
 (defun col::interrupt-thread (thread function)
-  (let ((sap (col::thread-sap thread)))
+  (let* ((current (col::current-thread))
+         (sap (col::thread-sap thread)))
     (when sap
-      (if (eq thread (col::current-thread))
+      (if (eq thread current)
           (funcall function)
-          (%rt-call 99 sap function))))
+          (let ((fn (if (functionp function) function (lambda () (funcall function)))))
+            (%rt-call 99 sap fn)))))
   t)
 
 (defun col::destroy-thread (thread)
@@ -473,7 +475,9 @@
 
 (defun col::check-pending-interrupt ()
   (let ((fn (%rt-call 101)))
-    (when fn (funcall fn))))
+    (when fn
+      (multiple-value-prog1 (funcall fn)
+        (loop for next = (%rt-call 101) while next do (funcall next))))))
 
 (defun sleep (seconds)
   (unless (and (realp seconds) (>= seconds 0)) (%type-error seconds '(real 0)))
@@ -508,7 +512,9 @@
 (defun col::condition-wait (cv mutex &key timeout)
   (let ((tmo-ns (when timeout
                   (max 0 (truncate (* (%to-double timeout) 1000000000.0d0))))))
-    (%rt-call 106 (col::condition-variable-sap cv) (col::mutex-sap mutex) tmo-ns)))
+    (col::check-pending-interrupt)
+    (prog1 (%rt-call 106 (col::condition-variable-sap cv) (col::mutex-sap mutex) tmo-ns)
+      (col::check-pending-interrupt))))
 
 (defun col::condition-notify (cv)
   (%rt-call 107 (col::condition-variable-sap cv) nil)

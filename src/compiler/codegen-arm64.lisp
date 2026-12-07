@@ -3980,6 +3980,32 @@ must materialize (x0=val, x6=1) before branching."
           (ir-func-asm-fast-entry-label lf) (asm-make-label buf))
     (precreate-local-func-labels lf buf)))
 
+(defun emit-loop-safepoint (ctx bb)
+  (let* ((buf (cg-ctx-buf ctx))
+         (slow (asm-make-label buf))
+         (resume (asm-make-label buf))
+         (mask 0))
+    ;; Nonlocal landing pads and MV phis also carry implicit values in
+    ;; x0..x3 and the overflow buffer. x6 supplies their dynamic root count.
+    (loop for insn across (ir-block-insns bb)
+          when (or (eq (ir-insn-op insn) :catch-val)
+                   (and (cg-ctx-mv-phis ctx) (gethash insn (cg-ctx-mv-phis ctx))))
+            do (setf mask (ash 1 31)) (return))
+    (dolist (v (ir-block-safepoint-roots bb))
+      (let ((loc (ir-val-loc v)))
+        (when (and (eq (ir-val-rep v) :tagged) (eq (car loc) :gp))
+          (setf mask (logior mask (ash 1 (second loc)))))))
+    (emit-ldr-imm buf 16 +reg-thread+ col-abi::+th-safepoint+)
+    (emit-cbnz buf 16 slow)
+    (asm-bind-label buf resume)
+    (push (lambda ()
+            (asm-bind-label buf slow)
+            (emit-mov-imm buf 17 mask)
+            (emit-ldr-imm buf 16 +reg-thread+ col-abi::+th-safepoint-tramp+)
+            (emit-blr buf 16)
+            (emit-b buf resume))
+          (cg-ctx-cold-stubs ctx))))
+
 (defun emit-func-into-buf (fn buf)
   "Emit FN, its cold stubs, and all its lifted local functions into shared asm-buf BUF."
   (declare (optimize (speed 3) (safety 0)))
@@ -4034,6 +4060,8 @@ must materialize (x0=val, x6=1) before branching."
                            (push insn handled-entry-args)))))))
                 (when arg-pairs
                   (emit-parallel-moves ctx arg-pairs nil))))
+            (when (ir-block-safepoint-p bb)
+              (emit-loop-safepoint ctx bb))
             (emit-block-insns ctx bb handled-entry-args))))
       ;; Emit out-of-line cold stubs (GC alloc slow paths, generic arithmetic fallbacks, catch pads)
       (dolist (stub (nreverse (cg-ctx-cold-stubs ctx)))
