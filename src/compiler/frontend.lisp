@@ -1551,8 +1551,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                  `(let* (,@bindings (,rest ,tail))
                     (block ,done
                       (block ,check ,(spread arity rest nil))
-                      (funcall (function ,helper) ,callee ,@args-vars ,rest))))
-                ((and (consp fn) (eq (car fn) 'function) (<= (length prefix) 1))
+                      ,(if (eq helper 'cl:values-list)
+                           `(funcall (function values-list) ,rest)
+                           `(funcall (function ,helper) ,callee ,@args-vars ,rest)))))
+                ((and (not (eq helper 'cl:values-list)) (consp fn) (eq (car fn) 'function) (<= (length prefix) 1))
                  (cons (if prefix 'cl-user::%apply-one-fn 'cl-user::%apply-list) args))))))))
 
 (defun try-compile-builtin (op-sym args env tail-p)
@@ -1880,6 +1882,13 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                   (not (eq op-sym (ir-func-name fn))) (not (env-notinline-p env op-sym))
                   (case kw (:apply (<= 2 n 8)) (:%apply-one (= n 3)) (t (= n 2))))
          (let ((spread (spread-apply-form op-sym args env)))
+           (when spread
+             (multiple-value-bind (v end) (compile-form spread env tail-p)
+               (values t v end))))))
+      (:values-list
+       (when (and (eq op-sym 'cl:values-list) (= n 1) (not (eq (ir-func-name fn) op-sym))
+                  (not (env-find-fn env 'cl:values)) (not (env-notinline-p env 'cl:values)))
+         (let ((spread (spread-apply-form op-sym (cons '(function values) args) env)))
            (when spread
              (multiple-value-bind (v end) (compile-form spread env tail-p)
                (values t v end))))))

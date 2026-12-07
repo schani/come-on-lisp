@@ -1064,7 +1064,8 @@
   (loop for bb across (ir-func-blocks fn) do
     (let ((old (ir-block-insns bb)))
       (when (loop for i across old thereis
-              (some (lambda (v) (eq (ir-val-type v) :complex-f64)) (ir-insn-args i)))
+              (or (and (ir-insn-dst i) (eq (ir-val-type (ir-insn-dst i)) :complex-f64))
+                  (some (lambda (v) (eq (ir-val-type v) :complex-f64)) (ir-insn-args i))))
         (let ((new (make-array (length old) :adjustable t :fill-pointer 0)))
           (labels ((emit (op args &optional aux (dst (ir-new-val fn :type :double-float)))
                      (let ((i (%make-ir-insn op dst args aux bb)))
@@ -1087,6 +1088,9 @@
                               (ri (emit op (list ar bi))) (ir (emit op (list ai br))))
                          (emit :alloc-complex (list re (emit :add-generic (list ri ir))) nil dst))
                        (emit :alloc-complex (list (emit op (list ar br)) (emit op (list ai bi))) nil dst))))
+                ((and (eq op :call-sym) (eq (ir-insn-aux i) 'cl:complex) (= (length args) 3)
+                      (every (lambda (v) (eq (ir-val-type v) :double-float)) (cdr args)))
+                 (emit :alloc-complex (cdr args) nil dst))
                 ((and (eq op :call-sym) (eq (ir-insn-aux i) 'cl:abs) (= (length args) 2)
                       (eq (ir-val-type (second args)) :complex-f64))
                  (emit :complex-magnitude (list (part (second args) 0) (part (second args) 1)) nil dst))
@@ -2063,7 +2067,7 @@
        t)
       ((eq op :const-i64)
        (not (and (integerp aux) (<= 0 aux 4095))))
-      ((and (eq bb hdr) (member op '(:matrix-storage :matrix-columns :unbox-f64 :vlen :hdr-data)))
+      ((and (eq bb hdr) (member op '(:matrix-storage :matrix-columns :complex-part :unbox-f64 :vlen :hdr-data)))
        t)
       (t nil))))
 
