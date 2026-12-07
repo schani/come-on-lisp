@@ -814,6 +814,21 @@
     (unless (and (eql start 0) (null end)) (%check-io-bounds start e len))
     (%write-string-resolved string s start e)))
 
+(setf (compiler-macro-function 'write-string)
+      (lambda (form env)
+        (declare (ignore env))
+        (let ((str (second form)) (stream (gensym)))
+          (if (and (= (length form) 3) (simple-base-string-p str))
+              (let ((n (length str)) (newline (position #\Newline str :from-end t)))
+                `(let ((,stream ,(third form)))
+                   (unless (%with-string-out-base-space (buf pos ,stream ,n)
+                             (%rt-call 63 buf pos ,str 0 ,n)
+                             ,@(when newline
+                                 `((%obj-set ,stream 9 (+ pos ,(1+ newline))))))
+                     (%write-string-resolved ,str (%resolve-out-stream ,stream) 0 ,n))
+                   ,str))
+              form))))
+
 (defun %fd-try-write-base-line (s string)
   (declare (optimize (speed 3) (safety 0)))
   (let* ((pos (the fixnum (%obj-ref s 6)))
