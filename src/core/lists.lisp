@@ -557,6 +557,23 @@
      (col::%asseql item alist))
     ((and (null key) (null test-not) (or (eq test #'eq) (eq test 'eq)))
      (col::%assq item alist))
+    ((and (null key) (null test-not) (or (eq test #'equal) (eq test 'equal)))
+     (locally
+         (declare (optimize (speed 3) (safety 0)))
+       (let ((wt (if (%otherp item) (%widetag-of item) 0)))
+         (declare (type fixnum wt))
+         (do ((cur alist (cdr cur))) ((null cur) nil)
+           (unless (consp cur) (%type-error cur 'list))
+           (let ((pair (car cur)))
+             (when pair
+               (unless (consp pair) (%type-error pair 'list))
+               (let ((key (car pair)))
+                 (when (or (eq item key)
+                           (if (and (or (= wt 9) (= wt 10)) (%otherp key)
+                                    (= wt (the fixnum (%widetag-of key))))
+                               (%simple-string-data-equal item key wt)
+                               (equal item key)))
+                   (return pair)))))))))
     (t
      (let ((cur alist))
        (tagbody

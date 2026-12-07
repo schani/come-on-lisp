@@ -1269,7 +1269,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
     (when def
       (case (ir-insn-op def)
         ((:add-generic :sub-generic :mul-generic :div-generic :sqrt-generic
-          :logand-generic :logior-generic :logxor-generic :ash-generic :aref-generic) t)
+          :logand-generic :logior-generic :logxor-generic :ash-generic :aref-generic :aref2-generic) t)
         (:call-sym (member (ir-insn-aux def) '(cl:sbit cl:float cl:sin cl:cos)))
         (:call (let ((callee (ir-val-def (first (ir-insn-args def)))))
                  (and callee (eq (ir-insn-op callee) :sym-setf-fn)
@@ -1556,6 +1556,23 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (ir-emit fn bb :raw-u64-set :args vs :has-dst nil)
          (values t (third vs) bb)))
+      (:%bit-word-loop
+       (when (and (= n 5) (consp (fifth args)) (eq (car (fifth args)) 'quote))
+         (multiple-value-bind (vs bb) (compile-args-list (subseq args 0 4) env)
+           (ir-emit fn bb :bit-word-loop :args vs :aux (second (fifth args)) :has-dst nil)
+           (values t (emit-const-literal fn bb nil) bb))))
+      (:%raw-octets=
+       (multiple-value-bind (vs bb) (compile-args-list args env)
+         (values t (ir-emit fn bb :raw-octets= :args vs :rep :tagged :type :symbol) bb)))
+      (:%upcase-ascii-blocks
+       (multiple-value-bind (vs bb) (compile-args-list args env)
+         (values t (ir-emit fn bb :upcase-ascii-blocks :args vs :rep :tagged :type :symbol) bb)))
+      (:%alloc-wide-string-for-overwrite
+       (multiple-value-bind (vs bb) (compile-args-list args env)
+         (values t (ir-emit fn bb :alloc-wide-string-for-overwrite :args vs :rep :tagged :type :simple-string) bb)))
+      (:%short-list-vector
+       (multiple-value-bind (vs bb) (compile-args-list args env)
+         (values t (ir-emit fn bb :short-list-vector :args vs :rep :tagged :type :simple-vector) bb)))
       (:%raw-u8-ref
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :raw-u8-ref :args vs :rep :tagged :type :fixnum) bb)))
@@ -2082,9 +2099,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                  (return-from try-compile-builtin
                    (values t (ir-emit fn bb :aref-generic :args (list data index)
                                       :type (specialized-vec-element-type (second ty))) bb)))))))
-       (when (= n 2)
+       (when (or (= n 2) (and (= n 3) (eq op-sym 'cl:aref)))
          (multiple-value-bind (vs bb) (compile-args-list args env)
-           (values t (ir-emit fn bb :aref-generic :args vs :rep :tagged :type :top) bb))))
+           (values t (ir-emit fn bb (if (= n 2) :aref-generic :aref2-generic)
+                               :args vs :rep :tagged :type :top) bb))))
       (:%aset
        (when (= n 3)
          (multiple-value-bind (vs bb) (compile-args-list args env)
