@@ -866,23 +866,47 @@
            (%undefined-function-error fn-designator))))
     (t (%type-error fn-designator '(or function symbol)))))
 
+(defun %apply-list (fn args)
+  (declare (type function fn))
+  (block spread
+    (let ((tail args))
+      (macrolet ((next (&rest previous)
+                   `(cond ((null tail)
+                           (return-from %apply-list (funcall fn ,@previous)))
+                          ((consp tail) (prog1 (car tail) (setq tail (cdr tail))))
+                          (t (return-from spread nil)))))
+        (let* ((a (next))
+               (b (next a))
+               (c (next a b))
+               (d (next a b c))
+               (e (next a b c d))
+               (f (next a b c d e)))
+          (when (null tail)
+            (return-from %apply-list (funcall fn a b c d e f)))))))
+  (let* ((vec (%alloc-vec 8 (length args) 8))
+         (i 0))
+    (dolist (arg args)
+      (%svset vec i arg)
+      (setq i (+ i 1)))
+    (%apply-vec fn vec)))
+
 (defun funcall (fn &rest args)
-  (apply fn args))
+  (%apply-list (%coerce-fn fn) args))
+
+(defun %apply-list-designator (fn args)
+  (%apply-list (%coerce-fn fn) args))
+
+(defun %apply-one (fn arg args)
+  (%apply-list (%coerce-fn fn) (cons arg args)))
 
 (defun apply (fn &rest args)
   (when (null args)
     (error 'simple-program-error :format-control "APPLY requires at least 2 arguments"))
   (let ((f (%coerce-fn fn)))
-    ;; Fast path: 1 arg which is a list
-    (if (null (cdr args))
-        (let* ((lst (car args))
-               (len (length lst))
-               (vec (%alloc-vec 8 len 8))
-               (i 0))
-          (dolist (x lst)
-            (%svset vec i x)
-            (setq i (+ i 1)))
-          (%apply-vec f vec))
+    (cond
+      ((null (cdr args)) (%apply-list f (car args)))
+      ((null (cddr args)) (%apply-list f (cons (car args) (cadr args))))
+      (t
         ;; Spread leading args + final list
         (let ((lead-len 0)
               (cur args))
@@ -909,7 +933,7 @@
             (dolist (x last-list)
               (%svset vec i x)
               (setq i (+ i 1)))
-            (%apply-vec f vec))))))
+            (%apply-vec f vec)))))))
 
 ;;; ============================================================================
 ;;; Runtime Macro Registry & MACROEXPAND
@@ -965,6 +989,17 @@
          (remhash (cadr name) *%setf-compiler-macros*)
          (setf (gethash (cadr name) *%setf-compiler-macros*) fn))))
   fn)
+
+(defun %apply-compiler-macro (form environment)
+  (declare (ignore environment))
+  (if (eq (car form) 'apply)
+      (let ((n (length form)))
+        (cond ((eql n 3) (cons '%apply-list-designator (cdr form)))
+              ((eql n 4) (cons '%apply-one (cdr form)))
+              (t form)))
+      form))
+
+(setf (compiler-macro-function 'apply) #'%apply-compiler-macro)
 
 (defun %global-symbol-macros-p ()
   (plusp (hash-table-count *%symbol-macros*)))

@@ -103,7 +103,7 @@
                                          (remove-duplicates (cdr type))))))))
         (when class (return-from make-condition (apply #'make-instance class slot-initializations))))))
   (let ((class (if (symbolp type) (find-class type nil) type)))
-    (unless (and (%clos-class-p class) (subtypep (class-name class) 'condition))
+    (unless (and (%clos-class-p class) (%clos-subclassp class (find-class 'condition)))
       (%type-error type '(or symbol class)))
     (apply #'make-instance class slot-initializations)))
 
@@ -193,23 +193,24 @@
 
 (defun %coerce-condition (default-type datum args)
   (cond
+    ((stringp datum)
+     (make-condition default-type :format-control datum :format-arguments args))
     ((typep datum 'condition)
      (when args (%type-error args 'null))
      datum)
-    ((or (stringp datum) (functionp datum))
+    ((functionp datum)
      (make-condition default-type :format-control datum :format-arguments args))
     ((symbolp datum)
      (apply #'make-condition datum args))
     (t (%type-error datum '(or condition string function symbol)))))
 
-(defun signal (datum &rest args)
-  (let ((cond-obj (%coerce-condition 'simple-condition datum args))
-        (clusters *%handler-clusters*))
+(defun %signal-condition (cond-obj)
+  (let ((clusters *%handler-clusters*))
     (when (and *break-on-signals* (typep cond-obj *break-on-signals*))
       (break "Condition ~S matches *BREAK-ON-SIGNALS* (~S)." cond-obj *break-on-signals*))
     (tagbody
      lp
-       (when (null clusters) (return-from signal nil))
+       (when (null clusters) (return-from %signal-condition nil))
        (let ((cluster (car clusters))
              (rest (cdr clusters)))
          (dolist (entry cluster)
@@ -218,6 +219,9 @@
                (funcall (cdr entry) cond-obj))))
          (setq clusters rest)
          (go lp)))))
+
+(defun signal (datum &rest args)
+  (%signal-condition (%coerce-condition 'simple-condition datum args)))
 
 (defun %default-debugger (cond-obj)
   (when *debugger-hook*
@@ -246,7 +250,7 @@
 
 (defun error (datum &rest args)
   (let ((cond-obj (%coerce-condition 'simple-error datum args)))
-    (signal cond-obj)
+    (%signal-condition cond-obj)
     (invoke-debugger cond-obj)))
 
 ;; Upgrade boot.lisp's early error hook!
@@ -467,7 +471,7 @@
     (unless (typep cond-obj 'warning) (%type-error cond-obj 'warning))
     (restart-case
         (with-condition-restarts cond-obj (car *%restart-clusters*)
-          (signal cond-obj)
+          (%signal-condition cond-obj)
           (format *error-output* "~&WARNING: ~A~%" cond-obj)
           (finish-output *error-output*))
       (muffle-warning ()

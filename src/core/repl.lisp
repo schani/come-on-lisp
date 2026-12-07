@@ -776,10 +776,74 @@
 ;;; Public EVAL, COMPILE, COMPILE-FILE, LOAD, DISASSEMBLE
 ;;; ============================================================================
 
+(defun %eval-simple-p (form)
+  (cond
+    ((symbolp form)
+     (not (nth-value 1 (%symbol-macro-expansion form))))
+    ((atom form) t)
+    (t
+     (let ((op (car form)) (args (cdr form)))
+       (case op
+         (quote (and (consp args) (null (cdr args))))
+         (function
+          (and (consp args) (null (cdr args))
+               (%valid-function-name-p (car args))
+               (if (symbolp (car args))
+                   (and (car args) (functionp (%sym-fn (car args)))
+                        (not (special-operator-p (car args))))
+                   (fboundp (car args)))))
+         (setq
+          (do ((tail args (cddr tail)))
+              ((null tail) t)
+            (unless (and (consp tail) (consp (cdr tail))
+                         (let ((name (car tail)))
+                           (and name (symbolp name)
+                                (= (logand (%sym-flags name) 3) 1)))
+                         (%eval-simple-p (cadr tail)))
+              (return nil))))
+         (otherwise
+          (and (or (eq op 'progn)
+                   (and op (symbolp op) (functionp (%sym-fn op))
+                        (not (special-operator-p op))))
+               (do ((tail args (cdr tail)))
+                   ((null tail) t)
+                 (unless (and (consp tail) (%eval-simple-p (car tail)))
+                   (return nil))))))))))
+
+(defun %eval-simple (form)
+  (cond
+    ((symbolp form) (symbol-value form))
+    ((atom form) form)
+    (t
+     (let ((op (car form)) (args (cdr form)))
+       (case op
+         (quote (car args))
+         (function (fdefinition (car args)))
+         (setq
+          (do ((tail args (cddr tail)) (result nil))
+              ((null tail) result)
+            (setq result (%eval-simple (cadr tail)))
+            (setf (symbol-value (car tail)) result)))
+         (progn
+          (do ((tail args (cdr tail)))
+              ((null tail) nil)
+            (when (null (cdr tail)) (return (%eval-simple (car tail))))
+            (%eval-simple (car tail))))
+         (otherwise
+          (let ((values (mapcar #'%eval-simple args)))
+            (%apply-list (%coerce-fn op) values))))))))
+
 (defun eval (form)
-  (if *jit-eval-hook*
-      (funcall *jit-eval-hook* form)
-      (%interp-eval form (%make-env))))
+  (cond
+    ((null *jit-eval-hook*) (%interp-eval form (%make-env)))
+    ;; Top-level forms can change how later forms are expanded.
+    ((and (consp form) (eq (car form) 'progn))
+     (do ((tail (cdr form) (cdr tail)))
+         ((null tail) nil)
+       (when (null (cdr tail)) (return (eval (car tail))))
+       (eval (car tail))))
+    ((%eval-simple-p form) (%eval-simple form))
+    (t (funcall *jit-eval-hook* form))))
 
 (defun compile (name &optional definition)
   (let* ((def (or definition (when name (fdefinition name))))

@@ -146,9 +146,12 @@
                               (and (fboundp '%clos-typep) (%clos-typep obj 'standard-object))))
          (otherwise
           (cond
-            ((%get-struct-layout ts) (%struct-typep obj ts))
-            ((and (fboundp 'find-class) (find-class ts nil)) (%clos-typep obj ts))
-            (t (error "Unknown type specifier ~S" ts))))))
+            ((%struct-typep obj ts) t)
+            ((%get-struct-layout ts) nil)
+            (t (let ((class (and (fboundp 'find-class) (find-class ts nil))))
+                 (if class
+                     (%clos-typep obj class)
+                     (error "Unknown type specifier ~S" ts))))))))
       ((consp ts)
        (let ((head (car ts))
              (args (cdr ts)))
@@ -231,6 +234,68 @@
       ((and (fboundp '%clos-class-p) (%clos-class-p ts))
        (%clos-typep obj ts))
       (t nil))))
+
+(defun %typep-struct (object name)
+  (if (gethash name *deftype-expanders*)
+      (typep object name)
+      (%struct-typep object name)))
+
+(defun %typep-compiler-macro (form environment)
+  (declare (ignore environment))
+  (unless (and (eq (car form) 'typep) (= (length form) 3))
+    (return-from %typep-compiler-macro form))
+  ;; Only compile closed built-in tests. User types (including nested ones)
+  ;; still go through the runtime registry and see redefinitions.
+  (let ((object (second form)) (typespec (third form)) (value (gensym "OBJECT-")))
+    (unless (and (consp typespec) (eq (car typespec) 'quote))
+      (return-from %typep-compiler-macro form))
+    (labels ((proper-p (args)
+               (do ((tail args (cdr tail)) (i 0 (1+ i)))
+                   ((null tail) t)
+                 (unless (and (consp tail) (< i 64)) (return nil))))
+             (emit (spec)
+               (if (consp spec)
+                   (let ((args (cdr spec)))
+                     (unless (proper-p args) (return-from %typep-compiler-macro form))
+                     (case (car spec)
+                       ((and or) `(,(car spec) ,@(mapcar #'emit args)))
+                       (not `(not ,(emit (car args))))
+                       (member `(or ,@(mapcar (lambda (item) `(eql ,value ',item)) args)))
+                       (eql `(eql ,value ',(car args)))
+                       (integer
+                        (flet ((bound (x lower)
+                                 (cond ((or (null x) (eq x '*)) t)
+                                       ((integerp x) (if lower `(<= ,x ,value) `(<= ,value ,x)))
+                                       ((and (consp x) (integerp (car x)) (null (cdr x)))
+                                        (if lower `(< ,(car x) ,value) `(< ,value ,(car x))))
+                                       (t (return-from %typep-compiler-macro form)))))
+                          `(and (integerp ,value) ,(bound (car args) t) ,(bound (cadr args) nil))))
+                       (vector
+                        (let ((element (car args)) (size (cadr args)))
+                          (unless (and (or (null args) (member element '(t *)))
+                                       (or (null (cdr args)) (eq size '*) (integerp size)))
+                            (return-from %typep-compiler-macro form))
+                          `(and (vectorp ,value)
+                                ,(if (eq element t) `(eq (array-element-type ,value) t) t)
+                                ,(if (integerp size) `(= (length ,value) ,size) t))))
+                       (otherwise (return-from %typep-compiler-macro form))))
+                   (case spec
+                     ((t) t)
+                     ((nil) nil)
+                     (otherwise
+                      (let ((predicate
+                              (cdr (assoc spec '((integer . integerp) (fixnum . fixnump)
+                                                 (number . numberp) (string . stringp)
+                                                 (symbol . symbolp) (character . characterp)
+                                                 (cons . consp) (list . listp) (vector . vectorp)
+                                                 (simple-vector . simple-vector-p) (array . arrayp))))))
+                        (cond (predicate (list predicate value))
+                              ((and (symbolp spec) (%get-struct-layout spec))
+                               `(%typep-struct ,value ',spec))
+                              (t (return-from %typep-compiler-macro form)))))))))
+      `(let ((,value ,object)) ,(emit (cadr typespec))))))
+
+(setf (compiler-macro-function 'typep) #'%typep-compiler-macro)
 
 ;;; ============================================================================
 ;;; TYPE-OF, SUBTYPEP, COERCE, UPGRADED-COMPLEX-PART-TYPE
