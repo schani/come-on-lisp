@@ -800,6 +800,7 @@
 (defun emit-fmov-w-to-s (buf sd wn) (%emit-fp-1op buf #x1E270000 sd wn))
 (defun emit-scvtf-d     (buf dd xn) (%emit-fp-1op buf #x9E620000 dd xn))
 (defun emit-ucvtf-d     (buf dd xn) (%emit-fp-1op buf #x9E630000 dd xn))
+(defun emit-fcvtms-d    (buf xd dn) (%emit-fp-1op buf #x9E700000 xd dn))
 (defun emit-fcvtzs-d    (buf xd dn) (%emit-fp-1op buf #x9E780000 xd dn))
 (defun emit-fcvtzu-d    (buf xd dn) (%emit-fp-1op buf #x9E790000 xd dn))
 (defun emit-fcvt-d-to-s (buf sd dn) (%emit-fp-1op buf #x1E624000 sd dn))

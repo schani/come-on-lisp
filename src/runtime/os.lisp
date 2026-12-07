@@ -35,7 +35,7 @@
 (defsysvar g-target-entry-copy 96)
 (defsysvar g-argc 8)
 (defsysvar g-argv 8)
-(defsysvar g-rt-table 896) ; 112 * 8 bytes
+(defsysvar g-rt-table 904) ; 113 * 8 bytes
 (defsysvar g-thread col-abi::+th-size+)
 
 ;;; ============================================================================
@@ -729,6 +729,8 @@
     (set-u64 rt (* 8 +rt-bignum-mul+)         (func-addr col-bignum-mul))
     (set-u64 rt (* 8 +rt-bignum-trunc+)       (func-addr rt-bignum-trunc))
     (set-u64 rt (* 8 +rt-bignum-gcd+)         (func-addr rt-bignum-gcd))
+    (set-u64 rt (* 8 +rt-float-decimal+)       (func-addr rt-float-decimal))
+    (set-u64 rt (* 8 +rt-small-mul-mod+)       (func-addr rt-small-mul-mod))
     (set-u64 rt (* 8 +rt-bignum-quot+)        (func-addr rt-bignum-quot))
     (set-u64 rt (* 8 +rt-bignum-cmp+)         (func-addr rt-bignum-cmp))
     (set-u64 rt (* 8 +rt-bignum-ash+)         (func-addr rt-bignum-ash))

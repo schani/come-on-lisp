@@ -1292,13 +1292,23 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
 ;;; Builtin / Intrinsic Call Lowering (Fast Paths + Low-Level Runtime Primitives)
 ;;; ============================================================================
 
+(defun primary-value-form (form env)
+  ;; Argument and binding positions consume only FLOOR's quotient.
+  (if (and *jit-runtime-mode* (consp form) (eq (car form) 'cl:floor)
+           (consp (cdr form)) (null (cddr form))
+           (not (env-find-fn env 'cl:floor))
+           (not (assoc 'cl:floor (comp-env-macros env)))
+           (not (env-notinline-p env 'cl:floor)))
+      (cons 'cl-user::%floor-primary (cdr form))
+      form))
+
 (defun compile-args-list (args env)
   (declare (optimize (speed 3) (safety 0)))
   (let ((cur-bb (comp-env-cur-bb env))
         (vals nil))
     (dolist (a args)
       (multiple-value-bind (v next-bb)
-          (compile-form a (env-with-bb env cur-bb) nil)
+          (compile-form (primary-value-form a env) (env-with-bb env cur-bb) nil)
         (push v vals)
         (setf cur-bb next-bb)))
     (values (nreverse vals) cur-bb)))
@@ -1719,9 +1729,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (:%dfloat-from-fixnum
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :fixnum->dfloat :args vs :rep :tagged :type :double-float) bb)))
-      (:%dfloat-trunc-fixnum
+      ((:%dfloat-trunc-fixnum :%dfloat-floor-fixnum)
        (multiple-value-bind (vs bb) (compile-args-list args env)
-         (values t (ir-emit fn bb :dfloat->fixnum :args vs :rep :tagged :type :fixnum) bb)))
+         (values t (ir-emit fn bb :dfloat->fixnum :args vs :rep :tagged :type :fixnum
+                           :aux (when (eq kw :%dfloat-floor-fixnum) :floor)) bb)))
       (:%sfloat-to-dfloat
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :sfloat->dfloat :args vs :rep :tagged :type :double-float) bb)))
@@ -3969,7 +3980,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                       (let ((v (if (consp b) (car b) b))
                             (init (if (consp b) (second b) nil)))
                         (multiple-value-bind (iv next-bb)
-                            (compile-form init (env-with-bb env cur-bb) nil)
+                            (compile-form (primary-value-form init env) (env-with-bb env cur-bb) nil)
                           (push (cons v iv) init-pairs)
                           (setf cur-bb next-bb))))
                     (setf init-pairs (nreverse init-pairs))
@@ -3999,7 +4010,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                       (let ((v (if (consp b) (car b) b))
                             (init (if (consp b) (second b) nil)))
                         (multiple-value-bind (iv next-bb)
-                            (compile-form init cur-env nil)
+                            (compile-form (primary-value-form init cur-env) cur-env nil)
                           (multiple-value-bind (ne sb)
                               (bind-new-var (env-with-bb cur-env next-bb) v iv
                                             :decl-type (env-var-type decl-env v env))

@@ -415,6 +415,43 @@
           (check (< r limit))
           (check (eql r (random limit b))))))))
 
+(deftest numbers-decimal-fast-paths
+  (let* ((power (expt 10 10000))
+         (n (+ power (expt 10 4300) 91))
+         (s (princ-to-string (- n))))
+    (check= (length s) 10002)
+    (check= (read-from-string s) (- n)))
+  (dolist (f (list -0.0d0 (- least-positive-double-float)
+                   least-positive-double-float 1d23 0.1d0
+                   9007199254740991d0 most-positive-double-float))
+    (let ((r (read-from-string (prin1-to-string f))))
+      (check (eql f r))
+      (check= (float-sign f) (float-sign r))))
+  (check= (multiple-value-list (read-from-string "x-0.5d0x" t nil :start 1 :end 7))
+          '(-0.5d0 7))
+  (let ((*readtable* (copy-readtable)))
+    (set-macro-character #\3 (lambda (s ch) (declare (ignore s ch)) :digit))
+    (check= (read-from-string "3.14159265358979d0") :digit)))
+
+(deftest numbers-compiled-fast-paths
+  (let ((fast (compile nil '(lambda (a b) (mod (* a b) 18446744073709551629)))))
+    (dolist (a '(0 1 18446744073709551628 -18446744073709551628
+                 2305843009213693952 18446744073709551631 5d0))
+      (dolist (b '(0 -2349 7 4611686018427387903 2305843009213693952 1d0))
+        (check= (funcall fast a b) (mod (* a b) 18446744073709551629)))))
+  (let ((fast (compile nil '(lambda (x) (floor (* 1.25d0 x))))))
+    (dolist (x (list -0.0d0 1 -33 least-negative-double-float
+                     most-negative-fixnum most-positive-fixnum 7/13))
+      (check= (multiple-value-list (funcall fast x))
+              (multiple-value-list (funcall #'floor (* 1.25d0 x))))))
+  (let ((fast (compile nil '(lambda (s) (values (random 377 s) (random 1.25d0 s)))))
+        (a (make-random-state))
+        (b (make-random-state)))
+    (dotimes (i 100)
+      (let* ((n (funcall #'random 377 a))
+             (d (funcall #'random 1.25d0 a)))
+        (check= (multiple-value-list (funcall fast b)) (list n d))))))
+
 (deftest compiled-word-arithmetic
   (let ((shift (compile nil '(lambda (x n)
                                (declare (type (unsigned-byte 64) x) (fixnum n))

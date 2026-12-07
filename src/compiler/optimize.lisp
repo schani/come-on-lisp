@@ -1250,7 +1250,7 @@
                     (:dfloat->fixnum
                      (let* ((fa (ensure-f64 (first args)))
                             (ires (ir-new-val fn :rep :i64 :type :fixnum)))
-                       (push-i :f64->i64 ires (list fa) nil)
+                       (push-i :f64->i64 ires (list fa) (ir-insn-aux insn))
                        (push-i :box-fixnum dst (list ires) nil)))
                     ((:fx-mul :fx-div :fx-rem :fx-and :fx-ior :fx-xor)
                      (let* ((ia (ensure-i64 (first args)))

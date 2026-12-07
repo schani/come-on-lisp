@@ -1272,7 +1272,9 @@ must materialize (x0=val, x6=1) before branching."
       (:f64->i64
        (let ((da (val-fp-reg ctx (first args) +fp-tmp0+))
              (rd (dst-gp-reg dst +reg-tmp0+)))
-         (emit-fcvtzs-d buf rd da)
+         (if (eq aux :floor)
+             (emit-fcvtms-d buf rd da)
+             (emit-fcvtzs-d buf rd da))
          (store-gp-dst ctx dst rd)))
       (:sfloat->dfloat
        (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
