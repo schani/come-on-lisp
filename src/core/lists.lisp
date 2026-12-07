@@ -230,6 +230,11 @@
   (unless (listp list) (%type-error list 'list))
   (unless (and (integerp n) (>= n 0)) (%type-error n '(integer 0)))
   (cond
+    ((eql n 1)
+     (locally
+         (declare (optimize (speed 3) (safety 0)))
+       (do ((cur list next) (next (cdr list) (cdr next)))
+           ((atom next) cur))))
     ((= n 0)
      (let ((cur list))
        (tagbody lp (when (not (consp cur)) (return-from last cur))
