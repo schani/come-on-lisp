@@ -473,6 +473,28 @@
     (unless (or (eq value t) (and (integerp value) (<= 0 value (car dims))))
       (%type-error value `(or (eql t) (integer 0 ,(car dims)))))))
 
+(defun %make-simple-vector-from-list (n contents)
+  (declare (optimize (speed 3) (safety 0)) (type fixnum n))
+  (when (and (> n 64) (/= n (length contents)))
+    (%initial-vector-length-error n contents))
+  (let ((v (%alloc-vec 8 n 8)))
+    (do ((i 0 (+ i 1))
+         (tail contents (cdr tail)))
+        ((= i n)
+         (unless (null tail) (%initial-vector-length-error n contents))
+         v)
+      (declare (type fixnum i))
+      (unless (consp tail) (%initial-vector-length-error n contents))
+      (%svset v i (car tail)))))
+
+(defun %initial-vector-length-error (n contents)
+  (error "Expected ~D initial contents, got ~D" n (length contents)))
+
+(defun col::%make-sv-contents (n contents)
+  (if (and (fixnump n) (>= n 0) (listp contents))
+      (%make-simple-vector-from-list n contents)
+      (make-array n :initial-contents contents)))
+
 (defun make-array (dimensions &key (element-type t)
                                    (initial-element nil ie-p)
                                    (initial-contents nil ic-p)
@@ -480,6 +502,10 @@
                                    fill-pointer
                                    displaced-to
                                    (displaced-index-offset 0))
+  (when (and (fixnump dimensions) (>= dimensions 0) (eq element-type t)
+             ic-p (not ie-p) (not adjustable) (not fill-pointer)
+             (not displaced-to) (listp initial-contents))
+    (return-from make-array (%make-simple-vector-from-list dimensions initial-contents)))
   (let* ((dims (if (listp dimensions) dimensions (list dimensions)))
          (rank (length dims))
          (total 1))
@@ -562,8 +588,13 @@
        (%simple-vec-set new-data 0 (row-major-aref old-arr 0)))
       ((= rank 1)
        (let ((n (min (car old-dims) (car new-dims))))
-         (dotimes (i n)
-           (%simple-vec-set new-data i (row-major-aref old-arr i)))))
+         (let ((data (if (= (%widetag-of old-arr) 20)
+                         (and (null (%obj-ref old-arr 3)) (%obj-ref old-arr 0))
+                         old-arr)))
+           (if (and (simple-vector-p data) (simple-vector-p new-data))
+               (%rt-call 63 new-data 0 data 0 (* n 8))
+               (dotimes (i n)
+                 (%simple-vec-set new-data i (row-major-aref old-arr i)))))))
       (t
        (labels ((copy-rec (od nd old-off new-off)
                   (let ((d0 (car od))
@@ -920,11 +951,15 @@
 
 ;;; Vector push / pop
 (defun vector-push (new-element vector)
+  (declare (optimize (speed 3) (safety 1)))
   (let ((fp (fill-pointer vector))
         (cap (%obj-ref vector 5)))
+    (declare (type fixnum fp cap))
     (if (< fp cap)
-        (progn
-          (setf (row-major-aref vector fp) new-element)
+        (let ((data (%obj-ref vector 0)))
+          (if (and (null (%obj-ref vector 3)) (simple-vector-p data))
+              (%svset data fp new-element)
+              (setf (row-major-aref vector fp) new-element))
           (%obj-set vector 1 (+ fp 1))
           fp)
         nil)))
@@ -1006,11 +1041,16 @@
         fp)))
 
 (defun vector-pop (vector)
+  (declare (optimize (speed 3) (safety 1)))
   (let ((fp (fill-pointer vector)))
+    (declare (type fixnum fp))
     (when (<= fp 0) (error "VECTOR-POP: fill pointer is 0"))
     (let ((nfp (- fp 1)))
       (%obj-set vector 1 nfp)
-      (row-major-aref vector nfp))))
+      (let ((data (%obj-ref vector 0)))
+        (if (and (null (%obj-ref vector 3)) (simple-vector-p data))
+            (svref data nfp)
+            (row-major-aref vector nfp))))))
 
 ;;; ============================================================================
 ;;; Bit-Vector Operations

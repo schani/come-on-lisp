@@ -230,6 +230,11 @@
   (unless (listp list) (%type-error list 'list))
   (unless (and (integerp n) (>= n 0)) (%type-error n '(integer 0)))
   (cond
+    ((eql n 1)
+     (locally
+         (declare (optimize (speed 3) (safety 0)))
+       (do ((cur list next) (next (cdr list) (cdr next)))
+           ((atom next) cur))))
     ((= n 0)
      (let ((cur list))
        (tagbody lp (when (not (consp cur)) (return-from last cur))
@@ -256,21 +261,23 @@
             (go lp2)))))))
 
 (defun %list-spine-length (list)
+  "Return the number of conses, the terminal atom, and the final cons."
   (declare (optimize (speed 3) (safety 0)))
   (let ((fast list) (slow list) (len 0))
     (declare (type fixnum len))
+    (unless (consp fast) (return-from %list-spine-length (values 0 fast nil)))
     (tagbody
      scan
-       (unless (consp fast) (return-from %list-spine-length (values len fast)))
        (let ((tail (%strided-list-tail fast)))
          (if tail
              (setq fast tail)
              (macrolet ((scan-eight ()
                           `(progn
-                             ,@(loop for offset below 8 append
-                                     `((unless (consp fast)
-                                         (return-from %list-spine-length (values (+ len ,offset) fast)))
-                                       (setq fast (cdr fast)))))))
+                             ,@(loop for offset below 8 collect
+                                     `(let ((next (cdr fast)))
+                                        (unless (consp next)
+                                          (return-from %list-spine-length (values (+ len ,(1+ offset)) next fast)))
+                                        (setq fast next))))))
                (scan-eight))))
        (setq slow (cdr slow) len (+ len 8))
        (when (eq fast slow) (%type-error list 'list))
@@ -381,17 +388,20 @@
             (go outer)))))))
 
 (defun nconc (&rest lists)
+  (%nconc-list lists))
+
+(defun %nconc-list (lists)
   (let ((head nil)
         (tail nil)
         (ls lists))
     (tagbody
      lp
-       (when (null ls) (return-from nconc head))
+       (when (null ls) (return-from %nconc-list head))
        (let ((cur (car ls)))
          (if (null (cdr ls))
              (if tail
-                 (progn (rplacd tail cur) (return-from nconc head))
-                 (return-from nconc cur))
+                 (progn (rplacd tail cur) (return-from %nconc-list head))
+                 (return-from %nconc-list cur))
              (when cur
                (if tail
                    (rplacd tail cur)
@@ -473,6 +483,16 @@
      (col::%memeql item list))
     ((and (null key) (null test-not) (or (eq test #'eq) (eq test 'eq)))
      (col::%memq item list))
+    ((and (null key) (null test-not) (or (eq test #'equal) (eq test 'equal)))
+     (let ((wt (if (%otherp item) (%widetag-of item) 0)))
+       (do ((cur list (cdr cur))) ((null cur) nil)
+         (let ((value (car cur)))
+           (when (or (eq item value)
+                     (if (and (or (= wt 9) (= wt 10)) (%otherp value)
+                              (= wt (%widetag-of value)))
+                         (%simple-string-data-equal item value wt)
+                         (equal item value)))
+             (return cur))))))
     (t
      (let ((cur list))
        (tagbody
@@ -560,6 +580,21 @@
   (col::%asseql item alist))
 
 (defun assoc (item alist &key key test test-not)
+  (when (and (null test-not) (fixnump item)
+             (or (null key) (eq key #'identity) (eq key 'identity))
+             (or (eq test #'=) (eq test '=)))
+    (let ((result (%rt-call 156 item alist)))
+      (unless (eql result 0) (return-from assoc result)))
+    (locally
+        (declare (optimize (speed 3) (safety 0)))
+      (do ((cur alist (cdr cur))) ((null cur) (return-from assoc nil))
+        (unless (consp cur) (%type-error cur 'list))
+        (let ((pair (car cur)))
+          (when pair
+            (unless (consp pair) (%type-error pair 'list))
+            (let ((candidate (car pair)))
+              (when (if (fixnump candidate) (eq item candidate) (= item candidate))
+                (return-from assoc pair))))))))
   (cond
     ((and (null key) (null test) (null test-not))
      (col::%asseql item alist))
@@ -604,6 +639,25 @@
       (return pair))))
 
 (defun rassoc (item alist &key key test test-not)
+  (when (and (null key) (null test-not)
+             (or (null test) (eq test #'eql) (eq test 'eql) (eq test #'eq) (eq test 'eq)))
+    (locally
+        (declare (optimize (speed 3) (safety 0)))
+      (let ((identity-only (or (eq test #'eq) (eq test 'eq)
+                               (not (and (%otherp item)
+                                         (<= 4 (the fixnum (%widetag-of item)) 7))))))
+        (when identity-only
+          (let ((result (%rt-call 155 item alist)))
+            (unless (eql result 0) (return-from rassoc result))))
+        (do ((cur alist (cdr cur))) ((null cur) (return-from rassoc nil))
+          (unless (consp cur) (%type-error cur 'list))
+          (let ((pair (car cur)))
+            (when pair
+              (unless (consp pair) (%type-error pair 'list))
+              (let ((value (cdr pair)))
+                (when (or (eq item value)
+                          (and (not identity-only) (eql item value)))
+                  (return-from rassoc pair)))))))))
   (dolist (pair alist nil)
     (when (and pair (%satisfies-test item (cdr pair) test test-not key))
       (return pair))))
@@ -706,7 +760,15 @@
                  (t tr)))))
     (rec tree)))
 
+(defun %tree-eql (a b)
+  (declare (optimize (speed 3) (safety 0)))
+  (or (eq a b)
+      (if (consp a)
+          (and (consp b) (%tree-eql (car a) (car b)) (%tree-eql (cdr a) (cdr b)))
+          (eql a b))))
+
 (defun tree-equal (t1 t2 &key test test-not)
+  (unless (or test test-not) (return-from tree-equal (%tree-eql t1 t2)))
   (cond
     ((and (consp t1) (consp t2))
      (and (tree-equal (car t1) (car t2) :test test :test-not test-not)
@@ -756,9 +818,83 @@
            list
            (cons item list))))))
 
+(defun %set-hash-test (test)
+  (cond ((or (null test) (eq test 'eql) (eq test #'eql)) 'eql)
+        ((or (eq test 'eq) (eq test #'eq)) 'eq)
+        ((or (eq test 'equal) (eq test #'equal)) 'equal)))
+
+(defun %dense-fixnum-list-range (list size)
+  (declare (optimize (speed 3) (safety 0)) (type fixnum size))
+  (let ((lo most-positive-fixnum)
+        (hi most-negative-fixnum))
+    (declare (type fixnum lo hi))
+    (dolist (item list)
+      (unless (fixnump item) (return-from %dense-fixnum-list-range (values nil nil)))
+      (let ((x (the fixnum item)))
+        (when (< x lo) (setq lo x))
+        (when (> x hi) (setq hi x))))
+    (let* ((limit (* 8 (min size 131072)))
+           (width (if (and (< lo 0) (>= hi 0)
+                           (or (<= lo (- limit)) (>= hi limit)))
+                      limit
+                      (- hi lo))))
+      (declare (type fixnum limit width))
+      (if (< width limit)
+          (values lo (+ width 1))
+          (values nil nil)))))
+
+(defun %dense-set-operation (operation list1 list2 size)
+  (declare (optimize (speed 3) (safety 0)) (type fixnum size))
+  (multiple-value-bind (lo width) (%dense-fixnum-list-range list2 size)
+    (unless width (return-from %dense-set-operation (values nil nil)))
+    (let* ((lo (the fixnum lo))
+           (width (the fixnum width))
+           (index (%alloc-vec 19 width 1))
+           (hi (+ lo (- width 1)))
+           (want (eq operation :intersection))
+           (result (if (eq operation :union) list2 nil)))
+      (declare (type fixnum lo width hi))
+      (dolist (item list2)
+        (%raw-u8-set index (- (the fixnum item) lo) 1))
+      (dolist (item list1)
+        (let ((found (and (fixnump item)
+                          (<= lo (the fixnum item))
+                          (<= (the fixnum item) hi)
+                          (= 1 (the fixnum (%raw-u8-ref index (- (the fixnum item) lo)))))))
+          (when (eq found want) (push item result))))
+      (values (if (eq operation :union) result (nreconc result nil)) t))))
+
+(defun %indexed-set-operation (operation list1 list2 test size)
+  (declare (optimize (speed 3) (safety 0)))
+  (when (or (eq test 'eq) (eq test 'eql))
+    (multiple-value-bind (result handled) (%dense-set-operation operation list1 list2 size)
+      (when handled (return-from %indexed-set-operation result))))
+  (let ((index (make-hash-table :test test :size size))
+        (result (if (eq operation :union) list2 nil)))
+    (dolist (item list2)
+      (setf (gethash item index) t))
+    (dolist (item list1)
+      (when (eq (gethash item index) (eq operation :intersection))
+        (push item result)))
+    (if (eq operation :union) result (nreconc result nil))))
+
+(defun %try-indexed-set-operation (operation list1 list2 test key test-not)
+  (let ((hash-test (and (null key) (null test-not) (listp list2)
+                        (consp list1) (consp (cdr list1))
+                        (%set-hash-test test))))
+    (if hash-test
+        (let ((size (length list2)))
+          (when (>= size 32)
+            (return-from %try-indexed-set-operation
+              (values (%indexed-set-operation operation list1 list2 hash-test size) t))))
+        (%check-proper-list list2))
+    (values nil nil)))
+
 (defun union (list1 list2 &key key test test-not)
   (%check-proper-list list1)
-  (%check-proper-list list2)
+  (multiple-value-bind (result handled)
+      (%try-indexed-set-operation :union list1 list2 test key test-not)
+    (when handled (return-from union result)))
   (let ((tf (when test (%coerce-fn test)))
         (tnf (when test-not (%coerce-fn test-not)))
         (kf (when key (%coerce-fn key)))
@@ -777,7 +913,9 @@
 
 (defun intersection (list1 list2 &key key test test-not)
   (%check-proper-list list1)
-  (%check-proper-list list2)
+  (multiple-value-bind (result handled)
+      (%try-indexed-set-operation :intersection list1 list2 test key test-not)
+    (when handled (return-from intersection result)))
   (let ((tf (when test (%coerce-fn test)))
         (tnf (when test-not (%coerce-fn test-not)))
         (kf (when key (%coerce-fn key)))
@@ -794,7 +932,9 @@
 
 (defun set-difference (list1 list2 &key key test test-not)
   (%check-proper-list list1)
-  (%check-proper-list list2)
+  (multiple-value-bind (result handled)
+      (%try-indexed-set-operation :set-difference list1 list2 test key test-not)
+    (when handled (return-from set-difference result)))
   (let ((tf (when test (%coerce-fn test)))
         (tnf (when test-not (%coerce-fn test-not)))
         (kf (when key (%coerce-fn key)))
@@ -924,6 +1064,16 @@
              (go lp))))))
 
 (defun maplist (fn list &rest more-lists)
+  (when (null more-lists)
+    (let ((f (%coerce-fn fn))
+          (head (cons nil nil)))
+      (do ((cur list (cdr cur))
+           (tail head))
+          ((null cur) (return-from maplist (cdr head)))
+        (unless (consp cur) (%type-error cur 'list))
+        (let ((cell (cons (funcall f cur) nil)))
+          (rplacd tail cell)
+          (setq tail cell)))))
   (let ((f (%coerce-fn fn))
         (head (cons nil nil))
         (lists (cons list more-lists)))
@@ -964,7 +1114,7 @@
        (go lp))))
 
 (defun mapcan (fn list &rest more-lists)
-  (apply #'nconc (apply #'mapcar fn list more-lists)))
+  (%nconc-list (if more-lists (apply #'mapcar fn list more-lists) (mapcar fn list))))
 
 (defun mapcon (fn list &rest more-lists)
-  (apply #'nconc (apply #'maplist fn list more-lists)))
+  (%nconc-list (if more-lists (apply #'maplist fn list more-lists) (maplist fn list))))

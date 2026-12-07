@@ -33,7 +33,7 @@
       :ash-imm-generic :ash-generic :checked-vector-ref :check-list
       :logand-generic :logior-generic :logxor-generic
       :aref-generic :aref2-generic :aset-generic :checked-char :checked-unbox-char :checked-svset :length-generic
-      :vector-push-extend :checked-sym-val)
+      :vector-push-extend :vector-push :vector-pop :checked-sym-val)
      t)
     (otherwise nil)))
 
