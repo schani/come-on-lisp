@@ -67,7 +67,7 @@
   (case op
     ((:const-nil :const-t :const-tagged :const-i64 :const-f64 :const-f32
       :const-pool :arg :opt-arg :nargs :rest-list :rest-length :arg-dyn-idx :env-ref :make-closure :phi :copy :mv-ref
-      :cons :alloc-sized-sv :alloc-small-string :box-fixnum :unbox-fixnum :box-f64 :unbox-f64 :box-f32 :unbox-f32
+      :cons :alloc-complex :alloc-sized-sv :alloc-small-string :box-fixnum :unbox-fixnum :box-f64 :unbox-f64 :box-f32 :unbox-f32
       :fixnum-length :i64->f64 :i64->f32 :f64->i64 :f32->f64 :f64->f32
       :umulh :imsub :iadd :isub :imul :ineg :iand :ior :ixor :inot :ishl :ishl-imm :ishr :ishr-imm
       :iash :imod :icmp :icmp-bool :matrix-storage :integer-low-word :box-s64 :box-u64
@@ -2686,12 +2686,89 @@
               (incf i)))))
     (when output (setf (ir-block-insns bb) output))))
 
+(defun ir-split-double-complex (fn)
+  (unless (find-if (lambda (x) (and (complexp x) (typep (realpart x) 'double-float)))
+                   (ir-func-consts fn))
+    (return-from ir-split-double-complex))
+  (let ((parts (make-hash-table :test 'eq)) (nodes nil))
+    (labels ((fp () (ir-new-val fn :rep :f64 :type :double-float))
+             (inputs (insn)
+               (if (eq (ir-insn-op insn) :phi) (mapcar #'cdr (ir-insn-aux insn))
+                   (ir-insn-args insn)))
+             (known (v) (gethash v parts))
+             (add (v) (setf (gethash v parts) (cons (fp) (fp)))))
+      (loop for bb across (ir-func-blocks fn) do
+        (loop for insn across (ir-block-insns bb) do
+          (case (ir-insn-op insn)
+            (:const-pool
+             (let ((x (aref (ir-func-consts fn) (ir-insn-aux insn))))
+               (when (and (complexp x) (typep (realpart x) 'double-float))
+                 (add (ir-insn-dst insn)))))
+            ((:phi :add-generic :sub-generic :mul-generic) (push insn nodes)))))
+      ;; Grow from complex literals, then reject joins with any other type.
+      (loop while
+        (let ((changed nil))
+          (dolist (i nodes changed)
+            (when (and (not (known (ir-insn-dst i))) (some #'known (inputs i)))
+              (add (ir-insn-dst i)) (setf changed t)))))
+      (loop while
+        (let ((changed nil))
+          (dolist (i nodes changed)
+            (when (and (known (ir-insn-dst i)) (not (every #'known (inputs i))))
+              (remhash (ir-insn-dst i) parts) (setf changed t)))))
+      (loop for bb across (ir-func-blocks fn) do
+        (let ((out (make-array 16 :adjustable t :fill-pointer 0)))
+          (labels ((put (op dst args aux)
+                     (let ((i (%make-ir-insn op dst args aux bb)))
+                       (setf (ir-val-def dst) i)
+                       (vector-push-extend i out) dst))
+                   (component (v x)
+                     (setf (ir-val-const-p v) t (ir-val-const-val v) x)
+                     (put :const-f64 v nil x))
+                   (product (a b)
+                     (let ((safe (some (lambda (v) (and (ir-val-const-p v)
+                                                        (<= -1d0 (ir-val-const-val v) 1d0)))
+                                       (list a b))))
+                       (put (if safe :fmul-rounded :fmul-checked) (fp) (list a b) nil)))
+                   (box (v) (put :box-f64 (ir-new-val fn :type :double-float) (list v) nil)))
+            (loop for insn across (ir-block-insns bb) do
+              (let* ((op (ir-insn-op insn)) (dst (ir-insn-dst insn))
+                     (z (known dst)) (args (ir-insn-args insn)))
+                (cond
+                  ((and z (eq op :const-pool))
+                   (let ((x (aref (ir-func-consts fn) (ir-insn-aux insn))))
+                     (component (car z) (realpart x)) (component (cdr z) (imagpart x)))
+                   (vector-push-extend insn out))
+                  ((and z (eq op :phi))
+                   (dolist (access '(car cdr))
+                     (put :phi (funcall access z) nil
+                          (mapcar (lambda (p) (cons (car p) (funcall access (known (cdr p)))))
+                                  (ir-insn-aux insn))))
+                   (vector-push-extend insn out))
+                  ((and z (member op '(:add-generic :sub-generic :mul-generic)))
+                   (let ((a (known (first args))) (b (known (second args))))
+                     (if (eq op :mul-generic)
+                         (progn
+                           (put :fsub (car z) (list (product (car a) (car b)) (product (cdr a) (cdr b))) nil)
+                           (put :fadd (cdr z) (list (product (car a) (cdr b)) (product (cdr a) (car b))) nil))
+                         (let ((fop (if (eq op :add-generic) :fadd :fsub)))
+                           (put fop (car z) (list (car a) (car b)) nil)
+                           (put fop (cdr z) (list (cdr a) (cdr b)) nil)))
+                     (put :alloc-complex dst (list (box (car z)) (box (cdr z))) nil)))
+                  ((and (eq op :call-sym) (= (length args) 2) (known (second args))
+                        (member (ir-insn-aux insn) '(cl:realpart cl:imagpart)))
+                   (let ((pair (known (second args))))
+                     (put :box-f64 dst (list (if (eq (ir-insn-aux insn) 'cl:realpart) (car pair) (cdr pair))) nil)))
+                  (t (vector-push-extend insn out))))))
+          (setf (ir-block-insns bb) out))))))
+
 (defun optimize-ir-func (fn)
   "Run the full SSA optimization pipeline on FN and all nested sub-funcs."
   (ir-mem2reg fn)
   (ir-self-tailcall-to-loop fn)
   (ir-dce fn)
   (ir-save-values-on-edges fn)
+  (ir-split-double-complex fn)
   (ir-propagate-types fn)
   (when (ir-specialize-truncate-pair fn) (ir-propagate-types fn))
   (when (ir-specialize-number-projections fn) (ir-propagate-types fn))
