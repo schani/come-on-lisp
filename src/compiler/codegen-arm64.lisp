@@ -941,6 +941,49 @@ must materialize (x0=val, x6=1) before branching."
 ;;; Per-Instruction ARM64 Code Emission
 ;;; ============================================================================
 
+(defun emit-checked-svset (ctx insn)
+  (let* ((args (ir-insn-args insn))
+         (vec (second args)) (idx (third args))
+         (producer (ir-val-def vec))
+         (known (and producer (eq (ir-insn-op producer) :alloc-sized-sv)))
+         (n (and known (ir-val-const-val (first (ir-insn-args producer)))))
+         (bounded (and n (ir-val-lo idx) (ir-val-hi idx)
+                       (<= 0 (ir-val-lo idx) (ir-val-hi idx)) (< (ir-val-hi idx) n)))
+         (buf (cg-ctx-buf ctx))
+         (dst (ir-insn-dst insn)) (rd (dst-gp-reg dst +reg-tmp0+))
+         (vector (val-gp-reg ctx vec 14)) (index (val-gp-reg ctx idx 15))
+         (slow (asm-make-label buf)) (done (asm-make-label buf)))
+    (unless known
+      (emit-and-imm buf +reg-tmp0+ vector +tag-mask+)
+      (emit-cmp-imm buf +reg-tmp0+ +tag-other+)
+      (emit-b-cond buf +cc-ne+ slow)
+      (emit-ldur buf +reg-tmp1+ vector (- +tag-other+))
+      (emit-and-imm buf +reg-tmp0+ +reg-tmp1+ #xfff)
+      (emit-cmp-imm buf +reg-tmp0+ (make-hdr +wt-simple-vector+ 0))
+      (emit-b-cond buf +cc-ne+ slow))
+    (unless (eq (ir-val-type idx) :fixnum)
+      (emit-tbnz buf index 0 slow))
+    (unless bounded
+      (if n
+          (emit-mov-imm buf +reg-tmp0+ (* n 2))
+          (progn
+            (when known (emit-ldur buf +reg-tmp1+ vector (- +tag-other+)))
+            (emit-lsr-imm buf +reg-tmp0+ +reg-tmp1+ 11)))
+      (emit-cmp-reg buf index +reg-tmp0+)
+      (emit-b-cond buf +cc-hs+ slow))
+    (let ((val (val-gp-reg ctx (first args) +reg-tmp0+)))
+      (emit-add-shifted buf +reg-tmp1+ vector index 0 2)
+      (emit-stur buf val +reg-tmp1+ (- 8 +tag-other+))
+      (emit-mov-reg buf rd val))
+    (asm-bind-label buf done)
+    (store-gp-dst ctx dst rd)
+    (push (lambda ()
+            (asm-bind-label buf slow)
+            (emit-cold-stub-call ctx insn (lambda () (emit-setup-call-args ctx args))
+                                 3 'cl-user::%checked-svset rd)
+            (emit-b buf done))
+          (cg-ctx-cold-stubs ctx))))
+
 (defun emit-insn (ctx bb insn)
   (declare (optimize (speed 3) (safety 0)))
   (let* ((fn (cg-ctx-fn ctx))
@@ -2074,6 +2117,7 @@ must materialize (x0=val, x6=1) before branching."
                (emit-add-shifted buf +reg-tmp0+ ra rb 0 2)
                (emit-ldur buf rd +reg-tmp0+ -3)))
          (store-gp-dst ctx dst rd)))
+      (:checked-svset (emit-checked-svset ctx insn))
       (:svset
        (let* ((idx-v (second args))
               (ra (val-gp-reg ctx (first args) +reg-tmp0+))
@@ -2978,6 +3022,20 @@ must materialize (x0=val, x6=1) before branching."
          (store-gp-dst ctx dst rd)))
 
       ;; ---- Runtime Allocations (via C helpers) ----
+      (:alloc-small-string
+       (destructuring-bind (n code) aux
+         (let ((size (align16 (+ 8 (* n 4))))
+               (rd (dst-gp-reg dst +reg-tmp0+)))
+           (emit-inline-alloc ctx size (fn-live-tagged-mask fn insn)
+             (lambda (ptr)
+               (emit-mov-imm buf +reg-tmp0+ (make-hdr +wt-simple-string+ n))
+               (emit-str-imm buf +reg-tmp0+ ptr 0)
+               (emit-mov-imm buf +reg-tmp0+ (logior code (ash code 32)))
+               (loop for off from 8 below (- size 8) by 16 do
+                 (emit-stp buf +reg-tmp0+ +reg-tmp0+ ptr off))
+               (emit-str-imm buf +reg-tmp0+ ptr (- size 8))
+               (emit-add-imm buf rd ptr +tag-other+)))
+           (store-gp-dst ctx dst rd))))
       (:alloc-vec
        ;; (%alloc-vec wt len elem-sz) -> rt_alloc_vec(th, unbox(wt), unbox(len), unbox(elem-sz))
        (emit-setup-call-args ctx (list (first args) (second args) (third args)))
@@ -3122,7 +3180,7 @@ must materialize (x0=val, x6=1) before branching."
          (store-gp-dst ctx dst rd)))
 
       ;; ---- C Runtime Calls ----
-      (:call-c
+      ((:alloc-sized-sv :call-c)
        ;; aux = rt_table index; args passed as x1..x5 with x0 = th!
        (let ((n (length args)))
          (let ((pairs nil))
@@ -4051,7 +4109,8 @@ must materialize (x0=val, x6=1) before branching."
                     (incf j))
                    (t (return)))))
              (if (>= cons-count 2)
-                 (let ((total-bytes (* 16 cons-count))
+                 (let ((offset 0)
+                       (total-bytes (* 16 cons-count))
                        (mask0 (fn-live-tagged-mask fn insn))
                        (slow-lbl (asm-make-label buf))
                        (done-lbl (asm-make-label buf)))
@@ -4078,10 +4137,12 @@ must materialize (x0=val, x6=1) before branching."
                                     (ra (val-gp-reg ctx (first cargs) 14))
                                     (rb (val-gp-reg ctx (second cargs) 15))
                                     (rd (dst-gp-reg cdst +reg-tmp0+)))
-                               (emit-stp-post buf ra rb +reg-alloc+ 16)
-                               (emit-sub-imm buf rd +reg-alloc+ (- 16 +tag-cons+))
+                               (emit-stp buf ra rb +reg-alloc+ offset)
+                               (emit-add-imm buf rd +reg-alloc+ (+ offset +tag-cons+))
+                               (incf offset 16)
                                (store-gp-dst ctx cdst rd))
                              (emit-insn ctx bb ins)))))
+                   (emit-add-imm buf +reg-alloc+ +reg-alloc+ total-bytes)
                    (setf ii (1+ last-cons)))
                  (progn
                    (emit-insn ctx bb insn)

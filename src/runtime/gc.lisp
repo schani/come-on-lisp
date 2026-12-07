@@ -633,6 +633,17 @@
       (set-u64 th +th-alloc-ptr+ (+ res sz))
       res)))
 
+(defsysfun col-alloc-filled-sv (th len-fix value)
+  (let* ((len (asr len-fix 1))
+         (rp (u64 th +th-c-root-ptr+)))
+    (set-u64 rp 0 value)
+    (set-u64 th +th-c-root-ptr+ (+ rp 8))
+    (let ((p (call col-alloc-raw th (+ 8 (shl len 3)))))
+      (set-u64 p 0 (logior (shl len 12) (shl +wt-simple-vector+ 4) +tag-header+))
+      (got-call "_memset_pattern8" (+ p 8) rp (shl len 3))
+      (set-u64 th +th-c-root-ptr+ rp)
+      (logior p +tag-other+))))
+
 (defsysfun col-alloc-vec (th wt len elem-sz)
   (let ((data-bytes 0))
     (cond

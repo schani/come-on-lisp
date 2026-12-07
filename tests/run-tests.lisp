@@ -1010,6 +1010,16 @@
     (dotimes (i 100)
       (check= (svref live-vec i) (format nil "item-~D" i)))))
 
+(deftest checked-vector-store
+  (let ((v (vector nil)))
+    (multiple-value-bind (x extra) (setf (svref v 0) (values :stored :discard))
+      (check (eq x :stored))
+      (check (null extra)))
+    (check (eq (svref v 0) :stored))
+    (dolist (i '(-1 1 1/2 nil))
+      (check (handler-case (progn (setf (svref v i) 1) nil) (type-error () t))))
+    (check (handler-case (progn (setf (svref (make-string 1) 0) 1) nil) (type-error () t)))))
+
 #+col
 (deftest gc-remembered-stores
   (let ((v (make-array 65536)) (cell (list nil)) (sink (vector nil)))
