@@ -440,6 +440,9 @@
 
 (defun equalp (x y)
   (cond
+    ((eq x y) t)
+    ((and (%instancep x) (%instancep y))
+     (%structure-equalp x y))
     ((eql x y) t)
     ((and (characterp x) (characterp y))
      (char-equal x y))
@@ -471,15 +474,6 @@
                         (setq ok nil))))
                   x)
          ok)))
-    ((and (%instancep x) (%instancep y))
-     (let ((lay (%inst-layout x)))
-       (when (and (eq lay (%inst-layout y))
-                  (not (and (simple-vector-p lay) (> (length lay) 0)
-                            (eq (svref lay 0) :%clos-class))))
-         (let ((n (%hdr-data x)))
-           (dotimes (i n t)
-             (unless (equalp (%inst-ref x i) (%inst-ref y i))
-               (return nil)))))))
     (t nil)))
 
 ;;; ============================================================================

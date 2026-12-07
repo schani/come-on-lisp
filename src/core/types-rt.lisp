@@ -1405,6 +1405,9 @@
       (t (%type-empty-p (%make-and (list c1 (%make-not c2))) 0)))))
 
 (defun coerce (obj result-type)
+  (when (and (or (eq result-type 'vector) (eq result-type 'simple-vector))
+             (listp obj))
+    (return-from coerce (%coerce-list-to-simple-vector obj)))
   (let* ((rt (%expand-deftype result-type))
          (head (if (consp rt) (car rt) rt)))
     (cond

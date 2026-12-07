@@ -528,6 +528,21 @@
     (check= (bit bits 1) 0)
     (check= (bit bits 3) 1)))
 
+(deftest array-read-paths
+  (let* ((ref (symbol-function 'aref))
+         (backing (make-array 7 :adjustable t :initial-contents '(0 1 2 3 4 5 6)))
+         (view (make-array 5 :displaced-to backing :displaced-index-offset 1))
+         (nested (make-array '(2 2) :displaced-to view :displaced-index-offset 1)))
+    (check= (funcall ref view 3) 4)
+    (check= (funcall ref nested 1 1) 5)
+    (adjust-array backing 7 :initial-contents '(7 8 9 10 11 12 13))
+    (check= (funcall ref nested 1 1) 12)
+    (check (handler-case (progn (funcall ref nested 0 2) nil)
+             (type-error () t))))
+  (let* ((marker (list :element))
+         (v (make-array 1025 :initial-element marker)))
+    (check (every (lambda (elt) (eq marker elt)) v))))
+
 (deftest packed-bit-operations
   (dolist (dims '(0 1 31 32 33 63 64 65 (3 43) ()))
     (let* ((a (make-array dims :element-type 'bit :initial-element 1))
@@ -583,6 +598,17 @@
   (check (some #'evenp '(1 3 4 5)))
   (check (notany #'minusp '(0 1 2)))
   (check= (map 'list #'* '(1 2 3) '(4 5 6)) '(4 10 18)))
+
+(deftest string-and-vector-fast-paths
+  (let ((a (make-string 17 :initial-element #\京))
+        (b (make-string 18 :initial-element #\京)))
+    (check= (char a 16) #\京)
+    (check= (string< a b) 17)
+    (check= (string< a b :end1 3 :start2 4) 3)
+    (check (not (string< b a))))
+  (let ((v (coerce '((2 . a) (1 . b) (2 . c) (0 . d) (1 . e)) 'simple-vector)))
+    (check (eq v (stable-sort v #'< :key #'car)))
+    (check-equalp v #((0 . d) (1 . b) (1 . e) (2 . a) (2 . c)))))
 
 (deftest string-case-ranges
   (let* ((s (make-array 9 :element-type 'character :initial-contents "xáBC-2fOo"))
@@ -692,7 +718,9 @@
     (setf (pt-x p) 10 (pt3-z p) 30)
     (check= (list (pt-x p) (pt-y p) (pt3-z p)) '(10 2 30))
     (let ((q (copy-pt3 p)))
+      (check (equalp p q))
       (setf (pt-x q) 99)
+      (check (not (equalp p q)))
       (check= (pt-x p) 10)
       (check= (pt-x q) 99))))
 
