@@ -846,6 +846,10 @@
                       slots))
       (dolist (slot (%cls-dslots class)) (%slot-accessor-methods class slot nil)))))
 
+(defun %literal-slot-initializer (value)
+  (or (gethash value *literal-slot-initializers*)
+      (setf (gethash value *literal-slot-initializers*) (lambda () value))))
+
 (defmacro defclass (name superclasses slot-specs &rest options)
   (unless (and (symbolp name) (not (null name)))
     (error 'simple-program-error
@@ -1002,9 +1006,7 @@
                        :initfunction ,(when has-initform
                                         (if (or (integerp initform) (characterp initform) (keywordp initform)
                                                 (member initform '(t nil)))
-                                            `(or (gethash ',initform *literal-slot-initializers*)
-                                                 (setf (gethash ',initform *literal-slot-initializers*)
-                                                       (lambda () ,initform)))
+                                            `(%literal-slot-initializer ',initform)
                                             `(lambda () ,initform)))
                        :allocation ',allocation
                        :type ',stype
@@ -2512,7 +2514,7 @@
     (when (eq generation *clos-dispatch-generation*) (%svset table index entry))
     (funcall fn arg)))
 
-(defun %call-site-miss (site fn modes role args)
+(defun %call-site-miss (site fn modes role args &optional shared)
   ;; Each site holds up to two immutable entries. Publish only after dispatch
   ;; computations that can invoke user code have finished.
   (let* ((gf (gethash fn *clos-gf-by-fn*))
@@ -2547,7 +2549,7 @@
           (let ((entry (vector generation fn
                                (when (eq (first modes) :layout) (%inst-layout (first args)))
                                (when (eq (second modes) :layout) (%inst-layout (second args))) payload
-                               (and role (%cls-eslots class)))))
+                               (and role (if (eq shared (consp payload)) (%cls-eslots class) *%clos-unbound-slot*)))))
             (setf (cdr site) (car site) (car site) entry)))))
     (apply fn args)))
 
@@ -2606,6 +2608,11 @@
     (let* ((role (let ((r (%inst-ref (car methods) 9)))
                    (when (and (member r '(:reader :writer))
                               (every (lambda (m) (eq r (%inst-ref m 9))) methods)) r)))
+           (shared (and role
+                        (every (lambda (m)
+                                 (let ((sd (%inst-ref m 7)))
+                                   (and (%slot-def-p sd) (eq (svref sd 6) :class))))
+                               methods)))
            (args (loop for f in forms collect (gensym "ARG")))
            (modes (loop for f in forms for i from 0 collect
                     (cond ((and role (= i (if (eq role :reader) 0 1))) :layout)
@@ -2626,16 +2633,15 @@
            (match `(and ,current ,@checks))
            (miss `(if (and ,@(loop for a in args for mode in modes when (eq mode :layout)
                                     collect `(%instancep ,a)))
-                      (%call-site-miss ,site ,fn ',modes ',role (list ,@args))
+                      (%call-site-miss ,site ,fn ',modes ',role (list ,@args) ,shared)
                       (funcall ,fn ,@args)))
            (hit (case role
-                  (:reader `(let* ((location (%svref ,entry 4))
-                                  (,value (if (consp location) (car location)
-                                              (%svref (%inst-ref ,object 0) location))))
+                  (:reader `(let ((,value ,(if shared `(car (%svref ,entry 4))
+                                               `(%svref (%inst-ref ,object 0) (%svref ,entry 4)))))
                               (if (eq ,value *%clos-unbound-slot*) (funcall ,fn ,@args) ,value)))
-                  (:writer `(let ((location (%svref ,entry 4)))
-                              (if (consp location) (progn (rplaca location ,(first args)) ,(first args))
-                                  (%svset (%inst-ref ,object 0) location ,(first args)))))
+                  (:writer (if shared
+                               `(progn (rplaca (%svref ,entry 4) ,(first args)) ,(first args))
+                               `(%svset (%inst-ref ,object 0) (%svref ,entry 4) ,(first args))))
                   (t (if (eq (first modes) :builtin)
                          `(let* ((,table (%svref ,entry 4))
                                  (,value (%svref ,table (%builtin-dispatch-index ,object))))
