@@ -1505,6 +1505,12 @@
   (string-right-trim char-bag (string-left-trim char-bag string)))
 
 (defun parse-integer (string &key (start 0) end (radix 10) junk-allowed)
+  (when (and (simple-base-string-p string)
+             (fixnump radix) (<= 2 (the fixnum radix) 36)
+             (eq start 0) (null end))
+    (let* ((len (%hdr-data string))
+           (result (%rt-call 124 string 0 len radix)))
+      (when result (return-from parse-integer (values result len)))))
   (unless (stringp string) (%type-error string 'string))
   (unless (and (integerp radix) (>= radix 2) (<= radix 36))
     (%type-error radix '(integer 2 36)))

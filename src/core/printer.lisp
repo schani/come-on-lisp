@@ -121,6 +121,8 @@
       string)))
 
 (defun %integer-string (n base)
+  (when (and (fixnump n) (not (eq base 10)))
+    (return-from %integer-string (%rt-call 125 n base)))
   (let* ((negative (< n 0))
          (start (if negative 1 0))
          (n (if negative (- n) n))
@@ -1086,8 +1088,25 @@
     (values)))
 
 (defun write-to-string (object &rest keys)
+  (when (and (integerp object) (not *print-pretty*) (not *print-radix*)
+             (eq (car keys) :base) (consp (cdr keys)) (null (cddr keys))
+             (fixnump (cadr keys)) (<= 2 (the fixnum (cadr keys)) 36))
+    (return-from write-to-string (%integer-string object (cadr keys))))
   (with-output-to-string (s)
     (apply #'write object :stream s keys)))
+
+(setf (compiler-macro-function 'write-to-string)
+      (lambda (form env)
+        (declare (ignore env))
+        (if (and (eq (first form) 'write-to-string)
+                 (= (length form) 4) (eq (third form) :base)
+                 (integerp (fourth form)) (<= 2 (fourth form) 36))
+            (let ((obj (gensym)) (base (fourth form)))
+              `(let ((,obj ,(second form)))
+                 (if (and (fixnump ,obj) (not *print-pretty*) (not *print-radix*))
+                     (%rt-call 125 ,obj ,base)
+                     (funcall (fdefinition 'write-to-string) ,obj :base ,base))))
+            form)))
 
 (defun %number-string (object)
   (unless *print-pretty*
