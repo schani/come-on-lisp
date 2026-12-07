@@ -633,6 +633,10 @@
          ;; Virtual reservation allows heap growth without a second evacuation.
          (reserve (+ (shl (+ old-size request) 2) (shl target 1)))
          (dest (call mmap-space reserve)))
+    ;; Amortize collections when a single allocation outgrows the nursery.
+    (when (and (u> request target) (u<= request (* 64 1024 1024)))
+      (setq target (logand (+ (shl request 2) 16383) (lognot 16383)))
+      (gset g-nursery-target target))
     (gset g-evac-base base)
     (when (gref g-old-top)
       (call gc-protect base (- (gref g-old-top) base) +prot-rw+)

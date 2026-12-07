@@ -286,8 +286,16 @@
 (defmacro handler-bind (bindings &body forms)
   (let ((entries
           (mapcar (lambda (b)
-                    `(cons (load-time-value (function (lambda (condition) (typep condition ',(first b)))))
-                           ,(second b)))
+                    (let ((test `(function (lambda (condition) (typep condition ',(first b)))))
+                          (handler (second b)))
+                      (if (and (consp handler) (eq (car handler) 'function)
+                               (symbolp (second handler)))
+                          (let ((entry (gensym)) (fn (gensym)) (name (second handler)))
+                            `(let ((,entry (load-time-value
+                                            (cons ,test (when (fboundp ',name) (fdefinition ',name)))))
+                                   (,fn ,handler))
+                               (if (eq ,fn (cdr ,entry)) ,entry (cons (car ,entry) ,fn))))
+                          `(cons (load-time-value ,test) ,handler))))
                   bindings)))
     `(let ((*%handler-clusters* (cons ,(if (and entries (null (cdr entries))) (car entries)
                                  `(list ,@entries))
