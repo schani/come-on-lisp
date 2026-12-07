@@ -71,7 +71,7 @@
       :i64->f64 :f64->i64 :f32->f64 :f64->f32
       :iadd :isub :imul :ineg :iand :ior :ixor :inot :ishl :ishl-imm :ishr :ishr-imm
       :iash :imod :icmp :icmp-bool :matrix-storage :integer-low-word :box-s64 :box-u64
-      :word-ash :iushr-imm :f32-add :f32-sub :f32-mul :fmul-rounded
+      :simple-vector-limit :row-major-storage :word-ash :iushr-imm :f32-add :f32-sub :f32-mul :fmul-rounded
       :fadd :fsub :fmul :fdiv :fmadd :fmsub :fneg :fabs :fsqrt :fsin :fcos :fcmp :fcmp-bool
       :eq :eq-imm :nullp :fixnump :consp :listp :symbolp :funcp :instancep :otherp
       :subtag-eq :tag-of :widetag-of :hdr-data :box-char :unbox-char
@@ -1889,7 +1889,7 @@
   (let ((op (ir-insn-op insn))
         (aux (ir-insn-aux insn)))
     (cond
-      ((member op '(:const-f64 :const-f32 :unbox-fixnum :i64->f64
+      ((member op '(:simple-vector-limit :const-f64 :const-f32 :unbox-fixnum :i64->f64
                     :fneg :fabs :ineg :inot
                     :iadd :isub :imul :iand :ior :ixor :ishl-imm :ishr-imm
                     :fadd :fsub :fmul))
@@ -2066,6 +2066,8 @@
                (let ((op (ir-insn-op insn))
                      (args (ir-insn-args insn)))
                  (case op
+                   (:simple-vector-limit (pack1 25 (canon-id (car args))))
+                   (:check-list (pack1 24 (canon-id (car args))))
                    (:unbox-fixnum (pack1 1 (canon-id (car args))))
                    (:unbox-f64    (pack1 2 (canon-id (car args))))
                    (:i64->f64     (pack1 3 (canon-id (car args))))
@@ -2104,7 +2106,7 @@
                    (:fsub (pack2 22 (canon-id (car args)) (canon-id (cadr args))))
                    (:fdiv (pack2 23 (canon-id (car args)) (canon-id (cadr args))))
                    (t nil))))
-             (walk (bb mem-in)
+             (walk (bb mem-in known-lists)
                (let ((added nil)
                      (f64-added nil)
                      (local-cp nil)
@@ -2133,6 +2135,10 @@
                             (setf mem-alist nil))))
                        (when dst
                          (cond
+                           ((and (eq op :check-list)
+                                 (member (canon-id (car (ir-insn-args insn))) known-lists))
+                            (setf (svref repl (ir-val-id dst)) (car (ir-insn-args insn))
+                                  (ir-insn-dead-p insn) t has-repl t))
                            ((eq op :const-pool)
                             (let ((idx (ir-insn-aux insn))
                                   (prev nil))
@@ -2187,14 +2193,21 @@
                  (dolist (child (ir-block-dom-children bb))
                    (let* ((preds (ir-block-preds child))
                           (sole-pred-p (and (consp preds) (null (cdr preds)) (eq (car preds) bb))))
-                     (walk child (if sole-pred-p mem-alist nil))))
+                     (let* ((vec (ir-block-insns bb))
+                            (term (and sole-pred-p (plusp (length vec)) (aref vec (1- (length vec)))))
+                            (aux (and term (ir-insn-aux term))))
+                       (walk child (if sole-pred-p mem-alist nil)
+                             (if (and term (eq (ir-insn-op term) :br-tag)
+                                      (member (first aux) '(:list :cons)) (eq child (second aux)))
+                                 (cons (canon-id (car (ir-insn-args term))) known-lists)
+                                 known-lists)))))
                  (when added
                    (dolist (key added)
                      (remhash key table)))
                  (when f64-added
                    (dolist (key f64-added)
                      (remhash key f64-table))))))
-      (walk (ir-func-entry-block fn) nil))
+      (walk (ir-func-entry-block fn) nil nil))
     (when has-repl
       (ir-apply-replacements fn repl)
       (loop for bb across (ir-func-blocks fn) do (ir-compact-block bb)))))
@@ -2356,6 +2369,32 @@
                     (setf (aref vec pos) box (ir-val-def dst) box (ir-insn-dead-p insn) t)))))
       (ir-compact-block bb))))
 
+(defun share-vector-offsets (fn bb)
+  ;; An index into multiple word vectors has the same byte offset from every
+  ;; tagged base. Keep the offset unboxed so GC can still relocate each vector.
+  (let ((insns (ir-block-insns bb)) (groups nil))
+    (loop for insn across insns
+          when (member (ir-insn-op insn) '(:svref-raw :svset-raw :aref-f64-raw :aset-f64-raw
+                                            :aref-i64-raw :aset-i64-raw)) do
+            (let ((idx (second (ir-insn-args insn))))
+              (unless (ir-val-const-p idx)
+                (let ((group (assoc idx groups)))
+                  (if group (push insn (cdr group))
+                      (push (list idx insn) groups))))))
+    (dolist (group groups)
+      (when (cdddr group)
+        (let* ((idx (first group)) (offset (ir-new-val fn :rep :i64 :type :integer))
+               (def (%make-ir-insn :vector-word-offset offset (list idx) nil bb))
+               (first-use (car (last group))) (pos (position first-use insns)))
+          (setf (ir-val-def offset) def)
+          (vector-push-extend nil insns)
+          (loop for i downfrom (1- (length insns)) above pos do
+            (setf (aref insns i) (aref insns (1- i))))
+          (setf (aref insns pos) def)
+          (dolist (insn (cdr group))
+            (setf (ir-insn-args insn) (list* (first (ir-insn-args insn)) offset (cddr (ir-insn-args insn)))
+                  (ir-insn-op insn) (if (ir-insn-dst insn) :word-ref-indexed :word-set-indexed))))))))
+
 (defun optimize-ir-func (fn)
   "Run the full SSA optimization pipeline on FN and all nested sub-funcs."
   (ir-mem2reg fn)
@@ -2374,6 +2413,8 @@
   (ir-licm fn)
   (ir-gvn fn)
   (ir-dce fn)
+  (loop for bb across (ir-func-blocks fn) do
+    (share-vector-offsets fn bb))
   (ir-sink-exit-boxes fn)
   (ir-specialize-single-value-calls fn)
   ;; Recurse into nested closures and lifted local functions!

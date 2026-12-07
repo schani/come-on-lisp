@@ -937,6 +937,14 @@ must materialize (x0=val, x6=1) before branching."
          (when (and dst-reg (/= dst-reg +reg-tmp0+))
            (emit-mov-reg buf dst-reg +reg-tmp0+)))))))
 
+(defun emit-symbol-or-cons-test (buf ra kind)
+  ;; NIL has the cons lowtag and is a symbol. Combine the tag and identity tests.
+  (let ((cons-p (eq kind :cons)))
+    (emit-and-imm buf +reg-tmp0+ ra +tag-mask+)
+    (emit-cmp-imm buf +reg-tmp0+ (if cons-p +tag-cons+ +tag-symbol+))
+    (emit-ccmp-reg buf ra +reg-nil+ 4 (if cons-p +cc-eq+ +cc-ne+))
+    (if cons-p +cc-ne+ +cc-eq+)))
+
 ;;; ============================================================================
 ;;; Per-Instruction ARM64 Code Emission
 ;;; ============================================================================
@@ -2063,6 +2071,25 @@ must materialize (x0=val, x6=1) before branching."
                  (emit-b buf done-lbl))
                (cg-ctx-cold-stubs ctx))
          (store-gp-dst ctx dst rd)))
+      (:check-list
+       (let ((ra (val-gp-reg ctx (first args) 14)) (rd (dst-gp-reg dst +reg-tmp0+))
+             (slow (asm-make-label buf)) (done (asm-make-label buf)))
+         ;; NIL has the same lowtag as a cons.
+         (emit-and-imm buf +reg-tmp0+ ra +tag-mask+)
+         (emit-cmp-imm buf +reg-tmp0+ +tag-cons+)
+         (emit-b-cond buf +cc-ne+ slow)
+         (unless (= rd ra) (emit-mov-reg buf rd ra))
+         (asm-bind-label buf done)
+         (store-gp-dst ctx dst rd)
+         (push (lambda ()
+                 (asm-bind-label buf slow)
+                 (emit-cold-stub-call ctx insn
+                   (lambda ()
+                     (emit-setup-call-args ctx args)
+                     (emit-load-const ctx 1 (ir-add-const fn 'list)))
+                   2 'cl-user::%type-error rd)
+                 (emit-b buf done))
+               (cg-ctx-cold-stubs ctx))))
       (:car
        (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
              (rd (dst-gp-reg dst +reg-tmp0+)))
@@ -2149,6 +2176,26 @@ must materialize (x0=val, x6=1) before branching."
              (let ((rb (val-gp-reg ctx idx-v +reg-tmp1+)))
                (emit-add-shifted buf +reg-tmp0+ ra rb 0 3)
                (emit-stur buf rc +reg-tmp0+ -3)))))
+      (:vector-word-offset
+       (let ((ri (val-gp-reg ctx (first args) +reg-tmp0+)) (rd (dst-gp-reg dst +reg-tmp0+)))
+         (emit-lsl-imm buf rd ri 3)
+         (emit-sub-imm buf rd rd (- +tag-other+ 8))
+         (store-gp-dst ctx dst rd)))
+      (:word-ref-indexed
+       (let ((ra (val-gp-reg ctx (first args) 14)) (offset (val-gp-reg ctx (second args) +reg-tmp1+)))
+         (if (eq (ir-val-rep dst) :f64)
+             (let ((rd (dst-fp-reg dst +fp-tmp0+)))
+               (emit-ldr-d-reg buf rd ra offset)
+               (store-fp-dst ctx dst rd))
+             (let ((rd (dst-gp-reg dst +reg-tmp0+)))
+               (emit-ldr-reg buf rd ra offset)
+               (store-gp-dst ctx dst rd)))))
+      (:word-set-indexed
+       (let ((ra (val-gp-reg ctx (first args) 14)) (offset (val-gp-reg ctx (second args) +reg-tmp1+))
+             (v (third args)))
+         (if (eq (ir-val-rep v) :f64)
+             (emit-str-d-reg buf (val-fp-reg ctx v +fp-tmp0+) ra offset)
+             (emit-str-reg buf (val-gp-reg ctx v +reg-tmp0+) ra offset))))
       (:aref-f64-raw
        (let* ((idx-v (second args))
               (ra (val-gp-reg ctx (first args) +reg-tmp0+))
@@ -2285,6 +2332,62 @@ must materialize (x0=val, x6=1) before branching."
          (emit-add-shifted buf +reg-tmp0+ ra rb 0 1)
          (emit-lsr-imm buf +reg-tmp1+ rc 32)
          (emit-stur-w buf +reg-tmp1+ +reg-tmp0+ -3)))
+
+      (:row-major-storage
+       (let ((ra (val-gp-reg ctx (first args) 14)) (rd (dst-gp-reg dst +reg-tmp0+))
+             (done (asm-make-label buf)))
+         (unless (= rd ra) (emit-mov-reg buf rd ra))
+         (emit-and-imm buf +reg-tmp1+ ra +tag-mask+)
+         (emit-cmp-imm buf +reg-tmp1+ +tag-other+)
+         (emit-b-cond buf +cc-ne+ done)
+         (emit-ldur buf +reg-tmp1+ ra (- +tag-other+))
+         (emit-and-imm buf +reg-tmp1+ +reg-tmp1+ #xfff)
+         (emit-cmp-imm buf +reg-tmp1+ (make-hdr +wt-array-header+ 0))
+         (emit-b-cond buf +cc-ne+ done)
+         (emit-ldur buf +reg-tmp1+ ra (- 32 +tag-other+))
+         (emit-cmp-reg buf +reg-tmp1+ +reg-nil+)
+         (emit-b-cond buf +cc-ne+ done)
+         (emit-ldur buf rd ra (- 8 +tag-other+))
+         (asm-bind-label buf done)
+         (store-gp-dst ctx dst rd)))
+      (:simple-vector-limit
+       ;; Zero excludes every index, so this immutable check can run before the loop.
+       (let ((ra (val-gp-reg ctx (first args) 14)) (rd (dst-gp-reg dst +reg-tmp0+))
+             (bad (asm-make-label buf)) (done (asm-make-label buf)))
+         (emit-and-imm buf +reg-tmp0+ ra +tag-mask+)
+         (emit-cmp-imm buf +reg-tmp0+ +tag-other+)
+         (emit-b-cond buf +cc-ne+ bad)
+         (emit-ldur buf +reg-tmp1+ ra (- +tag-other+))
+         (emit-and-imm buf +reg-tmp0+ +reg-tmp1+ #xfff)
+         (emit-cmp-imm buf +reg-tmp0+ (make-hdr +wt-simple-vector+ 0))
+         (emit-lsr-imm buf rd +reg-tmp1+ 11)
+         (emit-csel buf rd rd 31 +cc-eq+)
+         (emit-b buf done)
+         (asm-bind-label buf bad)
+         (emit-mov-imm buf rd 0)
+         (asm-bind-label buf done)
+         (store-gp-dst ctx dst rd)))
+      (:checked-vector-ref
+       (let* ((index (second args))
+              (base (val-gp-reg ctx (third args) 14))
+              (limit (val-gp-reg ctx (fourth args) +reg-tmp1+)) (ri (val-gp-reg ctx index 15))
+              (rd (dst-gp-reg dst +reg-tmp0+))
+              (slow (asm-make-label buf)) (done (asm-make-label buf)))
+         (unless (eq (ir-val-type index) :fixnum)
+           (emit-tst-imm buf ri +fixnum-mask+)
+           (emit-b-cond buf +cc-ne+ slow))
+         (emit-cmp-reg buf ri limit)
+         (emit-b-cond buf +cc-hs+ slow)
+         (emit-add-shifted buf +reg-tmp0+ base ri 0 2)
+         (emit-ldur buf rd +reg-tmp0+ (- 8 +tag-other+))
+         (asm-bind-label buf done)
+         (store-gp-dst ctx dst rd)
+         (push (lambda ()
+                 (asm-bind-label buf slow)
+                 (emit-cold-stub-call ctx insn
+                   (lambda () (emit-setup-call-args ctx (list (first args) index))) 2 aux rd)
+                 (emit-b buf done))
+               (cg-ctx-cold-stubs ctx))))
 
       (:checked-char
        (let* ((string (val-gp-reg ctx (first args) 14))
@@ -3885,14 +3988,14 @@ must materialize (x0=val, x6=1) before branching."
               (then-bb (second aux))
               (else-bb (third aux))
               (nxt (cg-ctx-next-bb ctx))
-              (ra (val-gp-reg ctx (first args) +reg-tmp0+))
+              (ra (val-gp-reg ctx (first args) 14))
               (big-fn (> (length (ir-func-blocks fn)) 64))
               (has-then-phi (fn-phi-moves fn bb then-bb))
               (has-else-phi (fn-phi-moves fn bb else-bb))
               (no-phi (and (null has-then-phi) (null has-else-phi)))
               (then-lbl (if no-phi (ir-block-asm-label then-bb) (asm-make-label buf)))
               (else-lbl (if no-phi (ir-block-asm-label else-bb) (asm-make-label buf))))
-         (if (and no-phi (eq else-bb nxt) (not (eq kind :cons)))
+         (if (and no-phi (eq else-bb nxt))
              (ecase kind
                (:fixnum
                 (if big-fn
@@ -3902,12 +4005,8 @@ must materialize (x0=val, x6=1) before branching."
                 (emit-and-imm buf +reg-tmp0+ ra 15)
                 (emit-cmp-imm buf +reg-tmp0+ +tag-cons+)
                 (emit-b-cond buf +cc-eq+ then-lbl))
-               (:symbol
-                (emit-cmp-reg buf ra +reg-nil+)
-                (emit-b-cond buf +cc-eq+ then-lbl)
-                (emit-and-imm buf +reg-tmp0+ ra 15)
-                (emit-cmp-imm buf +reg-tmp0+ +tag-symbol+)
-                (emit-b-cond buf +cc-eq+ then-lbl))
+               ((:cons :symbol)
+                (emit-b-cond buf (emit-symbol-or-cons-test buf ra kind) then-lbl))
                ((:func :instance :other)
                 (let ((tag (ecase kind
                              (:func +tag-func+)
@@ -3922,22 +4021,12 @@ must materialize (x0=val, x6=1) before branching."
                   (if big-fn
                       (progn (emit-tst-imm buf ra 1) (emit-b-cond buf +cc-ne+ else-lbl))
                       (emit-tbnz buf ra 0 else-lbl)))
-                 (:cons
-                  (emit-cmp-reg buf ra +reg-nil+)
-                  (emit-b-cond buf +cc-eq+ else-lbl)
-                  (emit-and-imm buf +reg-tmp0+ ra 15)
-                  (emit-cmp-imm buf +reg-tmp0+ +tag-cons+)
-                  (emit-b-cond buf +cc-ne+ else-lbl))
                  (:list
                   (emit-and-imm buf +reg-tmp0+ ra 15)
                   (emit-cmp-imm buf +reg-tmp0+ +tag-cons+)
                   (emit-b-cond buf +cc-ne+ else-lbl))
-                 (:symbol
-                  (emit-cmp-reg buf ra +reg-nil+)
-                  (emit-b-cond buf +cc-eq+ then-lbl)
-                  (emit-and-imm buf +reg-tmp0+ ra 15)
-                  (emit-cmp-imm buf +reg-tmp0+ +tag-symbol+)
-                  (emit-b-cond buf +cc-ne+ else-lbl))
+                 ((:cons :symbol)
+                  (emit-b-cond buf (logxor 1 (emit-symbol-or-cons-test buf ra kind)) else-lbl))
                  ((:func :instance :other)
                   (let ((tag (ecase kind
                                (:func +tag-func+)

@@ -450,6 +450,16 @@
     (check= (funcall f 4d0 2d0) '(8d0 nil))))
 
 (deftest compiled-numeric-arrays
+  (let ((read-twice (compile nil '(lambda (a resize)
+                                    (let ((first (row-major-aref a 1)))
+                                      (funcall resize)
+                                      (list first (row-major-aref a 1))))))
+        (a (make-array '(2 2) :adjustable t :initial-element 7)))
+    (check= (funcall read-twice a
+                     (lambda ()
+                       (adjust-array a '(2 2) :displaced-to #(10 11 12 13 14)
+                                     :displaced-index-offset 1)))
+            '(7 12)))
   (let ((read-at (compile nil '(lambda (a i j)
                                  (declare (optimize (safety 0)) (fixnum i j)
                                           (type (simple-array (signed-byte 64) (2 3)) a))

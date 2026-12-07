@@ -30,7 +30,7 @@
   (case op
     ((:sbit-set :sbit-ref :fmul-checked :fdiv-checked :add-generic :sub-generic :mul-generic
       :cmp-generic :br-cmp-generic
-      :ash-imm-generic :ash-generic
+      :ash-imm-generic :ash-generic :checked-vector-ref :check-list
       :logand-generic :logior-generic :logxor-generic
       :aref-generic :aset-generic :checked-char :checked-svset :length-generic
       :vector-push-extend :checked-sym-val)

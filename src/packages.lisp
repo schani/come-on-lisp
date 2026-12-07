@@ -129,7 +129,7 @@
    #:emit-add-reg #:emit-adds-reg #:emit-sub-reg #:emit-subs-reg
    #:emit-adc #:emit-adcs #:emit-sbc #:emit-sbcs
    #:emit-add-shifted #:emit-sub-shifted
-   #:emit-cmp-imm #:emit-cmp-reg #:emit-cmn-imm #:emit-tst-reg #:emit-tst-imm
+   #:emit-cmp-imm #:emit-cmp-reg #:emit-ccmp-reg #:emit-cmn-imm #:emit-tst-reg #:emit-tst-imm
    #:emit-neg #:emit-negs
    #:emit-mul #:emit-madd #:emit-msub #:emit-smulh #:emit-umulh #:emit-sdiv #:emit-udiv #:emit-clz
    #:emit-and-reg #:emit-orr-reg #:emit-eor-reg #:emit-bic-reg #:emit-mvn
@@ -158,7 +158,7 @@
    #:emit-fadd-s #:emit-fsub-s #:emit-fmul-s #:emit-fdiv-s
    #:emit-fneg-s #:emit-fabs-s #:emit-fsqrt-s #:emit-fcmp-s
    #:emit-ldr-d-imm #:emit-str-d-imm #:emit-ldur-d #:emit-stur-d
-   #:emit-ldr-d-reg-lsl3 #:emit-str-d-reg-lsl3
+   #:emit-ldr-d-reg #:emit-str-d-reg #:emit-ldr-d-reg-lsl3 #:emit-str-d-reg-lsl3
    #:emit-ldr-s-imm #:emit-str-s-imm #:emit-ldur-s #:emit-stur-s
    #:emit-ldp-d #:emit-stp-d
    ;; Disassembler
