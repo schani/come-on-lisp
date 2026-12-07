@@ -2979,17 +2979,34 @@ must materialize (x0=val, x6=1) before branching."
 
       ;; ---- Runtime Allocations (via C helpers) ----
       (:alloc-vec
-       ;; (%alloc-vec wt len elem-sz) -> rt_alloc_vec(th, unbox(wt), unbox(len), unbox(elem-sz))
-       (emit-setup-call-args ctx (list (first args) (second args) (third args)))
-       (emit-asr-imm buf 3 2 1)
-       (emit-asr-imm buf 2 1 1)
-       (emit-asr-imm buf 1 0 1)
-       (emit-mov-reg buf 0 +reg-thread+)
-       (emit-ldr-imm buf +reg-tmp0+ +reg-thread+ +th-rt-table+)
-       (emit-ldr-imm buf +reg-tmp0+ +reg-tmp0+ (* 8 +rt-alloc-vec+))
-       (emit-ldr-imm buf +reg-tmp1+ +reg-thread+ +th-call-c-tramp+)
-       (emit-blr buf +reg-tmp1+)
-       (store-gp-dst ctx dst 0))
+       (let* ((wt (and (every #'ir-val-const-p args) (ir-val-const-val (first args))))
+              (n (and wt (ir-val-const-val (second args))))
+              (boxed (member wt (list +wt-simple-vector+ +wt-hash-table+ +wt-package+
+                                      +wt-stream+ +wt-readtable+ +wt-pathname+ +wt-random-state+)))
+              (bytes (when (typep n '(integer 0 64))
+                       (cond ((and boxed (eql (ir-val-const-val (third args)) 8)) (* n 8))
+                             ((eql wt +wt-simple-base-string+) (+ n 1))))))
+         (if bytes
+             (let ((rd (dst-gp-reg dst +reg-tmp0+)))
+               (emit-inline-alloc ctx (+ 8 bytes) (fn-live-tagged-mask fn insn)
+                 (lambda (ptr)
+                   (emit-mov-imm buf +reg-tmp0+ (make-hdr wt n))
+                   (emit-str-imm buf +reg-tmp0+ ptr 0)
+                   (dotimes (i (ceiling bytes 8))
+                     (emit-str-imm buf (if boxed +reg-nil+ +reg-xzr+) ptr (+ 8 (* i 8))))
+                   (emit-add-imm buf rd ptr +tag-other+)))
+               (store-gp-dst ctx dst rd))
+             (progn
+               (emit-setup-call-args ctx (list (first args) (second args) (third args)))
+               (emit-asr-imm buf 3 2 1)
+               (emit-asr-imm buf 2 1 1)
+               (emit-asr-imm buf 1 0 1)
+               (emit-mov-reg buf 0 +reg-thread+)
+               (emit-ldr-imm buf +reg-tmp0+ +reg-thread+ +th-rt-table+)
+               (emit-ldr-imm buf +reg-tmp0+ +reg-tmp0+ (* 8 +rt-alloc-vec+))
+               (emit-ldr-imm buf +reg-tmp1+ +reg-thread+ +th-call-c-tramp+)
+               (emit-blr buf +reg-tmp1+)
+               (store-gp-dst ctx dst 0)))))
 
       (:alloc-instance
        ;; (%alloc-instance layout n-slots) -> fast inline bump-pointer when n-slots is constant,

@@ -66,7 +66,7 @@
   (declare (optimize (speed 3) (safety 0)))
   (case op
     ((:const-nil :const-t :const-tagged :const-i64 :const-f64 :const-f32
-      :const-pool :arg :opt-arg :nargs :rest-list :rest-length :arg-dyn-idx :env-ref :phi :copy :mv-ref
+      :const-pool :arg :opt-arg :nargs :rest-list :rest-length :arg-dyn-idx :env-ref :make-closure :phi :copy :mv-ref
       :box-fixnum :unbox-fixnum :box-f64 :unbox-f64 :box-f32 :unbox-f32
       :i64->f64 :f64->i64 :f32->f64 :f64->f32
       :iadd :isub :imul :ineg :iand :ior :ixor :inot :ishl :ishl-imm :ishr :ishr-imm

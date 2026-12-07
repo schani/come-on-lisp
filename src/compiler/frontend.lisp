@@ -761,9 +761,16 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
              (< (the fixnum *compiler-macro-depth*) 32)
              (consp form)
              (symbolp (car form)))
-    (let ((op (car form)))
-      (unless (or (and env (comp-env-fns env) (env-find-fn env op))
-                  (env-notinline-p env op))
+    (let* ((target (second form))
+           (op (if (and (eq (car form) 'funcall) (consp target) (eq (car target) 'function)
+                        (null (cddr target)) (consp (second target)) (eq (car (second target)) 'setf)
+                        (consp (cdr (second target))) (symbolp (second (second target)))
+                        (null (cddr (second target))))
+                   (second target) (car form))))
+      (unless (or (and env (comp-env-fns env)
+                       (or (env-find-fn env (car form)) (env-find-fn env op)))
+                  (env-notinline-p env op)
+                  (and (not (eq op (car form))) (env-notinline-p env (car form))))
         (let ((cmf (cl:compiler-macro-function op)))
           (when cmf
             (let* ((cell *compiler-macro-cache*)
@@ -1512,6 +1519,16 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (:%instancep
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :instancep :args vs :rep :tagged :type :symbol) bb)))
+      ((:simple-vector-p :%otherp-wt)
+       (when (or (and (= n 1) (eq op-sym 'cl:simple-vector-p))
+                 (and (= n 2) (eq op-sym 'cl-user::%otherp-wt) (integerp (second args))))
+         (let ((obj (gensym "OBJECT"))
+               (tag (if (= n 1) +wt-simple-vector+ (second args))))
+           (multiple-value-bind (v bb)
+               (compile-form `(let ((,obj ,(first args)))
+                                (and (cl-user::%otherp ,obj) (= (cl-user::%widetag-of ,obj) ,tag)))
+                             env tail-p)
+             (values t v bb)))))
       (:%otherp
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :otherp :args vs :rep :tagged :type :symbol) bb)))
@@ -3434,7 +3451,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
            ((and (consp item) (symbolp (first item))) (push (first item) res))))))))
 
 (defun analyze-local-fdefs (fdefs is-labels body env)
-  "Conservatively check if FDEFS in FLET/LABELS are non-escaping fixed-arity local functions
+  "Conservatively check if FDEFS in FLET/LABELS are non-escaping local functions
    that can be lambda-lifted to direct :call-local/:tail-call-local targets.
    Returns alist ((fname . cap-names) ...) if liftable, or NIL."
   (when (null fdefs) (return-from analyze-local-fdefs nil))
@@ -3449,7 +3466,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
         (direct-caps (make-hash-table :test 'eq))
         (direct-calls (make-hash-table :test 'eq))
         (inner-bound-all (make-hash-table :test 'eq)))
-    ;; Validate each fdef: simple fixed-arity non-special symbol params, unique symbol names
+    ;; A lifted function receives its trailing &REST list as one positional argument.
     (dolist (fd fdefs)
       (unless (and (consp fd) (>= (length fd) 2) (symbolp (first fd)) (listp (second fd)))
         (return-from analyze-local-fdefs nil))
@@ -3460,14 +3477,17 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
           (return-from analyze-local-fdefs nil))
         (when (member fname fnames :test #'eq)
           (return-from analyze-local-fdefs nil))
-        (dolist (p ll)
-          (when (or (not (symbolp p))
+        (let ((rest (member '&rest ll)))
+          (when (and rest (or (/= (length rest) 2) (eq (second rest) '&rest)))
+            (return-from analyze-local-fdefs nil))
+          (push (list fname (if rest (position '&rest ll) (length ll)) rest) arity-map))
+        (dolist (p (remove '&rest ll))
+          (when (or (not (symbolp p)) (null p) (eq p t)
                     (keywordp p)
                     (member (sym-kw p) '(:&optional :&rest :&body :&key :&aux :&allow-other-keys :&whole :&environment))
                     (env-special-p env p))
             (return-from analyze-local-fdefs nil)))
         (push fname fnames)
-        (push (cons fname (length ll)) arity-map)
         (setf (gethash fname inner-bound-all) (copy-list ll))))
     ;; Collect outer lexical variables in deterministic order
     (dolist (vb (comp-env-vars env))
@@ -3645,7 +3665,9 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                           (assoc op arity-map :test #'eq))))
                              (cond
                                (ae
-                                (when (or in-closure (/= (length args) (cdr ae)))
+                                (when (or in-closure
+                                          (if (third ae) (< (length args) (second ae))
+                                              (/= (length args) (second ae))))
                                   (return-from analyze-local-fdefs nil))
                                 (when (and cur-fd is-labels)
                                   (pushnew op (gethash cur-fd direct-calls) :test #'eq)))
@@ -4081,13 +4103,14 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                          (lifted-caps (unless (comp-env-specials body-env)
                                         (analyze-local-fdefs fdefs is-labels body env))))
                     (if lifted-caps
-                        ;; Fast path: lambda-lift non-escaping fixed-arity local fns to direct BL/B!
+                        ;; Lambda-lift non-escaping local functions to direct calls.
                         (let ((new-fbs nil)
                               (lf-entries nil))
                           (loop for fd in fdefs
                                 for cap-entry in lifted-caps do
                             (let* ((fname (first fd))
-                                   (ll (second fd))
+                                   (ll (remove '&rest (second fd)))
+                                   (restp (member '&rest (second fd)))
                                    (caps (cdr cap-entry))
                                    (arity (length ll))
                                    (total (+ arity (length caps)))
@@ -4106,15 +4129,15 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                         (setf (ir-func-const-map fn) (cons nil nil))))
                               (push lf (ir-func-local-funcs fn))
                               (let ((fb (make-fn-binding :name fname :kind :local :ir-fn lf
-                                                         :min-args arity :max-args arity
-                                                         :cap-names caps)))
+                                                         :min-args (if restp (1- arity) arity)
+                                                         :max-args (unless restp arity) :cap-names caps)))
                                 (push fb new-fbs)
                                 (push (list fd lf caps) lf-entries))))
                           (let ((lifted-env (copy-env body-env
                                                       :fns (append new-fbs (comp-env-fns body-env)))))
                             (dolist (entry (nreverse lf-entries))
                               (destructuring-bind (fd lf caps) entry
-                                (compile-local-lambda lf (first fd) (second fd) (cddr fd)
+                                (compile-local-lambda lf (first fd) (ir-func-lambda-list lf) (cddr fd)
                                                       (if is-labels (copy-env inner-env :fns (comp-env-fns lifted-env)) env)
                                                       caps)))
                             (compile-progn body lifted-env tail-p)))
@@ -4597,6 +4620,12 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                      (if (eq (fn-binding-kind local-fb) :local)
                          (let ((cap-vals nil)
                                (call-op (if tail-p :tail-call-local :call-local)))
+                           (unless (fn-binding-max-args local-fb)
+                             (let* ((required (fn-binding-min-args local-fb))
+                                    (rest (emit-const-literal fn cur-bb nil)))
+                               (dolist (v (reverse (nthcdr required arg-vals)))
+                                 (setf rest (ir-emit fn cur-bb :cons :args (list v rest) :type :cons)))
+                               (setq arg-vals (append (subseq arg-vals 0 required) (list rest)))))
                            (dolist (cname (fn-binding-cap-names local-fb))
                              (let ((vb (env-find-var env cname)))
                                (push (ecase (var-binding-kind vb)
