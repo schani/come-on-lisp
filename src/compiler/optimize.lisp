@@ -2177,7 +2177,7 @@
                             (setf local-cp nil))))
                        (when mem-alist
                          (case op
-                           ((:rplaca :rplacd :checked-svset :aset-generic :vector-push-extend
+                           ((:rplaca :rplacd :checked-svset :aset-generic :vector-push-extend :vector-push :vector-pop
                              :call :call-sym :call-self :call-local :call-c :call-c-f64
                              :apply-vec :tail-apply-vec :mv-call :mv-save-all :mv-restore-all
                              :div-generic :sqrt-generic :float-df-generic :rem-generic

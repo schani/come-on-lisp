@@ -468,6 +468,16 @@
      (col::%memeql item list))
     ((and (null key) (null test-not) (or (eq test #'eq) (eq test 'eq)))
      (col::%memq item list))
+    ((and (null key) (null test-not) (or (eq test #'equal) (eq test 'equal)))
+     (let ((wt (if (%otherp item) (%widetag-of item) 0)))
+       (do ((cur list (cdr cur))) ((null cur) nil)
+         (let ((value (car cur)))
+           (when (or (eq item value)
+                     (if (and (or (= wt 9) (= wt 10)) (%otherp value)
+                              (= wt (%widetag-of value)))
+                         (%simple-string-data-equal item value wt)
+                         (equal item value)))
+             (return cur))))))
     (t
      (let ((cur list))
        (tagbody
@@ -558,6 +568,8 @@
   (when (and (null test-not) (fixnump item)
              (or (null key) (eq key #'identity) (eq key 'identity))
              (or (eq test #'=) (eq test '=)))
+    (let ((result (%rt-call 156 item alist)))
+      (unless (eql result 0) (return-from assoc result)))
     (locally
         (declare (optimize (speed 3) (safety 0)))
       (do ((cur alist (cdr cur))) ((null cur) (return-from assoc nil))
@@ -619,6 +631,9 @@
       (let ((identity-only (or (eq test #'eq) (eq test 'eq)
                                (not (and (%otherp item)
                                          (<= 4 (the fixnum (%widetag-of item)) 7))))))
+        (when identity-only
+          (let ((result (%rt-call 155 item alist)))
+            (unless (eql result 0) (return-from rassoc result))))
         (do ((cur alist (cdr cur))) ((null cur) (return-from rassoc nil))
           (unless (consp cur) (%type-error cur 'list))
           (let ((pair (car cur)))
@@ -730,7 +745,15 @@
                  (t tr)))))
     (rec tree)))
 
+(defun %tree-eql (a b)
+  (declare (optimize (speed 3) (safety 0)))
+  (or (eq a b)
+      (if (consp a)
+          (and (consp b) (%tree-eql (car a) (car b)) (%tree-eql (cdr a) (cdr b)))
+          (eql a b))))
+
 (defun tree-equal (t1 t2 &key test test-not)
+  (unless (or test test-not) (return-from tree-equal (%tree-eql t1 t2)))
   (cond
     ((and (consp t1) (consp t2))
      (and (tree-equal (car t1) (car t2) :test test :test-not test-not)
@@ -820,7 +843,8 @@
         (%raw-u8-set index (- (the fixnum item) lo) 1))
       (dolist (item list1)
         (let ((found (and (fixnump item)
-                          (<= lo (the fixnum item) hi)
+                          (<= lo (the fixnum item))
+                          (<= (the fixnum item) hi)
                           (= 1 (the fixnum (%raw-u8-ref index (- (the fixnum item) lo)))))))
           (when (eq found want) (push item result))))
       (values (if (eq operation :union) result (nreconc result nil)) t))))

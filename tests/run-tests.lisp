@@ -1151,6 +1151,10 @@
     (check (handler-case (progn (setf (svref (make-string 1) 0) 1) nil) (type-error () t)))))
 
 (deftest sequence-fast-paths
+  (let ((alist (list nil (cons 2 nil) (cons 3 4))))
+    (check (eq (second alist) (rassoc nil alist)))
+    (check (null (rassoc 5 alist)))
+    (check (eq (third alist) (assoc 3 alist :test #'=))))
   (let* ((right (loop for i from -20 to 20 collect i))
          (left (list most-positive-fixnum -20 :outside 3 -20)))
     (check= (intersection left right) '(-20 3 -20))
@@ -1187,6 +1191,11 @@
 
 #+col
 (deftest gc-remembered-stores
+  (let* ((cycle (list 1 2 3)) (tail (cdr cycle)))
+    (rplacd (last cycle) cycle)
+    (gc :full t)
+    (check (eq cycle (cdddr cycle)))
+    (check (eq tail (cdr cycle))))
   (let ((v (make-array 65536)) (cell (list nil)) (sink (vector nil)))
     (labels ((collect-on-allocation ()
                (let ((epoch (%gc-count)))

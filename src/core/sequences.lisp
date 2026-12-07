@@ -163,10 +163,7 @@
        (let* ((n (%hdr-data seq))
               (res (%alloc-vec 8 n 8)))
          (declare (type fixnum n))
-         (do ((i 0 (+ i 1)) (j (- n 1) (- j 1)))
-             ((= i n) res)
-           (declare (type fixnum i j))
-           (%svset res i (svref seq j))))))
+         (%rt-call 154 res seq n))))
     (t
      (let* ((n (length seq))
             (res (make-array n :element-type (array-element-type seq))))
@@ -198,6 +195,8 @@
 
 (defun %result-type-kind (type &optional (size nil size-p))
   "Classify sequence result-type -> (values kind et req-len); signal TYPE-ERROR for invalid sequence types."
+  (when (or (eq type 'vector) (eq type 'simple-vector))
+    (return-from %result-type-kind (values :vector t nil)))
   (let ((rt (if (fboundp '%expand-deftype) (%expand-deftype type) type)))
     (multiple-value-bind (kind et req-len)
         (cond
@@ -275,7 +274,7 @@
               (unless (or (eq result-type 'list) (typep (cdr head) result-type))
                 (%type-error (cdr head) result-type))
               (cdr head)))
-          (let ((res (make-array total :element-type et))
+          (let ((res (if (eq et t) (%alloc-vec 8 total 8) (make-array total :element-type et)))
                 (pos 0))
             (dolist (s sequences res)
               (if (listp s)
@@ -310,12 +309,7 @@
          (%rt-call 64 seq start (%array-char-code item t) (- e start))
          seq)
         ((and (< start e) (%otherp seq) (= (%widetag-of seq) 10))
-         (let* ((code (%array-char-code item nil))
-                (size (- e start)))
-           (%raw-u32-set seq start code)
-           (do ((filled 1 (* filled 2))) ((>= filled size))
-             (%rt-call 63 seq (* (+ start filled) 4) seq (* start 4)
-                       (* (min filled (- size filled)) 4))))
+         (%rt-call 157 seq start (%array-char-code item nil) (- e start))
          seq)
         ((and (< start e) (fixnump item)
               (let ((wt (%widetag-of seq)))
@@ -328,10 +322,10 @@
            (setf (aref seq i) item)))))))
 
 (defun %checked-sequence-end (start end len)
-  (unless (and (integerp start) (<= 0 start len))
+  (unless (and (integerp start) (<= 0 start) (<= start len))
     (%type-error start `(integer 0 ,len)))
   (when end
-    (unless (and (integerp end) (<= start end len))
+    (unless (and (integerp end) (<= start end) (<= end len))
       (%type-error end `(integer ,start ,len))))
   (or end len))
 
