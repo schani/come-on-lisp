@@ -59,21 +59,15 @@
 ;;; Range Check Helper for Numeric Types (integer/real/float/rational bounds)
 ;;; ============================================================================
 
-(defun %num-bound-cmp (x bound)
-  ;; Mixed comparisons must not round a rational endpoint to the float format.
-  (cond ((and (floatp x) (rationalp bound)) (%real-cmp (rational x) bound))
-        ((and (rationalp x) (floatp bound)) (%real-cmp x (rational bound)))
-        (t (%real-cmp x bound))))
-
 (defun %in-num-range-p (x lo hi)
   (and (or (null lo) (eq lo '*)
            (if (consp lo)
-               (= 1 (%num-bound-cmp x (car lo)))
-               (let ((cmp (%num-bound-cmp x lo))) (or (= cmp 0) (= cmp 1)))))
+               (= 1 (%real-cmp x (car lo)))
+               (let ((cmp (%real-cmp x lo))) (or (= cmp 0) (= cmp 1)))))
        (or (null hi) (eq hi '*)
            (if (consp hi)
-               (= -1 (%num-bound-cmp x (car hi)))
-               (<= (%num-bound-cmp x hi) 0)))))
+               (= -1 (%real-cmp x (car hi)))
+               (<= (%real-cmp x hi) 0)))))
 
 ;;; ============================================================================
 ;;; TYPEP — Complete ANSI Runtime Type Predicate
@@ -222,7 +216,11 @@
            ((bit-vector simple-bit-vector)
             (and (typep obj head)
                  (or (null args) (eq (car args) '*) (= (length obj) (car args)))))
-           (otherwise nil))))
+           (function
+            (if (or (null args) (equal args '(* *)) (equal args '(*)))
+                (functionp obj)
+                (error "Cannot test membership in ~S" ts)))
+           (otherwise (error "Invalid type specifier ~S" ts)))))
       ;; Class object passed directly as type specifier!
       ((and (fboundp '%clos-class-p) (%clos-class-p ts))
        (%clos-typep obj ts))
@@ -233,12 +231,16 @@
 ;;; ============================================================================
 
 (defun upgraded-complex-part-type (typespec &optional env)
-  (declare (ignore env))
   (cond
-    ((or (eq typespec 'double-float) (eq typespec 'long-float)) 'double-float)
-    ((or (eq typespec 'single-float) (eq typespec 'short-float)) 'single-float)
-    ((eq typespec 'rational) 'rational)
-    (t 'real)))
+    ((subtypep typespec nil env) nil)
+    ((subtypep typespec 'rational env) 'rational)
+    ((subtypep typespec 'single-float env) 'single-float)
+    ((subtypep typespec 'double-float env) 'double-float)
+    ((subtypep typespec 'real env) 'real)
+    (t (%type-error typespec '(satisfies %real-type-specifier-p)))))
+
+(defun %real-type-specifier-p (typespec)
+  (subtypep typespec 'real))
 
 (defun type-of (obj)
   (cond
@@ -362,11 +364,11 @@
          (flo (when lo (funcall conv lo)))
          (fhi (when hi (funcall conv hi))))
     (when (floatp flo)
-      (let ((cmp (%num-bound-cmp flo lo)))
+      (let ((cmp (%real-cmp flo lo)))
         (when (or (= cmp -1) (and (= cmp 0) (not lo-inc)))
           (setq flo (%adjacent-float flo t)))))
     (when (floatp fhi)
-      (let ((cmp (%num-bound-cmp fhi hi)))
+      (let ((cmp (%real-cmp fhi hi)))
         (when (or (= cmp 1) (and (= cmp 0) (not hi-inc)))
           (setq fhi (%adjacent-float fhi nil)))))
     (when (or (eq flo :+inf) (eq fhi :-inf)) (return-from %make-float-type nil))
@@ -632,7 +634,10 @@
                               (list :arr t 'character (list sz))
                               (list :arr t nil (list sz))))))
            (values (list :unknown ts))
-           (function '(:fn :all))
+           (function
+            (if (or (null args) (equal args '(* *)) (equal args '(*)))
+                '(:fn :all)
+                (%make-and (list '(:fn :all) (list :unknown ts)))))
            (otherwise (list :unknown ts)))))
       (t (list :unknown ts)))))
 
@@ -1249,6 +1254,8 @@
 
 (defun subtypep (t1 t2 &optional env)
   (declare (ignore env))
+  (when (or (eq t1 '*) (eq t2 '*))
+    (error "* is not a standalone type specifier"))
   (let ((c1 (%canon-type t1))
         (c2 (%canon-type t2)))
     (cond
@@ -1262,6 +1269,10 @@
     (cond
       ((eq rt t) obj)
       ((typep obj rt) obj)
+      ((and (fboundp '%clos-class-p) (%clos-class-p rt)
+            (member (class-name rt) '(list cons null vector simple-vector string simple-string
+                                     base-string simple-base-string bit-vector simple-bit-vector)))
+       (coerce obj (class-name rt)))
       ((eq rt 'list)
        (if (listp obj)
            obj
