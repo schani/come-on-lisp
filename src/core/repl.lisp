@@ -292,14 +292,14 @@
     (declare (ignore doc))
     (let ((decl-specials (%interp-extract-special-decls decls))
           ;; Pre-parse lambda list structure once at closure creation time!
-          (req nil) (opt nil) (rest-var nil) (keys nil) (keyp nil) (allow-other nil) (aux nil)
+          (req nil) (opt nil) (rest-var nil) (keys nil) (keyp nil) (aux nil)
           (mode :req))
       (dolist (item ll)
         (cond
           ((eq item '&optional)        (setq mode :opt))
           ((or (eq item '&rest) (eq item '&body)) (setq mode :rest))
           ((eq item '&key)             (setq mode :key keyp t))
-          ((eq item '&allow-other-keys)(setq allow-other t))
+          ((eq item '&allow-other-keys))
           ((eq item '&aux)             (setq mode :aux))
           (t
            (case mode
@@ -361,7 +361,9 @@
               (when rest-var
                 (bind-var rest-var cur-args))
               ;; Key params
-              (when (or keys allow-other)
+              (when keyp
+                (when (oddp (length cur-args))
+                  (%key-odd-error name))
                 (dolist (k keys)
                   (let ((kw (first k)) (kv (second k)) (kinit (third k)) (ksupp (fourth k))
                         (found nil) (kval nil) (p cur-args))

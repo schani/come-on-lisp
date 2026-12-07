@@ -589,21 +589,35 @@
              (values (- q 1) (+ r divisor))))
         (t (values q r))))))
 
+(defun %real-negative-p (x)
+  (if (floatp x) (%float-neg-bit-p x) (minusp x)))
+
+(defun %float-quotient-and-remainder (q r number divisor)
+  (let ((fq (float q (if (or (double-float-p number) (double-float-p divisor))
+                        1.0d0 1.0f0))))
+    (if (zerop q)
+        (values (if (eq (%real-negative-p number) (%real-negative-p divisor))
+                    fq
+                    (%negate-float fq))
+                ;; For a zero numerator, the signed product and numerator cancel.
+                (if (zerop number) (abs r) r))
+        (values fq r))))
+
 (defun ftruncate (number &optional (divisor 1))
   (multiple-value-bind (q r) (truncate number divisor)
-    (values (float q (if (floatp number) number 1.0f0)) r)))
+    (%float-quotient-and-remainder q r number divisor)))
 
 (defun ffloor (number &optional (divisor 1))
   (multiple-value-bind (q r) (floor number divisor)
-    (values (float q (if (floatp number) number 1.0f0)) r)))
+    (%float-quotient-and-remainder q r number divisor)))
 
 (defun fceiling (number &optional (divisor 1))
   (multiple-value-bind (q r) (ceiling number divisor)
-    (values (float q (if (floatp number) number 1.0f0)) r)))
+    (%float-quotient-and-remainder q r number divisor)))
 
 (defun fround (number &optional (divisor 1))
   (multiple-value-bind (q r) (round number divisor)
-    (values (float q (if (floatp number) number 1.0f0)) r)))
+    (%float-quotient-and-remainder q r number divisor)))
 
 (defun rem (number divisor)
   (multiple-value-bind (q r) (truncate number divisor)
@@ -625,7 +639,9 @@
       z))
 
 (defun phase (z)
-  (atan (imagpart z) (realpart z)))
+  (if (realp z)
+      (%ret-float-like (if (%real-negative-p z) pi 0.0d0) z)
+      (atan (imagpart z) (realpart z))))
 
 (defun cis (radians)
   (unless (realp radians) (%type-error radians 'real))
@@ -1160,7 +1176,7 @@
   (if (and (realp z) (>= z 1))
       (%ret-float-like (%rt-call-f64 26 (%to-double z)) z)
       (let ((re (realpart z))
-            (y (%to-double (imagpart z))))
+            (y (if (complexp z) (%to-double (imagpart z)) 0.0d0)))
         (multiple-value-bind (u angle v) (%inverse-circular (%to-double re) y)
           (declare (ignore u))
           (%complex-like (%dfloat-abs v) (float-sign y angle) re)))))
