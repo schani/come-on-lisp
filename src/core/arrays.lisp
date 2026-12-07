@@ -480,6 +480,21 @@
                                    fill-pointer
                                    displaced-to
                                    (displaced-index-offset 0))
+  (when (and (fixnump dimensions) (>= dimensions 0) (eq element-type t)
+             ic-p (not ie-p) (not adjustable) (not fill-pointer)
+             (not displaced-to) (listp initial-contents))
+    (let ((n (length initial-contents)))
+      (unless (= n dimensions)
+        (error "Expected ~D initial contents, got ~D" dimensions n))
+      (return-from make-array
+        (locally
+            (declare (optimize (speed 3) (safety 0)) (type fixnum n))
+          (let ((v (%alloc-vec 8 n 8)))
+            (do ((i 0 (+ i 1))
+                 (tail initial-contents (cdr tail)))
+                ((= i n) v)
+              (declare (type fixnum i))
+              (%svset v i (car tail))))))))
   (let* ((dims (if (listp dimensions) dimensions (list dimensions)))
          (rank (length dims))
          (total 1))
@@ -562,8 +577,13 @@
        (%simple-vec-set new-data 0 (row-major-aref old-arr 0)))
       ((= rank 1)
        (let ((n (min (car old-dims) (car new-dims))))
-         (dotimes (i n)
-           (%simple-vec-set new-data i (row-major-aref old-arr i)))))
+         (let ((data (if (= (%widetag-of old-arr) 20)
+                         (and (null (%obj-ref old-arr 3)) (%obj-ref old-arr 0))
+                         old-arr)))
+           (if (and (simple-vector-p data) (simple-vector-p new-data))
+               (%rt-call 63 new-data 0 data 0 (* n 8))
+               (dotimes (i n)
+                 (%simple-vec-set new-data i (row-major-aref old-arr i)))))))
       (t
        (labels ((copy-rec (od nd old-off new-off)
                   (let ((d0 (car od))
@@ -920,11 +940,15 @@
 
 ;;; Vector push / pop
 (defun vector-push (new-element vector)
+  (declare (optimize (speed 3) (safety 1)))
   (let ((fp (fill-pointer vector))
         (cap (%obj-ref vector 5)))
+    (declare (type fixnum fp cap))
     (if (< fp cap)
-        (progn
-          (setf (row-major-aref vector fp) new-element)
+        (let ((data (%obj-ref vector 0)))
+          (if (and (null (%obj-ref vector 3)) (simple-vector-p data))
+              (%svset data fp new-element)
+              (setf (row-major-aref vector fp) new-element))
           (%obj-set vector 1 (+ fp 1))
           fp)
         nil)))
@@ -1006,11 +1030,16 @@
         fp)))
 
 (defun vector-pop (vector)
+  (declare (optimize (speed 3) (safety 1)))
   (let ((fp (fill-pointer vector)))
+    (declare (type fixnum fp))
     (when (<= fp 0) (error "VECTOR-POP: fill pointer is 0"))
     (let ((nfp (- fp 1)))
       (%obj-set vector 1 nfp)
-      (row-major-aref vector nfp))))
+      (let ((data (%obj-ref vector 0)))
+        (if (and (null (%obj-ref vector 3)) (simple-vector-p data))
+            (svref data nfp)
+            (row-major-aref vector nfp))))))
 
 ;;; ============================================================================
 ;;; Bit-Vector Operations

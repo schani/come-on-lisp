@@ -1150,6 +1150,35 @@
       (check (handler-case (progn (setf (svref v i) 1) nil) (type-error () t))))
     (check (handler-case (progn (setf (svref (make-string 1) 0) 1) nil) (type-error () t)))))
 
+(deftest sequence-fast-paths
+  (let* ((right (loop for i from -20 to 20 collect i))
+         (left (list most-positive-fixnum -20 :outside 3 -20)))
+    (check= (intersection left right) '(-20 3 -20))
+    (check= (set-difference left right) (list most-positive-fixnum :outside))
+    (let ((result (union left right)))
+      (check= (subseq result 0 2) (list :outside most-positive-fixnum))
+      (check (eq (cddr result) right))))
+  (let ((right (cons most-negative-fixnum
+                     (loop for i from 1 to 40 collect i))))
+    (check= (intersection (list most-positive-fixnum most-negative-fixnum 1)
+                          right)
+            (list most-negative-fixnum 1)))
+  (let ((v (vector 1 2 3 4))
+        (visited nil))
+    (check (equalp (remove-if-not (lambda (x) (push x visited) (evenp x)) v)
+                   #(2 4)))
+    (check= visited '(4 3 2 1))
+    (check (equalp (concatenate 'vector v v) #(1 2 3 4 1 2 3 4))))
+  (let ((s (make-string 9 :initial-element #\x)))
+    (fill s #\a :start 2 :end 7)
+    (check= s "xxaaaaaxx")
+    (fill s (code-char 0) :start 3 :end 6)
+    (check (every (lambda (c) (eql (char-code c) 0)) (subseq s 3 6))))
+  (let ((list (append '(2 1 2 1 2) (make-list 32 :initial-element 3))))
+    (check= (remove-duplicates list) '(1 2 3))
+    (check= (remove-duplicates list :from-end t) '(2 1 3)))
+  (check= (maplist #'length '(a b c)) '(3 2 1)))
+
 #+col
 (deftest gc-remembered-stores
   (let ((v (make-array 65536)) (cell (list nil)) (sink (vector nil)))
