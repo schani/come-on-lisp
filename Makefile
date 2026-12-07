@@ -10,7 +10,7 @@ CORE_SRCS := $(wildcard src/core/*.lisp)
 COMP_SRCS := $(wildcard src/arch/*.lisp src/compiler/*.lisp)
 RT_SRCS   := $(wildcard src/runtime/*.lisp) src/build-executable.lisp
 
-.PHONY: all clean runtime cold col selfhost test bench lem climacs
+.PHONY: all clean runtime cold col selfhost test test-sacla test-clisp test-mop test-random test-quicklisp test-ansi test-all bench lem climacs
 
 all: build/col build/col.core
 
@@ -66,6 +66,23 @@ selfhost: build/col2 build/col2.core
 
 test: build/col build/col.core
 	./build/col --core build/col.core --non-interactive --load tests/run-tests.lisp
+
+test-sacla: build/col build/col.core
+	./build/col --core build/col.core --non-interactive --load tests/run-sacla.lisp
+
+test-clisp: build/col build/col.core
+	./build/col --core build/col.core --non-interactive --load tests/run-clisp.lisp
+
+test-mop: build/col build/col.core
+	./build/col --core build/col.core --non-interactive --load tests/run-mop-features.lisp
+
+test-random: build/col build/col.core
+	./build/col --core build/col.core --non-interactive --load tests/run-random-tests.lisp
+
+test-quicklisp: build/col build/col.core
+	./build/col --core build/col.core --non-interactive --load tests/run-quicklisp-suites.lisp
+
+test-all: test test-random test-sacla test-mop test-quicklisp test-clisp
 
 bench: build/col build/col.core
 	@echo "=== Come On Lisp (build/col.core) ==="
