@@ -334,6 +334,28 @@
   (check= (mod -7 3) 2)
   (check= (rem -7 3) -1))
 
+(deftest numeric-projection-boundaries
+  (dolist (x (list 0d0 -0d0 least-positive-double-float
+                   least-positive-normalized-double-float most-positive-double-float))
+    (check= (denominator (rational x)) (denominator (funcall (symbol-function 'rational) x)))
+    (check= (float (rationalize x) 1d0) (abs x)))
+  (dolist (i '(0 1 2 3 8 15 16 9007199254740993 -9007199254740993))
+    (check= (denominator (rational (/ (float i 1d0) 8d0)))
+            (denominator (/ (rational (float i 1d0)) 8)))
+    (check= (coerce (/ i 7) 'double-float)
+            (float (funcall (symbol-function '/) i 7) 1d0)))
+  (dolist (i '(0 1))
+    (let ((x (- (float i 1d0))))
+      (check= (float-sign (imagpart (sqrt x)))
+              (float-sign (funcall (symbol-function 'imagpart)
+                                   (funcall (symbol-function 'sqrt) x))))))
+  (let ((z #c(0.5d0 -0.25d0)))
+    (dotimes (i 2)
+      (setq z (* z #c(1d0 1d0))))
+    (check= z #c(0.5d0 1d0))
+    (check= (realpart z) 0.5d0)
+    (check= (imagpart z) 1d0)))
+
 (deftest numbers-ratios-floats-complex-bitwise
   (check= (+ 1/3 1/6) 1/2)
   (check= (* 3/4 8/9) 2/3)
