@@ -508,6 +508,18 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                 (setf mac-alist (nconc (nreverse extra) mac-alist)))))
           (list :%col-env nil mac-alist sm-alist))))))
 
+(defun expand-macro-for-compilation (expander form env)
+  (let ((macro-env (comp-env->macro-env env)))
+    (if *jit-runtime-mode*
+        (handler-case (funcall expander form macro-env)
+          (program-error (c) (error c))
+          (error (c)
+            (let ((message (format nil "Error expanding ~S: ~A" (car form) c)))
+              (warn "~A" message)
+              `(error 'cl-user::simple-program-error :format-control "~A"
+                      :format-arguments (list ,message)))))
+        (funcall expander form macro-env))))
+
 (defun col-macroexpand-1 (form env)
   (declare (optimize (speed 3) (safety 0)))
   (cond
@@ -519,16 +531,16 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                 (when (eq (car pair) op) (return pair))))))
              (cond
                (local-mac
-                (values (funcall (cdr local-mac) form (comp-env->macro-env env)) t))
+                (values (expand-macro-for-compilation (cdr local-mac) form env) t))
                ((and env (comp-env-fns env) (env-find-fn env op))
                 (values form nil)) ; shadowed by flet/labels
                (t
                 (let ((mfn (and *jit-runtime-mode* (cl:macro-function op))))
                   (if mfn
-                      (values (funcall mfn form (comp-env->macro-env env)) t)
+                      (values (expand-macro-for-compilation mfn form env) t)
                       (let ((cm (gethash op *compile-macros*)))
                         (if cm
-                            (values (funcall cm form (comp-env->macro-env env)) t)
+                            (values (expand-macro-for-compilation cm form env) t)
                             (progn
                               #+sbcl
                               (when (eq op 'sb-int:quasiquote)
@@ -689,7 +701,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                   (multiple-value-bind (cached hit) (gethash form ht)
                     (when hit
                       (return-from col-macroexpand (values cached t))))))
-              (let ((cur (funcall (cdr lm) form (comp-env->macro-env env))))
+              (let ((cur (expand-macro-for-compilation (cdr lm) form env)))
                 (loop
                   (multiple-value-bind (new ex) (col-macroexpand-1 cur env)
                     (unless ex
@@ -718,7 +730,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
               (multiple-value-bind (cached hit) (gethash form ht)
                 (when hit
                   (return-from col-macroexpand (values cached t)))))
-            (let ((cur (funcall mfn form (comp-env->macro-env env))))
+            (let ((cur (expand-macro-for-compilation mfn form env)))
               (loop
                 (multiple-value-bind (new ex) (col-macroexpand-1 cur env)
                   (unless ex
