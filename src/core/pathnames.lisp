@@ -62,9 +62,6 @@
         (push (subseq str cur i) parts)
         (setq cur (+ i 1))))))
 
-(defun %split-string-by-slash (str start end)
-  (%split-string-by-char str #\/ start end))
-
 ;;; ============================================================================
 ;;; Logical Pathname Registry
 ;;; ============================================================================
@@ -157,6 +154,43 @@
                           (+ start (if (keywordp version) (length v) end)))))))))
       (%alloc-pathname h :unspecific dir-list name type version))))
 
+(defun %physical-pathname (s len)
+  (declare (optimize (speed 3) (safety 0)) (fixnum len))
+  (let ((absolute (char= (char s 0) #\/))
+        (base (= (%widetag-of s) 9))
+        (dirs nil) (start 0) (dot nil) (name nil) (type nil))
+    (declare (fixnum start))
+    (flet ((piece (start end)
+             (declare (fixnum start end))
+             (if (and (= (- end start) 1) (char= (char s start) #\*))
+                 :wild (subseq s start end))))
+      (do ((i 0 (1+ i))) ((> i len))
+        (declare (fixnum i))
+        (let ((c (if (= i len) -1
+                     (if base (%raw-u8-ref s i) (char-code (char s i))))))
+          (declare (fixnum c))
+          (cond
+            ((or (= c -1) (= c 47))
+             (let ((size (- i start)))
+               (cond
+                 ((zerop size))
+                 ((and (= size 1) (eql dot start)))
+                 ((and (= size 2) (eql dot (1- i)) (char= (char s start) #\.))
+                  (push :up dirs))
+                 ((= c -1)
+                  (if (and dot (> (the fixnum dot) start))
+                      (setq name (piece start dot) type (piece (1+ (the fixnum dot)) i))
+                      (setq name (piece start i))))
+                 ((and (= size 2) (char= (char s start) #\*) (char= (char s (1+ start)) #\*))
+                  (push :wild-inferiors dirs))
+                 (t (push (piece start i) dirs))))
+             (setq start (1+ i) dot nil))
+            ((= c 46) (setq dot i))))))
+    (%alloc-pathname nil nil
+                     (when (or absolute dirs)
+                       (cons (if absolute :absolute :relative) (nreverse dirs)))
+                     name type nil)))
+
 (defun parse-namestring (thing &optional host (default-pathname *default-pathname-defaults*)
                                &key (start 0) end junk-allowed)
   (declare (ignore default-pathname))
@@ -180,9 +214,12 @@
                 (multiple-value-bind (p offset) (%parse-logical-namestring h rest junk-allowed)
                   (values p (if offset (+ (- e (length rest)) offset) e)))))
          ;; Check logical pathname syntax: HOST:... or explicit string host
-         (let ((colon (position #\: s))
-               (slash (position #\/ s)))
-           (when (and colon (or (null slash) (< colon slash)))
+         (let ((colon (if (= (%widetag-of s) 9)
+                          (do ((i 0 (1+ i))) ((= i len))
+                            (declare (fixnum i))
+                            (case (%raw-u8-ref s i) (58 (return i)) (47 (return nil))))
+                          (position #\: s :end (position #\/ s)))))
+           (when colon
              (let ((hpart (subseq s 0 colon)))
                (when (or (and (stringp host) (string-equal host hpart))
                          (%logical-host-p hpart))
@@ -191,43 +228,7 @@
            (when (and (stringp host) (%logical-host-p host))
              (return-from parse-namestring
                (parse-logical host s)))))
-       (let* ((abs-p (char= (char s 0) #\/))
-              (parts (%split-string-by-slash s (if abs-p 1 0) len))
-              (file-part (car (last parts)))
-              (dir-parts (butlast parts))
-              (dir-list nil)
-              (name nil)
-              (type nil))
-         ;; Build directory list
-         (let ((clean nil))
-           (dolist (dp dir-parts)
-             (cond
-               ((= (length dp) 0) nil)
-               ((string= dp ".") nil)
-               ((string= dp "..") (push :up clean))
-               ((string= dp "**") (push :wild-inferiors clean))
-               ((string= dp "*") (push :wild clean))
-               (t (push dp clean))))
-           (setq clean (nreverse clean))
-           (when (or abs-p clean)
-             (setq dir-list (cons (if abs-p :absolute :relative) clean))))
-         ;; Parse filename into name + type
-         (when (> (length file-part) 0)
-           (cond
-             ((string= file-part "..")
-              (setq dir-list (append (or dir-list (list :relative)) (list :up))))
-             ((string= file-part ".") nil)
-             (t
-              (let ((dot (position #\. file-part :from-end t)))
-                (cond
-                  ((and dot (> dot 0))
-                   (let ((n (subseq file-part 0 dot))
-                         (ty (subseq file-part (+ dot 1))))
-                     (setq name (if (string= n "*") :wild n)
-                           type (if (string= ty "*") :wild ty))))
-                  (t
-                   (setq name (if (string= file-part "*") :wild file-part))))))))
-         (values (%alloc-pathname nil nil dir-list name type nil) e))))
+       (values (%physical-pathname s len) e)))
     (t (error "PARSE-NAMESTRING: invalid argument ~S" thing))))
 
 (defun logical-pathname (pathspec)
