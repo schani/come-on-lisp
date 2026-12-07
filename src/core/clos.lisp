@@ -8,7 +8,7 @@
 (in-package #:cl-user)
 
 ;;; ============================================================================
-;;; Class Descriptor Representation (18-slot Simple-Vector)
+;;; Class Descriptor Representation (19-slot Simple-Vector)
 ;;;   0:  :%clos-class marker
 ;;;   1:  name (symbol)
 ;;;   2:  direct-superclasses (list of class descriptors)
@@ -27,6 +27,7 @@
 ;;;   15: class-slots-ht (hash-table: :class slot-name -> (cons val nil))
 ;;;   16: direct-default-initargs (alist: (initarg-kw initform initfn))
 ;;;   17: meta-slots (hash-table for custom metaclass slots on this class object, or nil)
+;;;   18: instantiated-p
 ;;; ============================================================================
 
 (defvar *clos-classes* (make-hash-table :test 'eq))
@@ -49,7 +50,7 @@
 
 (defun %clos-class-p (x)
   (and (simple-vector-p x)
-       (= (length x) 18)
+       (= (length x) 19)
        (eq (svref x 0) :%clos-class)))
 
 (defun %cls-name (c)             (svref c 1))
@@ -71,7 +72,7 @@
 (defun %cls-meta-slots (c)       (svref c 17))
 
 (defun %alloc-class-vec (name kind metaclass)
-  (let ((c (%alloc-vec 8 18 8))
+  (let ((c (%alloc-vec 8 19 8))
         (id (setq *clos-class-id-counter* (+ *clos-class-id-counter* 1))))
     (%svset c 0 :%clos-class)
     (%svset c 1 name)
@@ -91,13 +92,14 @@
     (%svset c 15 (make-hash-table :test 'eq))
     (%svset c 16 nil)
     (%svset c 17 nil)
+    (%svset c 18 nil)
     c))
 
 (defun find-class (name &optional (errorp t) env)
   (declare (ignore env))
   (let ((c (gethash name *clos-classes*)))
     (cond
-      (c c)
+      ((and c (not (eq (%cls-kind c) :forward-referenced-class))) c)
       (errorp (error "FIND-CLASS: no class named ~S" name))
       (t nil))))
 
@@ -478,8 +480,8 @@
 (defun %clos-subclassp (c1 c2)
   (when (eq c1 c2) (return-from %clos-subclassp t))
   (let ((cpl (%cls-cpl c1)))
-    (when (and (null cpl) (not (eq (%cls-kind c1) :forward-referenced-class)))
-      (ignore-errors (%finalize-class-internal c1))
+    (when (and (null cpl) (%can-finalize-p c1))
+      (%ensure-finalized c1)
       (setq cpl (%cls-cpl c1)))
     (not (null (member c2 cpl :test #'eq)))))
 
@@ -493,6 +495,8 @@
                     typespec
                     (and (symbolp typespec) (gethash typespec *clos-classes*)))))
     (when target
+      (when (eq (%cls-kind target) :forward-referenced-class)
+        (error "Undefined class ~S" (%cls-name target)))
       (%clos-subclassp (class-of obj) target))))
 
 ;;; ============================================================================
@@ -607,6 +611,7 @@
              (nslots (length esd-list))
              (evec (%alloc-vec 8 nslots 8))
              (smap (make-hash-table :test 'eq))
+             (shared (make-hash-table :test 'eq))
              (imap nil)
              (inst-idx 0)
              (ei 0))
@@ -624,7 +629,7 @@
                                   (when fn (rplaca c (funcall fn)))
                                   c))))
                   (%sd-set-location esd cell)
-                  (setf (gethash sname class-slots-ht) cell))
+                  (setf (gethash sname shared) cell))
                 (progn
                   (%sd-set-location esd inst-idx)
                   (setf (gethash sname smap) inst-idx)
@@ -633,6 +638,7 @@
             (dolist (ia (col-mop::slot-definition-initargs esd))
               (push (cons ia sname) imap))
             (setq ei (+ ei 1))))
+        (%svset cls 15 shared)
         (%svset cls 5 evec)
         (%svset cls 6 smap)
         (%svset cls 7 (nreverse imap))
@@ -737,6 +743,9 @@
         (install writer (list *class-t* class) '(value object)
                  (lambda (value object) (setf (slot-value object name) value)) :writer)))))
 
+(defun %class-has-instances-p (class)
+  (or (svref class 18) (some #'%class-has-instances-p (%cls-subclasses class))))
+
 (defun %initialize-class-options (class args)
   (let* ((mc (%cls-metaclass class))
          (missing *%clos-unbound-slot*)
@@ -745,6 +754,10 @@
          (defaults (getf args :direct-default-initargs missing))
          (name (getf args :name missing))
          (doc (getf args :documentation missing)))
+    (when (and (not (eq supers missing))
+               (not (every #'%can-finalize-p supers))
+               (%class-has-instances-p class))
+      (error "Unresolved superclass for instantiated class ~S" (%cls-name class)))
     (unless (eq name missing)
       (unless (symbolp name) (%type-error name 'symbol))
       (%svset class 1 name))
@@ -831,6 +844,9 @@
              (error 'simple-program-error
                     :format-control "DEFCLASS ~S: malformed :DOCUMENTATION option ~S"
                     :format-arguments (list name opt))))
+          ((member ok '(:name :direct-superclasses :direct-slots :direct-default-initargs))
+           (error 'simple-program-error :format-control "Invalid DEFCLASS option ~S"
+                  :format-arguments (list ok)))
           (t
            (push `',ok extra-opts)
            (push `',(cdr opt) extra-opts)))))
@@ -896,6 +912,9 @@
                  (:reader (push v readers))
                  (:writer (push v writers))
                  (:accessor (push v readers) (push (list 'setf v) writers))
+                 ((:name :readers :writers :initargs :initfunction)
+                  (error 'simple-program-error :format-control "Invalid slot option ~S"
+                         :format-arguments (list k)))
                  (otherwise
                   (let ((cell (assoc k extra-slot-opts :test #'eq)))
                     (if cell
@@ -965,30 +984,44 @@
         (when (eq (col-mop::slot-definition-name esd) slot-name)
           (return esd))))))
 
-(defun %ensure-instance-up-to-date (inst)
-  "If inst's class was redefined with more slots, grow slots-vec lazily."
+(defun %ensure-instance-up-to-date (inst object)
   (let* ((cls (%inst-layout inst))
-         (svec (%inst-ref inst 0))
-         (need (hash-table-count (%cls-slot-map cls))))
-    (when (and (simple-vector-p svec) (< (length svec) need))
-      (let ((ns (%alloc-vec 8 need 8)))
-        (dotimes (i (length svec)) (%svset ns i (svref svec i)))
-        (do ((i (length svec) (+ i 1))) ((>= i need))
-          (%svset ns i *%clos-unbound-slot*))
-        (%inst-set inst 0 ns)
-        (setq svec ns)))
-    svec))
+         (slots (%cls-eslots cls))
+         (previous (%inst-ref inst 1))
+         (values (%inst-ref inst 0)))
+    (unless (eq previous slots)
+      (let* ((indices (%cls-slot-map cls))
+             (new (make-array (hash-table-count indices) :initial-element *%clos-unbound-slot*))
+             (added nil) (discarded nil) (plist nil))
+        (maphash (lambda (name index) (declare (ignore index)) (push name added)) indices)
+        (dotimes (i (length previous))
+          (let* ((old (svref previous i))
+                 (name (col-mop::slot-definition-name old))
+                 (location (col-mop::slot-definition-location old))
+                 (value (if (consp location) (car location) (svref values location)))
+                 (index (gethash name indices)))
+            (cond (index
+                   (setq added (remove name added))
+                   (%svset new index value))
+                  ((integerp location)
+                   (push name discarded)
+                   (unless (eq value *%clos-unbound-slot*)
+                     (setq plist (list* name value plist)))))))
+        (%inst-set inst 0 new)
+        (%inst-set inst 1 slots)
+        (update-instance-for-redefined-class object added discarded plist)))
+    (%inst-ref inst 0)))
 
 (defun col-mop::standard-instance-access (inst location)
   (let* ((real (or (%unwrap-clos-instance inst) inst))
-         (svec (%inst-ref real 0)))
+         (svec (%ensure-instance-up-to-date real inst)))
     (if (consp location)
         (car location)
         (svref svec location))))
 
 (defun (setf col-mop::standard-instance-access) (new-val inst location)
   (let* ((real (or (%unwrap-clos-instance inst) inst))
-         (svec (%inst-ref real 0)))
+         (svec (%ensure-instance-up-to-date real inst)))
     (if (consp location)
         (rplaca location new-val)
         (%svset svec location new-val))
@@ -1024,10 +1057,11 @@
        (let ((lay (%inst-layout real)))
          (cond
            ((%clos-class-p lay)
+            (%ensure-instance-up-to-date real inst)
             (let ((idx (gethash slot-name (%cls-slot-map lay))))
               (cond
                 (idx
-                 (let* ((svec (%ensure-instance-up-to-date real))
+                 (let* ((svec (%inst-ref real 0))
                         (val (svref svec idx)))
                    (if (eq val *%clos-unbound-slot*)
                        (values (slot-unbound lay inst slot-name))
@@ -1067,10 +1101,11 @@
        (let ((lay (%inst-layout real)))
          (cond
            ((%clos-class-p lay)
+            (%ensure-instance-up-to-date real inst)
             (let ((idx (gethash slot-name (%cls-slot-map lay))))
               (cond
                 (idx
-                 (let ((svec (%ensure-instance-up-to-date real)))
+                 (let ((svec (%inst-ref real 0)))
                    (%svset svec idx new-val)
                    new-val))
                 (t
@@ -1102,9 +1137,10 @@
        (let ((lay (%inst-layout real)))
          (cond
            ((%clos-class-p lay)
+            (%ensure-instance-up-to-date real inst)
             (let ((idx (gethash slot-name (%cls-slot-map lay))))
               (cond
-                (idx (not (eq (svref (%ensure-instance-up-to-date real) idx) *%clos-unbound-slot*)))
+                (idx (not (eq (svref (%inst-ref real 0) idx) *%clos-unbound-slot*)))
                 (t
                  (let ((cell (gethash slot-name (%cls-class-slots lay))))
                    (if cell
@@ -1129,10 +1165,11 @@
          (error "SLOT-MAKUNBOUND: ~S is not a CLOS instance" inst))
        (let ((lay (%inst-layout real)))
          (if (%clos-class-p lay)
-             (let ((idx (gethash slot-name (%cls-slot-map lay))))
+             (let ((svec (%ensure-instance-up-to-date real inst))
+                   (idx (gethash slot-name (%cls-slot-map lay))))
                (cond
                  (idx
-                  (%svset (%ensure-instance-up-to-date real) idx *%clos-unbound-slot*)
+                  (%svset svec idx *%clos-unbound-slot*)
                   inst)
                  (t
                   (let ((cell (gethash slot-name (%cls-class-slots lay))))
@@ -1209,10 +1246,12 @@
           (return-from %default-allocate-instance (%alloc-instance layout (length (svref layout 2)))))))
     (let* ((nslots (hash-table-count (%cls-slot-map cls)))
            (svec (%alloc-vec 8 nslots 8))
-           (inst (%alloc-instance cls 1)))
+           (inst (%alloc-instance cls 2)))
       (dotimes (i nslots)
         (%svset svec i *%clos-unbound-slot*))
       (%inst-set inst 0 svec)
+      (%inst-set inst 1 (%cls-eslots cls))
+      (%svset cls 18 t)
       (when (%clos-subclassp cls *class-method*)
         (return-from %default-allocate-instance (%allocate-method cls inst)))
       (when (%clos-subclassp cls *class-class*)
@@ -1327,12 +1366,13 @@
          (new-cls (if (symbolp new-class) (find-class new-class) new-class)))
     (%ensure-finalized new-cls)
     ;; Make a shallow snapshot of old instance for update-instance-for-different-class
-    (let* ((old-svec (%inst-ref real 0))
+    (let* ((old-svec (%ensure-instance-up-to-date real inst))
            (old-copy-svec (%alloc-vec 8 (length old-svec) 8))
-           (old-copy (%alloc-instance old-cls 1)))
+           (old-copy (%alloc-instance old-cls 2)))
       (dotimes (i (length old-svec))
         (%svset old-copy-svec i (svref old-svec i)))
       (%inst-set old-copy 0 old-copy-svec)
+      (%inst-set old-copy 1 (%cls-eslots old-cls))
       ;; Build new slots vector with matching bound slots preserved
       (let* ((new-eslots (%cls-eslots new-cls))
              (new-inst-nslots (hash-table-count (%cls-slot-map new-cls)))
@@ -1349,6 +1389,8 @@
         ;; Mutate layout (slot -1!) and slots-vector (slot 0) IN PLACE!
         (%inst-set real -1 new-cls)
         (%inst-set real 0 new-svec)
+        (%inst-set real 1 new-eslots)
+        (%svset new-cls 18 t)
         (apply #'update-instance-for-different-class old-copy inst initargs)
         inst))))
 
@@ -1530,7 +1572,7 @@
                                `(lambda (&rest %em-ca)
                                   (let ((*%clos-current-args* %em-ca))
                                     ,(second nm)))
-                               (list 'quote (svref nm 3))))
+                               (list 'quote nm)))
                          next-ms)))
     `(let ((*%clos-next-methods* (list ,@n-forms)))
        ,(if (and (consp m) (eq (car m) 'make-method))
@@ -1586,7 +1628,7 @@
   (let ((next-fn (car *%clos-next-methods*))
         (*%clos-next-methods* (cdr *%clos-next-methods*))
         (args (if new-args new-args *%clos-current-args*)))
-    (apply next-fn args)))
+    (apply (if (%clos-method-p next-fn) (svref next-fn 3) next-fn) args)))
 
 (defun %invoke-next-method (next-ms orig-args gf new-args)
   (let ((args (if new-args new-args orig-args)))
@@ -1601,7 +1643,7 @@
           (*%clos-next-methods* (cdr next-ms))
           (*%clos-current-args* args)
           (*%clos-current-gf* gf))
-      (apply next-fn args))))
+      (apply (if (%clos-method-p next-fn) (svref next-fn 3) next-fn) args))))
 
 (defun %spec-matches-p (spec arg arg-cls)
   (cond
@@ -1703,8 +1745,8 @@
           (let ((q (svref m 1))
                 (fn (svref m 3)))
             (cond
-              ((null q) (push fn primaries))
-              ((equal q '(:around)) (push fn arounds))
+              ((null q) (push m primaries))
+              ((equal q '(:around)) (push m arounds))
               ((equal q '(:before)) (push fn befores))
               ((equal q '(:after)) (push fn afters))
               (t (invalid-method-error m "Invalid standard method qualifiers ~S" q)))))
@@ -1716,17 +1758,17 @@
           (error "No primary method for generic function ~S" (svref gf-desc 0)))
         ;; Fast path: single primary method, no before/after/around!
         (when (and (null arounds) (null befores) (null afters) (null (cdr primaries)))
-          (return-from %effective-method-function (car primaries)))
+          (return-from %effective-method-function (svref (car primaries) 3)))
         (let ((core-fn
                 (if (and (null befores) (null afters))
-                    (let ((p0 (car primaries))
+                    (let ((p0 (svref (car primaries) 3))
                           (prest (cdr primaries)))
                       (lambda (&rest call-args)
                         (let ((*%clos-next-methods* prest)
                               (*%clos-current-args* call-args)
                               (*%clos-current-gf* gf-fn))
                           (apply p0 call-args))))
-                    (let ((p0 (car primaries))
+                    (let ((p0 (svref (car primaries) 3))
                           (prest (cdr primaries))
                           (rev-afters (reverse afters)))
                       (lambda (&rest call-args)
@@ -1739,9 +1781,14 @@
                           (dolist (af rev-afters) (apply af call-args))))))))
           (if (null arounds)
               core-fn
-              (let* ((chain (append arounds (list core-fn)))
-                     (a0 (car chain))
+              (let* ((core-method (%allocate-method *class-standard-method* nil))
+                     (chain (append arounds (list core-method)))
+                     (a0 (svref (car chain) 3))
                      (arest (cdr chain)))
+                (%svset core-method 3 core-fn)
+                (%svset core-method 8 (lambda (args next)
+                                        (declare (ignore next))
+                                        (apply core-fn args)))
                 (lambda (&rest call-args)
                   (let ((*%clos-next-methods* arest)
                         (*%clos-current-args* call-args)
@@ -2011,9 +2058,7 @@
     ((%eql-spec-p spec) spec)
     ((and (consp spec) (eq (car spec) 'eql))
      (col-mop::intern-eql-specializer (second spec)))
-    ((symbolp spec)
-     (or (gethash spec *clos-classes*)
-         (%ensure-forward-referenced-class spec)))
+    ((symbolp spec) (find-class spec))
     ((%clos-class-p spec) spec)
     (t (error "DEFMETHOD: invalid specializer ~S" spec))))
 
@@ -2482,8 +2527,14 @@
   (apply #'change-class instance (find-class new-class) initargs))
 
 (defgeneric make-instances-obsolete (class))
-(defmethod make-instances-obsolete ((class class)) class)
-(defmethod make-instances-obsolete ((class symbol)) (find-class class))
+(defmethod make-instances-obsolete ((class class))
+  (when (%cls-finalized-p class)
+    (%svset class 5 (copy-seq (%cls-eslots class))))
+  (dolist (sub (%cls-subclasses class)) (make-instances-obsolete sub))
+  class)
+(defmethod make-instances-obsolete ((class symbol))
+  (make-instances-obsolete (find-class class))
+  class)
 
 (defgeneric no-applicable-method (gf &rest args))
 (defmethod no-applicable-method (gf &rest args)
@@ -2997,7 +3048,7 @@
 (setq *%clos-custom-svuc-p* nil)
 
 (defun col-mop::ensure-class (name &rest keys)
-  (let ((class (find-class name nil)))
+  (let ((class (gethash name *clos-classes*)))
     (apply #'col-mop::ensure-class-using-class (and class (eq (%cls-name class) name) class) name keys)))
 
 (defun %ensure-class (name supers slots defaults &key metaclass extra-options initargs)

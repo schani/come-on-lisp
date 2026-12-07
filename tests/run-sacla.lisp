@@ -14,6 +14,18 @@
     "should-sequence" "should-string" "should-symbol" "desirable-printer"
     "x-sequence"))
 
+(defparameter *sacla-upstream-bugs*
+  '(("must-reader" 1313
+     ;; A false #+ consumes the next form. READ-FROM-STRING then signals EOF.
+     (handler-case (null (let ((*features* '())) (read-from-string "#+test1 a")))
+       (error () nil)))
+    ("should-array" 2
+     ;; Strings are arrays, so ADJUSTABLE-ARRAY-P must accept them.
+     (progn (handler-case (progn (adjustable-array-p "not-a-symbol"))
+              (type-error nil t)
+              (error nil nil)
+              (:no-error (&rest rest) (declare (ignore rest)) nil))))))
+
 (defun sacla-display (object escape)
   (handler-case
       (let ((*print-circle* t) (*print-readably* nil) (*print-pretty* nil)
@@ -44,7 +56,7 @@
     (write-line line)
     (finish-output)))
 
-(defun sacla-worker (name offset)
+(defun sacla-worker (name offset index)
   (let* ((directory (merge-pathnames "../external/clisp/sacla-tests/" *load-truename*))
          (path (make-pathname :name name :type "lisp" :defaults directory))
          (*package* (make-package "SACLA-TEST" :use '("CL" "CL-USER")))
@@ -67,31 +79,37 @@
                                (error (condition) (read-failure condition)))))
                    (when (eq form eof) (return))
                    (sacla-send (list :try (file-position input) (sacla-display form t)))
-                   (multiple-value-bind (actual condition)
-                       (let ((*standard-output* (make-broadcast-stream))
-                             (*error-output* (make-broadcast-stream)))
-                         (sacla-eval form condition-tests-p))
-                     (sacla-send
-                      (list :result
-                            (cond (condition (format nil "~A ~A" (type-of condition)
-                                                     (sacla-display condition nil)))
-                                  ((null actual) "NIL")))))))
+                   (incf index)
+                   (if (some (lambda (bug)
+                               (and (string= name (first bug)) (= index (second bug))
+                                    (equal form (third bug))))
+                             *sacla-upstream-bugs*)
+                       (sacla-send '(:skip))
+                       (multiple-value-bind (actual condition)
+                           (let ((*standard-output* (make-broadcast-stream))
+                                 (*error-output* (make-broadcast-stream)))
+                             (sacla-eval form condition-tests-p))
+                         (sacla-send
+                          (list :result
+                                (cond (condition (format nil "~A ~A" (type-of condition)
+                                                         (sacla-display condition nil)))
+                                      ((null actual) "NIL"))))))))
                (sacla-send '(:done)))
           (close input))))))
 
-(defun sacla-worker-args (name offset)
+(defun sacla-worker-args (name offset index)
   (let* ((args (col:command-line-arguments))
          (core (second (member "--core" (rest args) :test #'string=))))
     (append (list (first args))
             (when core (list "--core" core))
             (list "--non-interactive"
-                  "--eval" (format nil "(defparameter *sacla-worker* '(~S ~D))" name offset)
+                  "--eval" (format nil "(defparameter *sacla-worker* '(~S ~D ~D))" name offset index)
                   "--load" (namestring *load-truename*)))))
 
-(defun sacla-monitor (name offset timeout receive)
+(defun sacla-monitor (name offset index timeout receive)
   (multiple-value-bind (reader writer) (col:pipe)
     (unless reader (error "Cannot open SACLA worker pipe"))
-    (let ((pid (col:spawn-process (sacla-worker-args name offset)
+    (let ((pid (col:spawn-process (sacla-worker-args name offset index)
                                   :stdout-fd writer :close-fds (list reader writer)))
           (timed-out nil)
           (reaped nil))
@@ -129,13 +147,13 @@
           (col:waitpid pid))))))
 
 (defun sacla-file (name trace timeout)
-  (let ((offset 0) (total 0) (failed 0) (active nil) (complete nil) (problem nil))
+  (let ((offset 0) (total 0) (failed 0) (skipped 0) (active nil) (complete nil) (problem nil))
     (format t "~&RUN ~A~%" name)
     (finish-output)
     (loop
       (let ((status
               (sacla-monitor
-               name offset timeout
+               name offset total timeout
                (lambda (message)
                  (destructuring-bind (kind &rest data) message
                    (ecase kind
@@ -150,6 +168,10 @@
                         (format t "~&FAIL ~A #~D ~A => ~A~%"
                                 name total active (first data)))
                       (setf active nil))
+                     (:skip
+                      (incf skipped)
+                      (format t "~&SKIP (upstream SACLA bug) ~A #~D ~A~%" name total active)
+                      (setf active nil))
                      (:done (setf complete t))
                      (:incomplete (setf problem (first data)))))))))
         (cond (complete (return))
@@ -163,7 +185,7 @@
               (t
                (format t "~&INCOMPLETE ~A after #~D => ~A~%" name total (or problem status))
                (return)))))
-    (values total failed complete)))
+    (values (- total skipped) failed skipped complete)))
 
 (defun run-sacla ()
   (let* ((selected (col:getenv "SACLA_FILE"))
@@ -172,6 +194,7 @@
          (timeout (if timeout-text (ignore-errors (parse-integer timeout-text)) 1000))
          (total 0)
          (failed 0)
+         (skipped 0)
          (incomplete 0))
     (unless (and timeout (<= 1 timeout #x7fffffff))
       (format t "~&Invalid SACLA_TIMEOUT_MS ~S~%" timeout-text)
@@ -180,16 +203,17 @@
       (format t "~&Unknown SACLA_FILE ~S~%" selected)
       (cl-user::quit 1))
     (dolist (name (if selected (list selected) *sacla-files*))
-      (multiple-value-bind (count failures complete)
+      (multiple-value-bind (count failures skips complete)
           (sacla-file name trace timeout)
         (incf total count)
         (incf failed failures)
+        (incf skipped skips)
         (unless complete (incf incomplete))
-        (format t "~&RESULT ~A ~D/~D passed, ~D failed~A~%"
-                name (- count failures) count failures
+        (format t "~&RESULT ~A ~D/~D passed, ~D failed, ~D skipped~A~%"
+                name (- count failures) count failures skips
                 (if complete "" " (incomplete)"))))
-    (format t "~&TOTAL ~D/~D passed, ~D failed, ~D incomplete files~%"
-            (- total failed) total failed incomplete)
+    (format t "~&TOTAL ~D/~D passed, ~D failed, ~D skipped, ~D incomplete files~%"
+            (- total failed) total failed skipped incomplete)
     (finish-output)
     (cl-user::quit (if (and (zerop failed) (zerop incomplete)) 0 1))))
 

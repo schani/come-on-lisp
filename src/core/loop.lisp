@@ -91,6 +91,8 @@
   (cond
     ((and (consp rest) (%loop-kw-p (car rest) "OF-TYPE"))
      (values (cadr rest) (cddr rest)))
+    ((and (consp rest) (consp (car rest)))
+     (values (car rest) (cdr rest)))
     ((and (consp rest) (%loop-kw-in (car rest) '("FIXNUM" "FLOAT" "T" "NIL" "INTEGER" "DOUBLE-FLOAT" "SINGLE-FLOAT")))
      (values (car rest) (cdr rest)))
     (t (values nil rest))))
@@ -120,11 +122,13 @@
         (user-vars nil)     ; list of user-bound variable symbols (for duplicate check!)
         (loop-decls nil)    ; list of type declarations for internal loop vars
         (initially nil)     ; list of forms
+        (first-body-test nil)
         (pre-tests nil)     ; list of forms (run at top of each iteration before body)
         (body-forms nil)    ; list of body forms
         (step-forms nil)    ; list of forms (run at end of each iteration)
         (driver-bindings nil)
         (driver-assignments nil)
+        (driver-limits nil)
         (finally nil)       ; list of forms
         (default-acc nil)   ; (kind var tail-var-or-nil)
         (named-accs nil)    ; alist of (var . (kind var tail-var-or-nil))
@@ -133,6 +137,12 @@
     (labels ((peek () (car cur))
            (next () (prog1 (car cur) (setq cur (cdr cur))))
            (add-binding (v init) (push (list v init) bindings))
+           (add-body-test (form)
+             (if body-forms
+                 (push form body-forms)
+                 (progn
+                   (unless first-body-test (setq first-body-test form))
+                   (push form pre-tests))))
            (register-user-var (v)
              (when (and v (symbolp v))
                (when (member v user-vars :test #'eq)
@@ -200,9 +210,12 @@
                       (let ((fs nil))
                         (tagbody
                          dlp
-                           (when (and cur (not (%loop-clause-start-p (peek))))
+                           (when (consp (peek))
                              (push (next) fs)
                              (go dlp)))
+                        (unless fs
+                          (error 'simple-program-error :format-control "Missing compound form after ~S"
+                                 :format-arguments (list kw)))
                         `(progn ,@(nreverse fs))))
 
                      ;; RETURN
@@ -386,7 +399,8 @@
                      ((%loop-kw-p kw "UNTIL")
                       `(when ,(next) (go %loop-end)))
 
-                     (t (error "LOOP: unexpected clause keyword ~S" kw)))))
+                     (t (error 'simple-program-error :format-control "Unexpected LOOP clause ~S"
+                               :format-arguments (list kw))))))
 
                (assign-driver (var expr)
                  (let ((temp (gensym "LDRIVER-")))
@@ -407,9 +421,9 @@
                                (step-fn (when has-by (next) (next)))
                                (cell (gensym "LIN-")))
                           (add-binding cell list-expr)
-                          (dolist (v (%loop-dvar-vars var))
-                            (register-user-var v)
-                            (push (list v nil) driver-bindings))
+                          (dolist (v (%loop-dvar-vars var)) (register-user-var v))
+                          (dolist (binding (%loop-dvar-bindings var `(car ,cell)))
+                            (push binding driver-bindings))
                           (push `(when (null ,cell) (go %loop-end)) pre-tests)
                           (assign-driver var `(car ,cell))
                           (push (if (and has-by
@@ -429,8 +443,8 @@
                           (dolist (v (%loop-dvar-vars var))
                             (register-user-var v)
                             (push (list v nil) driver-bindings))
-                          (push `(unless (consp ,cell) (go %loop-end)) pre-tests)
-                          (assign-driver var cell)
+                          (assign-driver var `(and (consp ,cell) ,cell))
+                          (push `(unless (consp ,cell) (go %loop-end)) driver-limits)
                           (push (if (and has-by
                                          (not (equal step-fn '#'cdr))
                                          (not (equal step-fn ''cdr)))
@@ -474,15 +488,18 @@
                         (let* ((init-expr (next))
                                (has-then (%loop-kw-p (peek) "THEN"))
                                (step-expr (when has-then (next) (next)))
-                               (first-flag (when has-then (gensym "LFIRST-"))))
+                               (first-flag (when has-then (gensym "LFIRST-")))
+                               (init-fn (when has-then (gensym "LINIT-"))))
                           (dolist (v (%loop-dvar-vars var))
                             (register-user-var v)
                             (push (list v nil) driver-bindings))
-                          (when has-then (add-binding first-flag t))
+                          (when has-then
+                            (add-binding first-flag t)
+                            (add-binding init-fn `(lambda () ,init-expr)))
                           (assign-driver var
                                          (if has-then
                                              `(if ,first-flag
-                                                  (progn (setq ,first-flag nil) ,init-expr)
+                                                  (progn (setq ,first-flag nil) (funcall ,init-fn))
                                                   ,step-expr)
                                              init-expr))))
 
@@ -633,15 +650,17 @@
                                            ((eq end-kind :below)  `(>= ,cnt-var ,lim-var))
                                            ((eq end-kind :downto) `(< ,cnt-var ,lim-var))
                                            ((eq end-kind :above)  `(<= ,cnt-var ,lim-var)))))
-                                (push `(when ,cmp (go %loop-end)) pre-tests)))
+                                (push `(when ,cmp (go %loop-end)) driver-limits)))
                             (when (and var (symbolp var))
                               (assign-driver var cnt-var))
                             (push (if (eq dir :down)
-                                      `(setq ,cnt-var (- ,cnt-var ,sv))
-                                      `(setq ,cnt-var (+ ,cnt-var ,sv)))
+                                      `(setq ,cnt-var (- ,(or var cnt-var) ,sv))
+                                      `(setq ,cnt-var (+ ,(or var cnt-var) ,sv)))
                                   step-forms))))
 
-                       (t (error "LOOP: unsupported FOR preposition ~S" prep))))))
+                       (t (error 'simple-program-error
+                                 :format-control "LOOP: unsupported FOR preposition ~S"
+                                 :format-arguments (list prep)))))))
 
                (parse-top-clauses ()
                  (tagbody
@@ -682,7 +701,7 @@
                                     (dolist (pair (%loop-dvar-typed-bindings wvar ts))
                                       (add-binding (car pair) (cadr pair))))
                                    ((symbolp wvar)
-                                    (when wvar (add-binding wvar winit)))
+                                    (add-binding (or wvar (gensym "LWITH-")) winit))
                                    (t
                                     (dolist (pair (%loop-dvar-bindings wvar winit))
                                       (add-binding (car pair) (cadr pair))))))
@@ -724,7 +743,8 @@
                               (parse-for-clause)
                               (go flp)))
                          (setq bindings (nconc driver-bindings bindings)
-                               pre-tests (nconc driver-assignments pre-tests)
+                               pre-tests (nconc driver-limits driver-assignments pre-tests)
+                               driver-limits nil
                                driver-bindings nil
                                driver-assignments nil))
 
@@ -732,7 +752,7 @@
                          (next)
                          (let ((cnt (gensym "LREP-")))
                            (add-binding cnt (next))
-                           (push `(when (<= ,cnt 0) (go %loop-end)) pre-tests)
+                           (add-body-test `(when (<= ,cnt 0) (go %loop-end)))
                            (push `(setq ,cnt (- ,cnt 1)) step-forms)))
 
                         ((%loop-kw-p kw "INITIALLY")
@@ -755,17 +775,11 @@
 
                         ((%loop-kw-p kw "WHILE")
                          (next)
-                         (let ((form `(unless ,(next) (go %loop-end))))
-                           (if body-forms
-                               (push form body-forms)
-                               (push form pre-tests))))
+                         (add-body-test `(unless ,(next) (go %loop-end))))
 
                         ((%loop-kw-p kw "UNTIL")
                          (next)
-                         (let ((form `(when ,(next) (go %loop-end))))
-                           (if body-forms
-                               (push form body-forms)
-                               (push form pre-tests))))
+                         (add-body-test `(when ,(next) (go %loop-end))))
 
                         (t
                          (push (parse-action-clause) body-forms))))
@@ -779,19 +793,33 @@
               ((null default-acc) nil)
               ((eq (first default-acc) :bool) t)
               (t (second default-acc)))))
-      `(block ,block-name
-         (let* ,(nreverse bindings)
+      (let* ((tests (nreverse pre-tests))
+             (main-tests (member first-body-test tests :test #'eq))
+             (init-state (when initially (gensym "LINITIAL-")))
+             (exhausted (when initially (gensym "LEXHAUSTED-"))))
+        `(block ,block-name
+         (let* (,@(nreverse bindings) ,@(when initially `((,init-state :start))))
            ,@(when loop-decls `((declare ,@(nreverse loop-decls))))
-           ,@(nreverse initially)
            (tagbody
             %loop-next
-              ,@(nreverse pre-tests)
+              ,@(ldiff tests main-tests)
+              ,@(when initially `((when ,init-state (go %loop-initially)) %loop-body))
+              ,@main-tests
               ,@(nreverse body-forms)
               ,@(nreverse step-forms)
               (go %loop-next)
-            %loop-end)
+            %loop-end
+              ,@(when initially
+                  `((unless ,init-state (go %loop-done))
+                    (setq ,init-state :exhausted)
+                    %loop-initially
+                    (let ((,exhausted (eq ,init-state :exhausted)))
+                      (setq ,init-state nil)
+                      ,@(nreverse initially)
+                      (unless ,exhausted (go %loop-body)))
+                    %loop-done)))
            ,@(nreverse finally)
-           ,default-result)))))
+           ,default-result))))))
 
 ) ; end eval-when
 
