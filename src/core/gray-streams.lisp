@@ -147,33 +147,18 @@
 (defmethod col-gray::stream-listen ((stream col-gray::fundamental-stream))
   nil)
 
+(defun %gray-read-line (stream)
+  (let ((chars (make-array 64 :fill-pointer 0 :adjustable t)))
+    (do ((ch (col-gray::stream-read-char stream) (col-gray::stream-read-char stream)))
+        ((or (eq ch :eof) (char= ch #\Newline))
+         (values (replace (make-string (length chars)) chars) (eq ch :eof)))
+      (vector-push-extend ch chars))))
+
 (defgeneric col-gray::stream-read-line (stream))
 (defmethod col-gray::stream-read-line ((stream col-gray::fundamental-character-input-stream))
-  (let ((buf (make-array 64 :element-type 'character :fill-pointer 0 :adjustable t)))
-    (tagbody
-     lp
-       (let ((ch (col-gray::stream-read-char stream)))
-         (cond
-           ((eq ch :eof)
-            (return-from col-gray::stream-read-line (values (copy-seq buf) t)))
-           ((char= ch #\Newline)
-            (return-from col-gray::stream-read-line (values (copy-seq buf) nil)))
-           (t
-            (vector-push-extend ch buf)
-            (go lp)))))))
+  (%gray-read-line stream))
 (defmethod col-gray::stream-read-line ((stream col-gray::fundamental-stream))
-  (let ((buf (make-array 64 :element-type 'character :fill-pointer 0 :adjustable t)))
-    (tagbody
-     lp
-       (let ((ch (col-gray::stream-read-char stream)))
-         (cond
-           ((eq ch :eof)
-            (return-from col-gray::stream-read-line (values (copy-seq buf) t)))
-           ((char= ch #\Newline)
-            (return-from col-gray::stream-read-line (values (copy-seq buf) nil)))
-           (t
-            (vector-push-extend ch buf)
-            (go lp)))))))
+  (%gray-read-line stream))
 
 (defgeneric col-gray::stream-clear-input (stream))
 (defmethod col-gray::stream-clear-input ((stream col-gray::fundamental-stream))
@@ -273,9 +258,9 @@
 ;;; Sequence & File-Position Extensions (trivial-gray-streams)
 ;;; ============================================================================
 
-(defgeneric col-gray::stream-read-sequence (stream sequence start end &key &allow-other-keys))
+(defgeneric col-gray::stream-read-sequence (stream sequence &optional start end))
 (defmethod col-gray::stream-read-sequence ((stream col-gray::fundamental-character-input-stream)
-                                           sequence start end &key)
+                                           sequence &optional start end)
   (let ((e (or end (length sequence))))
     (do ((i (or start 0) (+ i 1)))
         ((>= i e) i)
@@ -283,7 +268,7 @@
         (when (eq ch :eof) (return i))
         (setf (elt sequence i) ch)))))
 (defmethod col-gray::stream-read-sequence ((stream col-gray::fundamental-binary-input-stream)
-                                           sequence start end &key)
+                                           sequence &optional start end)
   (let ((e (or end (length sequence))))
     (do ((i (or start 0) (+ i 1)))
         ((>= i e) i)
@@ -291,7 +276,7 @@
         (when (eq b :eof) (return i))
         (setf (elt sequence i) b)))))
 (defmethod col-gray::stream-read-sequence ((stream col-gray::fundamental-stream)
-                                           sequence start end &key)
+                                           sequence &optional start end)
   (let ((e (or end (length sequence)))
         (is-char (or (stringp sequence) (eq (stream-element-type stream) 'character))))
     (do ((i (or start 0) (+ i 1)))
@@ -302,9 +287,9 @@
         (when (eq v :eof) (return i))
         (setf (elt sequence i) v)))))
 
-(defgeneric col-gray::stream-write-sequence (stream sequence start end &key &allow-other-keys))
+(defgeneric col-gray::stream-write-sequence (stream sequence &optional start end))
 (defmethod col-gray::stream-write-sequence ((stream col-gray::fundamental-character-output-stream)
-                                            sequence start end &key)
+                                            sequence &optional start end)
   (let ((s (or start 0))
         (e (or end (length sequence))))
     (if (stringp sequence)
@@ -313,13 +298,13 @@
             ((>= i e) sequence)
           (col-gray::stream-write-char stream (elt sequence i))))))
 (defmethod col-gray::stream-write-sequence ((stream col-gray::fundamental-binary-output-stream)
-                                            sequence start end &key)
+                                            sequence &optional start end)
   (let ((e (or end (length sequence))))
     (do ((i (or start 0) (+ i 1)))
         ((>= i e) sequence)
       (col-gray::stream-write-byte stream (elt sequence i)))))
 (defmethod col-gray::stream-write-sequence ((stream col-gray::fundamental-stream)
-                                            sequence start end &key)
+                                            sequence &optional start end)
   (let ((e (or end (length sequence)))
         (is-char (or (stringp sequence) (eq (stream-element-type stream) 'character))))
     (do ((i (or start 0) (+ i 1)))
@@ -356,6 +341,7 @@
           (:close                (close stream :abort a1))
           (:write-char           (col-gray::stream-write-char stream a1))
           (:write-string         (col-gray::stream-write-string stream a1 a2 a3))
+          (:line-column          (col-gray::stream-line-column stream))
           (:terpri               (col-gray::stream-terpri stream))
           (:fresh-line           (col-gray::stream-fresh-line stream))
           (:finish-output        (col-gray::stream-finish-output stream))

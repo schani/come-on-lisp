@@ -900,6 +900,47 @@
   (setf (gethash (cons x doc-type) *%documentation-table*) new-val)
   new-val)
 
+(defmethod documentation ((object col-mop::metaobject) (doc-type (eql t)))
+  (values (gethash object *clos-documentation*)))
+
+(defmethod (setf documentation) (value (object col-mop::metaobject) (doc-type (eql t)))
+  (setf (gethash object *clos-documentation*) value))
+
+(defmethod documentation ((class class) (doc-type (eql 'type)))
+  (documentation class t))
+
+(defmethod (setf documentation) (value (class class) (doc-type (eql 'type)))
+  (setf (documentation class t) value))
+
+(defmethod documentation ((name symbol) (doc-type (eql 'type)))
+  (let ((class (find-class name nil)))
+    (if class (documentation class t) (call-next-method))))
+
+(defmethod (setf documentation) (value (name symbol) (doc-type (eql 'type)))
+  (let ((class (find-class name nil)))
+    (if class (setf (documentation class t) value) (call-next-method))))
+
+(defmethod documentation ((slot col-mop::slot-definition) (doc-type (eql t)))
+  (%sd-doc slot))
+
+(defmethod (setf documentation) (value (slot col-mop::slot-definition) (doc-type (eql t)))
+  (if (%slot-def-p slot) (%svset slot 11 value) (%raw-set-slot-value value slot 'col-mop::%documentation))
+  value)
+
+(defmethod documentation ((gf generic-function) (doc-type (eql 'function)))
+  (documentation gf t))
+
+(defmethod (setf documentation) (value (gf generic-function) (doc-type (eql 'function)))
+  (setf (documentation gf t) value))
+
+(defmethod documentation ((name symbol) (doc-type (eql 'function)))
+  (let ((gf (gethash name *clos-generic-functions*)))
+    (if gf (documentation (svref gf 8) t) (call-next-method))))
+
+(defmethod (setf documentation) (value (name symbol) (doc-type (eql 'function)))
+  (let ((gf (gethash name *clos-generic-functions*)))
+    (if gf (setf (documentation (svref gf 8) t) value) (call-next-method))))
+
 (defgeneric describe-object (object stream))
 (defmethod describe-object (obj stream)
   (format stream "~&~S~%  [type: ~S]~%" obj (type-of obj))
