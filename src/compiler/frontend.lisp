@@ -1178,6 +1178,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
        (error "Compiler bug: uncaptured outer variable ~S in ~S" sym (ir-func-name fn)))
       ((keywordp sym)
        (emit-const-literal fn bb sym))
+      #+col
+      ((and *jit-runtime-mode* (constantp sym) (boundp sym)
+            (numberp (symbol-value sym)))
+       (emit-const-literal fn bb (symbol-value sym)))
       (t
        (multiple-value-bind (cval found) (gethash sym *compile-constants*)
          (if found
@@ -1272,6 +1276,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
           :logand-generic :logior-generic :logxor-generic :ash-generic :aref-generic :aref2-generic
           :checked-svset :alloc-small-string :alloc-sized-sv) t)
         (:call-sym (member (ir-insn-aux def) '(cl:sbit cl:float cl:sin cl:cos)))
+        (:checked-vector-ref t)
         (:call (let ((callee (ir-val-def (first (ir-insn-args def)))))
                  (and callee (eq (ir-insn-op callee) :sym-setf-fn)
                       (equal (ir-insn-aux callee) '(setf sbit)))))))))
@@ -1913,19 +1918,9 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                  (cur-bb bb)
                  (safe-p (> (comp-env-safety env) 0)))
              (dolist (cop ops)
-               (if (and safe-p (not (type-subtypep (ir-val-type cur) :list)))
-                   (let ((ok-bb (ir-new-block fn :list-ok))
-                         (err-bb (ir-new-block fn :list-err))
-                         (pred (ir-emit fn cur-bb :listp :args (list cur) :rep :tagged :type :symbol)))
-                     (ir-emit fn cur-bb :cond-br :args (list pred) :aux (cons ok-bb err-bb) :has-dst nil)
-                     (let ((err-sym-v (emit-const-literal fn err-bb 'cl-user::%type-error))
-                           (ty-v (emit-const-literal fn err-bb 'list)))
-                       (ir-emit fn err-bb :call-sym :args (list err-sym-v cur ty-v) :aux 'cl-user::%type-error
-                                :rep :tagged :type :top)
-                       (ir-emit fn err-bb :ret :args (list (emit-const-literal fn err-bb nil)) :has-dst nil))
-                     (setf cur-bb ok-bb
-                           cur (ir-emit fn cur-bb cop :args (list cur) :rep :tagged :type :top)))
-                   (setf cur (ir-emit fn cur-bb cop :args (list cur) :rep :tagged :type :top))))
+               (when (and safe-p (not (type-subtypep (ir-val-type cur) :list)))
+                 (setf cur (ir-emit fn cur-bb :check-list :args (list cur) :type :list)))
+               (setf cur (ir-emit fn cur-bb cop :args (list cur) :rep :tagged :type :top)))
              (values t cur cur-bb)))))
       (:list
        (when (and (eq op-sym 'cl:list) (<= n 8) (not (eq op-sym (ir-func-name fn))))
@@ -1967,10 +1962,18 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
        (when (= n 2)
          (multiple-value-bind (vs bb) (compile-args-list args env)
            (values t (ir-emit fn bb :svref :args vs :rep :tagged :type :top) bb))))
-      (:svref
-       (when (and (= n 2) (= (comp-env-safety env) 0))
+      ((:svref :row-major-aref)
+       (when (and (= n 2) (member op-sym '(cl:svref cl:row-major-aref))
+                  (not (eq op-sym (ir-func-name fn))))
          (multiple-value-bind (vs bb) (compile-args-list args env)
-           (values t (ir-emit fn bb :svref :args vs :rep :tagged :type :top) bb))))
+           (if (and (eq op-sym 'cl:svref) (zerop (comp-env-safety env)))
+               (values t (ir-emit fn bb :svref :args vs) bb)
+               (let* ((array (first vs))
+                      (storage (if (eq op-sym 'cl:svref) array
+                                   (ir-emit fn bb :row-major-storage :args (list array))))
+                      (limit (ir-emit fn bb :simple-vector-limit :args (list storage) :type :fixnum)))
+                 (values t (ir-emit fn bb :checked-vector-ref
+                                    :args (list array (second vs) storage limit) :aux op-sym) bb))))))
       (:%svset
        (when (= n 3)
          (multiple-value-bind (vs bb) (compile-args-list args env)
@@ -2539,7 +2542,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                 :rep :tagged :type :top)
                      bb)))))
       (:mapcar
-       (when (and (= (comp-env-safety env) 0) (eq op-sym 'cl:mapcar) (= n 2)
+       (when (and (eq op-sym 'cl:mapcar) (= n 2)
                   (not (eq (ir-func-name fn) 'cl-user::%mapcar1))
                   (not (eq (ir-func-name fn) 'cl:mapcar)))
          (let* ((fn-arg (first args))
@@ -2558,11 +2561,13 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                    :multiple-value-prog1 :multiple-value-bind :the
                                    :locally :eval-when :load-time-value :symbol-macrolet
                                    :macrolet :progv))))
-               ;; Open-code (mapcar #'sym list-form) with direct :call-self or :call-sym!
-               (multiple-value-bind (lst-val cur-bb) (compile-form (second args) env nil)
+               (multiple-value-bind (inputs cur-bb)
+                   (compile-args-list (if (zerop (comp-env-safety env)) (cdr args) args) env)
                  (if (ir-block-terminated-p cur-bb)
                      (values t (emit-const-literal fn cur-bb nil) cur-bb)
-                     (let* ((p-vid (new-local-var-id fn))
+                     (let* ((callee (and (cdr inputs) (first inputs)))
+                            (lst-val (if callee (second inputs) (first inputs)))
+                            (p-vid (new-local-var-id fn))
                             (head-vid (new-local-var-id fn))
                             (tail-vid (new-local-var-id fn))
                             (nil-v (emit-const-literal fn cur-bb nil))
@@ -2584,13 +2589,13 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                          (ir-emit fn hdr-bb :cond-br :args (list p) :aux (cons body-bb exit-bb) :has-dst nil))
                        ;; body-bb: elem = (car p); r = (fn-sym elem); cell = (cons r nil)
                        (let* ((p (ir-emit fn body-bb :var-get :aux p-vid :rep :tagged :type :cons))
-                              (elem (ir-emit fn body-bb :car :args (list p) :rep :tagged :type :top))
-                              (r (if self-p
-                                     (ir-emit fn body-bb :call-self :args (list elem)
-                                              :aux fn :rep :tagged :type :top)
-                                     (let ((sym-v (emit-const-literal fn body-bb fn-sym)))
-                                       (ir-emit fn body-bb :call-sym :args (list sym-v elem)
-                                                :aux fn-sym :rep :tagged :type :top))))
+                              (checked (if callee (ir-emit fn body-bb :check-list :args (list p) :type :list) p))
+                              (elem (ir-emit fn body-bb :car :args (list checked) :rep :tagged :type :top))
+                              (r (cond (callee (ir-emit fn body-bb :call :args (list callee elem)))
+                                       (self-p (ir-emit fn body-bb :call-self :args (list elem) :aux fn))
+                                       (t (let ((sym-v (emit-const-literal fn body-bb fn-sym)))
+                                            (ir-emit fn body-bb :call-sym :args (list sym-v elem)
+                                                     :aux fn-sym)))))
                               (cell (ir-emit fn body-bb :cons
                                              :args (list r (emit-const-literal fn body-bb nil))
                                              :rep :tagged :type :cons))
