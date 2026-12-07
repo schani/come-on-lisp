@@ -9,6 +9,8 @@
 ;;;   :null           - NIL only
 ;;;   :fixnum         - 63-bit signed fixnum
 ;;;   :integer        - fixnum or bignum
+;;;   :s64 / :u64     - signed / unsigned 64-bit integer
+;;;   (:matrix vector-type columns) - simple rank-two array with known stride
 ;;;   :double-float   - IEEE-754 double-float
 ;;;   :single-float   - IEEE-754 single-float
 ;;;   :float          - single-float or double-float
@@ -104,10 +106,10 @@
             (if (and (integerp n) (<= n (ash 1 62))) :fixnum :integer)))
          (:signed-byte
           (let ((bits (second spec)))
-            (if (and (integerp bits) (<= bits 63)) :fixnum :integer)))
+            (cond ((eql bits 64) :s64) ((and (integerp bits) (<= bits 63)) :fixnum) (t :integer))))
          (:unsigned-byte
           (let ((bits (second spec)))
-            (if (and (integerp bits) (<= bits 62)) :fixnum :integer)))
+            (cond ((eql bits 64) :u64) ((and (integerp bits) (<= bits 62)) :fixnum) (t :integer))))
          (:double-float :double-float)
          (:single-float :single-float)
          (:float :float)
@@ -156,7 +158,10 @@
                   ((and (symbolp et) (string= (symbol-name et) "BIT"))
                    :simple-bit-vec)
                   (t :array))
-                :array)))
+                (if (and (listp dims) (= (length dims) 2) (integerp (second dims))
+                         (or (member et '(fixnum double-float t)) (equal et '(signed-byte 64))))
+                    (list :matrix (parse-cl-type (list 'simple-array et '(*))) (second dims))
+                    :array))))
          (:simple-vector :simple-vector)
          (:simple-base-string :simple-bstring)
          (:simple-string :simple-string)
@@ -197,17 +202,18 @@
       (eq b :top)
       (eq a b)
       (case b
-        (:integer (eq a :fixnum))
+        (:integer (member a '(:fixnum :s64 :u64)))
+        (:s64 (eq a :fixnum))
         (:float (member a '(:double-float :single-float)))
-        (:real (member a '(:fixnum :integer :double-float :single-float :float)))
-        (:number (member a '(:fixnum :integer :double-float :single-float :float :real)))
+        (:real (member a '(:fixnum :s64 :u64 :integer :double-float :single-float :float)))
+        (:number (member a '(:fixnum :s64 :u64 :integer :double-float :single-float :float :real)))
         (:list (member a '(:null :cons)))
         (:symbol (eq a :null))
         (:string (member a '(:simple-bstring :simple-string)))
         (:vector (member a '(:simple-vector :vec-f64 :vec-f32 :vec-i64 :vec-u64
                              :vec-i32 :vec-u32 :vec-i8 :vec-u8
                              :simple-bstring :simple-string :string :simple-bit-vec)))
-        (:array (or (type-subtypep a :vector) (eq a :array)))
+        (:array (or (type-subtypep a :vector) (and (consp a) (eq (car a) :matrix)) (eq a :array)))
         (t nil))))
 
 (defun type-join (a b)
@@ -237,7 +243,7 @@
 (defun type-preferred-rep (ty)
   "Preferred machine representation for compiler type TY."
   (case ty
-    (:fixnum :i64)
+    ((:u64 :s64 :fixnum) :i64)
     (:double-float :f64)
     (:single-float :f32)
     (t :tagged)))
@@ -247,7 +253,7 @@
     (:simple-vector :top)
     (:vec-f64 :double-float)
     (:vec-f32 :single-float)
-    (:vec-i64 :fixnum)
+    (:vec-i64 :s64)
     (:vec-u64 :integer)
     (:vec-i32 :fixnum)
     (:vec-u32 :fixnum)

@@ -300,7 +300,11 @@
                   (comp-env-blocks env)
                   (comp-env-tagbodies env)
                   (comp-env-specials env)
-                  (comp-env-types env)
+                  (let* ((types (comp-env-types env))
+                         (prior (assoc (var-binding-name vb) types)))
+                    (if (and prior (not (eq (cdr prior) (var-binding-type vb))))
+                        (acons (var-binding-name vb) (var-binding-type vb) types)
+                        types))
                   (comp-env-notinline env)
                   (comp-env-speed env)
                   (comp-env-safety env)
@@ -367,14 +371,12 @@
             (some (lambda (d) (and (consp d) (eq (car d) 'special) (member name (cdr d)))) decls))
     (error 'program-error)))
 
-(defun env-var-type (env sym)
-  (declare (optimize (speed 3) (safety 0)))
-  (let ((types (comp-env-types env)))
-    (when types
-      (dolist (pair types)
-        (when (eq (car pair) sym)
-          (return-from env-var-type (cdr pair))))))
-  :top)
+(defun env-var-type (env sym &optional outer-env)
+  ;; A new binding can only inherit declarations introduced in its own scope.
+  (let ((limit (and outer-env (comp-env-types outer-env))))
+    (loop for tail on (comp-env-types env) until (eq tail limit)
+          when (eq (caar tail) sym) return (cdar tail)
+          finally (return :top))))
 
 ;;; ============================================================================
 ;;; Declaration Parsing
@@ -1262,6 +1264,17 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
          (ir-emit fn bb :var-set :args (list init-val) :aux vid :has-dst nil)
          (values (env-with-var env vb) nil))))))
 
+(defun single-valued-numeric-result-p (v)
+  (let ((def (ir-val-def v)))
+    (when def
+      (case (ir-insn-op def)
+        ((:add-generic :sub-generic :mul-generic :div-generic :sqrt-generic
+          :logand-generic :logior-generic :logxor-generic :ash-generic :aref-generic) t)
+        (:call-sym (member (ir-insn-aux def) '(cl:sbit cl:float cl:sin cl:cos)))
+        (:call (let ((callee (ir-val-def (first (ir-insn-args def)))))
+                 (and callee (eq (ir-insn-op callee) :sym-setf-fn)
+                      (equal (ir-insn-aux callee) '(setf sbit)))))))))
+
 (defun compile-progn (forms env tail-p)
   (declare (optimize (speed 3) (safety 0)))
   (if (null forms)
@@ -2055,6 +2068,20 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
          (multiple-value-bind (vs bb) (compile-args-list args env)
            (values t (ir-emit fn bb :sqrt-generic :args vs :rep :tagged :type :number) bb))))
       (:aref
+       (when (and (= n 3) (zerop (comp-env-safety env)) (eq op-sym 'cl:aref)
+                  (symbolp (first args)))
+         (let* ((decl (env-var-type env (first args)))
+                (binding (env-find-var env (first args)))
+                (ty (if (and binding (eq decl :top)) (var-binding-type binding) decl)))
+           (when (and (consp ty) (eq (car ty) :matrix))
+             (multiple-value-bind (vs bb) (compile-args-list args env)
+               (let* ((data (ir-emit fn bb :matrix-storage :args (list (first vs)) :type (second ty)))
+                      (stride (emit-const-literal fn bb (third ty)))
+                      (row (ir-emit fn bb :mul-generic :args (list (second vs) stride) :type :fixnum))
+                      (index (ir-emit fn bb :add-generic :args (list row (third vs)) :type :fixnum)))
+                 (return-from try-compile-builtin
+                   (values t (ir-emit fn bb :aref-generic :args (list data index)
+                                      :type (specialized-vec-element-type (second ty))) bb)))))))
        (when (= n 2)
          (multiple-value-bind (vs bb) (compile-args-list args env)
            (values t (ir-emit fn bb :aref-generic :args vs :rep :tagged :type :top) bb))))
@@ -2395,6 +2422,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                          ((equal q '(unsigned-byte 32)) (setf et-kind :u32))
                          ((or (equal q '(signed-byte 64)) (eq q 'fixnum)) (setf et-kind :i64))
                          ((eq q 'double-float) (setf et-kind :f64))
+                         ((eq q 'bit) (setf et-kind :bit))
                          ((member q '(base-char standard-char)) (setf et-kind :bchar))
                          ((eq q 'character) (setf et-kind :char))
                          (t (setf ok nil)))))
@@ -2432,7 +2460,14 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                          :args (list sym-v (first vs) (second vs))
                                          :aux helper :rep :tagged :type :vector)
                               bb)))))
-               ((and adj-val (not has-ie))
+               ((and (eq et-kind :bit) (not adj-val) (not has-fp))
+                (multiple-value-bind (vs bb) (compile-args-list args env)
+                  (let ((callee (emit-const-literal fn bb op-sym)))
+                    (values t (ir-emit fn bb (if tail-p :tail-call-sym :call-sym)
+                                       :args (cons callee vs) :aux op-sym
+                                       :type (if (type-subtypep (ir-val-type (first vs)) :integer)
+                                                 :simple-bit-vec :array)) bb))))
+               ((and adj-val (not has-ie) (not (eq et-kind :bit)))
                 (let ((wt (ecase et-kind (:t 8) (:bchar 9) (:char 10) (:f64 12) (:i64 14) (:u32 17) (:u8 19)))
                       (esz (ecase et-kind (:t 8) (:bchar 1) (:char 4) (:f64 8) (:i64 8) (:u32 4) (:u8 1))))
                   (multiple-value-bind (vs bb)
@@ -2761,7 +2796,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                     (opt-nargs-val nil)
                     (opt-arg-vals nil))
                 (loop for r in req for idx from 0 do
-                  (let* ((ty (env-var-type cur-env r))
+                  (let* ((ty (env-var-type cur-env r outer-env))
                          (pv (ir-emit inner-fn cur-bb :arg :aux idx :rep :tagged :type ty)))
                     (push pv param-vals)))
                 (setf param-vals (nreverse param-vals))
@@ -2771,13 +2806,13 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                   (let ((ovs nil))
                     (loop for opt-spec in opt for idx from min-args do
                       (let* ((ovar (first opt-spec))
-                             (ty (env-var-type cur-env ovar)))
+                             (ty (env-var-type cur-env ovar outer-env)))
                         (push (ir-emit inner-fn cur-bb :opt-arg :aux idx :rep :tagged :type ty) ovs)))
                     (setf opt-arg-vals (nreverse ovs))))
 
                 ;; Bind required parameters
                 (loop for r in req for pv in param-vals do
-                  (let ((ty (env-var-type cur-env r)))
+                  (let ((ty (env-var-type cur-env r outer-env)))
                     (multiple-value-bind (ne sb)
                         (bind-new-var (env-with-bb cur-env cur-bb) r pv :decl-type ty)
                       (setf cur-env ne)
@@ -2789,7 +2824,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                        (ir-emit inner-fn cur-bb :nargs :rep :i64 :type :fixnum)))
                         (opt-cur opt-arg-vals))
                     (loop for (ovar oinit osvar) in opt for idx from min-args do
-                      (let* ((ty (env-var-type cur-env ovar))
+                      (let* ((ty (env-var-type cur-env ovar outer-env))
                              (vid (new-local-var-id inner-fn))
                              (svid (when osvar (new-local-var-id inner-fn)))
                              (then-bb (ir-new-block inner-fn :opt-supplied))
@@ -3008,7 +3043,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                           (loop for k in keys for sv in scan-vids do
                             (destructuring-bind (kw kvar kinit ksvar) k
                               (declare (ignore kw))
-                              (let* ((ty (env-var-type cur-env kvar))
+                              (let* ((ty (env-var-type cur-env kvar outer-env))
                                      (vid (new-local-var-id inner-fn))
                                      (svid (when ksvar (new-local-var-id inner-fn)))
                                      (found-v (ir-emit inner-fn cur-bb :var-get :aux sv :rep :tagged :type :top))
@@ -3048,7 +3083,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                         ;; Single &key parameter (safety 0): compact :key-lookup
                         (dolist (k keys)
                           (destructuring-bind (kw kvar kinit ksvar) k
-                            (let* ((ty (env-var-type cur-env kvar))
+                            (let* ((ty (env-var-type cur-env kvar outer-env))
                                    (vid (new-local-var-id inner-fn))
                                    (svid (when ksvar (new-local-var-id inner-fn)))
                                    (kw-v (emit-const-literal inner-fn cur-bb kw))
@@ -3098,7 +3133,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                       (setf cur-bb next-bb)
                       (multiple-value-bind (ne sb)
                           (bind-new-var (env-with-bb cur-env cur-bb) avar av
-                                        :decl-type (env-var-type cur-env avar))
+                                        :decl-type (env-var-type cur-env avar outer-env))
                         (setf cur-env ne)
                         (when sb (incf n-special-binds))))))
 
@@ -3699,7 +3734,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
             (ir-func-debug lf) (comp-env-debug cur-env))
       ;; Emit incoming :arg instructions for req params [0..n-req-1] and lifted caps [n-req..total-1]
       (loop for r in ll for idx from 0 do
-        (let* ((ty (env-var-type cur-env r))
+        (let* ((ty (env-var-type cur-env r outer-env))
                (pv (ir-emit lf cur-bb :arg :aux idx :rep :tagged :type ty)))
           (push pv param-vals)))
       (setf param-vals (nreverse param-vals))
@@ -3729,7 +3764,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                 (setf cur-env (env-with-var cur-env vb))))))
       ;; Bind required parameters
       (loop for r in ll for pv in param-vals do
-        (let ((ty (env-var-type cur-env r)))
+        (let ((ty (env-var-type cur-env r outer-env)))
           (multiple-value-bind (ne sb)
               (bind-new-var (env-with-bb cur-env cur-bb) r pv :decl-type ty)
             (declare (ignore sb))
@@ -3943,7 +3978,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                       (dolist (p init-pairs)
                         (let ((sym (car p)) (iv (cdr p)))
                           (multiple-value-bind (ne sb)
-                              (bind-new-var body-env sym iv :decl-type (env-var-type body-env sym))
+                              (bind-new-var body-env sym iv :decl-type (env-var-type body-env sym env))
                             (setf body-env ne)
                             (when sb (incf n-spec)))))
                       (multiple-value-bind (res end-bb)
@@ -3957,8 +3992,9 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                 (multiple-value-bind (decls doc body)
                     (split-declarations-and-body (cdr args))
                   (declare (ignore doc))
-                  (let ((cur-env (apply-declarations env decls t))
-                        (n-spec 0))
+                  (let* ((decl-env (apply-declarations env decls t))
+                         (cur-env (copy-env decl-env :types (comp-env-types env)))
+                         (n-spec 0))
                     (dolist (b bindings)
                       (let ((v (if (consp b) (car b) b))
                             (init (if (consp b) (second b) nil)))
@@ -3966,7 +4002,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                             (compile-form init cur-env nil)
                           (multiple-value-bind (ne sb)
                               (bind-new-var (env-with-bb cur-env next-bb) v iv
-                                            :decl-type (env-var-type cur-env v))
+                                            :decl-type (env-var-type decl-env v env))
                             (setf cur-env ne)
                             (when sb (incf n-spec))))))
                     (multiple-value-bind (res end-bb)
@@ -4451,15 +4487,18 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                     (split-declarations-and-body body)
                   (declare (ignore doc))
                   (multiple-value-bind (v0 cur-bb) (compile-form val-form env nil)
-                    (let ((vals (list v0)))
+                    (let ((vals (list v0))
+                          (single (single-valued-numeric-result-p v0)))
                       (loop for i from 1 below (length vars) do
-                        (push (ir-emit fn cur-bb :mv-ref :aux i :rep :tagged :type :top) vals))
+                        (push (if single (emit-const-literal fn cur-bb nil)
+                                  (ir-emit fn cur-bb :mv-ref :aux i :rep :tagged :type :top))
+                              vals))
                       (setf vals (nreverse vals))
                       (let ((body-env (apply-declarations (env-with-bb env cur-bb) decls))
                             (n-spec 0))
                         (loop for sym in vars for mv in vals do
                           (multiple-value-bind (ne sb)
-                              (bind-new-var body-env sym mv :decl-type (env-var-type body-env sym))
+                              (bind-new-var body-env sym mv :decl-type (env-var-type body-env sym env))
                             (setf body-env ne)
                             (when sb (incf n-spec))))
                         (multiple-value-bind (res end-bb)
