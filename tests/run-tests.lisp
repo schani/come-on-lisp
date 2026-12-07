@@ -1,0 +1,660 @@
+;;;; Come On Lisp — Comprehensive ANSI Common Lisp Test Suite
+;;;; Runs identically on COL (col.core / col2.core) and SBCL!
+
+(in-package #:cl-user)
+
+(defvar *test-pass* 0)
+(defvar *test-fail* 0)
+(defvar *test-failures* nil)
+
+(defmacro deftest (name &body body)
+  `(progn
+     (handler-case
+         (progn
+           ,@body
+           (incf *test-pass*))
+       (error (e)
+         (incf *test-fail*)
+         (push (cons ',name e) *test-failures*)
+         (format t "~&  [FAIL] ~A: ~A~%" ',name e)
+         (finish-output)))))
+
+(defmacro check (expr)
+  `(unless ,expr
+     (error "Assertion failed: ~S" ',expr)))
+
+(defmacro check= (a b)
+  (let ((va (gensym)) (vb (gensym)))
+    `(let ((,va ,a) (,vb ,b))
+       (unless (equal ,va ,vb)
+         (error "Expected ~S = ~S, got ~S vs ~S" ',a ',b ,va ,vb)))))
+
+(defmacro check-equalp (a b)
+  (let ((va (gensym)) (vb (gensym)))
+    `(let ((,va ,a) (,vb ,b))
+       (unless (equalp ,va ,vb)
+         (error "Expected (EQUALP ~S ~S), got ~S vs ~S" ',a ',b ,va ,vb)))))
+
+(format t "~&============================================================~%")
+(format t " Come On Lisp — Comprehensive ANSI CL Test Suite~%")
+(format t "============================================================~%")
+(finish-output)
+
+;;; ----------------------------------------------------------------------------
+;;; 1. Control Flow & Binding Forms
+;;; ----------------------------------------------------------------------------
+(deftest control-conditionals
+  (check= (if t 1 2) 1)
+  (check= (if nil 1 2) 2)
+  (check= (if nil 1) nil)
+  (check= (cond (nil 1) ((= 2 2) 2) (t 3)) 2)
+  (check= (cond ((+ 1 2))) 3)
+  (check= (case 'b (a 1) ((b c) 2) (otherwise 3)) 2)
+  (check= (case 'z (a 1) (otherwise 99)) 99)
+  (check= (ecase 2 (1 :one) (2 :two)) :two)
+  (check= (when t 1 2 3) 3)
+  (check= (when nil 1 2 3) nil)
+  (check= (unless nil 1 2 3) 3)
+  (check= (unless t 1 2 3) nil)
+  (check= (and 1 2 3) 3)
+  (check= (and 1 nil 3) nil)
+  (check= (and) t)
+  (check= (or nil nil 42 99) 42)
+  (check= (or) nil)
+  (check= (prog1 10 20 30) 10)
+  (check= (prog2 10 20 30) 20))
+
+(deftest control-let-and-places
+  (let ((x 1) (y 2))
+    (check= (+ x y) 3)
+    (psetq x (+ y 10) y (+ x 10))
+    (check= x 12)
+    (check= y 11)
+    (rotatef x y)
+    (check= x 11)
+    (check= y 12)
+    (check= (shiftf x y 99) 11)
+    (check= x 12)
+    (check= y 99)
+    (incf x 5)
+    (decf y 9)
+    (check= x 17)
+    (check= y 90))
+  (let* ((a 10) (b (+ a 5)) (c (* b 2)))
+    (check= c 30)))
+
+(deftest control-block-tagbody-do
+  (check= (block b 1 (return-from b 42) 2) 42)
+  (let ((acc nil) (i 0))
+    (tagbody
+     top
+       (when (>= i 5) (go done))
+       (push i acc)
+       (incf i)
+       (go top)
+     done)
+    (check= (nreverse acc) '(0 1 2 3 4)))
+  (check= (do ((i 0 (1+ i)) (s 0 (+ s i)))
+              ((= i 10) s))
+          45)
+  (check= (do* ((i 1 (1+ i)) (sq (* i i) (* i i)) (acc nil (cons sq acc)))
+               ((> i 4) (nreverse acc)))
+          '(4 9 16 25))
+  (let ((s 0))
+    (dotimes (i 10) (incf s i))
+    (check= s 45))
+  (let ((s 0))
+    (dolist (x '(10 20 30)) (incf s x))
+    (check= s 60)))
+
+;;; ----------------------------------------------------------------------------
+;;; 2. Functions, Lambda Lists, Closures & Deep Tail-Call Optimization
+;;; ----------------------------------------------------------------------------
+(defun %test-ll (a &optional (b 10 bp) &rest r &key (k 20 kp) (m 30) &allow-other-keys)
+  (list a b bp r k kp m))
+
+(deftest functions-lambda-lists
+  (check= (%test-ll 1) '(1 10 nil nil 20 nil 30))
+  (check= (%test-ll 1 2) '(1 2 t nil 20 nil 30))
+  (check= (%test-ll 1 2 :k 99 :extra 7) '(1 2 t (:k 99 :extra 7) 99 t 30))
+  (check= (funcall (lambda (a b &aux (c (+ a b))) (* c 2)) 3 4) 14)
+  (check= (apply #'+ 1 2 '(3 4 5)) 15)
+  (check= (apply (lambda (a b c d e f g h) (+ a b c d e f g h)) '(1 2 3 4 5 6 7 8)) 36)
+  (check= (funcall (complement #'evenp) 3) t)
+  (check= (funcall (constantly 77) 1 2 3) 77))
+
+(deftest functions-closures-and-flet-labels
+  ;; Mutable shared closure state
+  (let* ((make-counter (lambda (start)
+                         (let ((n start))
+                           (cons (lambda () (incf n))
+                                 (lambda (v) (setq n v))))))
+         (c (funcall make-counter 10)))
+    (check= (funcall (car c)) 11)
+    (check= (funcall (car c)) 12)
+    (funcall (cdr c) 100)
+    (check= (funcall (car c)) 101))
+  ;; Loop-captured closures (fresh binding per iteration)
+  (let ((fns nil))
+    (dotimes (i 5)
+      (let ((k i))
+        (push (lambda () (* k k)) fns)))
+    (check= (mapcar #'funcall (nreverse fns)) '(0 1 4 9 16)))
+  ;; FLET & LABELS mutual recursion
+  (check= (flet ((f (x) (+ x 1)))
+            (flet ((f (x) (* (f x) 10)))
+              (f 4)))
+          50)
+  (check= (labels ((my-even (n) (if (= n 0) t (my-odd (1- n))))
+                   (my-odd  (n) (if (= n 0) nil (my-even (1- n)))))
+            (list (my-even 100) (my-odd 100) (my-odd 99)))
+          '(t nil t)))
+
+(defun %tco-sum (n acc)
+  (declare (type fixnum n acc))
+  (if (= n 0)
+      acc
+      (%tco-sum (- n 1) (+ acc n))))
+
+(deftest functions-tco-million-frames
+  (check= (%tco-sum 1000000 0) 500000500000))
+
+;;; ----------------------------------------------------------------------------
+;;; 3. Multiple Values
+;;; ----------------------------------------------------------------------------
+(deftest multiple-values
+  (check= (multiple-value-list (values)) nil)
+  (check= (multiple-value-list (values 1)) '(1))
+  (check= (multiple-value-list (values 1 2 3 4)) '(1 2 3 4))
+  (check= (multiple-value-list (values 1 2 3 4 5 6 7 8)) '(1 2 3 4 5 6 7 8))
+  (check= (multiple-value-list (values-list '(10 20 30 40 50 60))) '(10 20 30 40 50 60))
+  (check= (multiple-value-bind (a b c d e f) (values 1 2 3 4 5)
+            (list a b c d e f))
+          '(1 2 3 4 5 nil))
+  (check= (multiple-value-call #'list (values 1 2) 3 (values 4 5 6))
+          '(1 2 3 4 5 6))
+  (check= (multiple-value-list
+           (multiple-value-prog1 (values 'a 'b 'c 'd 'e)
+             (values 1 2 3)))
+          '(a b c d e))
+  (let ((x 0) (y 0) (z 0))
+    (multiple-value-setq (x y z) (values 7 8 9))
+    (check= (list x y z) '(7 8 9)))
+  (check= (nth-value 0 (values :a :b :c :d :e)) :a)
+  (check= (nth-value 4 (values :a :b :c :d :e)) :e)
+  (check= (nth-value 9 (values :a :b)) nil)
+  ;; High-register-pressure multiple-value-call (exercises x8..x13 allocation)
+  (let* ((fn (compile nil '(lambda (f a b c d e g h)
+                             (let ((v1 (values a b))
+                                   (v2 (values c d)))
+                               (list v1 v2
+                                     (multiple-value-call f
+                                       (values a b)
+                                       (values c d)
+                                       (values e g)
+                                       (values h (+ a b) (+ c d) (+ e g)))))))))
+    (check= (funcall fn #'list 1 2 3 4 5 6 7)
+            '(1 3 (1 2 3 4 5 6 7 3 7 11)))))
+
+;;; ----------------------------------------------------------------------------
+;;; 4. Dynamic Bindings, CATCH/THROW, UNWIND-PROTECT & Non-Local Exits
+;;; ----------------------------------------------------------------------------
+(defvar *dyn-a* :outer-a)
+(defvar *dyn-b* :outer-b)
+
+(deftest dynamic-bindings-and-unwind
+  (check= *dyn-a* :outer-a)
+  (let ((*dyn-a* :inner-a))
+    (check= *dyn-a* :inner-a)
+    (check= (progv '(*dyn-a* *dyn-b*) '(:p-a :p-b)
+              (list *dyn-a* *dyn-b*))
+            '(:p-a :p-b))
+    (check= *dyn-a* :inner-a)
+    (check= *dyn-b* :outer-b))
+  (check= *dyn-a* :outer-a)
+  ;; Catch/throw + unwind-protect + dynamic binding restoration
+  (let ((log nil))
+    (let ((res (catch 'tag
+                 (let ((*dyn-a* :during-catch))
+                   (unwind-protect
+                       (progn
+                         (push *dyn-a* log)
+                         (throw 'tag :thrown-val))
+                     (push (list :cleanup *dyn-a*) log))))))
+      (check= res :thrown-val)
+      (check= *dyn-a* :outer-a)
+      (check= (nreverse log) '(:during-catch (:cleanup :during-catch)))))
+  ;; Non-local return-from through closure + unwind-protect
+  (let ((cleaned nil))
+    (let ((res (block out
+                 (unwind-protect
+                     (funcall (lambda () (return-from out :escaped)))
+                   (setq cleaned t)))))
+      (check= res :escaped)
+      (check= cleaned t)))
+  ;; Multiple values preserved across non-local return-from, catch/throw, and unwind-protect
+  (check= (multiple-value-list
+           (block out
+             (funcall (lambda () (return-from out (values 1 2 3))))))
+          '(1 2 3))
+  (check= (multiple-value-list
+           (block out
+             (funcall (lambda () (return-from out (values))))))
+          '())
+  (check= (multiple-value-list
+           (block out
+             (funcall (lambda () (return-from out (values 'a 'b 'c 'd 'e 'f))))))
+          '(a b c d e f))
+  (check= (multiple-value-list
+           (block out
+             (funcall (lambda () (return-from out (truncate 17 5))))))
+          '(3 2))
+  (check= (multiple-value-list
+           (catch 'k
+             (funcall (lambda () (throw 'k (values 10 20 30 40 50))))))
+          '(10 20 30 40 50))
+  (check= (multiple-value-list
+           (catch 'k
+             (funcall (lambda () (throw 'k (values))))))
+          '())
+  (check= (multiple-value-list
+           (block out
+             (unwind-protect
+                 (funcall (lambda () (return-from out (values 'x 'y 'z 'w 'v))))
+               (values 9 8 7))))
+          '(x y z w v))
+  (check= (multiple-value-list
+           (catch 'k
+             (unwind-protect
+                 (funcall (lambda () (throw 'k (values 'p 'q 'r))))
+               (values 1 2 3 4 5))))
+          '(p q r))
+  (check= (multiple-value-bind (a b c)
+              (block out
+                (funcall (lambda () (return-from out (values 11 22 33))))
+                99)
+            (list a b c))
+          '(11 22 33)))
+
+;;; ----------------------------------------------------------------------------
+;;; 5. Full Numeric Tower (Fixnums, Bignums, Ratios, Floats, Complex, Bitwise)
+;;; ----------------------------------------------------------------------------
+(defun %fact (n)
+  (if (<= n 1) 1 (* n (%fact (1- n)))))
+
+(deftest numbers-bignums-and-fixnums
+  (check= (+ 1 2 3 4 5) 15)
+  (check= (- 10 3 2) 5)
+  (check= (- 5) -5)
+  (check= (* 2 3 4 5) 120)
+  (check= (* most-positive-fixnum 2) (+ most-positive-fixnum most-positive-fixnum))
+  (check= (- (+ most-positive-fixnum 1000) 1000) most-positive-fixnum)
+  (let ((f50 (%fact 50)))
+    (check= f50 30414093201713378043612608166064768844377641568960512000000000000)
+    (check= (/ f50 (%fact 49)) 50)
+    (check= (mod f50 47) 0)
+    (check= (mod f50 97) 65))
+  (check= (expt 2 100) 1267650600228229401496703205376)
+  (check= (isqrt 100000000000000000000) 10000000000)
+  (check= (gcd 48 180) 12)
+  (check= (lcm 12 18) 36)
+  (check= (multiple-value-list (floor -7 3)) '(-3 2))
+  (check= (multiple-value-list (ceiling -7 3)) '(-2 -1))
+  (check= (multiple-value-list (truncate -7 3)) '(-2 -1))
+  (check= (mod -7 3) 2)
+  (check= (rem -7 3) -1))
+
+(deftest numbers-ratios-floats-complex-bitwise
+  (check= (+ 1/3 1/6) 1/2)
+  (check= (* 3/4 8/9) 2/3)
+  (check= (- 5/6 1/2) 1/3)
+  (check= (/ 2/3 4/9) 3/2)
+  (check= (numerator 6/9) 2)
+  (check= (denominator 6/9) 3)
+  (check (< (abs (- (sin 0.0d0) 0.0d0)) 1d-12))
+  (check (< (abs (- (cos 0.0d0) 1.0d0)) 1d-12))
+  (check (< (abs (- (sqrt 2.0d0) 1.4142135623730951d0)) 1d-12))
+  (check (< (abs (- (log (exp 2.5d0)) 2.5d0)) 1d-12))
+  (let ((z1 (complex 3 4))
+        (z2 (complex 1 -2)))
+    (check= (+ z1 z2) #C(4 2))
+    (check= (* z1 z2) #C(11 -2))
+    (check (< (abs (- (abs z1) 5.0d0)) 1d-12)))
+  ;; Bitwise
+  (check= (logand #xF0F0 #xFF00) #xF000)
+  (check= (logior #xF000 #x000F) #xF00F)
+  (check= (logxor #xFF #x0F) #xF0)
+  (check= (lognot 0) -1)
+  (check= (ash 1 10) 1024)
+  (check= (ash 1024 -3) 128)
+  (check= (ash 1 80) (expt 2 80))
+  (check= (ash (expt 2 80) -70) 1024)
+  (check= (logcount #b10110110) 5)
+  (check= (integer-length 255) 8)
+  (check= (ldb (byte 4 4) #xAB) #xA)
+  (check= (dpb #x5 (byte 4 4) #xAB) #x5B))
+
+;;; ----------------------------------------------------------------------------
+;;; 6. Conses & Lists
+;;; ----------------------------------------------------------------------------
+(deftest lists-operations
+  (check= (append '(1 2) '(3 4) '(5)) '(1 2 3 4 5))
+  (check= (reverse '(1 2 3 4)) '(4 3 2 1))
+  (check= (nreverse (list 1 2 3 4)) '(4 3 2 1))
+  (check= (member 'b '(a b c d)) '(b c d))
+  (check= (assoc 'b '((a . 1) (b . 2) (c . 3))) '(b . 2))
+  (check= (rassoc 2 '((a . 1) (b . 2) (c . 3))) '(b . 2))
+  (check= (subst 'x 'b '(a (b c) (d b))) '(a (x c) (d x)))
+  (check= (mapcar #'+ '(1 2 3) '(10 20 30)) '(11 22 33))
+  (check= (mapcan (lambda (x) (if (evenp x) (list x (* x 10)) nil)) '(1 2 3 4))
+          '(2 20 4 40))
+  (check= (nth 2 '(a b c d)) 'c)
+  (check= (nthcdr 2 '(a b c d)) '(c d))
+  (check= (last '(a b c d)) '(d))
+  (check= (butlast '(a b c d)) '(a b c))
+  (check= (sort (copy-list (intersection '(1 2 3 4) '(3 4 5 6))) #'<) '(3 4))
+  (check= (sort (copy-list (set-difference '(1 2 3 4) '(2 4))) #'<) '(1 3))
+  (check= (subsetp '(1 3) '(1 2 3 4)) t)
+  (check= (tree-equal '(1 (2 . 3) 4) '(1 (2 . 3) 4)) t))
+
+;;; ----------------------------------------------------------------------------
+;;; 7. Arrays, Specialized Vectors, Strings & Sequences
+;;; ----------------------------------------------------------------------------
+(deftest arrays-and-specialized-vectors
+  ;; Simple vector
+  (let ((v (make-array 5 :initial-element 0)))
+    (dotimes (i 5) (setf (svref v i) (* i i)))
+    (check= (svref v 4) 16))
+  ;; Multi-dimensional array
+  (let ((m (make-array '(3 4) :initial-element 0)))
+    (setf (aref m 2 3) 99)
+    (check= (aref m 2 3) 99)
+    (check= (array-dimensions m) '(3 4))
+    (check= (array-total-size m) 12))
+  ;; Fill-pointer & vector-push-extend
+  (let ((v (make-array 2 :fill-pointer 0 :adjustable t)))
+    (dotimes (i 20) (vector-push-extend i v))
+    (check= (length v) 20)
+    (check= (aref v 19) 19))
+  ;; Double-float specialized vector
+  (let ((fv (make-array 4 :element-type 'double-float :initial-element 0.0d0)))
+    (setf (aref fv 0) 1.5d0 (aref fv 3) 4.25d0)
+    (check= (+ (aref fv 0) (aref fv 3)) 5.75d0))
+  ;; Byte specialized vector
+  (let ((bv (make-array 4 :element-type '(unsigned-byte 8) :initial-element 0)))
+    (setf (aref bv 1) 255 (aref bv 2) 42)
+    (check= (aref bv 1) 255)
+    (check= (aref bv 2) 42))
+  ;; Bit vector
+  (let ((bits #*10110))
+    (check= (length bits) 5)
+    (check= (bit bits 0) 1)
+    (check= (bit bits 1) 0)
+    (check= (bit bits 3) 1)))
+
+(deftest strings-and-sequences
+  (check (string= "hello" "hello"))
+  (check (string-equal "HeLLo" "hello"))
+  (check (string< "abc" "abd"))
+  (check= (string-upcase "Hello, World!") "HELLO, WORLD!")
+  (check= (string-downcase "Hello, World!") "hello, world!")
+  (check= (string-trim '(#\Space #\Tab) "  hi there  ") "hi there")
+  (check= (concatenate 'string "foo" "-" "bar") "foo-bar")
+  (check= (subseq "abcdef" 1 4) "bcd")
+  (check= (search "cde" "abcdef") 2)
+  (check= (mismatch "abcdef" "abcxyz") 3)
+  (check= (sort (list 5 1 4 2 3) #'<) '(1 2 3 4 5))
+  (check-equalp (sort (vector 5 1 4 2 3) #'<) #(1 2 3 4 5))
+  (check= (reduce #'+ '(1 2 3 4 5)) 15)
+  (check= (reduce #'- '(10 3 2)) 5)
+  (check= (remove 2 '(1 2 3 2 4)) '(1 3 4))
+  (check= (remove-if #'oddp '(1 2 3 4 5 6)) '(2 4 6))
+  (check= (substitute 9 2 '(1 2 3 2)) '(1 9 3 9))
+  (check= (find-if #'evenp '(1 3 4 6)) 4)
+  (check= (position #\l "hello") 2)
+  (check= (count #\l "hello") 2)
+  (check (every #'plusp '(1 2 3)))
+  (check (some #'evenp '(1 3 4 5)))
+  (check (notany #'minusp '(0 1 2)))
+  (check= (map 'list #'* '(1 2 3) '(4 5 6)) '(4 10 18)))
+
+;;; ----------------------------------------------------------------------------
+;;; 8. Characters
+;;; ----------------------------------------------------------------------------
+(deftest characters
+  (check= (char-code #\A) 65)
+  (check= (code-char 65) #\A)
+  (check (char= #\a #\a))
+  (check (char-equal #\a #\A))
+  (check (char< #\a #\b))
+  (check= (char-upcase #\z) #\Z)
+  (check= (char-downcase #\Z) #\z)
+  (check (alpha-char-p #\m))
+  (check (not (alpha-char-p #\5)))
+  (check= (digit-char-p #\7) 7)
+  (check= (digit-char-p #\F 16) 15)
+  (check (upper-case-p #\Q))
+  (check (lower-case-p #\q)))
+
+;;; ----------------------------------------------------------------------------
+;;; 9. Hash Tables
+;;; ----------------------------------------------------------------------------
+(deftest hash-tables
+  (let ((ht (make-hash-table :test 'equal)))
+    (dotimes (i 1500)
+      (setf (gethash (format nil "k~D" i) ht) (* i 3)))
+    (check= (hash-table-count ht) 1500)
+    (check= (gethash "k0" ht) 0)
+    (check= (gethash "k999" ht) 2997)
+    (check= (gethash "missing" ht :nope) :nope)
+    (remhash "k500" ht)
+    (check= (hash-table-count ht) 1499)
+    (multiple-value-bind (val present) (gethash "k500" ht)
+      (check= val nil)
+      (check= present nil))
+    (let ((sum 0))
+      (maphash (lambda (k v) (declare (ignore k)) (incf sum v)) ht)
+      (check= sum (- (* 3 (/ (* 1499 1500) 2)) 1500)))
+    (clrhash ht)
+    (check= (hash-table-count ht) 0)))
+
+;;; ----------------------------------------------------------------------------
+;;; 10. Packages & Symbols
+;;; ----------------------------------------------------------------------------
+(deftest packages-and-symbols
+  (let ((p (or (find-package "COL-TEST-PKG")
+               (make-package "COL-TEST-PKG" :use '("CL")))))
+    (let ((s (intern "ALPHA" p)))
+      (export s p)
+      (multiple-value-bind (sym status) (find-symbol "ALPHA" p)
+        (check (eq sym s))
+        (check (eq status :external)))))
+  (let ((g1 (gensym "G")) (g2 (gensym "G")))
+    (check (not (eq g1 g2)))
+    (check (null (symbol-package g1)))
+    (setf (get g1 :color) :blue)
+    (check= (get g1 :color) :blue)
+    (remprop g1 :color)
+    (check= (get g1 :color) nil)))
+
+;;; ----------------------------------------------------------------------------
+;;; 11. DEFSTRUCT (with :include inheritance)
+;;; ----------------------------------------------------------------------------
+(defstruct pt (x 0) (y 0))
+(defstruct (pt3 (:include pt)) (z 0))
+
+(deftest structs-and-inheritance
+  (let ((p (make-pt3 :x 1 :y 2 :z 3)))
+    (check (pt3-p p))
+    (check (pt-p p))
+    (check= (list (pt-x p) (pt-y p) (pt3-z p)) '(1 2 3))
+    (setf (pt-x p) 10 (pt3-z p) 30)
+    (check= (list (pt-x p) (pt-y p) (pt3-z p)) '(10 2 30))
+    (let ((q (copy-pt3 p)))
+      (setf (pt-x q) 99)
+      (check= (pt-x p) 10)
+      (check= (pt-x q) 99))))
+
+;;; ----------------------------------------------------------------------------
+;;; 12. CLOS (Classes, MI, Methods, :before/:after/:around, EQL Specializers)
+;;; ----------------------------------------------------------------------------
+(defclass t-base () ((id :initarg :id :accessor t-id :initform 0)))
+(defclass t-left (t-base) ((l :initarg :l :accessor t-l :initform 1)))
+(defclass t-right (t-base) ((r :initarg :r :accessor t-r :initform 2)))
+(defclass t-diam (t-left t-right) ((d :initarg :d :accessor t-d :initform 3)))
+
+(defgeneric t-eval (obj))
+(defvar *t-clos-trace* nil)
+(defmethod t-eval :before ((obj t-base)) (push :before-base *t-clos-trace*))
+(defmethod t-eval :after ((obj t-base)) (push :after-base *t-clos-trace*))
+(defmethod t-eval ((obj t-left)) (+ (t-id obj) (t-l obj)))
+(defmethod t-eval ((obj t-right)) (+ (t-id obj) (t-r obj)))
+(defmethod t-eval ((obj t-diam))
+  (+ (call-next-method) (t-r obj) (t-d obj)))
+(defmethod t-eval :around ((obj t-diam))
+  (push :around-in *t-clos-trace*)
+  (let ((v (call-next-method)))
+    (push :around-out *t-clos-trace*)
+    (* v 10)))
+
+(defgeneric t-eql-dispatch (x))
+(defmethod t-eql-dispatch ((x t)) :default)
+(defmethod t-eql-dispatch ((x (eql :special))) :hit-special)
+
+(deftest clos-full
+  (setq *t-clos-trace* nil)
+  (let ((o (make-instance 't-diam :id 10 :l 20 :r 30 :d 40)))
+    ;; (10+20) + 30 + 40 = 100, *10 = 1000
+    (check= (t-eval o) 1000)
+    (check= (nreverse *t-clos-trace*)
+            '(:around-in :before-base :after-base :around-out))
+    (check (slot-boundp o 'id))
+    (check= (with-slots (id l r d) o (+ id l r d)) 100))
+  (check= (t-eql-dispatch :special) :hit-special)
+  (check= (t-eql-dispatch :other) :default))
+
+;;; ----------------------------------------------------------------------------
+;;; 13. Conditions & Restarts
+;;; ----------------------------------------------------------------------------
+(define-condition t-cond (error) ((code :initarg :code :reader t-cond-code)))
+
+(deftest conditions-and-restarts
+  (check= (handler-case (error 't-cond :code 404)
+            (t-cond (c) (t-cond-code c)))
+          404)
+  (check= (multiple-value-bind (v err) (ignore-errors (error "boom"))
+            (and (null v) (typep err 'error)))
+          t)
+  (check= (handler-bind ((t-cond (lambda (c)
+                                   (invoke-restart 'recover (+ (t-cond-code c) 1)))))
+            (restart-case (error 't-cond :code 41)
+              (recover (x) x)))
+          42))
+
+;;; ----------------------------------------------------------------------------
+;;; 14. Reader, Backquote, Printer & FORMAT
+;;; ----------------------------------------------------------------------------
+(deftest reader-printer-format
+  (let ((x 10) (ys '(20 30)))
+    (check= `(a ,x ,@ys . z) '(a 10 20 30 . z)))
+  (check-equalp (read-from-string "(#x10 #o10 #b101 3/4 #| c |# #(1 2))")
+                '(16 8 5 3/4 #(1 2)))
+  (check= (prin1-to-string '(1 "ab" :k)) "(1 \"ab\" :K)")
+  (check= (format nil "~D ~X ~O ~B" 42 255 8 5) "42 FF 10 101")
+  (check= (format nil "~{~A~^|~}" '(a b c)) "A|B|C")
+  (check= (format nil "~[a~;b~;c~]" 2) "c")
+  (check= (format nil "~(~A~) ~:@(~A~)" "HeLLo" "world") "hello WORLD")
+  (check= (format nil "~D item~:P" 1) "1 item")
+  (check= (format nil "~D item~:P" 3) "3 items"))
+
+;;; ----------------------------------------------------------------------------
+;;; 15. LOOP
+;;; ----------------------------------------------------------------------------
+(deftest loop-comprehensive
+  (check= (loop for i from 1 to 5 collect (* i i)) '(1 4 9 16 25))
+  (check= (loop for i from 10 downto 2 by 2 sum i) 30)
+  (check= (loop for x in '(1 2 3 4 5) when (oddp x) collect x into odds else collect x into evens finally (return (list odds evens)))
+          '((1 3 5) (2 4)))
+  (check= (loop for i = 1 then (* i 2) while (< i 100) collect i)
+          '(1 2 4 8 16 32 64))
+  (check= (loop for c across "abcde" count (find c "aeiou")) 2)
+  (check (loop for x in '(2 4 6) always (evenp x)))
+  (check (loop for x in '(1 3 4 5) thereis (and (evenp x) x))))
+
+;;; ----------------------------------------------------------------------------
+;;; 16. Streams, Files & Pathnames
+;;; ----------------------------------------------------------------------------
+(deftest streams-files-pathnames
+  (check= (with-output-to-string (s)
+            (write-string "hello" s)
+            (write-char #\Space s)
+            (prin1 123 s))
+          "hello 123")
+  (check= (with-input-from-string (s "10 20 30")
+            (list (read s) (read s) (read s)))
+          '(10 20 30))
+  (let ((tmp "/tmp/col-test-io.txt"))
+    (with-open-file (out tmp :direction :output :if-exists :supersede)
+      (format out "line1~%line2~%"))
+    (check (probe-file tmp))
+    (with-open-file (in tmp :direction :input)
+      (check= (read-line in) "line1")
+      (check= (read-line in) "line2"))
+    (delete-file tmp)
+    (check (null (probe-file tmp))))
+  (let ((p (merge-pathnames "bar.lisp" "/tmp/foo/")))
+    (check= (namestring p) "/tmp/foo/bar.lisp")
+    (check= (pathname-name p) "bar")
+    (check= (pathname-type p) "lisp")))
+
+;;; ----------------------------------------------------------------------------
+;;; 17. Runtime EVAL, COMPILE, MACROLET & SYMBOL-MACROLET
+;;; ----------------------------------------------------------------------------
+(deftest runtime-eval-compile-macros
+  (check= (eval '(+ 10 (* 2 16))) 42)
+  (let ((f (compile nil '(lambda (x y) (declare (type fixnum x y)) (+ (* x x) (* y y))))))
+    (check= (funcall f 3 4) 25)
+    (check= (funcall f 5 12) 169))
+  (check= (macrolet ((dbl (x) `(+ ,x ,x)))
+            (dbl 21))
+          42)
+  (check= (symbol-macrolet ((pi-approx 3))
+            (+ pi-approx 4))
+          7))
+
+;;; ----------------------------------------------------------------------------
+;;; 18. GC Stress Test (Heavy Allocation + Live Tree & Closure Integrity)
+;;; ----------------------------------------------------------------------------
+(defun %make-tree (depth)
+  (declare (type fixnum depth))
+  (if (= depth 0)
+      (cons 1 2)
+      (cons (%make-tree (- depth 1)) (%make-tree (- depth 1)))))
+
+(defun %check-tree (node)
+  (if (integerp (car node))
+      (+ (car node) (cdr node))
+      (+ (%check-tree (car node)) (%check-tree (cdr node)))))
+
+(deftest gc-stress
+  (let ((live-tree (%make-tree 12))
+        (live-vec (make-array 100 :initial-element 0)))
+    (dotimes (i 100) (setf (svref live-vec i) (format nil "item-~D" i)))
+    ;; Allocate ~30 MB of temporary garbage across many GC cycles
+    (dotimes (k 80)
+      (let ((tmp (%make-tree 12)))
+        (check= (%check-tree tmp) (* 3 (expt 2 12)))))
+    ;; Verify surviving structures are 100% intact
+    (check= (%check-tree live-tree) (* 3 (expt 2 12)))
+    (dotimes (i 100)
+      (check= (svref live-vec i) (format nil "item-~D" i)))))
+
+;;; ----------------------------------------------------------------------------
+;;; Summary
+;;; ----------------------------------------------------------------------------
+(format t "~&------------------------------------------------------------~%")
+(format t " Results: ~D passed, ~D failed~%" *test-pass* *test-fail*)
+(format t "============================================================~%")
+(finish-output)
+(when (> *test-fail* 0)
+  (error "~D test(s) failed!" *test-fail*))

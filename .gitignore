@@ -1,0 +1,14 @@
+# Build outputs and core images
+/build/
+*.cfasl
+*.fasl
+*.o
+*.dylib
+
+# External third-party repositories & quicklisp checkout
+/external/
+
+# OS / editor noise
+.DS_Store
+*~
+*.swp

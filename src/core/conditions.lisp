@@ -1,0 +1,448 @@
+;;;; Come On Lisp — Complete ANSI Condition & Restart System
+;;;; DEFINE-CONDITION, MAKE-CONDITION, SIGNAL, ERROR, CERROR, WARN,
+;;;; HANDLER-BIND, HANDLER-CASE, IGNORE-ERRORS, RESTART-BIND, RESTART-CASE,
+;;;; INVOKE-RESTART, FIND-RESTART, COMPUTE-RESTARTS & Full Standard Hierarchy
+
+(in-package #:cl-user)
+
+;;; ============================================================================
+;;; Dynamic Handler & Restart Stacks
+;;; ============================================================================
+
+(defvar *%handler-clusters* nil) ; list of lists of (type . handler-fn)
+(defvar *%restart-clusters* nil) ; list of lists of restart vectors
+(defvar *break-on-signals* nil)
+(defvar *debugger-hook* nil)
+
+;;; Restart descriptor: simple-vector #( :%restart name function report-fn interactive-fn test-fn )
+(defun %make-restart (name fn report-fn interactive-fn test-fn)
+  (let ((r (%alloc-vec 8 6 8)))
+    (%svset r 0 :%restart)
+    (%svset r 1 name)
+    (%svset r 2 fn)
+    (%svset r 3 report-fn)
+    (%svset r 4 interactive-fn)
+    (%svset r 5 test-fn)
+    r))
+
+(defun restartp (x)
+  (and (simple-vector-p x) (= (length x) 6) (eq (svref x 0) :%restart)))
+
+(defun restart-name (restart)
+  (if (restartp restart) (svref restart 1)
+      (error "RESTART-NAME: not a restart ~S" restart)))
+
+;;; ============================================================================
+;;; Condition Base Class & DEFINE-CONDITION (Built directly on CLOS!)
+;;; ============================================================================
+
+(defvar *condition-reports* (make-hash-table :test 'eq))
+
+(defclass condition () ())
+
+(defmethod print-object ((c condition) stream)
+  (if (or *print-escape* *print-readably*)
+      (progn
+        (write-string "#<" stream)
+        (write-string (symbol-name (class-name (class-of c))) stream)
+        (write-char #\> stream))
+      (let ((rep (some (lambda (cls) (gethash (class-name cls) *condition-reports*))
+                       (%cls-cpl (class-of c)))))
+        (if rep
+            (funcall rep c stream)
+            (progn
+              (write-string "Condition " stream)
+              (write-string (symbol-name (class-name (class-of c))) stream)))))
+  c)
+
+(defmacro define-condition (name parent-types slot-specs &rest options)
+  (let ((parents (or parent-types '(condition)))
+        (class-opts nil)
+        (report-opt nil))
+    (dolist (opt options)
+      (cond
+        ((eq (car opt) :report) (setq report-opt (second opt)))
+        ((eq (car opt) :default-initargs) (push opt class-opts))))
+    `(progn
+       (defclass ,name ,parents ,slot-specs ,@(nreverse class-opts))
+       ,@(when report-opt
+           (let ((rfn (cond
+                        ((stringp report-opt)
+                         `(lambda (%c %s) (declare (ignore %c)) (write-string ,report-opt %s)))
+                        ((symbolp report-opt) `#',report-opt)
+                        (t report-opt))))
+             `((setf (gethash ',name *condition-reports*) ,rfn))))
+       ',name)))
+
+(defun make-condition (type &rest slot-initializations)
+  (apply #'make-instance type slot-initializations))
+
+;;; ============================================================================
+;;; Full Standard ANSI Condition Hierarchy
+;;; ============================================================================
+
+(define-condition warning (condition) ())
+(define-condition style-warning (warning) ())
+(define-condition serious-condition (condition) ())
+(define-condition error (serious-condition) ())
+(define-condition storage-condition (serious-condition) ())
+
+(define-condition simple-condition (condition)
+  ((format-control   :initarg :format-control   :initform nil :reader simple-condition-format-control)
+   (format-arguments :initarg :format-arguments :initform nil :reader simple-condition-format-arguments))
+  (:report (lambda (c s)
+             (let ((ctrl (simple-condition-format-control c)))
+               (if ctrl
+                   (apply #'format s ctrl (simple-condition-format-arguments c))
+                   (write-string "Simple condition" s))))))
+
+(define-condition simple-warning (simple-condition warning) ())
+(define-condition simple-error (simple-condition error) ())
+
+(define-condition program-error (error) ())
+(define-condition simple-program-error (simple-condition program-error) ())
+(define-condition control-error (error) ())
+(define-condition simple-control-error (simple-condition control-error) ())
+(define-condition parse-error (error) ())
+
+(define-condition type-error (error)
+  ((datum         :initarg :datum         :initform nil :reader type-error-datum)
+   (expected-type :initarg :expected-type :initform nil :reader type-error-expected-type))
+  (:report (lambda (c s)
+             (format s "The value ~S is not of type ~S."
+                     (type-error-datum c) (type-error-expected-type c)))))
+
+(define-condition simple-type-error (simple-condition type-error) ())
+
+(define-condition cell-error (error)
+  ((name :initarg :name :initform nil :reader cell-error-name)))
+(define-condition unbound-variable (cell-error) ()
+  (:report (lambda (c s) (format s "The variable ~S is unbound." (cell-error-name c)))))
+(define-condition undefined-function (cell-error) ()
+  (:report (lambda (c s) (format s "The function ~S is undefined." (cell-error-name c)))))
+(define-condition unbound-slot (cell-error)
+  ((instance :initarg :instance :initform nil :reader unbound-slot-instance)))
+
+(define-condition arithmetic-error (error)
+  ((operation :initarg :operation :initform nil :reader arithmetic-error-operation)
+   (operands  :initarg :operands  :initform nil :reader arithmetic-error-operands)))
+(define-condition division-by-zero (arithmetic-error) ()
+  (:report (lambda (c s) (declare (ignore c)) (write-string "Division by zero." s))))
+(define-condition floating-point-overflow (arithmetic-error) ())
+(define-condition floating-point-underflow (arithmetic-error) ())
+(define-condition floating-point-inexact (arithmetic-error) ())
+(define-condition floating-point-invalid-operation (arithmetic-error) ())
+
+(define-condition stream-error (error)
+  ((stream :initarg :stream :initform nil :reader stream-error-stream)))
+(define-condition end-of-file (stream-error) ()
+  (:report (lambda (c s) (format s "End of file on stream ~S." (stream-error-stream c)))))
+(define-condition reader-error (parse-error stream-error) ())
+
+(define-condition file-error (error)
+  ((pathname :initarg :pathname :initform nil :reader file-error-pathname))
+  (:report (lambda (c s) (format s "File error on ~S." (file-error-pathname c)))))
+
+(define-condition package-error (error)
+  ((package :initarg :package :initform nil :reader package-error-package)))
+
+(define-condition print-not-readable (error)
+  ((object :initarg :object :initform nil :reader print-not-readable-object))
+  (:report (lambda (c s) (format s "Object ~S cannot be printed readably." (print-not-readable-object c)))))
+
+(defun invalid-method-error (method format-control &rest format-arguments)
+  (error "Invalid method ~S: ~?" method format-control format-arguments))
+
+(defun method-combination-error (format-control &rest format-arguments)
+  (error "Method combination error: ~?" format-control format-arguments))
+
+;;; ============================================================================
+;;; Coercing Datums & SIGNAL / ERROR / CERROR / WARN / BREAK / INVOKE-DEBUGGER
+;;; ============================================================================
+
+(defun %coerce-condition (default-type datum args)
+  (cond
+    ((typep datum 'condition) datum)
+    ((stringp datum)
+     (make-condition default-type :format-control datum :format-arguments args))
+    ((symbolp datum)
+     (apply #'make-condition datum args))
+    (t
+     (make-condition default-type :format-control "~S" :format-arguments (list datum)))))
+
+(defun signal (datum &rest args)
+  (let ((cond-obj (%coerce-condition 'simple-condition datum args))
+        (clusters *%handler-clusters*))
+    (when (and *break-on-signals* (typep cond-obj *break-on-signals*))
+      (break "Condition ~S matches *BREAK-ON-SIGNALS* (~S)." cond-obj *break-on-signals*))
+    (tagbody
+     lp
+       (when (null clusters) (return-from signal nil))
+       (let ((cluster (car clusters))
+             (rest (cdr clusters)))
+         (dolist (entry cluster)
+           (when (typep cond-obj (car entry))
+             (let ((*%handler-clusters* rest))
+               (funcall (cdr entry) cond-obj))))
+         (setq clusters rest)
+         (go lp)))))
+
+(defun %default-debugger (cond-obj)
+  (when *debugger-hook*
+    (let ((hook *debugger-hook*)
+          (*debugger-hook* nil))
+      (funcall hook cond-obj hook)))
+  (format *error-output* "~&Unhandled ~S: ~A~%" (class-name (class-of cond-obj)) cond-obj)
+  (finish-output *error-output*)
+  (let ((ab (find-restart 'abort cond-obj)))
+    (when ab (invoke-restart ab)))
+  (%rt-call 57 1)) ; exit(1)
+
+(defun invoke-debugger (condition)
+  (%default-debugger condition))
+
+(defun break (&optional (format-control "Break") &rest format-arguments)
+  (restart-case
+      (let ((*debugger-hook* nil))
+        (invoke-debugger
+         (make-condition 'simple-condition
+                         :format-control format-control
+                         :format-arguments format-arguments)))
+    (continue ()
+      :report "Return from BREAK."
+      nil)))
+
+(defun error (datum &rest args)
+  (let ((cond-obj (%coerce-condition 'simple-error datum args)))
+    (signal cond-obj)
+    (invoke-debugger cond-obj)))
+
+;; Upgrade boot.lisp's early error hook!
+(setq *error-hook* (lambda (datum &rest args) (apply #'error datum args)))
+
+;;; ============================================================================
+;;; HANDLER-BIND, HANDLER-CASE, IGNORE-ERRORS
+;;; ============================================================================
+
+(defmacro handler-bind (bindings &body forms)
+  (let ((cluster-forms
+          (mapcar (lambda (b) `(cons ',(first b) ,(second b))) bindings)))
+    `(let ((*%handler-clusters* (cons (list ,@cluster-forms) *%handler-clusters*)))
+       ,@forms)))
+
+(defmacro handler-case (form &rest cases)
+  (let ((no-err (find :no-error cases :key #'car))
+        (err-cases (remove :no-error cases :key #'car))
+        (ctag (gensym "HCTAG-"))
+        (res (gensym "HCRES-"))
+        (blk (gensym "HCBLK-"))
+        (bind-clauses nil)
+        (dispatch-clauses nil)
+        (idx 0))
+    (dolist (c err-cases)
+      (let* ((typespec (first c))
+             (var-list (second c))
+             (cbody (cddr c))
+             (my-idx idx))
+        (setq idx (+ idx 1))
+        (push `(,typespec (lambda (%c) (throw ,ctag (cons ,my-idx %c)))) bind-clauses)
+        (push `(,my-idx
+                ,(if var-list
+                     `(let ((,(first var-list) (cdr ,res))) ,@cbody)
+                     `(progn ,@cbody)))
+              dispatch-clauses)))
+    (let ((protected `(handler-bind ,(nreverse bind-clauses) ,form)))
+      `(block ,blk
+         (let* ((,ctag (cons nil nil))
+                (,res (catch ,ctag
+                        (return-from ,blk
+                          ,(if no-err
+                               `(multiple-value-call (lambda ,(second no-err) ,@(cddr no-err))
+                                  ,protected)
+                               protected)))))
+           (case (car ,res)
+             ,@(nreverse dispatch-clauses)))))))
+
+(defmacro ignore-errors (&body forms)
+  `(handler-case (progn ,@forms)
+     (error (c) (values nil c))))
+
+;;; ============================================================================
+;;; RESTART-BIND, RESTART-CASE, INVOKE-RESTART, FIND-RESTART, COMPUTE-RESTARTS
+;;; ============================================================================
+
+(defvar *%condition-restart-assocs* nil) ; list of (condition . restarts-list)
+
+(defun %restart-applicable-p (r condition)
+  (let ((tfn (svref r 5)))
+    (when (and tfn (not (funcall tfn condition)))
+      (return-from %restart-applicable-p nil)))
+  (when (null condition)
+    (return-from %restart-applicable-p t))
+  ;; If restart R is explicitly associated with any condition(s), it only applies to those!
+  (let ((associated-anywhere nil)
+        (associated-here nil))
+    (dolist (pair *%condition-restart-assocs*)
+      (when (member r (cdr pair) :test #'eq)
+        (setq associated-anywhere t)
+        (when (eq (car pair) condition)
+          (setq associated-here t))))
+    (or (not associated-anywhere) associated-here)))
+
+(defun compute-restarts (&optional condition)
+  (let ((res nil))
+    (dolist (cluster *%restart-clusters*)
+      (dolist (r cluster)
+        (when (%restart-applicable-p r condition)
+          (push r res))))
+    (nreverse res)))
+
+(defun find-restart (identifier &optional condition)
+  (cond
+    ((restartp identifier)
+     (if (member identifier (compute-restarts condition) :test #'eq) identifier nil))
+    ((symbolp identifier)
+     (dolist (cluster *%restart-clusters* nil)
+       (dolist (r cluster)
+         (when (and (eq (svref r 1) identifier)
+                    (%restart-applicable-p r condition))
+           (return-from find-restart r)))))
+    (t (error "FIND-RESTART: invalid identifier ~S" identifier))))
+
+(defun invoke-restart (restart &rest values)
+  (let ((r (if (restartp restart) restart (find-restart restart))))
+    (unless r (error "INVOKE-RESTART: restart ~S is not active" restart))
+    (apply (svref r 2) values)))
+
+(defun invoke-restart-interactively (restart)
+  (let ((r (if (restartp restart) restart (find-restart restart))))
+    (unless r (error "INVOKE-RESTART-INTERACTIVELY: restart ~S is not active" restart))
+    (let* ((ifn (svref r 4))
+           (args (when ifn (funcall ifn))))
+      (apply (svref r 2) args))))
+
+(defmacro restart-bind (bindings &body forms)
+  (let ((rforms nil))
+    (dolist (b bindings)
+      (let* ((name (first b))
+             (fn (second b))
+             (opts (cddr b))
+             (rep (getf opts :report-function))
+             (inter (getf opts :interactive-function))
+             (test (getf opts :test-function)))
+        (push `(%make-restart ',name ,fn ,rep ,inter ,test) rforms)))
+    `(let ((*%restart-clusters* (cons (list ,@(nreverse rforms)) *%restart-clusters*)))
+       ,@forms)))
+
+(defmacro restart-case (expr &rest clauses)
+  (let ((blk (gensym "RCBLK-"))
+        (ctag (gensym "RCTAG-"))
+        (res (gensym "RCRES-"))
+        (bind-specs nil)
+        (dispatch-clauses nil)
+        (idx 0))
+    (dolist (c clauses)
+      (let* ((rname (first c))
+             (ll (second c))
+             (rest (cddr c))
+             (rep nil)
+             (inter nil)
+             (test nil)
+             (my-idx idx))
+        (setq idx (+ idx 1))
+        ;; Parse keyword options before body
+        (tagbody
+         olp
+           (when (and rest (member (car rest) '(:report :interactive :test)))
+             (let ((k (car rest)) (v (cadr rest)))
+               (case k
+                 (:report (setq rep (if (stringp v)
+                                        `(lambda (%s) (write-string ,v %s))
+                                        (if (symbolp v) `#',v v))))
+                 (:interactive (setq inter (if (symbolp v) `#',v v)))
+                 (:test (setq test (if (symbolp v) `#',v v)))))
+             (setq rest (cddr rest))
+             (go olp)))
+        (push `(,rname (lambda (&rest %ra) (throw ,ctag (cons ,my-idx %ra)))
+                       ,@(when rep `(:report-function ,rep))
+                       ,@(when inter `(:interactive-function ,inter))
+                       ,@(when test `(:test-function ,test)))
+              bind-specs)
+        (push `(,my-idx (apply (lambda ,ll ,@rest) (cdr ,res))) dispatch-clauses)))
+    `(block ,blk
+       (let* ((,ctag (cons nil nil))
+              (,res (catch ,ctag
+                      (return-from ,blk
+                        (restart-bind ,(nreverse bind-specs)
+                          ,expr)))))
+         (case (car ,res)
+           ,@(nreverse dispatch-clauses))))))
+
+(defmacro with-simple-restart ((name format-control &rest format-args) &body forms)
+  `(restart-case (progn ,@forms)
+     (,name ()
+       :report (lambda (%s) (format %s ,format-control ,@format-args))
+       (values nil t))))
+
+(defmacro with-condition-restarts (condition-form restarts-form &body body)
+  `(let ((*%condition-restart-assocs*
+           (cons (cons ,condition-form ,restarts-form) *%condition-restart-assocs*)))
+     ,@body))
+
+(defun cerror (continue-fmt datum &rest args)
+  (restart-case
+      (let ((cond-obj (%coerce-condition 'simple-error datum args)))
+        (signal cond-obj)
+        (invoke-debugger cond-obj))
+    (continue ()
+      :report (lambda (s) (apply #'format s continue-fmt args))
+      nil)))
+
+(defun warn (datum &rest args)
+  (let ((cond-obj (%coerce-condition 'simple-warning datum args)))
+    (restart-case
+        (progn
+          (signal cond-obj)
+          (format *error-output* "~&WARNING: ~A~%" cond-obj)
+          (finish-output *error-output*))
+      (muffle-warning ()
+        :report "Muffle warning"
+        (return-from warn nil)))
+    nil))
+
+;; Standard restart invocation functions
+(defun abort (&optional condition)
+  (let ((r (find-restart 'abort condition)))
+    (if r (invoke-restart r) (error "No ABORT restart active"))))
+
+(defun continue (&optional condition)
+  (let ((r (find-restart 'continue condition)))
+    (when r (invoke-restart r))))
+
+(defun muffle-warning (&optional condition)
+  (let ((r (find-restart 'muffle-warning condition)))
+    (if r (invoke-restart r) (error "No MUFFLE-WARNING restart active"))))
+
+(defun use-value (value &optional condition)
+  (let ((r (find-restart 'use-value condition)))
+    (when r (invoke-restart r value))))
+
+(defun store-value (value &optional condition)
+  (let ((r (find-restart 'store-value condition)))
+    (when r (invoke-restart r value))))
+
+;; ASSERT & CHECK-TYPE
+(defmacro assert (test-form &optional places datum &rest args)
+  (declare (ignore places))
+  `(unless ,test-form
+     ,(if datum
+          `(error ,datum ,@args)
+          `(error "The assertion ~S failed." ',test-form))))
+
+(defmacro check-type (place typespec &optional string)
+  (declare (ignore string))
+  (let ((val (gensym "CTV-")))
+    `(let ((,val ,place))
+       (unless (typep ,val ',typespec)
+         (error 'type-error :datum ,val :expected-type ',typespec))
+       nil)))

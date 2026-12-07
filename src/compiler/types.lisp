@@ -1,0 +1,257 @@
+;;;; Come On Lisp — Compiler Type System & Lattice
+;;;; Used for type inference, specialization, unboxing, and declaration processing.
+
+(in-package #:col-comp)
+
+;;; Internal normalized type descriptors:
+;;;   :bottom         - unreachable / empty type (CL NIL)
+;;;   :top            - any Lisp value (CL T)
+;;;   :null           - NIL only
+;;;   :fixnum         - 63-bit signed fixnum
+;;;   :integer        - fixnum or bignum
+;;;   :double-float   - IEEE-754 double-float
+;;;   :single-float   - IEEE-754 single-float
+;;;   :float          - single-float or double-float
+;;;   :real           - integer, ratio, or float
+;;;   :number         - real or complex
+;;;   :character      - Unicode character
+;;;   :cons           - cons cell
+;;;   :list           - cons or null
+;;;   :symbol         - symbol (including NIL)
+;;;   :function       - compiled function / closure
+;;;   :simple-vector  - (simple-array t (*))
+;;;   :vec-f64        - (simple-array double-float (*))
+;;;   :vec-f32        - (simple-array single-float (*))
+;;;   :vec-i64        - (simple-array fixnum (*)) or (simple-array (signed-byte 64) (*))
+;;;   :vec-u64        - (simple-array (unsigned-byte 64) (*))
+;;;   :vec-i32        - (simple-array (signed-byte 32) (*))
+;;;   :vec-u32        - (simple-array (unsigned-byte 32) (*))
+;;;   :vec-i8         - (simple-array (signed-byte 8) (*))
+;;;   :vec-u8         - (simple-array (unsigned-byte 8) (*))
+;;;   :simple-bstring - (simple-array base-char (*))
+;;;   :simple-string  - (simple-array character (*))
+;;;   :string         - any string
+;;;   :simple-bit-vec - (simple-array bit (*))
+;;;   :vector         - any 1D array
+;;;   :array          - any array
+;;;   :instance       - struct or CLOS instance
+;;;   :hash-table     - hash table
+;;;   :package        - package
+;;;   :stream         - stream
+
+(defun parse-cl-type (spec)
+  "Normalize a CL type specifier into an internal compiler type keyword."
+  (cond
+    ((null spec) :bottom)
+    ((eq spec t) :top)
+    ((symbolp spec)
+     (case (intern (symbol-name spec) :keyword)
+       (:nil :bottom)
+       (:t :top)
+       (:null :null)
+       (:fixnum :fixnum)
+       (:bit :fixnum)
+       (:integer :integer)
+       (:bignum :integer)
+       (:signed-byte :integer)
+       (:unsigned-byte :integer)
+       (:double-float :double-float)
+       (:long-float :double-float)
+       (:single-float :single-float)
+       (:short-float :single-float)
+       (:float :float)
+       (:real :real)
+       (:rational :real)
+       (:ratio :real)
+       (:number :number)
+       (:complex :number)
+       (:character :character)
+       (:base-char :character)
+       (:standard-char :character)
+       (:cons :cons)
+       (:list :list)
+       (:symbol :symbol)
+       (:keyword :symbol)
+       (:boolean :symbol)
+       (:function :function)
+       (:compiled-function :function)
+       (:simple-vector :simple-vector)
+       (:simple-base-string :simple-bstring)
+       (:base-string :string)
+       (:simple-string :simple-string)
+       (:string :string)
+       (:simple-bit-vector :simple-bit-vec)
+       (:bit-vector :vector)
+       (:vector :vector)
+       (:simple-array :array)
+       (:array :array)
+       (:hash-table :hash-table)
+       (:package :package)
+       (:stream :stream)
+       (t :top)))
+    ((consp spec)
+     (let ((head (and (symbolp (car spec))
+                      (intern (symbol-name (car spec)) :keyword))))
+       (case head
+         (:integer
+          (let ((lo (second spec)) (hi (third spec)))
+            (if (and (integerp lo) (integerp hi)
+                     (>= lo (- (ash 1 62))) (<= hi (1- (ash 1 62))))
+                :fixnum
+                :integer)))
+         (:mod
+          (let ((n (second spec)))
+            (if (and (integerp n) (<= n (ash 1 62))) :fixnum :integer)))
+         (:signed-byte
+          (let ((bits (second spec)))
+            (if (and (integerp bits) (<= bits 63)) :fixnum :integer)))
+         (:unsigned-byte
+          (let ((bits (second spec)))
+            (if (and (integerp bits) (<= bits 62)) :fixnum :integer)))
+         (:double-float :double-float)
+         (:single-float :single-float)
+         (:float :float)
+         (:real :real)
+         (:simple-array
+          (let ((et (second spec))
+                (dims (third spec)))
+            (if (or (eql dims 1)
+                    (and (consp dims) (= (length dims) 1)))
+                (cond
+                  ((or (eq et '*) (eq et t)) :simple-vector)
+                  ((equal (parse-cl-type et) :double-float) :vec-f64)
+                  ((equal (parse-cl-type et) :single-float) :vec-f32)
+                  ((or (eq et 'fixnum)
+                       (and (symbolp et) (string= (symbol-name et) "FIXNUM"))
+                       (equal et '(signed-byte 64))
+                       (and (consp et) (symbolp (car et))
+                            (string= (symbol-name (car et)) "SIGNED-BYTE")
+                            (eql (second et) 64)))
+                   :vec-i64)
+                  ((and (consp et) (symbolp (car et))
+                        (string= (symbol-name (car et)) "UNSIGNED-BYTE")
+                        (eql (second et) 64))
+                   :vec-u64)
+                  ((and (consp et) (symbolp (car et))
+                        (string= (symbol-name (car et)) "SIGNED-BYTE")
+                        (eql (second et) 32))
+                   :vec-i32)
+                  ((and (consp et) (symbolp (car et))
+                        (string= (symbol-name (car et)) "UNSIGNED-BYTE")
+                        (eql (second et) 32))
+                   :vec-u32)
+                  ((and (consp et) (symbolp (car et))
+                        (string= (symbol-name (car et)) "SIGNED-BYTE")
+                        (eql (second et) 8))
+                   :vec-i8)
+                  ((and (consp et) (symbolp (car et))
+                        (string= (symbol-name (car et)) "UNSIGNED-BYTE")
+                        (eql (second et) 8))
+                   :vec-u8)
+                  ((and (symbolp et) (string= (symbol-name et) "BASE-CHAR"))
+                   :simple-bstring)
+                  ((and (symbolp et) (string= (symbol-name et) "CHARACTER"))
+                   :simple-string)
+                  ((and (symbolp et) (string= (symbol-name et) "BIT"))
+                   :simple-bit-vec)
+                  (t :array))
+                :array)))
+         (:simple-vector :simple-vector)
+         (:simple-base-string :simple-bstring)
+         (:simple-string :simple-string)
+         (:string :string)
+         (:simple-bit-vector :simple-bit-vec)
+         (:vector :vector)
+         (:array :array)
+         (:member
+          (if (= (length (cdr spec)) 1)
+              (type-of-literal (second spec))
+              :top))
+         (:eql (type-of-literal (second spec)))
+         (:or
+          (reduce #'type-join (mapcar #'parse-cl-type (cdr spec)) :initial-value :bottom))
+         (:values (parse-cl-type (second spec)))
+         (t :top))))
+    (t :top)))
+
+(defun type-of-literal (obj)
+  (cond
+    ((null obj) :null)
+    ((integerp obj)
+     (if (<= (- (ash 1 62)) obj (1- (ash 1 62))) :fixnum :integer))
+    ((typep obj 'double-float) :double-float)
+    ((typep obj 'single-float) :single-float)
+    ((characterp obj) :character)
+    ((symbolp obj) :symbol)
+    ((consp obj) :cons)
+    ((typep obj 'simple-base-string) :simple-bstring)
+    ((stringp obj) :simple-string)
+    ((simple-vector-p obj) :simple-vector)
+    (t :top)))
+
+(defun type-subtypep (a b)
+  "Is internal compiler type A a subtype of B?"
+  (or (eq a :bottom)
+      (eq b :top)
+      (eq a b)
+      (case b
+        (:integer (eq a :fixnum))
+        (:float (member a '(:double-float :single-float)))
+        (:real (member a '(:fixnum :integer :double-float :single-float :float)))
+        (:number (member a '(:fixnum :integer :double-float :single-float :float :real)))
+        (:list (member a '(:null :cons)))
+        (:symbol (eq a :null))
+        (:string (member a '(:simple-bstring :simple-string)))
+        (:vector (member a '(:simple-vector :vec-f64 :vec-f32 :vec-i64 :vec-u64
+                             :vec-i32 :vec-u32 :vec-i8 :vec-u8
+                             :simple-bstring :simple-string :string :simple-bit-vec)))
+        (:array (or (type-subtypep a :vector) (eq a :array)))
+        (t nil))))
+
+(defun type-join (a b)
+  "Least upper bound of compiler types A and B."
+  (cond
+    ((eq a :bottom) b)
+    ((eq b :bottom) a)
+    ((type-subtypep a b) b)
+    ((type-subtypep b a) a)
+    ((and (type-subtypep a :integer) (type-subtypep b :integer)) :integer)
+    ((and (type-subtypep a :float) (type-subtypep b :float)) :float)
+    ((and (type-subtypep a :real) (type-subtypep b :real)) :real)
+    ((and (type-subtypep a :number) (type-subtypep b :number)) :number)
+    ((and (type-subtypep a :list) (type-subtypep b :list)) :list)
+    ((and (type-subtypep a :string) (type-subtypep b :string)) :string)
+    ((and (type-subtypep a :vector) (type-subtypep b :vector)) :vector)
+    ((and (type-subtypep a :array) (type-subtypep b :array)) :array)
+    (t :top)))
+
+(defun type-meet (a b)
+  "Greatest lower bound of compiler types A and B."
+  (cond
+    ((type-subtypep a b) a)
+    ((type-subtypep b a) b)
+    (t :bottom)))
+
+(defun type-preferred-rep (ty)
+  "Preferred machine representation for compiler type TY."
+  (case ty
+    (:fixnum :i64)
+    (:double-float :f64)
+    (:single-float :f32)
+    (t :tagged)))
+
+(defun specialized-vec-element-type (vec-ty)
+  (case vec-ty
+    (:simple-vector :top)
+    (:vec-f64 :double-float)
+    (:vec-f32 :single-float)
+    (:vec-i64 :fixnum)
+    (:vec-u64 :integer)
+    (:vec-i32 :fixnum)
+    (:vec-u32 :fixnum)
+    (:vec-i8 :fixnum)
+    (:vec-u8 :fixnum)
+    (:simple-bstring :character)
+    (:simple-string :character)
+    (:simple-bit-vec :fixnum)
+    (t :top)))

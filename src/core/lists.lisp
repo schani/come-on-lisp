@@ -1,0 +1,938 @@
+;;;; Come On Lisp — Complete ANSI List, Cons, Tree, Alist, Set & Mapping Library
+
+(in-package #:cl-user)
+
+;;; ============================================================================
+;;; C...R Accessors & Setters
+;;; ============================================================================
+
+(defun caar (x) (car (car x)))
+(defun cadr (x) (car (cdr x)))
+(defun cdar (x) (cdr (car x)))
+(defun cddr (x) (cdr (cdr x)))
+
+(defun caaar (x) (car (car (car x))))
+(defun caadr (x) (car (car (cdr x))))
+(defun cadar (x) (car (cdr (car x))))
+(defun caddr (x) (car (cdr (cdr x))))
+(defun cdaar (x) (cdr (car (car x))))
+(defun cdadr (x) (cdr (car (cdr x))))
+(defun cddar (x) (cdr (cdr (car x))))
+(defun cdddr (x) (cdr (cdr (cdr x))))
+
+(defun caaaar (x) (car (caaar x)))
+(defun caaadr (x) (car (caadr x)))
+(defun caadar (x) (car (cadar x)))
+(defun caaddr (x) (car (caddr x)))
+(defun cadaar (x) (car (cdaar x)))
+(defun cadadr (x) (car (cdadr x)))
+(defun caddar (x) (car (cddar x)))
+(defun cadddr (x) (car (cdddr x)))
+(defun cdaaar (x) (cdr (caaar x)))
+(defun cdaadr (x) (cdr (caadr x)))
+(defun cdadar (x) (cdr (cadar x)))
+(defun cdaddr (x) (cdr (caddr x)))
+(defun cddaar (x) (cdr (cdaar x)))
+(defun cddadr (x) (cdr (cdadr x)))
+(defun cdddar (x) (cdr (cddar x)))
+(defun cddddr (x) (cdr (cdddr x)))
+
+(defun (setf caar) (v x) (rplaca (car x) v) v)
+(defun (setf cadr) (v x) (rplaca (cdr x) v) v)
+(defun (setf cdar) (v x) (rplacd (car x) v) v)
+(defun (setf cddr) (v x) (rplacd (cdr x) v) v)
+(defun (setf caaar) (v x) (rplaca (caar x) v) v)
+(defun (setf caadr) (v x) (rplaca (cadr x) v) v)
+(defun (setf cadar) (v x) (rplaca (cdar x) v) v)
+(defun (setf caddr) (v x) (rplaca (cddr x) v) v)
+(defun (setf cdaar) (v x) (rplacd (caar x) v) v)
+(defun (setf cdadr) (v x) (rplacd (cadr x) v) v)
+(defun (setf cddar) (v x) (rplacd (cdar x) v) v)
+(defun (setf cdddr) (v x) (rplacd (cddr x) v) v)
+(defun (setf caaaar) (v x) (rplaca (caaar x) v) v)
+(defun (setf caaadr) (v x) (rplaca (caadr x) v) v)
+(defun (setf caadar) (v x) (rplaca (cadar x) v) v)
+(defun (setf caaddr) (v x) (rplaca (caddr x) v) v)
+(defun (setf cadaar) (v x) (rplaca (cdaar x) v) v)
+(defun (setf cadadr) (v x) (rplaca (cdadr x) v) v)
+(defun (setf caddar) (v x) (rplaca (cddar x) v) v)
+(defun (setf cadddr) (v x) (rplaca (cdddr x) v) v)
+(defun (setf cdaaar) (v x) (rplacd (caaar x) v) v)
+(defun (setf cdaadr) (v x) (rplacd (caadr x) v) v)
+(defun (setf cdadar) (v x) (rplacd (cadar x) v) v)
+(defun (setf cdaddr) (v x) (rplacd (caddr x) v) v)
+(defun (setf cddaar) (v x) (rplacd (cdaar x) v) v)
+(defun (setf cddadr) (v x) (rplacd (cdadr x) v) v)
+(defun (setf cdddar) (v x) (rplacd (cddar x) v) v)
+(defun (setf cddddr) (v x) (rplacd (cdddr x) v) v)
+
+(defun first (x) (car x))
+(defun second (x) (cadr x))
+(defun third (x) (caddr x))
+(defun fourth (x) (cadddr x))
+(defun fifth (x) (car (cddddr x)))
+(defun sixth (x) (cadr (cddddr x)))
+(defun seventh (x) (caddr (cddddr x)))
+(defun eighth (x) (cadddr (cddddr x)))
+(defun ninth (x) (car (cddddr (cddddr x))))
+(defun tenth (x) (cadr (cddddr (cddddr x))))
+(defun rest (x) (cdr x))
+
+(defun (setf first) (v x) (rplaca x v) v)
+(defun (setf second) (v x) (rplaca (cdr x) v) v)
+(defun (setf third) (v x) (rplaca (cddr x) v) v)
+(defun (setf fourth) (v x) (rplaca (cdddr x) v) v)
+(defun (setf fifth) (v x) (rplaca (cddddr x) v) v)
+(defun (setf sixth) (v x) (rplaca (cdr (cddddr x)) v) v)
+(defun (setf seventh) (v x) (rplaca (cddr (cddddr x)) v) v)
+(defun (setf eighth) (v x) (rplaca (cdddr (cddddr x)) v) v)
+(defun (setf ninth) (v x) (rplaca (cddddr (cddddr x)) v) v)
+(defun (setf tenth) (v x) (rplaca (cdr (cddddr (cddddr x))) v) v)
+(defun (setf rest) (v x) (rplacd x v) v)
+
+;;; ============================================================================
+;;; List Construction, Copying & Indexing
+;;; ============================================================================
+
+(defun endp (x)
+  (cond
+    ((null x) t)
+    ((consp x) nil)
+    (t (%type-error x 'list))))
+
+(defun list* (arg &rest others)
+  (if (null others)
+      arg
+      (let* ((head (cons arg nil))
+             (tail head)
+             (cur others))
+        (tagbody
+         lp
+           (when (null (cdr cur))
+             (rplacd tail (car cur))
+             (return-from list* head))
+           (let ((nc (cons (car cur) nil)))
+             (rplacd tail nc)
+             (setq tail nc)
+             (setq cur (cdr cur)))
+           (go lp)))))
+
+(defun make-list (size &key initial-element)
+  (unless (and (integerp size) (>= size 0))
+    (%type-error size '(integer 0)))
+  (locally
+      (declare (optimize (speed 3) (safety 0))
+               (type fixnum size))
+    (let ((res nil)
+          (i 0))
+      (declare (type fixnum i))
+      (tagbody
+       lp
+         (when (>= i size) (return-from make-list res))
+         (setq res (cons initial-element res))
+         (setq i (+ i 1))
+         (go lp)))))
+
+(defun copy-list (list)
+  (if (not (consp list))
+      list
+      (let* ((head (cons (car list) nil))
+             (tail head)
+             (cur (cdr list)))
+        (tagbody
+         lp
+           (when (not (consp cur))
+             (rplacd tail cur)
+             (return-from copy-list head))
+           (let ((nc (cons (car cur) nil)))
+             (rplacd tail nc)
+             (setq tail nc)
+             (setq cur (cdr cur)))
+           (go lp)))))
+
+(defun copy-tree (tree)
+  (if (consp tree)
+      (cons (copy-tree (car tree)) (copy-tree (cdr tree)))
+      tree))
+
+(defun copy-alist (alist)
+  (if (null alist)
+      nil
+      (let ((head (cons nil nil)))
+        (let ((tail head))
+          (dolist (pair alist (cdr head))
+            (let ((nc (cons (if (consp pair) (cons (car pair) (cdr pair)) pair) nil)))
+              (rplacd tail nc)
+              (setq tail nc)))))))
+
+(defun list-length (list)
+  ;; Floyd's tortoise-and-hare cycle detection (returns NIL for circular lists)
+  (let ((n 0)
+        (fast list)
+        (slow list))
+    (declare (type fixnum n))
+    (tagbody
+     lp
+       (when (null fast) (return-from list-length n))
+       (when (not (consp fast)) (%type-error list 'list))
+       (setq fast (cdr fast))
+       (when (null fast) (return-from list-length (+ n 1)))
+       (when (not (consp fast)) (%type-error list 'list))
+       (setq fast (cdr fast))
+       (setq slow (cdr slow))
+       (when (eq fast slow) (return-from list-length nil))
+       (setq n (+ n 2))
+       (go lp))))
+
+(defun nthcdr (n list)
+  (unless (and (integerp n) (>= n 0)) (%type-error n '(integer 0)))
+  (if (fixnump n)
+      (locally
+          (declare (optimize (speed 3) (safety 0))
+                   (type fixnum n))
+        (let ((cur list)
+              (i n))
+          (declare (type fixnum i))
+          (tagbody
+           lp
+             (when (or (<= i 0) (null cur)) (return-from nthcdr cur))
+             (unless (consp cur) (%type-error cur 'list))
+             (setq cur (cdr cur))
+             (setq i (- i 1))
+             (go lp))))
+      ;; Bignum n > 0: walk until end of list
+      (let ((cur list))
+        (tagbody
+         lp
+           (when (null cur) (return-from nthcdr nil))
+           (unless (consp cur) (%type-error cur 'list))
+           (setq cur (cdr cur))
+           (go lp)))))
+
+(defun nth (n list)
+  (car (nthcdr n list)))
+
+(defun (setf nth) (val n list)
+  (let ((cell (nthcdr n list)))
+    (rplaca cell val)
+    val))
+
+(defun last (list &optional (n 1))
+  (unless (listp list) (%type-error list 'list))
+  (unless (and (integerp n) (>= n 0)) (%type-error n '(integer 0)))
+  (cond
+    ((= n 0)
+     (let ((cur list))
+       (tagbody lp (when (not (consp cur)) (return-from last cur))
+                (setq cur (cdr cur)) (go lp))))
+    ((not (fixnump n))
+     list)
+    (t
+     (locally
+         (declare (type fixnum n))
+       (let ((lead list)
+             (lag list)
+             (i 0))
+         (declare (type fixnum i))
+         (tagbody
+          lp1
+            (when (or (>= i n) (not (consp lead))) (go lp2))
+            (setq lead (cdr lead))
+            (setq i (+ i 1))
+            (go lp1)
+          lp2
+            (when (not (consp lead)) (return-from last lag))
+            (setq lead (cdr lead))
+            (setq lag (cdr lag))
+            (go lp2)))))))
+
+(defun butlast (list &optional (n 1))
+  (unless (listp list) (%type-error list 'list))
+  (unless (and (integerp n) (>= n 0)) (%type-error n '(integer 0)))
+  (let ((len 0) (p list))
+    (tagbody
+     clp
+       (when (not (consp p)) (go cdn))
+       (setq len (+ len 1) p (cdr p))
+       (go clp)
+     cdn)
+    (let ((keep (- len n)))
+      (if (<= keep 0)
+          nil
+          (let* ((head (cons (car list) nil))
+                 (tail head)
+                 (cur (cdr list))
+                 (i 1))
+            (tagbody
+             lp
+               (when (or (>= i keep) (not (consp cur))) (return-from butlast head))
+               (let ((nc (cons (car cur) nil)))
+                 (rplacd tail nc)
+                 (setq tail nc)
+                 (setq cur (cdr cur))
+                 (setq i (+ i 1)))
+               (go lp)))))))
+
+(defun nbutlast (list &optional (n 1))
+  (unless (listp list) (%type-error list 'list))
+  (unless (and (integerp n) (>= n 0)) (%type-error n '(integer 0)))
+  (let ((len 0) (p list))
+    (tagbody
+     clp
+       (when (not (consp p)) (go cdn))
+       (setq len (+ len 1) p (cdr p))
+       (go clp)
+     cdn)
+    (let ((keep (- len n)))
+      (if (<= keep 0)
+          nil
+          (progn
+            (rplacd (nthcdr (- keep 1) list) nil)
+            list)))))
+
+(defun ldiff (list object)
+  (unless (listp list) (%type-error list 'list))
+  (let ((head (cons nil nil)))
+    (let ((tail head)
+          (cur list))
+      (tagbody
+       lp
+         (when (eql cur object)
+           (return-from ldiff (cdr head)))
+         (when (not (consp cur))
+           (rplacd tail cur)
+           (return-from ldiff (cdr head)))
+         (let ((nc (cons (car cur) nil)))
+           (rplacd tail nc)
+           (setq tail nc)
+           (setq cur (cdr cur)))
+         (go lp)))))
+
+(defun tailp (object list)
+  (let ((cur list))
+    (tagbody
+     lp
+       (when (eql cur object) (return-from tailp t))
+       (when (not (consp cur)) (return-from tailp nil))
+       (setq cur (cdr cur))
+       (go lp))))
+
+;;; ============================================================================
+;;; Concatenation & Reversal
+;;; ============================================================================
+
+(defun %append2 (a b)
+  (if (null a)
+      b
+      (let* ((head (cons (car a) nil))
+             (tail head)
+             (cur (cdr a)))
+        (tagbody
+         lp
+           (when (null cur)
+             (rplacd tail b)
+             (return-from %append2 head))
+           (let ((nc (cons (car cur) nil)))
+             (rplacd tail nc)
+             (setq tail nc)
+             (setq cur (cdr cur)))
+           (go lp)))))
+
+(defun append (&rest lists)
+  (cond
+    ((null lists) nil)
+    ((null (cdr lists)) (car lists))
+    ((null (cddr lists)) (%append2 (car lists) (cadr lists)))
+    (t
+     (let ((head (cons nil nil)))
+       (let ((tail head)
+             (ls lists))
+         (tagbody
+          outer
+            (when (null (cdr ls))
+              (rplacd tail (car ls))
+              (return-from append (cdr head)))
+            (let ((cur (car ls)))
+              (tagbody
+               inner
+                 (when (null cur) (go next))
+                 (let ((nc (cons (car cur) nil)))
+                   (rplacd tail nc)
+                   (setq tail nc)
+                   (setq cur (cdr cur)))
+                 (go inner)))
+          next
+            (setq ls (cdr ls))
+            (go outer)))))))
+
+(defun nconc (&rest lists)
+  (let ((head nil)
+        (tail nil)
+        (ls lists))
+    (tagbody
+     lp
+       (when (null ls) (return-from nconc head))
+       (let ((cur (car ls)))
+         (if (null (cdr ls))
+             (if tail
+                 (progn (rplacd tail cur) (return-from nconc head))
+                 (return-from nconc cur))
+             (when cur
+               (if tail
+                   (rplacd tail cur)
+                   (setq head cur))
+               (setq tail (last cur)))))
+       (setq ls (cdr ls))
+       (go lp))))
+
+(defun revappend (list tail)
+  (let ((res tail)
+        (cur list))
+    (tagbody
+     lp
+       (when (null cur) (return-from revappend res))
+       (setq res (cons (car cur) res))
+       (setq cur (cdr cur))
+       (go lp))))
+
+(defun nreconc (list tail)
+  (let ((res tail)
+        (cur list))
+    (tagbody
+     lp
+       (when (null cur) (return-from nreconc res))
+       (let ((nxt (cdr cur)))
+         (rplacd cur res)
+         (setq res cur)
+         (setq cur nxt))
+       (go lp))))
+
+;;; ============================================================================
+;;; Search, Membership, Association Lists, Trees & Sets
+;;; ============================================================================
+
+(defun %satisfies-test (item elem test test-not key)
+  (let ((k (if key (funcall key elem) elem)))
+    (cond
+      (test (funcall test item k))
+      (test-not (not (funcall test-not item k)))
+      (t (eql item k)))))
+
+(defun col::%memq (item list)
+  (declare (optimize (speed 3) (safety 0)))
+  (let ((cur list))
+    (tagbody
+     lp
+       (when (null cur) (return-from col::%memq nil))
+       (unless (consp cur) (%type-error list 'list))
+       (when (eq item (car cur)) (return-from col::%memq cur))
+       (setq cur (cdr cur))
+       (go lp))))
+
+(defun %memq (item list)
+  (col::%memq item list))
+
+(defun col::%memeql (item list)
+  (declare (optimize (speed 3) (safety 0)))
+  (unless (and (%otherp item)
+               (let ((w (%widetag-of item)))
+                 (declare (type fixnum w))
+                 (and (>= w 4) (<= w 7))))
+    (return-from col::%memeql (col::%memq item list)))
+  (let ((cur list))
+    (tagbody
+     lp
+       (when (null cur) (return-from col::%memeql nil))
+       (unless (consp cur) (%type-error list 'list))
+       (when (eql item (car cur)) (return-from col::%memeql cur))
+       (setq cur (cdr cur))
+       (go lp))))
+
+(defun %memeql (item list)
+  (col::%memeql item list))
+
+(defun member (item list &key key test test-not)
+  ;; Fast paths when no key/test-not!
+  (cond
+    ((and (null key) (null test) (null test-not))
+     (col::%memeql item list))
+    ((and (null key) (null test-not) (or (eq test #'eq) (eq test 'eq)))
+     (col::%memq item list))
+    (t
+     (let ((cur list))
+       (tagbody
+        lp2
+          (when (null cur) (return-from member nil))
+          (when (%satisfies-test item (car cur) test test-not key)
+            (return-from member cur))
+          (setq cur (cdr cur))
+          (go lp2))))))
+
+(defun member-if (pred list &key key)
+  (let ((cur list))
+    (tagbody
+     lp
+       (when (null cur) (return-from member-if nil))
+       (when (funcall pred (if key (funcall key (car cur)) (car cur)))
+         (return-from member-if cur))
+       (setq cur (cdr cur))
+       (go lp))))
+
+(defun member-if-not (pred list &key key)
+  (let ((cur list))
+    (tagbody
+     lp
+       (when (null cur) (return-from member-if-not nil))
+       (when (not (funcall pred (if key (funcall key (car cur)) (car cur))))
+         (return-from member-if-not cur))
+       (setq cur (cdr cur))
+       (go lp))))
+
+(defun acons (key datum alist)
+  (cons (cons key datum) alist))
+
+(defun pairlis (keys data &optional alist)
+  (let ((res alist)
+        (ks keys)
+        (ds data))
+    (tagbody
+     lp
+       (when (null ks) (return-from pairlis res))
+       (setq res (cons (cons (car ks) (car ds)) res))
+       (setq ks (cdr ks))
+       (setq ds (cdr ds))
+       (go lp))))
+
+(defun col::%assq (item alist)
+  (declare (optimize (speed 3) (safety 0)))
+  (let ((cur alist))
+    (tagbody
+     lp
+       (when (null cur) (return-from col::%assq nil))
+       (unless (consp cur) (%type-error alist 'list))
+       (let ((pair (car cur)))
+         (when pair
+           (unless (consp pair) (%type-error pair 'list))
+           (when (eq item (car pair))
+             (return-from col::%assq pair))))
+       (setq cur (cdr cur))
+       (go lp))))
+
+(defun %assq (item alist)
+  (col::%assq item alist))
+
+(defun col::%asseql (item alist)
+  (declare (optimize (speed 3) (safety 0)))
+  (unless (and (%otherp item)
+               (let ((w (%widetag-of item)))
+                 (declare (type fixnum w))
+                 (and (>= w 4) (<= w 7))))
+    (return-from col::%asseql (col::%assq item alist)))
+  (let ((cur alist))
+    (tagbody
+     lp
+       (when (null cur) (return-from col::%asseql nil))
+       (unless (consp cur) (%type-error alist 'list))
+       (let ((pair (car cur)))
+         (when pair
+           (unless (consp pair) (%type-error pair 'list))
+           (when (eql item (car pair))
+             (return-from col::%asseql pair))))
+       (setq cur (cdr cur))
+       (go lp))))
+
+(defun %asseql (item alist)
+  (col::%asseql item alist))
+
+(defun assoc (item alist &key key test test-not)
+  (cond
+    ((and (null key) (null test) (null test-not))
+     (col::%asseql item alist))
+    ((and (null key) (null test-not) (or (eq test #'eq) (eq test 'eq)))
+     (col::%assq item alist))
+    (t
+     (let ((cur alist))
+       (tagbody
+        lp2
+          (when (null cur) (return-from assoc nil))
+          (let ((pair (car cur)))
+            (when (and pair (%satisfies-test item (car pair) test test-not key))
+              (return-from assoc pair)))
+          (setq cur (cdr cur))
+          (go lp2))))))
+
+(defun assoc-if (pred alist &key key)
+  (dolist (pair alist nil)
+    (when (and pair (funcall pred (if key (funcall key (car pair)) (car pair))))
+      (return pair))))
+
+(defun assoc-if-not (pred alist &key key)
+  (dolist (pair alist nil)
+    (when (and pair (not (funcall pred (if key (funcall key (car pair)) (car pair)))))
+      (return pair))))
+
+(defun rassoc (item alist &key key test test-not)
+  (dolist (pair alist nil)
+    (when (and pair (%satisfies-test item (cdr pair) test test-not key))
+      (return pair))))
+
+(defun rassoc-if (pred alist &key key)
+  (dolist (pair alist nil)
+    (when (and pair (funcall pred (if key (funcall key (cdr pair)) (cdr pair))))
+      (return pair))))
+
+(defun rassoc-if-not (pred alist &key key)
+  (dolist (pair alist nil)
+    (when (and pair (not (funcall pred (if key (funcall key (cdr pair)) (cdr pair)))))
+      (return pair))))
+
+(defun get-properties (plist indicator-list)
+  (let ((cur plist))
+    (tagbody
+     lp
+       (when (null cur) (return-from get-properties (values nil nil nil)))
+       (when (member (car cur) indicator-list :test #'eq)
+         (return-from get-properties (values (car cur) (cadr cur) cur)))
+       (setq cur (cddr cur))
+       (go lp))))
+
+(defun subst (new old tree &key key test test-not)
+  (labels ((rec (tr)
+             (cond
+               ((%satisfies-test old tr test test-not key) new)
+               ((consp tr)
+                (let ((a (rec (car tr)))
+                      (d (rec (cdr tr))))
+                  (if (and (eq a (car tr)) (eq d (cdr tr)))
+                      tr
+                      (cons a d))))
+               (t tr))))
+    (rec tree)))
+
+(defun subst-if (new pred tree &key key)
+  (labels ((rec (tr)
+             (cond
+               ((funcall pred (if key (funcall key tr) tr)) new)
+               ((consp tr)
+                (let ((a (rec (car tr)))
+                      (d (rec (cdr tr))))
+                  (if (and (eq a (car tr)) (eq d (cdr tr))) tr (cons a d))))
+               (t tr))))
+    (rec tree)))
+
+(defun subst-if-not (new pred tree &key key)
+  (subst-if new (complement pred) tree :key key))
+
+(defun nsubst (new old tree &key key test test-not)
+  (labels ((rec (tr)
+             (cond
+               ((%satisfies-test old tr test test-not key) new)
+               ((consp tr)
+                (rplaca tr (rec (car tr)))
+                (rplacd tr (rec (cdr tr)))
+                tr)
+               (t tr))))
+    (rec tree)))
+
+(defun nsubst-if (new pred tree &key key)
+  (labels ((rec (tr)
+             (cond
+               ((funcall pred (if key (funcall key tr) tr)) new)
+               ((consp tr)
+                (rplaca tr (rec (car tr)))
+                (rplacd tr (rec (cdr tr)))
+                tr)
+               (t tr))))
+    (rec tree)))
+
+(defun nsubst-if-not (new pred tree &key key)
+  (nsubst-if new (complement pred) tree :key key))
+
+(defun sublis (alist tree &key key test test-not)
+  (labels ((rec (tr)
+             (let* ((k (if key (funcall key tr) tr))
+                    (pair (assoc k alist :test test :test-not test-not)))
+               (cond
+                 (pair (cdr pair))
+                 ((consp tr)
+                  (let ((a (rec (car tr)))
+                        (d (rec (cdr tr))))
+                    (if (and (eq a (car tr)) (eq d (cdr tr))) tr (cons a d))))
+                 (t tr)))))
+    (rec tree)))
+
+(defun nsublis (alist tree &key key test test-not)
+  (labels ((rec (tr)
+             (let* ((k (if key (funcall key tr) tr))
+                    (pair (assoc k alist :test test :test-not test-not)))
+               (cond
+                 (pair (cdr pair))
+                 ((consp tr)
+                  (rplaca tr (rec (car tr)))
+                  (rplacd tr (rec (cdr tr)))
+                  tr)
+                 (t tr)))))
+    (rec tree)))
+
+(defun tree-equal (t1 t2 &key test test-not)
+  (cond
+    ((and (consp t1) (consp t2))
+     (and (tree-equal (car t1) (car t2) :test test :test-not test-not)
+          (tree-equal (cdr t1) (cdr t2) :test test :test-not test-not)))
+    ((or (consp t1) (consp t2)) nil)
+    (test (funcall test t1 t2))
+    (test-not (not (funcall test-not t1 t2)))
+    (t (eql t1 t2))))
+
+;;; ============================================================================
+;;; Set Operations
+;;; ============================================================================
+
+(defun col::%adjoin-eq (item list)
+  (declare (optimize (speed 3) (safety 0)))
+  (if (col::%memq item list) list (cons item list)))
+
+(defun col::%adjoin-eql (item list)
+  (declare (optimize (speed 3) (safety 0)))
+  (if (col::%memeql item list) list (cons item list)))
+
+(defun %check-proper-list (lst)
+  (let ((cur lst))
+    (tagbody
+     lp
+       (when (null cur) (return-from %check-proper-list lst))
+       (unless (consp cur) (%type-error lst 'list))
+       (setq cur (cdr cur))
+       (go lp))))
+
+(defun %set-match-p (k1 k2 test test-not)
+  (cond
+    (test (funcall test k1 k2))
+    (test-not (not (funcall test-not k1 k2)))
+    (t (eql k1 k2))))
+
+(defun adjoin (item list &key key test test-not)
+  (%check-proper-list list)
+  (cond
+    ((and (null key) (null test) (null test-not))
+     (col::%adjoin-eql item list))
+    ((and (null key) (null test-not) (or (eq test #'eq) (eq test 'eq)))
+     (col::%adjoin-eq item list))
+    (t
+     (let ((k (if key (funcall key item) item)))
+       (if (member k list :key key :test test :test-not test-not)
+           list
+           (cons item list))))))
+
+(defun union (list1 list2 &key key test test-not)
+  (%check-proper-list list1)
+  (%check-proper-list list2)
+  (let ((tf (when test (%coerce-fn test)))
+        (tnf (when test-not (%coerce-fn test-not)))
+        (kf (when key (%coerce-fn key)))
+        (res list2))
+    (dolist (x list1 res)
+      (let ((kx (if kf (funcall kf x) x))
+            (found nil))
+        (dolist (y list2)
+          (when (%set-match-p kx (if kf (funcall kf y) y) tf tnf)
+            (setq found t)
+            (return)))
+        (unless found (push x res))))))
+
+(defun nunion (list1 list2 &key key test test-not)
+  (union list1 list2 :key key :test test :test-not test-not))
+
+(defun intersection (list1 list2 &key key test test-not)
+  (%check-proper-list list1)
+  (%check-proper-list list2)
+  (let ((tf (when test (%coerce-fn test)))
+        (tnf (when test-not (%coerce-fn test-not)))
+        (kf (when key (%coerce-fn key)))
+        (res nil))
+    (dolist (x list1 (nreverse res))
+      (let ((kx (if kf (funcall kf x) x)))
+        (dolist (y list2)
+          (when (%set-match-p kx (if kf (funcall kf y) y) tf tnf)
+            (push x res)
+            (return)))))))
+
+(defun nintersection (list1 list2 &key key test test-not)
+  (intersection list1 list2 :key key :test test :test-not test-not))
+
+(defun set-difference (list1 list2 &key key test test-not)
+  (%check-proper-list list1)
+  (%check-proper-list list2)
+  (let ((tf (when test (%coerce-fn test)))
+        (tnf (when test-not (%coerce-fn test-not)))
+        (kf (when key (%coerce-fn key)))
+        (res nil))
+    (dolist (x list1 (nreverse res))
+      (let ((kx (if kf (funcall kf x) x))
+            (found nil))
+        (dolist (y list2)
+          (when (%set-match-p kx (if kf (funcall kf y) y) tf tnf)
+            (setq found t)
+            (return)))
+        (unless found (push x res))))))
+
+(defun nset-difference (list1 list2 &key key test test-not)
+  (set-difference list1 list2 :key key :test test :test-not test-not))
+
+(defun set-exclusive-or (list1 list2 &key key test test-not)
+  (%check-proper-list list1)
+  (%check-proper-list list2)
+  (let ((tf (when test (%coerce-fn test)))
+        (tnf (when test-not (%coerce-fn test-not)))
+        (kf (when key (%coerce-fn key)))
+        (res nil))
+    ;; Elements of list1 not in list2: call (test elem1 elem2)
+    (dolist (x list1)
+      (let ((kx (if kf (funcall kf x) x))
+            (found nil))
+        (dolist (y list2)
+          (when (%set-match-p kx (if kf (funcall kf y) y) tf tnf)
+            (setq found t)
+            (return)))
+        (unless found (push x res))))
+    ;; Elements of list2 not in list1: STILL call (test elem1 elem2) per ANSI CL 14.2.42!
+    (dolist (y list2)
+      (let ((ky (if kf (funcall kf y) y))
+            (found nil))
+        (dolist (x list1)
+          (when (%set-match-p (if kf (funcall kf x) x) ky tf tnf)
+            (setq found t)
+            (return)))
+        (unless found (push y res))))
+    (nreverse res)))
+
+(defun nset-exclusive-or (list1 list2 &key key test test-not)
+  (set-exclusive-or list1 list2 :key key :test test :test-not test-not))
+
+(defun subsetp (list1 list2 &key key test test-not)
+  (%check-proper-list list1)
+  (%check-proper-list list2)
+  (let ((tf (when test (%coerce-fn test)))
+        (tnf (when test-not (%coerce-fn test-not)))
+        (kf (when key (%coerce-fn key))))
+    (dolist (x list1 t)
+      (let ((kx (if kf (funcall kf x) x))
+            (found nil))
+        (dolist (y list2)
+          (when (%set-match-p kx (if kf (funcall kf y) y) tf tnf)
+            (setq found t)
+            (return)))
+        (unless found (return nil))))))
+
+;;; ============================================================================
+;;; Mapping Functions: MAPCAR, MAPLIST, MAPC, MAPL, MAPCAN, MAPCON
+;;; ============================================================================
+
+(defun %mapcar1 (fn list)
+  (let ((f (if (functionp fn) fn (%coerce-fn fn))))
+    (if (null list)
+        nil
+        (let* ((head (cons (funcall f (car list)) nil))
+               (tail head)
+               (cur (cdr list)))
+          (tagbody
+           lp
+             (when (null cur) (return-from %mapcar1 head))
+             (let ((nc (cons (funcall f (car cur)) nil)))
+               (rplacd tail nc)
+               (setq tail nc)
+               (setq cur (cdr cur)))
+             (go lp))))))
+
+(defun mapcar (fn list &rest more-lists)
+  (if (null more-lists)
+      (%mapcar1 fn list)
+      (let ((f (if (functionp fn) fn (%coerce-fn fn)))
+            (head (cons nil nil))
+            (lists (cons list more-lists)))
+          (let ((tail head))
+            (tagbody
+             lp2
+               (let ((args nil) (p lists) (next-ls nil))
+                 (tagbody
+                  al
+                    (when (null p) (go call))
+                    (when (null (car p)) (return-from mapcar (cdr head)))
+                    (push (car (car p)) args)
+                    (push (cdr (car p)) next-ls)
+                    (setq p (cdr p))
+                    (go al)
+                  call)
+                 (let ((nc (cons (apply f (nreverse args)) nil)))
+                   (rplacd tail nc)
+                   (setq tail nc)
+                   (setq lists (nreverse next-ls))))
+               (go lp2))))))
+
+(defun mapc (fn list &rest more-lists)
+  (let ((f (%coerce-fn fn)))
+    (if (null more-lists)
+        (dolist (x list list)
+          (funcall f x))
+        (let ((lists (cons list more-lists)))
+          (tagbody
+           lp
+             (let ((args nil) (p lists) (next-ls nil))
+               (tagbody
+                al
+                  (when (null p) (go call))
+                  (when (null (car p)) (return-from mapc list))
+                  (push (car (car p)) args)
+                  (push (cdr (car p)) next-ls)
+                  (setq p (cdr p))
+                  (go al)
+                call)
+               (apply f (nreverse args))
+               (setq lists (nreverse next-ls)))
+             (go lp))))))
+
+(defun maplist (fn list &rest more-lists)
+  (let ((f (%coerce-fn fn))
+        (head (cons nil nil))
+        (lists (cons list more-lists)))
+    (let ((tail head))
+      (tagbody
+       lp
+         (let ((p lists) (next-ls nil))
+           (tagbody
+            al
+              (when (null p) (go call))
+              (when (null (car p)) (return-from maplist (cdr head)))
+              (push (cdr (car p)) next-ls)
+              (setq p (cdr p))
+              (go al)
+            call)
+           (let ((nc (cons (apply f lists) nil)))
+             (rplacd tail nc)
+             (setq tail nc)
+             (setq lists (nreverse next-ls))))
+         (go lp)))))
+
+(defun mapl (fn list &rest more-lists)
+  (let ((f (%coerce-fn fn))
+        (lists (cons list more-lists)))
+    (tagbody
+     lp
+       (let ((p lists) (next-ls nil))
+         (tagbody
+          al
+            (when (null p) (go call))
+            (when (null (car p)) (return-from mapl list))
+            (push (cdr (car p)) next-ls)
+            (setq p (cdr p))
+            (go al)
+          call)
+         (apply f lists)
+         (setq lists (nreverse next-ls)))
+       (go lp))))
+
+(defun mapcan (fn list &rest more-lists)
+  (apply #'nconc (apply #'mapcar fn list more-lists)))
+
+(defun mapcon (fn list &rest more-lists)
+  (apply #'nconc (apply #'maplist fn list more-lists)))
