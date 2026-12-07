@@ -187,7 +187,7 @@
 ;;; Array Construction: MAKE-ARRAY, VECTOR, ADJUST-ARRAY
 ;;; ============================================================================
 
-(defun %resolve-array-data (arr idx)
+(defun %resolve-array-data (arr idx &optional (check-bounds t))
   "Follow displacement chains; returns (values simple-1d-vec flat-idx)."
   (let ((cur arr)
         (off idx))
@@ -199,6 +199,10 @@
          (if dt
              (progn
                (setq off (+ off (%obj-ref cur 2)))
+               (when check-bounds
+                 (let ((size (array-total-size dt)))
+                   (unless (and (fixnump off) (<= 0 off) (< off size))
+                     (%type-error off `(integer 0 (,size))))))
                (setq cur dt)
                (go lp))
              (return-from %resolve-array-data (values (%obj-ref cur 0) off)))))))
@@ -470,9 +474,7 @@
             ;; Allocate WT_ARRAY_HEADER
             (let* ((hdr (%alloc-vec 20 rank 8))
                    (data (if displaced-to
-                             (multiple-value-bind (sv _) (%resolve-array-data displaced-to 0)
-                               (declare (ignore _))
-                               sv)
+                             (%resolve-array-data displaced-to 0 nil)
                              (%alloc-vec wt total esz)))
                    (fp (cond
                          ((eq fill-pointer t) (car dims))
@@ -553,9 +555,8 @@
         (progn
           (if displaced-to
               (progn
-                (multiple-value-bind (sv off) (%resolve-array-data displaced-to displaced-index-offset)
-                  (%obj-set array 0 sv)
-                  (%obj-set array 2 off))
+                (%obj-set array 0 (%resolve-array-data displaced-to 0 nil))
+                (%obj-set array 2 displaced-index-offset)
                 (%obj-set array 3 displaced-to))
               (multiple-value-bind (wt esz) (%element-type-to-wt element-type)
                 (let ((new-data (%alloc-vec wt total esz)))

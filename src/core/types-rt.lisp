@@ -9,6 +9,10 @@
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defvar *deftype-expanders* (make-hash-table :test 'eq))
   (defun %register-deftype (name fn)
+    (when (get name 'cl-user::%declaration-name)
+      (error 'simple-program-error
+             :format-control "Cannot define type ~S: already proclaimed a DECLARATION"
+             :format-arguments (list name)))
     (setf (gethash name *deftype-expanders*) fn)
     name))
 
@@ -110,7 +114,7 @@
          (number (numberp obj))
          (values (%type-error ts '(not (eql values))))
          (function (functionp obj))
-         (compiled-function (functionp obj))
+         (compiled-function (%compiled-function-type-p obj))
          (simple-vector (simple-vector-p obj))
          (simple-base-string (simple-base-string-p obj))
          (base-string (base-string-p obj))
@@ -243,6 +247,11 @@
 
 (defun %real-type-specifier-p (typespec)
   (subtypep typespec 'real))
+
+(defun %compiled-function-type-p (obj)
+  (and (functionp obj)
+       (not (and (fboundp '%clos-typep)
+                 (%clos-typep obj 'col-mop::funcallable-standard-object)))))
 
 (defun type-of (obj)
   (cond
@@ -495,7 +504,8 @@
          (character '(:char :all))
          (keyword '(:sym :keyword))
          (symbol '(:sym :all))
-         ((function compiled-function) '(:fn :all))
+         (function '(:fn :all))
+         (compiled-function '(:fn :compiled))
          (generic-function '(:fn :gf))
          (standard-generic-function '(:fn :sgf))
          (simple-vector '(:arr t t (*)))
@@ -739,6 +749,7 @@
        (:fn
         (values (case (cadr ct)
                   (:all (functionp v))
+                  (:compiled (%compiled-function-type-p v))
                   (:gf (and (fboundp '%clos-typep) (%clos-typep v 'generic-function)))
                   (:sgf (and (fboundp '%clos-typep) (%clos-typep v 'standard-generic-function))))
                 t))
@@ -1149,8 +1160,9 @@
            (dolist (p pos-concrete)
              (let ((pk (cadr p)))
                (cond
-                 ((eq pk :sgf) (setq kind :sgf))
-                 ((and (eq pk :gf) (eq kind :all)) (setq kind :gf)))))
+                 ((%fn-subtype-p pk kind) (setq kind pk))
+                 ((not (%fn-subtype-p kind pk))
+                  (return-from %conj-empty-p (values t t))))))
            (dolist (n neg)
              (when (and (consp n) (eq (car n) :fn) (%fn-subtype-p kind (cadr n)))
                (return-from %conj-empty-p (values t t))))
