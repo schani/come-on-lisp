@@ -28,7 +28,7 @@
   "Does OP have a pure inline fast path with an out-of-line cold stub that preserves live caller-saved regs?"
   (declare (optimize (speed 3) (safety 0)))
   (case op
-    ((:sbit-set :sbit-ref :verify-product :fhypot :fmul-checked :fdiv-checked :add-generic :sub-generic :mul-generic
+    ((:keywordp :sbit-set :sbit-ref :verify-product :fhypot :fmul-checked :fdiv-checked :add-generic :sub-generic :mul-generic
       :cmp-generic :br-cmp-generic
       :ash-imm-generic :ash-generic :checked-vector-ref :check-list
       :logand-generic :logior-generic :logxor-generic

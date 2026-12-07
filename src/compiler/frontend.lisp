@@ -1647,6 +1647,9 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (:%raw-octets=
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :raw-octets= :args vs :rep :tagged :type :symbol) bb)))
+      (:%strided-list-tail
+       (multiple-value-bind (vs bb) (compile-args-list args env)
+         (values t (ir-emit fn bb :strided-list-tail :args vs :rep :tagged) bb)))
       (:%count-bit-blocks
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :count-bit-blocks :args vs :rep :tagged :type :fixnum) bb)))
@@ -2061,6 +2064,11 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
        (when (= n 1)
          (multiple-value-bind (vs bb) (compile-args-list args env)
            (values t (ir-emit fn bb :unbox-char :args vs :rep :tagged :type :fixnum) bb))))
+      (:keywordp
+       (when (and (eq op-sym 'cl:keywordp) (= n 1) (not (eq (ir-func-name fn) op-sym)))
+         (multiple-value-bind (vs bb) (compile-args-list args env)
+           (let ((pkg (emit-const-literal fn bb 'cl-user::*keyword-package*)))
+             (values t (ir-emit fn bb :keywordp :args (list (first vs) pkg) :type :symbol) bb)))))
       (:char-code
        (when (and (= n 1) (= (comp-env-safety env) 0))
          (multiple-value-bind (vs bb) (compile-args-list args env)
@@ -2787,6 +2795,19 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                     :rep :tagged :type res-ty)
                          bb)))))))
       (:funcall
+       (when (and *jit-runtime-mode* (eq op-sym 'cl:funcall) (symbolp (first args))
+                  (fboundp 'cl-user::%expand-gf-call))
+         (let* ((binding (env-find-var env (first args)))
+                (v (and binding (eq (var-binding-kind binding) :local) (var-binding-val binding)))
+                (def (and v (ir-val-def v)))
+                (name (and def (eq (ir-insn-op def) :sym-fn) (ir-insn-aux def))))
+           (when (and name (not (env-notinline-p env name))
+                      (eq (compiler-macro-function name) (symbol-function 'cl-user::%expand-gf-call)))
+             (let* ((form `(funcall (function ,name) ,@(cdr args)))
+                    (expanded (cl-user::%expand-gf-call form nil (first args))))
+               (unless (eq expanded form)
+                 (multiple-value-bind (v bb) (compile-form expanded env tail-p)
+                   (return-from try-compile-builtin (values t v bb))))))))
        (when (and (= n 4) (eq op-sym 'cl:funcall)
                   (equal (first args) '(function (setf svref)))
                   (not (env-find-fn env '(setf svref)))
@@ -2832,6 +2853,37 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
 ;;; Special Forms & General Expression Compilation
 ;;; ============================================================================
 
+(defun specialize-double-recursion (name params forms)
+  ;; Prove the result and every recursive argument double under the entry guard.
+  (let ((form (first forms)) (worker (gensym "DOUBLE-WORKER"))
+        (recursive nil) (float-literal nil))
+    (unless (and (null (cdr forms)) (consp form) (eq (first form) 'block)
+                 (eq (second form) name) (= (length form) 3))
+      (return-from specialize-double-recursion forms))
+    (labels ((number-form (x)
+               (cond ((member x params :test #'eq) x)
+                     ((typep x 'double-float) (setf float-literal t) x)
+                     ((atom x) (return-from specialize-double-recursion forms))
+                     ((and (eq (car x) name) (= (length (cdr x)) (length params)))
+                      (setf recursive t)
+                      `(the double-float (,worker ,@(mapcar #'number-form (cdr x)))))
+                     ((and (member (car x) '(+ - *)) (= (length x) 3))
+                      (cons (car x) (mapcar #'number-form (cdr x))))
+                     ((and (eq (car x) 'if) (= (length x) 4)
+                           (consp (second x)) (= (length (second x)) 3)
+                           (member (car (second x)) '(< <= = > >=)))
+                      `(if (,(car (second x)) ,@(mapcar #'number-form (cdr (second x))))
+                           ,(number-form (third x)) ,(number-form (fourth x))))
+                     (t (return-from specialize-double-recursion forms)))))
+      (let ((fast (number-form (third form))))
+        (if (and recursive float-literal)
+            (list `(block ,name
+                     (if (and ,@(loop for p in params collect `(typep ,p 'double-float)))
+                         (labels ((,worker ,params (declare (double-float ,@params)) ,fast))
+                           (,worker ,@params))
+                         ,(third form))))
+            forms)))))
+
 (defun compile-lambda (name ll body outer-env &key is-local)
   "Compile (lambda ll . body) into an ir-func. Returns (values ir-func env-capture-vals)."
   (declare (optimize (speed 3) (safety 0)))
@@ -2848,6 +2900,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                              (parsed-ll-key-p pll)
                              (and opt (or (null max-args) (> max-args 6))))))
     (multiple-value-bind (decls doc body-forms) (split-declarations-and-body body t)
+      (when (and name (symbolp name) (null decls) (null (comp-env-cur-fn outer-env))
+                 (null (comp-env-fns outer-env)) (null (comp-env-macros outer-env))
+                 req (equal req ll) (notany (lambda (p) (env-special-p outer-env p)) req))
+        (setf body-forms (specialize-double-recursion name req body-forms)))
       ;; If top-level (no analysis active), run capture/mutation analysis!
       (let* ((run-analysis (not *analysis-active*))
              (inner-fn (make-ir-func name

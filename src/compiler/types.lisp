@@ -258,7 +258,7 @@
     (:vec-i64 :s64)
     (:vec-u64 :integer)
     (:vec-i32 :fixnum)
-    (:vec-u32 :fixnum)
+    ((:vec-u31-header :vec-u32) :fixnum)
     (:vec-i8 :fixnum)
     (:vec-u8 :fixnum)
     (:simple-bstring :character)

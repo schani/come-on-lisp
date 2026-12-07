@@ -367,7 +367,7 @@
         `(locally
              (multiple-value-bind ,vars ,form
                (declare (ignore ,@(butlast vars)))
-               ,result)))
+               (values ,result))))
       `(nth ,n (multiple-value-list ,form))))
 
 (defmacro destructuring-bind (lambda-list expr &body body)
