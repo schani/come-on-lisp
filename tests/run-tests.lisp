@@ -796,6 +796,21 @@
             (check= (t-cache-kind (make-instance 't-cache-empty)) :empty))
         (remove-method #'t-cache-kind m)))))
 
+(defgeneric t-cache-builtin (object))
+(defmethod t-cache-builtin ((object vector)) :vector)
+(defmethod t-cache-builtin (object) :other)
+(defun t-cache-builtin-call (object) (t-cache-builtin object))
+
+(deftest clos-call-site-redefinition
+  (let ((class (find-class 't-cache-point)))
+    (check= (mapcar #'t-cache-builtin-call (list #(1) class #(2))) '(:vector :other :vector)))
+  (let ((method (eval '(defmethod t-cache-builtin ((object (eql :changed)))
+                         (values :new :secondary)))))
+    (unwind-protect
+         (check= (multiple-value-list (t-cache-builtin-call :changed)) '(:new :secondary))
+      (remove-method #'t-cache-builtin method)))
+  (check= (t-cache-builtin-call :changed) :other))
+
 #+col
 (deftest clos-value-dependent-applicability
   (let* ((gf #'t-eql-dispatch)
