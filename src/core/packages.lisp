@@ -697,3 +697,15 @@
     t))
 
 (%bootstrap-packages)
+
+(setf (compiler-macro-function 'keywordp)
+      (lambda (form environment)
+        (declare (ignore environment))
+        (if (= (length form) 2)
+            (let ((sym (gensym)) (pkg (gensym)))
+              `(let ((,sym ,(second form)))
+                 (and ,sym (symbolp ,sym)
+                      (let ((,pkg (%sym-pkg ,sym)))
+                        (or (and ,pkg (eq ,pkg *keyword-package*))
+                            (and (%otherp-wt ,pkg 9) (%bstring-equal ,pkg "KEYWORD")))))))
+            form)))
