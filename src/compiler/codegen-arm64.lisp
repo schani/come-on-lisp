@@ -1530,13 +1530,27 @@ must materialize (x0=val, x6=1) before branching."
          (when (= rb +reg-tmp0+)
            (emit-mov-reg buf +reg-tmp1+ rb)
            (setf rb +reg-tmp1+))
-         (emit-sdiv buf +reg-tmp0+ ra rb)
-         (emit-msub buf +reg-tmp0+ +reg-tmp0+ rb ra)
-         (emit-cbz buf +reg-tmp0+ done-lbl)
-         (emit-eor-reg buf 14 +reg-tmp0+ rb)
-         (emit-tbz buf 14 63 done-lbl)
-         (emit-add-reg buf +reg-tmp0+ +reg-tmp0+ rb)
-         (asm-bind-label buf done-lbl)
+         (let ((d (ir-insn-aux insn)))
+           (cond
+             ((and d (= d 1)) (emit-mov-imm buf +reg-tmp0+ 0))
+             ((and d (zerop (logand d (1- d))))
+              (emit-and-imm buf +reg-tmp0+ ra (1- d)))
+             (d
+              ;; A nonnegative fixnum is below 2^62. Rounding the reciprocal
+              ;; up adds less than 1/d to the quotient before truncation.
+              (let* ((shift (1- (integer-length d)))
+                     (magic (val-gp-reg ctx (third args) +reg-tmp0+)))
+                (emit-umulh buf +reg-tmp0+ ra magic)
+                (emit-lsr-imm buf +reg-tmp0+ +reg-tmp0+ shift)
+                (emit-msub buf +reg-tmp0+ +reg-tmp0+ rb ra)))
+             (t
+              (emit-sdiv buf +reg-tmp0+ ra rb)
+              (emit-msub buf +reg-tmp0+ +reg-tmp0+ rb ra)
+              (emit-cbz buf +reg-tmp0+ done-lbl)
+              (emit-eor-reg buf 14 +reg-tmp0+ rb)
+              (emit-tbz buf 14 63 done-lbl)
+              (emit-add-reg buf +reg-tmp0+ +reg-tmp0+ rb)
+              (asm-bind-label buf done-lbl))))
          (unless (= rd +reg-tmp0+) (emit-mov-reg buf rd +reg-tmp0+))
          (store-gp-dst ctx dst rd)))
       ((:iash :word-ash)
@@ -2303,11 +2317,25 @@ must materialize (x0=val, x6=1) before branching."
          (emit-lsl-imm buf rd rd 8)
          (emit-add-imm buf rd rd +subtag-char+)
          (store-gp-dst ctx dst rd)))
-      (:unbox-char
-       (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
-             (rd (dst-gp-reg dst +reg-tmp0+)))
+      ((:unbox-char :checked-unbox-char)
+       (let* ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
+              (rd (dst-gp-reg dst +reg-tmp0+))
+              (slow (and (eq op :checked-unbox-char) (asm-make-label buf)))
+              (done (when slow (asm-make-label buf))))
+         (when slow
+           (emit-and-imm buf +reg-tmp1+ ra #xff)
+           (emit-cmp-imm buf +reg-tmp1+ +subtag-char+)
+           (emit-b-cond buf +cc-ne+ slow))
          (emit-lsr-imm buf rd ra 8)
          (emit-lsl-imm buf rd rd 1)
+         (when slow
+           (asm-bind-label buf done)
+           (push (lambda ()
+                   (asm-bind-label buf slow)
+                   (emit-cold-stub-call ctx insn (lambda () (emit-setup-call-args ctx args))
+                                        1 'cl-user::%checked-char-code rd)
+                   (emit-b buf done))
+                 (cg-ctx-cold-stubs ctx)))
          (store-gp-dst ctx dst rd)))
 
       ;; ---- Fast Specialized & Low-Level Array / Object Access ----
@@ -2925,6 +2953,8 @@ must materialize (x0=val, x6=1) before branching."
               (rd (when dst (dst-gp-reg dst +reg-tmp0+)))
               (sv-lbl (asm-make-label buf))
               (u32-lbl (asm-make-label buf))
+              (wide-lbl (asm-make-label buf))
+              (increment-lbl (asm-make-label buf))
               (u8-lbl (asm-make-label buf))
               (slow-lbl (asm-make-label buf))
               (done-lbl (asm-make-label buf)))
@@ -2949,6 +2979,8 @@ must materialize (x0=val, x6=1) before branching."
          (emit-ldur buf +reg-tmp0+ rb -3)             ; slot 0: data
          (emit-ldur buf +reg-tmp1+ +reg-tmp0+ -11)
          (emit-and-imm buf +reg-tmp1+ +reg-tmp1+ #xFFF)
+         (emit-cmp-imm buf +reg-tmp1+ #x0AD)          ; WT_SIMPLE_STRING
+         (emit-b-cond buf +cc-eq+ wide-lbl)
          (emit-cmp-imm buf +reg-tmp1+ #x08D)          ; WT_SIMPLE_VECTOR
          (emit-b-cond buf +cc-eq+ sv-lbl)
          (emit-cmp-imm buf +reg-tmp1+ #x11D)          ; WT_VEC_U32
@@ -2970,6 +3002,17 @@ must materialize (x0=val, x6=1) before branching."
          (emit-stur buf +reg-tmp0+ rb 5)
          (when rd (emit-mov-reg buf rd +reg-tmp1+))
          (emit-b buf done-lbl)
+         (asm-bind-label buf wide-lbl)
+         (unless (eq (ir-val-type a) :character)
+           (emit-sub-imm buf +reg-tmp1+ ra +subtag-char+)
+           (emit-tst-imm buf +reg-tmp1+ #xff)
+           (emit-b-cond buf +cc-ne+ slow-lbl))
+         (emit-ldur buf +reg-tmp1+ rb 5)
+         (emit-add-shifted buf +reg-tmp0+ +reg-tmp0+ +reg-tmp1+ 0 1)
+         (emit-lsr-imm buf +reg-tmp1+ ra 8)
+         (emit-stur-w buf +reg-tmp1+ +reg-tmp0+ -3)
+         (emit-ldur buf +reg-tmp1+ rb 5)
+         (emit-b buf increment-lbl)
          ;; U8 fast path
          (asm-bind-label buf u8-lbl)
          (emit-tst-imm buf ra 1)
@@ -3001,6 +3044,7 @@ must materialize (x0=val, x6=1) before branching."
          (emit-ldur buf +reg-tmp1+ rb 5)
          (emit-add-shifted buf +reg-tmp0+ +reg-tmp0+ +reg-tmp1+ 0 2)
          (emit-stur buf ra +reg-tmp0+ -3)
+         (asm-bind-label buf increment-lbl)
          (emit-add-imm buf +reg-tmp0+ +reg-tmp1+ 2)
          (emit-stur buf +reg-tmp0+ rb 5)
          (when rd (emit-mov-reg buf rd +reg-tmp1+))
@@ -3099,6 +3143,75 @@ must materialize (x0=val, x6=1) before branching."
          (emit-b-cond buf +cc-ne+ loop-label)
          (asm-bind-label buf done)
          (store-gp-dst ctx dst rd)))
+      (:copy-base-to-wide
+       (let ((src 14) (out 15) (remaining +reg-tmp0+) (step +reg-tmp1+)
+             (blocks (asm-make-label buf)) (tail (asm-make-label buf))
+             (scalar (asm-make-label buf)) (done (asm-make-label buf)))
+         (emit-sub-imm buf out (val-gp-reg ctx (first args) out) 3)
+         (emit-add-shifted buf out out (val-gp-reg ctx (second args) step) 0 1)
+         (emit-sub-imm buf src (val-gp-reg ctx (third args) src) 3)
+         (emit-asr-imm buf remaining (val-gp-reg ctx (fourth args) remaining) 1)
+         (emit-cmp-imm buf remaining 8)
+         (emit-b-cond buf +cc-lo+ tail)
+         (emit-sub-imm buf remaining remaining 8)
+         (asm-bind-label buf blocks)
+         (asm-emit32 buf #xfd4001d8) ; ldr d24, [x14]
+         (asm-emit32 buf #x2f08a718) ; uxtl v24.8h, v24.8b
+         (asm-emit32 buf #x2f10a719) ; uxtl v25.4s, v24.4h
+         (asm-emit32 buf #x6f10a71a) ; uxtl2 v26.4s, v24.8h
+         (asm-emit32 buf #xad0069f9) ; stp q25, q26, [x15]
+         (emit-cbz buf remaining done)
+         (emit-mov-imm buf step 8)
+         (emit-cmp-imm buf remaining 8)
+         (emit-csel buf step remaining step +cc-lo+)
+         (emit-add-reg buf src src step)
+         (emit-add-shifted buf out out step 0 2)
+         (emit-sub-reg buf remaining remaining step)
+         (emit-b buf blocks)
+         (asm-bind-label buf tail)
+         (emit-cbz buf remaining done)
+         (asm-bind-label buf scalar)
+         (asm-emit32 buf #x384015d1) ; ldrb w17, [x14], #1
+         (asm-emit32 buf #xb80045f1) ; str w17, [x15], #4
+         (emit-sub-imm buf remaining remaining 1)
+         (emit-cbnz buf remaining scalar)
+         (asm-bind-label buf done)))
+      (:case-base-blocks
+       ;; The caller supplies two distinct base strings of at least 16 bytes.
+       (let* ((src 14) (out 15) (remain +reg-tmp0+) (scratch +reg-tmp1+)
+              (rd (dst-gp-reg dst remain))
+              (loop-label (asm-make-label buf)) (done (asm-make-label buf)))
+         (emit-asr-imm buf remain (val-gp-reg ctx (third args) remain) 1)
+         (emit-sub-imm buf remain remain 16)
+         (emit-sub-imm buf src (val-gp-reg ctx (first args) src) 3)
+         (emit-sub-imm buf out (val-gp-reg ctx (second args) out) 3)
+         (asm-emit32 buf (if (ir-insn-aux insn) #x4f02e43a #x4f03e43a)) ; movi v26.16b, #65 or #97
+         (asm-emit32 buf #x4f00e75b) ; movi v27.16b, #26
+         (asm-emit32 buf #x4f01e41c) ; movi v28.16b, #32
+         (asm-emit32 buf #x4f00e41d) ; movi v29.16b, #0
+         (asm-bind-label buf loop-label)
+         (asm-emit32 buf #x3dc001de) ; ldr q30, [x14]
+         (asm-emit32 buf #x4ebe1fbd) ; orr v29.16b, v29.16b, v30.16b
+         (asm-emit32 buf #x6e3a87d8) ; sub v24.16b, v30.16b, v26.16b
+         (asm-emit32 buf #x6e383778) ; cmhi v24.16b, v27.16b, v24.16b
+         (asm-emit32 buf #x4e3c1f18) ; and v24.16b, v24.16b, v28.16b
+         (asm-emit32 buf #x6e381fde) ; eor v30.16b, v30.16b, v24.16b
+         (asm-emit32 buf #x3d8001fe) ; str q30, [x15]
+         (emit-cbz buf remain done)
+         (emit-mov-imm buf scratch 16)
+         (emit-cmp-imm buf remain 16)
+         (emit-csel buf scratch remain scratch +cc-lo+)
+         (emit-add-reg buf src src scratch)
+         (emit-add-reg buf out out scratch)
+         (emit-sub-reg buf remain remain scratch)
+         (emit-b buf loop-label)
+         (asm-bind-label buf done)
+         (asm-emit32 buf #x6e30abbd) ; umaxv b29, v29.16b
+         (emit-fmov-s-to-w buf scratch 29)
+         (emit-cmp-imm buf scratch 128)
+         (emit-ldr-imm buf scratch +reg-thread+ +th-t+)
+         (emit-csel buf rd scratch +reg-nil+ +cc-lo+)
+         (store-gp-dst ctx dst rd)))
       (:upcase-ascii-blocks
        (let* ((src 14) (out 15)
               (count +reg-tmp0+) (addr +reg-tmp1+)
@@ -3110,7 +3223,7 @@ must materialize (x0=val, x6=1) before branching."
          (emit-mov-reg buf count n)
          (emit-sub-imm buf src (val-gp-reg ctx (first args) src) 3)
          (emit-sub-imm buf out (val-gp-reg ctx (second args) out) 3)
-         (asm-emit32 buf #x4f03043a) ; movi v26.4s, #97
+         (asm-emit32 buf (if (ir-insn-aux insn) #x4f02043a #x4f03043a)) ; movi v26.4s, #65 or #97
          (asm-emit32 buf #x4f00075b) ; movi v27.4s, #26
          (asm-emit32 buf #x4f01041c) ; movi v28.4s, #32
          (asm-emit32 buf #x4f00041d) ; movi v29.4s, #0
@@ -3640,14 +3753,20 @@ must materialize (x0=val, x6=1) before branching."
          (store-gp-dst ctx dst rd)))
       (:alloc-wide-string-for-overwrite
        (let ((len (first args)) (size 14) (rd (dst-gp-reg dst +reg-tmp0+)))
-         (emit-lsl-imm buf size (val-gp-reg ctx len size) 1)
-         (emit-add-imm buf size size 23)
+         (if (ir-insn-aux insn)
+             (emit-asr-imm buf size (val-gp-reg ctx len size) 1)
+             (emit-lsl-imm buf size (val-gp-reg ctx len size) 1))
+         (emit-add-imm buf size size (if (ir-insn-aux insn) 24 23))
          (emit-and-imm buf size size -16)
          (emit-inline-alloc ctx nil (fn-live-tagged-mask fn insn)
            (lambda (ptr)
              (emit-lsl-imm buf +reg-tmp0+ (val-gp-reg ctx len +reg-tmp0+) 11)
-             (emit-add-imm buf +reg-tmp0+ +reg-tmp0+ (make-hdr +wt-simple-string+ 0))
+             (emit-add-imm buf +reg-tmp0+ +reg-tmp0+ (make-hdr (if (ir-insn-aux insn) +wt-simple-base-string+ +wt-simple-string+) 0))
              (emit-str-imm buf +reg-tmp0+ ptr 0)
+             (when (ir-insn-aux insn)
+               (emit-asr-imm buf size (val-gp-reg ctx len size) 1)
+               (emit-add-reg buf size ptr size)
+               (emit-strb-imm buf 31 size 8))
              (emit-add-imm buf rd ptr +tag-other+))
            size)
          (store-gp-dst ctx dst rd)))

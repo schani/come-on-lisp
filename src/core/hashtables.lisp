@@ -6,18 +6,17 @@
 ;;; GC-Safe Hash Functions (Safe Across Cheney Copying GC!)
 ;;; ============================================================================
 
+(defmacro %hash-base-bytes (str)
+  (let ((s (gensym)) (i (gensym)) (h (gensym)) (n (gensym)))
+    `(let* ((,s ,str) (,n (%hdr-data ,s)) (,h 2166136261))
+       (declare (fixnum ,n ,h))
+       (dotimes (,i ,n (%fixnum-logand ,h #x1FFFFFFFFFFFFFFF))
+         (declare (fixnum ,i))
+         (setq ,h (%fixnum-mul (%fixnum-logxor ,h (%raw-u8-ref ,s ,i)) 16777619))))))
+
 (defun %hash-bstring (s)
   (declare (optimize (speed 3) (safety 0)))
-  (let ((n (%hdr-data s))
-        (h 2166136261)
-        (i 0))
-    (declare (type fixnum n h i))
-    (tagbody
-     lp
-       (when (>= i n) (return-from %hash-bstring (%fixnum-logand h #x1FFFFFFFFFFFFFFF)))
-       (setq h (%fixnum-mul (%fixnum-logxor h (%raw-u8-ref s i)) 16777619))
-       (setq i (+ i 1))
-       (go lp))))
+  (%hash-base-bytes s))
 
 (defmacro %hash-string-codes (ref fold-case)
   `(let ((h 2166136261)
@@ -132,6 +131,17 @@
 
 (defun sxhash (obj)
   (%sxhash-depth obj 6))
+
+(setf (compiler-macro-function 'sxhash)
+      (lambda (form env)
+        (declare (ignore env))
+        (if (= (length form) 2)
+            (let ((obj (gensym)))
+              `(let ((,obj ,(second form)))
+                 (if (%otherp-wt ,obj 9)
+                     (%hash-base-bytes ,obj)
+                     (%sxhash-depth ,obj 6))))
+            form)))
 
 (defun %hash-character-vector (v)
   ;; EQUALP can match a string against a vector of characters.
