@@ -749,6 +749,146 @@
 ;;; ----------------------------------------------------------------------------
 ;;; 9. Hash Tables
 ;;; ----------------------------------------------------------------------------
+#+col
+(defun %weak-test-entry (table root retain)
+  (let ((key (list :key)) (value (list :value)))
+    (setf (gethash key table) value)
+    (case retain
+      (:key (setf (svref root 0) key))
+      (:value (setf (svref root 1) value))
+      (:both (setf (svref root 0) key (svref root 1) value)))))
+
+#+col
+(deftest weak-hash-tables
+  (check (null (col:hash-table-weakness (make-hash-table))))
+  (dolist (mode '(:key :value :key-and-value :key-or-value))
+    (dolist (retain '(nil :key :value :both))
+      (let ((table (make-hash-table :test 'eq :weakness mode))
+            (root (vector nil nil)))
+        (check= (col:hash-table-weakness table) mode)
+        (%weak-test-entry table root retain)
+        (col:gc :full t)
+        (let ((live (case mode
+                      (:key (member retain '(:key :both)))
+                      (:value (member retain '(:value :both)))
+                      (:key-and-value (eq retain :both))
+                      (:key-or-value retain))))
+          (check= (hash-table-count table) (if live 1 0))
+          (check= (loop for v being the hash-values of table collect v)
+                  (if live '((:value)) nil))
+          (with-hash-table-iterator (next table)
+            (multiple-value-bind (found key value) (next)
+              (check= found (not (null live)))
+              (when found
+                (check= key '(:key))
+                (check= (gethash key table) value)
+                (when (svref root 0) (check (eq key (svref root 0))))
+                (when (svref root 1) (check (eq value (svref root 1))))
+                (check (remhash key table))
+                (check= (hash-table-count table) 0)))))))))
+
+#+col
+(defun %weak-test-chain (table root)
+  (let ((next (list :next)))
+    (setf (gethash (svref root 0) table) next
+          (gethash next table) (list :end))))
+
+#+col
+(deftest weak-hash-conditional-edges
+  (let ((table (make-hash-table :test 'eq :weakness :key))
+        (root (vector (list :start))))
+    (%weak-test-chain table root)
+    (col:gc :full t)
+    (check= (hash-table-count table) 2)
+    (check= (gethash (gethash (svref root 0) table) table) '(:end))
+    (setf (svref root 0) nil)
+    (col:gc :full t)
+    (check= (hash-table-count table) 0)))
+
+#+col
+(defun %weak-test-allocation-gc ()
+  (let ((epoch (%gc-count)))
+    (loop
+      (let ((buffer (make-array 65536 :element-type '(unsigned-byte 8))))
+        (unless (= epoch (%gc-count))
+          (return buffer))))))
+
+#+col
+(defun %weak-test-replace-value (table key)
+  (setf (gethash key table) (list :nursery-value))
+  nil)
+
+#+col
+(deftest weak-hash-nursery
+  (let ((table (make-hash-table :test 'eq :weakness :value))
+        (key (list :old-key)))
+    (setf (gethash key table) :immediate)
+    (col:gc :full t)
+    ;; The first allocation-triggered collection starts the nursery.
+    (%weak-test-allocation-gc)
+    (%weak-test-replace-value table key)
+    (%weak-test-allocation-gc)
+    (check= (hash-table-count table) 0)
+    (check (not (nth-value 1 (gethash key table))))))
+
+(defvar *signal-init-count* 0)
+
+(define-condition signal-default-probe (simple-condition)
+  ((observed :initform (incf *signal-init-count*) :reader signal-default-observed)))
+
+(deftest signal-literal-constructor
+  (let ((*signal-init-count* 0)
+        (seen nil))
+    (check (null (signal 'signal-default-probe :format-control "probe")))
+    (check= *signal-init-count* 1)
+    (handler-bind ((simple-condition (lambda (c) (setq seen c))))
+      (signal 'simple-condition :format-control "literal"))
+    (check= (simple-condition-format-control seen) "literal")
+    (check= (simple-condition-format-arguments seen) nil)
+    (handler-bind ((signal-default-probe (lambda (c) (setq seen c))))
+      (signal 'signal-default-probe :format-control "probe"))
+    (check= (signal-default-observed seen) 2)))
+
+#+col
+(deftest weak-hash-clear-after-growth
+  (let ((table (make-hash-table :weakness :key)))
+    (dotimes (i 128) (setf (gethash i table) i))
+    (check= (hash-table-count table) 128)
+    (with-hash-table-iterator (next table)
+      (let ((count 0))
+        (loop
+          (multiple-value-bind (found key value) (next)
+            (unless found (return))
+            (check= key value)
+            (incf count)))
+        (check= count 128)))
+    (clrhash table)
+    (check= (hash-table-count table) 0)
+    (check (not (nth-value 1 (gethash 127 table))))))
+
+(deftest decode-gregorian-calendar
+  (check= (multiple-value-list (decode-universal-time 0 1))
+          '(0 0 23 31 12 1899 6 nil 1))
+  (check= (multiple-value-list (decode-universal-time (* 1000000000000 146097 86400) 0))
+          '(0 0 0 1 1 400000000001900 0 nil 0))
+  (dolist (date '((28 2 1900) (29 2 2000) (1 3 2100) (29 2 2400)))
+    (destructuring-bind (day month year) date
+      (let ((time (encode-universal-time 59 58 23 day month year 0)))
+        (check= (subseq (multiple-value-list (decode-universal-time time 0)) 0 6)
+                (list 59 58 23 day month year))))))
+
+(deftest hash-string-representations
+  (let ((table (make-hash-table :test 'equal)))
+    (dotimes (i 128)
+      (let* ((base (format nil "Test key ~D" i))
+             (wide (make-array (length base) :element-type 'character :initial-contents base))
+             (displaced (make-array (length base) :element-type 'character :displaced-to wide)))
+        (check= (sxhash base) (sxhash wide))
+        (check= (sxhash base) (sxhash displaced))
+        (setf (gethash base table) i)
+        (check= (gethash wide table) i)
+        (check= (gethash displaced table) i)))))
+
 (deftest hash-tables
   (let ((ht (make-hash-table :test 'equal)))
     (dotimes (i 1500)

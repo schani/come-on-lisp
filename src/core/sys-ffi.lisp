@@ -592,6 +592,7 @@
           col::condition-variable-name
           col::make-condition-variable col::condition-wait
           col::condition-notify col::condition-broadcast
+          col::hash-table-weakness
           col::weak-pointer col::weak-pointer-p
           col::make-weak-pointer col::weak-pointer-value
           col::finalize col::cancel-finalization

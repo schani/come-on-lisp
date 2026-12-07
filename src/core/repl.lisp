@@ -47,40 +47,49 @@
   (%rt-call 54)) ; RT_OS_RUN_TIME_NS
 
 (defun get-universal-time ()
-  (+ (%rt-call 55) 2208988800)) ; Unix epoch + 70 years
+  (%rt-call 184))
+
+(setf (compiler-macro-function 'get-universal-time)
+      (lambda (form env)
+        (declare (ignore env))
+        (if (equal form '(get-universal-time)) '(%rt-call 184) form)))
+
+(defmacro %decode-calendar (seconds timezone &optional fast)
+  (let ((div (if fast '%fixnum-div 'floor))
+        (mod (if fast '%fixnum-rem 'mod)))
+    `(let* ((minutes (,div ,seconds 60))
+            (hours (,div minutes 60))
+            (days (,div hours 24))
+            ;; Gregorian eras begin on March 1 of a multiple-of-400 year.
+            (civil (+ days 693901))
+            (era (,div civil 146097))
+            (day-of-era (- civil (* era 146097)))
+            (year-of-era (,div (+ (- day-of-era (,div day-of-era 1460))
+                                 (- (,div day-of-era 36524) (,div day-of-era 146096)))
+                              365))
+            (day-of-year (- day-of-era
+                            (+ (* 365 year-of-era)
+                               (- (,div year-of-era 4) (,div year-of-era 100)))))
+            (march-month (,div (+ (* 5 day-of-year) 2) 153))
+            (day (+ 1 (- day-of-year (,div (+ (* 153 march-month) 2) 5))))
+            (month (+ march-month (if (< march-month 10) 3 -9)))
+            (year (+ (* era 400) year-of-era (if (<= month 2) 1 0))))
+       ,@(when fast
+           '((declare (fixnum minutes hours days civil era day-of-era year-of-era
+                              day-of-year march-month day month year))))
+       (values (,mod ,seconds 60) (,mod minutes 60) (,mod hours 24)
+               day month year (,mod days 7) nil ,timezone))))
+
+(defun %decode-calendar-fast (fast-seconds timezone)
+  (declare (optimize (speed 3) (safety 0)) (fixnum fast-seconds))
+  (%decode-calendar fast-seconds timezone t))
 
 (defun decode-universal-time (universal-time &optional time-zone)
   (let* ((tz (or time-zone 0))
-         (sec-total (- universal-time (* tz 3600)))
-         (second (mod sec-total 60))
-         (min-total (floor sec-total 60))
-         (minute (mod min-total 60))
-         (hr-total (floor min-total 60))
-         (hour (mod hr-total 24))
-         (days (floor hr-total 24))
-         (dow (mod days 7)))
-    ;; Approximate Gregorian decode from 1900-01-01
-    (let ((year 1900)
-          (rem days))
-      (tagbody
-       ylp
-         (let* ((leap (and (= (rem year 4) 0)
-                           (or (/= (rem year 100) 0) (= (rem year 400) 0))))
-                (ydays (if leap 366 365)))
-           (when (>= rem ydays)
-             (setq rem (- rem ydays) year (+ year 1))
-             (go ylp))))
-      (let* ((leap (and (= (rem year 4) 0)
-                        (or (/= (rem year 100) 0) (= (rem year 400) 0))))
-             (mlens (if leap #(31 29 31 30 31 30 31 31 30 31 30 31)
-                        #(31 28 31 30 31 30 31 31 30 31 30 31)))
-             (month 1))
-        (dotimes (m 12)
-          (let ((ml (svref mlens m)))
-            (if (< rem ml)
-                (return)
-                (setq rem (- rem ml) month (+ month 1)))))
-        (values second minute hour (+ rem 1) month year dow nil tz)))))
+         (seconds (if (eql tz 0) universal-time (- universal-time (* tz 3600)))))
+    (if (and (%fixnump seconds) (>= seconds 0))
+        (%decode-calendar-fast seconds tz)
+        (%decode-calendar seconds tz))))
 
 (defun get-decoded-time ()
   (decode-universal-time (get-universal-time)))

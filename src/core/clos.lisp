@@ -48,6 +48,12 @@
 (defvar *clos-dependents* (make-hash-table :test 'eq))
 (defvar *clos-method-combinations* (make-hash-table :test 'eq))
 (defvar *clos-direct-methods* (make-hash-table :test 'eq)) ; specializer -> list of methods
+(defvar *clos-constant-slot-initfunctions* (make-hash-table :test 'eq :weakness :key))
+
+(defun %remember-constant-slot-initfunction (function value)
+  (setf (gethash function *clos-constant-slot-initfunctions*) value)
+  function)
+
 (defvar *clos-constructor-plans* (make-hash-table :test 'eq))
 (defvar *clos-dispatch-protocols* nil)
 (defvar *clos-computing-effective-methods* nil)
@@ -996,7 +1002,13 @@
           (push `(list :name ',sname
                        :initargs ',(nreverse initargs)
                        :initform ',initform
-                       :initfunction ,(if has-initform `(lambda () ,initform) nil)
+                       :initfunction
+                       ,(cond ((not has-initform) nil)
+                              ((or (null initform) (eq initform t) (keywordp initform)
+                                   (characterp initform) (typep initform 'fixnum))
+                               `(%remember-constant-slot-initfunction
+                                 (lambda () ,initform) ,initform))
+                              (t `(lambda () ,initform)))
                        :allocation ',allocation
                        :type ',stype
                        :readers ',readers
@@ -1487,7 +1499,7 @@
          (%standard-init-methods-p initialize '(nil) (list class))
          (%standard-init-methods-p shared '(nil t) (list class (class-of t))))))
 
-(defun %compute-constructor-plan (cls initargs)
+(defun %compute-constructor-plan (cls initargs &optional constant-initforms)
   ;; An unsupplied slot's initfunction can run Lisp and change the layout.
   (when (and (eq (%cls-kind cls) :standard-class) (eq (%cls-metaclass cls) *class-standard-class*)
              (not (%clos-subclassp cls *class-method*))
@@ -1495,7 +1507,7 @@
              (not (%clos-subclassp cls *class-generic-function*))
              (%standard-init-protocol-p cls))
     (let* ((slots (%cls-eslots cls)) (n (length slots))
-           (seen nil) (keys nil) (writes nil))
+           (seen nil) (keys nil) (writes nil) (defaults nil))
       (do ((p initargs (cddr p))) ((null p))
         (unless (and (cdr p) (symbolp (car p))) (return-from %compute-constructor-plan nil))
         (let ((indices nil) (known nil))
@@ -1512,10 +1524,15 @@
           (push indices writes)))
       (dotimes (i n)
         (let ((sd (svref slots i)))
-          (unless (and (%slot-def-p sd) (eql (svref sd 10) i)
-                       (or (member i seen) (null (svref sd 5))))
-            (return-from %compute-constructor-plan nil))))
-      (list slots (nreverse keys) (nreverse writes)))))
+          (unless (and (%slot-def-p sd) (eql (svref sd 10) i))
+            (return-from %compute-constructor-plan nil))
+          (when (and (not (member i seen)) (svref sd 5))
+            (unless constant-initforms (return-from %compute-constructor-plan nil))
+            (multiple-value-bind (value found)
+                (gethash (svref sd 5) *clos-constant-slot-initfunctions*)
+              (unless found (return-from %compute-constructor-plan nil))
+              (push (cons i value) defaults)))))
+      (list slots (nreverse keys) (nreverse writes) defaults))))
 
 (defun %constructor-key-match-p (keys args)
   (do ((k keys (cdr k)) (p args (cddr p)))
@@ -1542,7 +1559,7 @@
       (%svset cls 18 t)
       inst)))
 
-(defun %literal-constructor (site name keys)
+(defun %literal-constructor (site name keys &optional conditionp)
   ;; Each supplied key writes one distinct instance slot.
   (let ((entry (car site)) (generation *clos-constructor-generation*))
     (unless (and entry (eql (%svref entry 0) generation)
@@ -1550,22 +1567,23 @@
       (let ((class (find-class name nil)))
         (unless (and class (%cls-finalized-p class)) (return-from %literal-constructor nil))
         (let* ((slots (%cls-eslots class))
-               (plan (and (null (%cls-def-inits class))
+               (plan (and (or (not conditionp) (%clos-subclassp class (find-class 'condition)))
+                          (null (%cls-def-inits class))
                           (%standard-init-methods-p *clos-standard-make-methods*
                                                     (list name) (list (class-of name)))
                           (%standard-init-methods-p *clos-standard-make-methods*
                                                     (list class) (list (%cls-metaclass class)))
                           (%compute-constructor-plan class
-                            (loop for k in keys append (list k nil)))))
+                            (loop for k in keys append (list k nil)) conditionp)))
                (indices (when (and plan (every (lambda (ops) (and ops (null (cdr ops)))) (third plan)))
                           (coerce (mapcar #'car (third plan)) 'simple-vector))))
           (unless (and (eq generation *clos-constructor-generation*) (eq slots (%cls-eslots class)))
             (return-from %literal-constructor nil))
-          (setq entry (vector generation class slots indices))
+          (setq entry (vector generation class slots indices (fourth plan)))
           (setf (car site) entry))))
     (when (and (not *%clos-custom-svuc-p*) (%svref entry 3)) entry)))
 
-(defun %expand-literal-constructor (form env)
+(defun %expand-literal-constructor (form env &optional condition-op condition-call)
   (declare (ignore env))
   (let ((class (second form)) (plist (cddr form)))
     (if (and (eq (car form) 'make-instance) (consp class) (eq (car class) 'quote)
@@ -1576,27 +1594,37 @@
               (plan (gensym "PLAN")) (site (gensym "SITE")) (slots (gensym "SLOTS"))
               (inst (gensym "INSTANCE")) (cls (gensym "CLASS")))
           `(let* (,@(loop for v in vars for p on plist by #'cddr collect (list v (second p)))
-                   (,site (load-time-value (list (vector nil nil nil nil))))
+                   (,site (load-time-value (list (vector nil nil nil nil nil))))
                    (,plan (car ,site)))
              (unless (and (eq (%svref ,plan 0) *clos-constructor-generation*)
                           (eq (%svref ,plan 2) (%svref (%svref ,plan 1) 5)))
-               (setq ,plan (%literal-constructor ,site ,class ',keys)))
+               (setq ,plan (%literal-constructor ,site ,class ',keys ,(not (null condition-op)))))
              (if (and ,plan (%svref ,plan 3) (not *%clos-custom-svuc-p*))
-                 (let* ((,cls (%svref ,plan 1))
-                        (,slots (if (= (%hdr-data (%svref ,plan 2)) ,(length keys))
-                                    (%alloc-vec 8 ,(length keys) 8)
-                                    (%alloc-vec 8 (%hdr-data (%svref ,plan 2)) 8)))
-                        (,inst (%alloc-instance ,cls 2)))
-                   (unless (= (%hdr-data ,slots) ,(length keys))
-                     (dotimes (i (%hdr-data ,slots)) (%svset ,slots i *%clos-unbound-slot*)))
-                   ,@(loop for v in vars for i from 0
-                           collect `(%svset ,slots (%svref (%svref ,plan 3) ,i) ,v))
-                   (%inst-set ,inst 0 ,slots)
-                   (%inst-set ,inst 1 (%svref ,plan 2))
-                   (%svset ,cls 18 t)
-                   ,inst)
-                 (locally (declare (notinline make-instance))
-                   (make-instance ,class ,@(loop for k in keys for v in vars append (list k v)))))))
+                 ,(let ((construct
+                          `(let* ((,cls (%svref ,plan 1))
+                                  (,slots (if (= (%hdr-data (%svref ,plan 2)) ,(length keys))
+                                              (%alloc-vec 8 ,(length keys) 8)
+                                              (%alloc-vec 8 (%hdr-data (%svref ,plan 2)) 8)))
+                                  (,inst (%alloc-instance ,cls 2)))
+                             (unless (= (%hdr-data ,slots) ,(length keys))
+                               (dotimes (i (%hdr-data ,slots)) (%svset ,slots i *%clos-unbound-slot*)))
+                             ,@(when condition-op
+                                 `((dolist (default (%svref ,plan 4))
+                                     (%svset ,slots (car default) (cdr default)))))
+                             ,@(loop for v in vars for i from 0
+                                     collect `(%svset ,slots (%svref (%svref ,plan 3) ,i) ,v))
+                             (%inst-set ,inst 0 ,slots)
+                             (%inst-set ,inst 1 (%svref ,plan 2))
+                             (%svset ,cls 18 t)
+                             ,(if condition-op `(,condition-op ,inst) inst))))
+                     (if (eq condition-op '%signal-condition)
+                         `(if (and (null *%handler-clusters*) (null *break-on-signals*))
+                              (progn (%svset (%svref ,plan 1) 18 t) nil)
+                              ,construct)
+                         construct))
+                 (locally (declare (notinline ,(or condition-call 'make-instance)))
+                   (,(or condition-call 'make-instance) ,class
+                     ,@(loop for k in keys for v in vars append (list k v)))))))
         form)))
 
 (defun %default-make-instance (class &rest initargs)
