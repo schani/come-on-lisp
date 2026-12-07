@@ -13,7 +13,7 @@
       :fsin :fcos
       :apply-vec :tail-apply-vec :mv-call :mv-save-all :mv-restore-all
       :div-generic :sqrt-generic :float-df-generic :rem-generic
-      :alloc-sized-sv :alloc-vec :rest-list :key-lookup :values :upcase-ascii-blocks
+      :alloc-sized-sv :alloc-vec :rest-list :key-lookup :values :upcase-ascii-blocks :case-base-blocks :copy-base-to-wide
       :progv-bind :unwind-push :throw)
      t)
     (:alloc-instance
@@ -32,7 +32,7 @@
       :cmp-generic :br-cmp-generic
       :ash-imm-generic :ash-generic :checked-vector-ref :check-list
       :logand-generic :logior-generic :logxor-generic
-      :aref-generic :aref2-generic :aset-generic :checked-char :checked-svset :length-generic
+      :aref-generic :aref2-generic :aset-generic :checked-char :checked-unbox-char :checked-svset :length-generic
       :vector-push-extend :checked-sym-val)
      t)
     (otherwise nil)))

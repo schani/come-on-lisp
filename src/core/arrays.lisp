@@ -983,7 +983,7 @@
               ((= dwt 17) (%raw-u32-set data fp new-element))
               ((= dwt 19) (%raw-u8-set data fp new-element))
               ((= dwt 9)  (%raw-u8-set data fp (%unbox-char new-element)))
-              ((= dwt 10) (%raw-u32-set data fp (%unbox-char new-element)))
+              ((= dwt 10) (%raw-u32-set data fp (%checked-char-code new-element)))
               (t (%simple-vec-set data fp new-element))))
           (col::%aset-slow vector fp new-element))
       (%obj-set vector 1 (+ fp 1))
@@ -1279,13 +1279,22 @@
         (setq i (+ i 1))
         (go lp))))
 
+(defparameter *base-case-table*
+  (let ((s (make-string 256 :element-type 'base-char)))
+    (dotimes (i 256 s) (setf (char s i) (char-upcase (code-char i))))))
+
 (defun %simple-strings-equal (s1 s2 wt ci-p)
   (declare (optimize (speed 3) (safety 0)) (type fixnum wt))
   (let ((n (%hdr-data s1)))
     (declare (type fixnum n))
     (when (= n (the fixnum (%hdr-data s2)))
       (cond
-        ((= wt 9) (%compare-string-codes %raw-u8-ref t))
+        ((= wt 9)
+         (let ((table *base-case-table*))
+           (dotimes (i n t)
+             (unless (eq (%raw-u8-ref table (%raw-u8-ref s1 i))
+                         (%raw-u8-ref table (%raw-u8-ref s2 i)))
+               (return nil)))))
         (ci-p (%compare-string-codes %raw-u32-ref t))
         (t (%compare-string-codes %raw-u32-ref nil))))))
 
@@ -1438,14 +1447,18 @@
 
 (%define-string-case nil nstring-upcase (%case-code-up code))
 
-(defmacro %define-full-string-case (worker name destructive blocks-op code-op)
+(defmacro %define-full-string-case (worker name destructive blocks-op base-op code-op)
   `(progn
      (defun ,worker (s)
        (declare (optimize (speed 3) (safety 0)))
        (when (%otherp-wt s 9)
          (let* ((n (%hdr-data s))
-                (out (%alloc-vec 9 n 1)))
+                (out (if (<= (the fixnum n) 4096)
+                         (%alloc-base-string-for-overwrite n)
+                         (%alloc-vec 9 n 1))))
            (declare (type fixnum n))
+           (when (and (>= n 16) (,base-op s out n))
+             (return-from ,worker out))
            (do ((i 0 (+ i 1))) ((= i n))
              (declare (type fixnum i))
              (%raw-u8-set out i (,code-op (%raw-u8-ref s i))))
@@ -1474,9 +1487,9 @@
 
 (%define-string-case nil nstring-downcase (%case-code-down code))
 (%define-full-string-case %string-upcase-full string-upcase nstring-upcase
-  %upcase-ascii-blocks %case-code-up)
+  %upcase-ascii-blocks %upcase-base-blocks %case-code-up)
 (%define-full-string-case %string-downcase-full string-downcase nstring-downcase
-  %downcase-ascii-blocks %case-code-down)
+  %downcase-ascii-blocks %downcase-base-blocks %case-code-down)
 
 (%define-string-case string-capitalize nstring-capitalize
   (cond

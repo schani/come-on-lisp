@@ -1650,9 +1650,19 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       ((:%upcase-ascii-blocks :%downcase-ascii-blocks)
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :upcase-ascii-blocks :args vs :aux (eq kw :%downcase-ascii-blocks) :rep :tagged :type :symbol) bb)))
-      (:%alloc-wide-string-for-overwrite
+      (:%copy-base-to-wide
        (multiple-value-bind (vs bb) (compile-args-list args env)
-         (values t (ir-emit fn bb :alloc-wide-string-for-overwrite :args vs :rep :tagged :type :simple-string) bb)))
+         (ir-emit fn bb :copy-base-to-wide :args vs :has-dst nil)
+         (values t (emit-const-literal fn bb nil) bb)))
+      ((:%upcase-base-blocks :%downcase-base-blocks)
+       (multiple-value-bind (vs bb) (compile-args-list args env)
+         (values t (ir-emit fn bb :case-base-blocks :args vs :aux (eq kw :%downcase-base-blocks)
+                            :rep :tagged :type :symbol) bb)))
+      ((:%alloc-wide-string-for-overwrite :%alloc-base-string-for-overwrite)
+       (multiple-value-bind (vs bb) (compile-args-list args env)
+         (let ((base (eq kw :%alloc-base-string-for-overwrite)))
+           (values t (ir-emit fn bb :alloc-wide-string-for-overwrite :args vs :aux base
+                              :rep :tagged :type (if base :simple-bstring :simple-string)) bb))))
       (:%short-list-vector
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :short-list-vector :args vs :rep :tagged :type :simple-vector) bb)))
