@@ -1004,7 +1004,7 @@
     (let* ((sig (if (= e 0) frac (%fixnum-logior (ash 1 52) frac)))
            (zeros (1- (integer-length (%fixnum-logand sig (- sig)))))
            (shift (- (if (= e 0) 1074 (- 1075 e)) zeros)))
-      (if (> shift 0) (ash 1 shift) 1))))
+      (cond ((<= shift 0) 1) ((< shift 62) (%fixnum-ash 1 shift)) (t (ash 1 shift))))))
 
 (defun rational (x)
   (cond
@@ -1021,7 +1021,31 @@
                    (%alloc-ratio (ash s (- shift)) (ash 1 (- (+ exp shift))))))))))
     (t (%type-error x 'real))))
 
+(defun %small-dyadic-interval (a b d closed)
+  (declare (type fixnum a b d))
+  ;; The interior midpoint bounds the convergent numerator and denominator.
+  ;; All endpoint components are <= 2^60, so (k+1)*d <= b+d fits too.
+  (let ((c d) (p 1) (r 0) (q 0) (s 1))
+    (declare (type fixnum c p r q s))
+    (tagbody next
+      (let* ((k (%fixnum-div a c))
+             (rem (%fixnum-rem a c))
+             (n (if (and closed (eq rem 0)) k (the fixnum (1+ k))))
+             (test (%fixnum-mul n d)))
+        (when (or (eq d 0) (< test b) (and closed (eq test b)))
+          (let ((num (the fixnum (+ (%fixnum-mul p n) r)))
+                (den (the fixnum (+ (%fixnum-mul q n) s))))
+            (return-from %small-dyadic-interval
+              (if (eq den 1) num (%alloc-ratio num den)))))
+        (psetq a d c (the fixnum (- b (%fixnum-mul k d))) b c d rem
+               p (the fixnum (+ (%fixnum-mul p k) r)) r p
+               q (the fixnum (+ (%fixnum-mul q k) s)) s q)
+        (go next)))))
+
 (defun %simplest-dyadic-interval (a b d closed)
+  (when (and (fixnump b) (fixnump d) (<= (the fixnum b) (ash 1 60))
+             (<= (the fixnum d) (ash 1 60)))
+    (return-from %simplest-dyadic-interval (%small-dyadic-interval a b d closed)))
   ;; Track the continued fraction as (p*x+r)/(q*x+s).
   (let ((c d) (p 1) (r 0) (q 0) (s 1))
     (tagbody next
