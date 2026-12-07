@@ -985,12 +985,22 @@
     ((characterp x) (make-string 1 :initial-element x))
     (t (%type-error x '(or string symbol character)))))
 
+(defun %string-bound-end (string start end)
+  (unless (stringp string) (%type-error string 'string))
+  (let ((size (length string)))
+    (unless (and (integerp start) (<= 0 start size))
+      (%type-error start `(integer 0 ,size)))
+    (let ((end (or end size)))
+      (unless (and (integerp end) (<= start end size))
+        (%type-error end `(integer ,start ,size)))
+      end)))
+
 (defun %str-cmp (s1 s2 start1 end1 start2 end2 ci-p)
   "Compare substrings; returns (values rel mismatch-pos) where rel is -1, 0, or 1."
   (let* ((a (string s1))
          (b (string s2))
-         (e1 (or end1 (length a)))
-         (e2 (or end2 (length b)))
+         (e1 (%string-bound-end a start1 end1))
+         (e2 (%string-bound-end b start2 end2))
          (i start1)
          (j start2))
     (tagbody
@@ -1007,7 +1017,7 @@
        (go lp))))
 
 (defun string= (s1 s2 &key (start1 0) end1 (start2 0) end2)
-  (if (and (= start1 0) (null end1) (= start2 0) (null end2)
+  (if (and (eql start1 0) (null end1) (eql start2 0) (null end2)
            (simple-base-string-p s1) (simple-base-string-p s2))
       (%bstring-equal s1 s2)
       (multiple-value-bind (rel pos) (%str-cmp s1 s2 start1 end1 start2 end2 nil)
@@ -1060,19 +1070,19 @@
     (if (>= rel 0) (or pos (or end1 (length (string s1)))) nil)))
 
 (defun nstring-upcase (s &key (start 0) end)
-  (let ((e (or end (length s))))
+  (let ((e (%string-bound-end s start end)))
     (do ((i start (+ i 1)))
         ((>= i e) s)
       (setf (char s i) (char-upcase (char s i))))))
 
 (defun nstring-downcase (s &key (start 0) end)
-  (let ((e (or end (length s))))
+  (let ((e (%string-bound-end s start end)))
     (do ((i start (+ i 1)))
         ((>= i e) s)
       (setf (char s i) (char-downcase (char s i))))))
 
 (defun nstring-capitalize (s &key (start 0) end)
-  (let ((e (or end (length s)))
+  (let ((e (%string-bound-end s start end))
         (in-word nil))
     (do ((i start (+ i 1)))
         ((>= i e) s)
