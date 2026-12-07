@@ -115,6 +115,7 @@
          (* tz 3600)))))
 
 (defun sleep (seconds)
+  (unless (and (realp seconds) (>= seconds 0)) (%type-error seconds '(real 0)))
   (when (> seconds 0)
     (let ((ns (truncate (* (%to-double seconds) 1000000000.0d0))))
       (%rt-call 56 ns)))
@@ -857,9 +858,11 @@
           (*load-truename* found))
       (when verbose
         (format t "~&; Loading ~A~%" (namestring found)))
-      (if (and *jit-load-fasl-hook* (%fasl-file-p found))
-          (funcall *jit-load-fasl-hook* found :verbose verbose :print print)
-          (with-open-file (in found :direction :input)
+      (cond
+        ((and *jit-load-fasl-hook* (%fasl-file-p found))
+         (funcall *jit-load-fasl-hook* found :verbose verbose :print print))
+        ((equal (pathname-type found) "cfasl") (error 'file-error :pathname found))
+        (t (with-open-file (in found :direction :input)
             (let ((eof (gensym "EOF-")))
               (tagbody
                lp
@@ -868,7 +871,7 @@
                    (let ((res (eval form)))
                      (when print (format t "~&; ~S~%" res)))
                    (go lp))
-               dn))))
+               dn)))))
       t)))
 
 (defun provide (module-name)

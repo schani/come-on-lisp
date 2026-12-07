@@ -69,6 +69,11 @@
       (let ((unit (if definition-env
                       (compile-lambda-to-unit name ll body definition-env)
                       (compile-lambda-to-unit name ll body))))
+        (when name
+          (let ((info (compiled-unit-debug-info unit)))
+            (setf (compiled-unit-debug-info unit)
+                  (vector name (when (simple-vector-p info) (svref info 1))
+                          (cons 'lambda (cons ll body))))))
         (jit-materialize-func unit)))))
 
 #+col

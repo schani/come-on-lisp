@@ -976,7 +976,10 @@
                             (td (ir-val-type dst)))
                         (cond
                          ;; Double-float arithmetic -> unboxed f64! (Only when BOTH operands are proven f64 or fixnum!)
-                         ((and (or (eq ta :double-float) (eq tb :double-float) (eq td :double-float))
+                         ((and (or (member op '(:add-generic :sub-generic))
+                                   (and (eq op :div-generic) (ir-val-const-p b)
+                                        (realp (ir-val-const-val b)) (not (zerop (ir-val-const-val b)))))
+                               (or (eq ta :double-float) (eq tb :double-float) (eq td :double-float))
                                (member ta '(:double-float :fixnum))
                                (member tb '(:double-float :fixnum)))
                           (let* ((fa (ensure-f64 a))
@@ -984,7 +987,6 @@
                                  (fop (ecase op
                                         (:add-generic :fadd)
                                         (:sub-generic :fsub)
-                                        (:mul-generic :fmul)
                                         (:div-generic :fdiv)))
                                  (fres (ir-new-val fn :rep :f64 :type :double-float)))
                             (push-i fop fres (list fa fb) nil)

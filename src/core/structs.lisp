@@ -4,20 +4,21 @@
 
 ;;; ============================================================================
 ;;; Runtime Struct Layout Descriptor & Registry
-;;;   Layout is a simple-vector: #(name ancestor-names slot-names print-fn print-style ctor)
+;;;   Layout is a simple-vector: #(name ancestor-names slot-names print-fn print-style ctor initfunctions)
 ;;; ============================================================================
 
 (defvar *struct-layouts* (make-hash-table :test 'eq))
 (defvar *register-struct-class-hook* nil)
 
-(defun %make-struct-layout (name ancestors slot-names print-fn &optional print-style ctor)
-  (let ((lay (%alloc-vec 8 6 8)))
+(defun %make-struct-layout (name ancestors slot-names print-fn &optional print-style ctor initfunctions)
+  (let ((lay (%alloc-vec 8 7 8)))
     (%svset lay 0 name)
     (%svset lay 1 ancestors)
     (%svset lay 2 slot-names)
     (%svset lay 3 print-fn)
     (%svset lay 4 print-style)
     (%svset lay 5 ctor)
+    (%svset lay 6 initfunctions)
     (setf (gethash name *struct-layouts*) lay)
     (setf (get name '%struct-layout) lay)
     (when *register-struct-class-hook*
@@ -39,6 +40,14 @@
               (or (eq (svref lay 0) name)
                   (and (listp (svref lay 1))
                        (not (null (member name (svref lay 1) :test #'eq)))))))))
+
+(defun %included-slot-default (parent index)
+  (let ((fn (nth index (svref (%get-struct-layout parent) 6))))
+    (when fn (funcall fn))))
+
+(defun %checked-struct-element (value type)
+  (unless (typep value type) (%type-error value type))
+  value)
 
 (defun copy-structure (struct)
   (when (not (%instancep struct))
@@ -88,9 +97,11 @@
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defvar *col-struct-info* (make-hash-table :test 'eq))
 
-  (defun %record-struct-info (name include slots)
-    ;; slots = list of (slot-name initform type read-only)
-    (setf (gethash name *col-struct-info*) (list name include slots)))
+  (defun %record-struct-info (name include slots &optional layout representation)
+    (when (get name '%declaration-name) (error "~S names a declaration" name))
+    ;; Each slot has a name, initform, type, read-only flag and optional unbound flag.
+    ;; A typed layout contains slot indices, quoted name tags and NIL padding.
+    (setf (gethash name *col-struct-info*) (list name include slots layout representation)))
 
   (defun %get-struct-info (name)
     (gethash name *col-struct-info*))
@@ -119,6 +130,23 @@
             (push v vars)
             (when (and (consp x) (cddr x))
               (push (caddr x) vars)))))))
+
+  (defun %typed-struct-constructor (representation layout values)
+    (let ((element-type (if (and (consp representation) (cdr representation))
+                            (second representation) t)))
+      (if (eq element-type t)
+          `(,(if (eq representation 'list) 'list 'vector)
+            ,@(mapcar (lambda (entry) (if (integerp entry) (nth entry values) entry)) layout))
+          (let ((array (gensym "ARRAY-")))
+            `(let ((,array (make-array ,(length layout) :element-type ',element-type)))
+               ,@(do ((entries layout (cdr entries)) (i 0 (1+ i)) (sets nil))
+                     ((null entries) (nreverse sets))
+                   (let ((entry (car entries)))
+                     (when entry
+                       (push `(setf (aref ,array ,i)
+                                    (%checked-struct-element ,(if (integerp entry) (nth entry values) entry) ',element-type))
+                             sets))))
+               ,array)))))
 
   (defun %struct-conc-sym (prefix sname)
     (if prefix
@@ -165,6 +193,7 @@
            (setq predicate-specified t)
            (setq predicate (if args (car args) nil)))
           (:include
+           (unless (and (symbolp (car args)) (car args)) (error "Invalid :INCLUDE ~S" args))
            (setq include (car args)
                  include-overrides (cdr args)))
           (:print-function
@@ -174,7 +203,8 @@
            (setq print-fn (car args)
                  print-style (when (car args) :object)))
           (:type
-           (setq struct-type (car args)))
+           (setq struct-type (if (member (car args) '((vector) (vector t)) :test #'equal)
+                                 'vector (car args))))
           (:named
            (setq named t))
           (:initial-offset
@@ -191,6 +221,7 @@
                           (let ((acc (list include)) (cur include))
                             (tagbody
                              lp
+                               (when (eq name cur) (error "Circular structure inclusion for ~S" name))
                                (let ((pinfo (%get-struct-info cur)))
                                  (when (and pinfo (cadr pinfo))
                                    (setq cur (cadr pinfo))
@@ -198,6 +229,8 @@
                                    (go lp))))
                             (nreverse acc))
                           nil)))
+      (when (and include (or (null parent-info) (not (equal struct-type (fifth parent-info)))))
+        (error "Cannot include ~S in structure ~S" include name))
       ;; Apply :include slot initform overrides
       (dolist (ov include-overrides)
         (let* ((parsed (%parse-slot-spec ov))
@@ -210,9 +243,22 @@
                         parent-slots))))
       (let* ((own-slots (mapcar #'%parse-slot-spec raw-slots))
              (all-slots (append parent-slots own-slots))
+             (defaults (mapcar (lambda (s)
+                                 (let ((index (and include (not struct-type)
+                                                   (position s (third parent-info)))))
+                                   (if index `(%included-slot-default ',include ,index) (second s))))
+                               all-slots))
              (nslots (length all-slots))
              (slot-names (mapcar #'car all-slots))
-             (offset (+ initial-offset (if (and struct-type named) 1 0)))
+             (parent-layout (fourth parent-info))
+             (tag-position (+ (length parent-layout) initial-offset))
+             (layout (when struct-type
+                       (append parent-layout (make-list initial-offset)
+                               (when named (list `',name))
+                               (do ((i (length parent-slots) (1+ i)) (indices nil))
+                                   ((= i nslots) (nreverse indices))
+                                 (push i indices)))))
+             (element-type (if (and (consp struct-type) (cdr struct-type)) (second struct-type) t))
              (kw-ctor (let ((c (find-if (lambda (cs) (null (cdr cs))) constructors)))
                         (when c (car c))))
              (forms nil))
@@ -220,16 +266,19 @@
           (when (member (car names) (cdr names) :test #'string=)
             (error 'program-error)))
         ;; Record compile-time metadata immediately!
-        (%record-struct-info name include all-slots)
+        (%record-struct-info name include all-slots layout struct-type)
         (push `(eval-when (:compile-toplevel :load-toplevel :execute)
-                 (%record-struct-info ',name ',include ',all-slots))
+                 (%record-struct-info ',name ',include ',all-slots ',layout ',struct-type))
               forms)
         ;; Register runtime layout for normal (instance) structs
         (unless struct-type
           (push `(%make-struct-layout ',name ',ancestors ',slot-names
                                       ,(if print-fn `#',print-fn nil)
                                       ',print-style
-                                      ',kw-ctor)
+                                      ',kw-ctor
+                                      (list ,@(mapcar (lambda (s default)
+                                                        (unless (fifth s) `(lambda () ,default)))
+                                                      all-slots defaults)))
                 forms))
         (when doc
           (push `(setf (documentation ',name 'structure) ,doc) forms)
@@ -241,11 +290,15 @@
             ((null struct-type)
              (push `(defun ,predicate (x) (%struct-typep x ',name)) forms))
             ((and (eq struct-type 'list) named)
-             (push `(defun ,predicate (x) (and (consp x) (eq (nth ,initial-offset x) ',name))) forms))
+             (push `(defun ,predicate (x)
+                      (do ((p x (cdr p)) (i 0 (1+ i)))
+                          ((or (= i ,tag-position) (atom p))
+                           (and (consp p) (eq (car p) ',name)))))
+                   forms))
             ((and (or (eq struct-type 'vector) (and (consp struct-type) (eq (car struct-type) 'vector))) named)
              (push `(defun ,predicate (x)
-                      (and (vectorp x) (> (length x) ,initial-offset)
-                           (eq (aref x ,initial-offset) ',name)))
+                      (and (vectorp x) (> (length x) ,tag-position)
+                           (eq (aref x ,tag-position) ',name)))
                    forms))))
         ;; Copier
         (when copier
@@ -262,10 +315,9 @@
             (if (null (cdr cspec))
                 ;; Default keyword constructor
                 (let* ((vars (mapcar (lambda (s) (gensym (symbol-name (car s)))) all-slots))
-                       (kparams (mapcar (lambda (s var)
-                                          (list (list (intern (symbol-name (car s)) :keyword) var)
-                                                (second s)))
-                                        all-slots vars)))
+                       (kparams (mapcar (lambda (s var default)
+                                          (list (list (intern (symbol-name (car s)) :keyword) var) default))
+                                        all-slots vars defaults)))
                   (cond
                     ((null struct-type)
                      (let ((obj (gensym "ST-")))
@@ -277,28 +329,17 @@
                                         (setq i (+ i 1))))
                                   ,obj))
                              forms)))
-                    ((eq struct-type 'list)
-                     (push `(defun ,cname (&key ,@kparams)
-                              (list ,@(make-list initial-offset :initial-element nil)
-                                    ,@(when named `(',name))
-                                    ,@vars))
-                           forms))
                     (t
                      (push `(defun ,cname (&key ,@kparams)
-                              (vector ,@(make-list initial-offset :initial-element nil)
-                                      ,@(when named `(',name))
-                                      ,@vars))
+                              ,(%typed-struct-constructor struct-type layout vars))
                            forms))))
                 ;; BOA constructor: (cname boa-ll)
                 (let* ((boa-ll (cadr cspec))
                        (bound-vars (%boa-arg-vars boa-ll))
                        (slot-exprs
-                         (mapcar (lambda (s)
-                                   (let ((sn (car s)))
-                                     (if (member sn bound-vars :test #'eq)
-                                         sn
-                                         (cadr s))))
-                                 all-slots)))
+                         (mapcar (lambda (s default)
+                                   (if (member (car s) bound-vars :test #'eq) (car s) default))
+                                 all-slots defaults)))
                   (cond
                     ((null struct-type)
                      (let ((obj (gensym "ST-")))
@@ -310,17 +351,9 @@
                                         (setq i (+ i 1))))
                                   ,obj))
                              forms)))
-                    ((eq struct-type 'list)
-                     (push `(defun ,cname ,boa-ll
-                              (list ,@(make-list initial-offset :initial-element nil)
-                                    ,@(when named `(',name))
-                                    ,@slot-exprs))
-                           forms))
                     (t
                      (push `(defun ,cname ,boa-ll
-                              (vector ,@(make-list initial-offset :initial-element nil)
-                                      ,@(when named `(',name))
-                                      ,@slot-exprs))
+                              ,(%typed-struct-constructor struct-type layout slot-exprs))
                            forms)))))))
         ;; Slot accessors & setters!
         (let ((idx 0))
@@ -329,7 +362,7 @@
                    (stype (caddr s))
                    (ro (cadddr s))
                    (acc (%struct-conc-sym conc-name sn))
-                   (pos (+ offset idx)))
+                   (pos (when struct-type (position idx layout))))
               (cond
                 ((null struct-type)
                  (if (eq stype t)
@@ -344,6 +377,8 @@
                 (t
                  (push `(defun ,acc (x) (aref x ,pos)) forms)
                  (unless ro
-                   (push `(defun (setf ,acc) (v x) (setf (aref x ,pos) v)) forms)))))
+                   (push `(defun (setf ,acc) (v x)
+                            (setf (aref x ,pos) ,(if (eq element-type t) 'v `(%checked-struct-element v ',element-type))))
+                         forms)))))
             (setq idx (+ idx 1))))
         `(progn ,@(nreverse forms) ',name)))))

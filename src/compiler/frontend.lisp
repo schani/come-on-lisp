@@ -1708,10 +1708,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (:%dfloat-sub
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :df-sub :args vs :rep :tagged :type :double-float) bb)))
-      (:%dfloat-mul
+      (:%raw-dfloat-mul
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :df-mul :args vs :rep :tagged :type :double-float) bb)))
-      (:%dfloat-div
+      (:%raw-dfloat-div
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :df-div :args vs :rep :tagged :type :double-float) bb)))
       (:%dfloat-sqrt
