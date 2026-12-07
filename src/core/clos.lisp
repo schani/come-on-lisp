@@ -211,7 +211,7 @@
        (= (length x) 10)
        (eq (svref x 0) :%clos-method)))
 
-(defun function-keywords (method)
+(defun %method-keywords (method)
   (let ((ll (col-mop::method-lambda-list method))
         (in-key nil)
         (keys nil)
@@ -927,6 +927,8 @@
                   (error 'simple-program-error :format-control "Invalid slot option ~S"
                          :format-arguments (list k)))
                  (otherwise
+                  (when (member metaclass-opt '(nil standard-class))
+                    (error 'simple-program-error :format-control "Unknown slot option ~S" :format-arguments (list k)))
                   (let ((cell (assoc k extra-slot-opts :test #'eq)))
                     (if cell
                         (rplacd cell (cons v (cdr cell)))
@@ -1376,7 +1378,7 @@
                     (unless (and (cdr p) (member (car p) allowed)) (return nil))))
         (dolist (protocol protocols)
           (dolist (m (compute-applicable-methods (car protocol) (cdr protocol)))
-            (multiple-value-bind (keys aok) (function-keywords m)
+            (multiple-value-bind (keys aok) (%method-keywords m)
               (when aok (return-from %check-initargs nil))
               (setq allowed (union keys allowed)))))
         (%check-keyword-arguments args allowed (%cls-name class))))))
@@ -1855,7 +1857,7 @@
         (multiple-value-bind (required optional rest key allowed allow-others) (%parse-ll-shape ll)
           (declare (ignore rest key))
           (dolist (m methods)
-            (multiple-value-bind (keys aok) (function-keywords m)
+            (multiple-value-bind (keys aok) (%method-keywords m)
               (setq allowed (union keys allowed) allow-others (or allow-others aok))))
           (if allow-others fn
               (lambda (&rest args)
@@ -2509,6 +2511,9 @@
 ;;; ============================================================================
 
 (defgeneric method-qualifiers (method))
+(defgeneric function-keywords (method))
+(defmethod function-keywords ((method standard-method)) (%method-keywords method))
+
 (defmethod method-qualifiers ((method standard-method)) (svref method 1))
 
 (defgeneric col-mop::method-specializers (method))

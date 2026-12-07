@@ -234,7 +234,7 @@
 (defun atom (x) (not (consp x)))
 (defun symbolp (x) (symbolp x))
 (defun functionp (x) (functionp x))
-(defun compiled-function-p (x) (functionp x))
+(defun compiled-function-p (x) (%compiled-function-type-p x))
 (defun characterp (x) (characterp x))
 (defun fixnump (x) (%fixnump x))
 (defun %otherp-wt (x wt)
@@ -388,7 +388,7 @@
       (t nil))))
 
 (defun equal (x y)
-  (declare (optimize (speed 3) (safety 0)))
+  (declare (optimize (speed 3) (safety 1)))
   (tagbody
    lp
      (when (eq x y) (return-from equal t))
@@ -871,7 +871,7 @@
 
 (defun apply (fn &rest args)
   (when (null args)
-    (error "APPLY requires at least 2 arguments"))
+    (error 'simple-program-error :format-control "APPLY requires at least 2 arguments"))
   (let ((f (%coerce-fn fn)))
     ;; Fast path: 1 arg which is a list
     (if (null (cdr args))

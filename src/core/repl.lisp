@@ -288,17 +288,17 @@
             (%sym-set-val (car sp) (cdr sp)))))))
 
 (defun %interp-make-closure (ll body env &optional name)
-  (multiple-value-bind (decls doc forms) (%split-decls body (not (null name)))
+  (multiple-value-bind (decls doc forms) (%split-decls body t)
     (declare (ignore doc))
     (let ((decl-specials (%interp-extract-special-decls decls))
           ;; Pre-parse lambda list structure once at closure creation time!
-          (req nil) (opt nil) (rest-var nil) (keys nil) (allow-other nil) (aux nil)
+          (req nil) (opt nil) (rest-var nil) (keys nil) (keyp nil) (allow-other nil) (aux nil)
           (mode :req))
       (dolist (item ll)
         (cond
           ((eq item '&optional)        (setq mode :opt))
           ((or (eq item '&rest) (eq item '&body)) (setq mode :rest))
-          ((eq item '&key)             (setq mode :key))
+          ((eq item '&key)             (setq mode :key keyp t))
           ((eq item '&allow-other-keys)(setq allow-other t))
           ((eq item '&aux)             (setq mode :aux))
           (t
@@ -339,7 +339,7 @@
               ;; Required params
               (dolist (r req)
                 (when (null cur-args)
-                  (error "Too few arguments to ~S" (or name 'lambda)))
+                  (error 'simple-program-error :format-control "Too few arguments to ~S" :format-arguments (list name)))
                 (bind-var r (car cur-args))
                 (setq cur-args (cdr cur-args)))
               ;; Optional params
@@ -355,6 +355,8 @@
                                  (lambda () (%interp-eval oinit (%env-copy env :vars vars))))))
                         (bind-var ov iv)
                         (when osupp (bind-var osupp nil))))))
+              (when (and cur-args (not rest-var) (not keyp))
+                (error 'simple-program-error :format-control "Too many arguments to ~S" :format-arguments (list name)))
               ;; Rest param
               (when rest-var
                 (bind-var rest-var cur-args))
@@ -415,9 +417,10 @@
             (es (gensym "MENV-")))
         (%interp-make-closure
          (list fs es)
-         (list `(let (,@(when whole-var `((,whole-var ,fs)))
+         (list `(let (,@(when (and whole-var (symbolp whole-var)) `((,whole-var ,fs)))
                       ,@(when env-var `((,env-var ,es))))
-                  (destructuring-bind ,clean-ll (cdr ,fs)
+                  (destructuring-bind ,(if (consp whole-var) (cons whole-var clean-ll) clean-ll)
+               ,(if (consp whole-var) `(cons ,fs (cdr ,fs)) `(cdr ,fs))
                     ,@decls
                     (block ,mname ,@forms))))
          env)))))
@@ -829,6 +832,7 @@
                            (if-does-not-exist t) (external-format :default))
   (declare (ignore external-format))
   (when (streamp filespec)
+    (when verbose (format t "~&; Loading ~S~%" filespec))
     (let ((*package* *package*)
           (*readtable* *readtable*)
           (*load-pathname* (ignore-errors (pathname filespec)))
@@ -896,7 +900,7 @@
 
 (defgeneric documentation (x doc-type))
 (defmethod documentation (x doc-type)
-  (gethash (cons x doc-type) *%documentation-table*))
+  (values (gethash (cons x doc-type) *%documentation-table*)))
 
 (defgeneric (setf documentation) (new-val x doc-type))
 (defmethod (setf documentation) (new-val x doc-type)

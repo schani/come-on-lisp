@@ -10,27 +10,33 @@
 ;;; ============================================================================
 
 (defvar *%handler-clusters* nil) ; list of lists of (type . handler-fn)
-(defvar *%restart-clusters* nil) ; list of lists of restart vectors
+(defvar *%restart-clusters* nil) ; list of lists of restarts
 (defvar *break-on-signals* nil)
 (defvar *debugger-hook* nil)
 
-;;; Restart descriptor: simple-vector #( :%restart name function report-fn interactive-fn test-fn )
 (defun %make-restart (name fn report-fn interactive-fn test-fn)
-  (let ((r (%alloc-vec 8 6 8)))
-    (%svset r 0 :%restart)
-    (%svset r 1 name)
-    (%svset r 2 fn)
-    (%svset r 3 report-fn)
-    (%svset r 4 interactive-fn)
-    (%svset r 5 test-fn)
-    r))
+  (let ((restart (%alloc-instance *class-restart* 5)))
+    (%inst-set restart 0 name)
+    (%inst-set restart 1 fn)
+    (%inst-set restart 2 report-fn)
+    (%inst-set restart 3 interactive-fn)
+    (%inst-set restart 4 test-fn)
+    restart))
 
-(defun restartp (x)
-  (and (simple-vector-p x) (= (length x) 6) (eq (svref x 0) :%restart)))
+(defun restartp (object)
+  (and (%instancep object) (eq (%inst-layout object) *class-restart*)))
 
 (defun restart-name (restart)
-  (if (restartp restart) (svref restart 1)
-      (error "RESTART-NAME: not a restart ~S" restart)))
+  (if (restartp restart) (%inst-ref restart 0)
+      (%type-error restart 'restart)))
+
+(defmethod print-object ((restart restart) stream)
+  (let ((report (%inst-ref restart 2)))
+    (if (and report (not *print-escape*))
+        (funcall report stream)
+        (print-unreadable-object (restart stream :type t :identity t)
+          (princ (restart-name restart) stream))))
+  restart)
 
 ;;; ============================================================================
 ;;; Condition Base Class & DEFINE-CONDITION (Built directly on CLOS!)
@@ -75,6 +81,13 @@
        ',name)))
 
 (defun make-condition (type &rest slot-initializations)
+  (when (consp type)
+    (labels ((matching-class (class)
+               (if (subtypep (class-name class) type)
+                   class
+                   (some #'matching-class (col-mop::class-direct-subclasses class)))))
+      (let ((class (matching-class (find-class 'condition))))
+        (when class (return-from make-condition (apply #'make-instance class slot-initializations))))))
   (let ((class (if (symbolp type) (find-class type nil) type)))
     (unless (and (%clos-class-p class) (subtypep (class-name class) 'condition))
       (%type-error type '(or symbol class)))
@@ -254,7 +267,7 @@
         (push `(,my-idx
                 ,(if var-list
                      `(let ((,(first var-list) (cdr ,res))) ,@cbody)
-                     `(progn ,@cbody)))
+                     `(locally ,@cbody)))
               dispatch-clauses)))
     (let ((protected `(handler-bind ,(nreverse bind-clauses) ,form)))
       `(block ,blk
@@ -279,7 +292,7 @@
 (defvar *%condition-restart-assocs* nil) ; list of (condition . restarts-list)
 
 (defun %restart-applicable-p (r condition)
-  (let ((tfn (svref r 5)))
+  (let ((tfn (%inst-ref r 4)))
     (when (and tfn (not (funcall tfn condition)))
       (return-from %restart-applicable-p nil)))
   (when (null condition)
@@ -309,7 +322,7 @@
     ((symbolp identifier)
      (dolist (cluster *%restart-clusters* nil)
        (dolist (r cluster)
-         (when (and (eq (svref r 1) identifier)
+         (when (and (eq (restart-name r) identifier)
                     (%restart-applicable-p r condition))
            (return-from find-restart r)))))
     (t (%type-error identifier '(or symbol restart)))))
@@ -326,16 +339,16 @@
     (unless r
       (error 'simple-control-error :format-control "Restart ~S is not active."
              :format-arguments (list restart)))
-    (apply (svref r 2) values)))
+    (apply (%inst-ref r 1) values)))
 
 (defun invoke-restart-interactively (restart)
   (let ((r (%active-restart restart)))
     (unless r
       (error 'simple-control-error :format-control "Restart ~S is not active."
              :format-arguments (list restart)))
-    (let* ((ifn (svref r 4))
+    (let* ((ifn (%inst-ref r 3))
            (args (when ifn (funcall ifn))))
-      (apply (svref r 2) args))))
+      (apply (%inst-ref r 1) args))))
 
 (defmacro restart-bind (bindings &body forms)
   (let ((rforms nil))

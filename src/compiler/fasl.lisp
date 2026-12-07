@@ -35,6 +35,7 @@
 (defconstant +fasl-tag-package+        24)
 (defconstant +fasl-tag-ref+            25)
 (defconstant +fasl-tag-load-form+      26)
+(defconstant +fasl-tag-class+          27)
 
 (defconstant +fasl-op-eof+              0)
 (defconstant +fasl-op-exec+             1)
@@ -310,6 +311,10 @@
             (fw-u32 fw nc)
             (dotimes (i nc)
               (fw-write-obj fw (aref consts i)))))
+         ((and (cl-user::%clos-class-p obj) (eq obj (find-class (class-name obj) nil)))
+          (fw-u8 fw +fasl-tag-class+)
+          (fw-u32 fw id)
+          (fw-write-obj fw (class-name obj)))
          ((simple-vector-p obj)
           (fw-u8 fw +fasl-tag-simple-vector+)
           (fw-u32 fw id)
@@ -557,6 +562,11 @@
          (fr-store-id fr id inst)
          (dotimes (i nslots inst)
            (cl-user::%inst-set inst i (fr-read-obj fr)))))
+      (#.+fasl-tag-class+
+       (let* ((id (fr-u32 fr))
+              (class (find-class (fr-read-obj fr))))
+         (fr-store-id fr id class)
+         class))
       (#.+fasl-tag-load-form+
        (let* ((id (fr-u32 fr))
               (c-code (fr-read-obj fr))

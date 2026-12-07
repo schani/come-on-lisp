@@ -356,17 +356,9 @@
   `(multiple-value-call #'list ,form))
 
 (defmacro multiple-value-setq (vars form)
-  (if (null vars)
-      `(values ,form)
-      (let ((tmps (mapcar (lambda (v) (declare (ignore v)) (gensym "MV-")) vars)))
-        `(multiple-value-bind ,tmps ,form
-           (setq ,@(let ((pairs nil))
-                     (do ((vs vars (cdr vs))
-                          (ts tmps (cdr ts)))
-                         ((null vs) (nreverse pairs))
-                       (push (car vs) pairs)
-                       (push (car ts) pairs))))
-           ,(car tmps)))))
+  (if vars
+      `(values (setf (values ,@vars) ,form))
+      `(values ,form)))
 
 (defmacro nth-value (n form)
   `(nth ,n (multiple-value-list ,form)))
@@ -785,22 +777,7 @@
          (tagbody ,@forms)))))
 
 (defmacro psetq (&rest pairs)
-  (if (null pairs)
-      nil
-      (let ((vars nil) (vals nil) (tmps nil))
-        (do ((p pairs (cdr (cdr p))))
-            ((null p))
-          (push (car p) vars)
-          (push (car (cdr p)) vals)
-          (push (gensym "PS-") tmps))
-        (setq vars (nreverse vars) vals (nreverse vals) tmps (nreverse tmps))
-        `(let ,(mapcar #'list tmps vals)
-           (setq ,@(let ((out nil))
-                     (do ((vs vars (cdr vs)) (ts tmps (cdr ts)))
-                         ((null vs) (nreverse out))
-                       (push (car vs) out)
-                       (push (car ts) out))))
-           nil))))
+  `(psetf ,@pairs))
 
 ;;; ============================================================================
 ;;; Generalized Reference: SETF, DEFINE-SETF-EXPANDER, DEFSETF, Modify Macros
@@ -959,23 +936,21 @@
                      ,writer))))))))))
 
 (defmacro psetf (&rest pairs &environment env)
-  (if (null pairs)
-      nil
-      (let ((bindings nil)
-            (writers nil))
-        (do ((p pairs (cdr (cdr p))))
-            ((null p))
-          (multiple-value-bind (vars vals store-vars writer reader)
-              (%col-get-setf-expansion (car p) env)
-            (declare (ignore reader))
-            (setq bindings (append bindings (mapcar #'list vars vals)
-                                   (list (list (car store-vars) (car (cdr p))))))
-            (setq writers (append writers (list writer)))))
-        `(let* ,bindings ,@writers nil))))
+  (labels ((expand (remaining writers)
+             (if remaining
+                 (multiple-value-bind (vars vals stores writer reader)
+                     (%col-get-setf-expansion (car remaining) env)
+                   (declare (ignore reader))
+                   `(let* ,(mapcar #'list vars vals)
+                      (multiple-value-bind ,stores ,(second remaining)
+                        ,(expand (cddr remaining) (cons writer writers)))))
+                 `(progn ,@(reverse writers) nil))))
+    (expand pairs nil)))
 
 (defmacro incf (place &optional (delta 1) &environment env)
   (if (symbolp place)
-      `(setq ,place (+ ,place ,delta))
+      (let ((d (gensym "DELTA-")))
+        `(let ((,d ,delta)) (setq ,place (+ ,place ,d))))
       (multiple-value-bind (vars vals store-vars writer reader)
           (%col-get-setf-expansion place env)
         `(let* ,(append (mapcar #'list vars vals)
@@ -984,7 +959,8 @@
 
 (defmacro decf (place &optional (delta 1) &environment env)
   (if (symbolp place)
-      `(setq ,place (- ,place ,delta))
+      (let ((d (gensym "DELTA-")))
+        `(let ((,d ,delta)) (setq ,place (- ,place ,d))))
       (multiple-value-bind (vars vals store-vars writer reader)
           (%col-get-setf-expansion place env)
         `(let* ,(append (mapcar #'list vars vals)
