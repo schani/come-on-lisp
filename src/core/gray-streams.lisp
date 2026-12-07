@@ -53,7 +53,7 @@
 (defmethod open-stream-p ((stream col-gray::fundamental-stream))
   (not (null (slot-value stream '%open-p))))
 (defmethod open-stream-p ((stream t))
-  (error "OPEN-STREAM-P: ~S is not a stream" stream))
+  (%type-error stream 'stream))
 
 (defgeneric input-stream-p (stream))
 (defmethod input-stream-p ((stream stream))
@@ -63,7 +63,7 @@
 (defmethod input-stream-p ((stream col-gray::fundamental-input-stream))
   t)
 (defmethod input-stream-p ((stream t))
-  (error "INPUT-STREAM-P: ~S is not a stream" stream))
+  (%type-error stream 'stream))
 
 (defgeneric output-stream-p (stream))
 (defmethod output-stream-p ((stream stream))
@@ -73,7 +73,7 @@
 (defmethod output-stream-p ((stream col-gray::fundamental-output-stream))
   t)
 (defmethod output-stream-p ((stream t))
-  (error "OUTPUT-STREAM-P: ~S is not a stream" stream))
+  (%type-error stream 'stream))
 
 (defgeneric interactive-stream-p (stream))
 (defmethod interactive-stream-p ((stream stream))
@@ -81,7 +81,7 @@
 (defmethod interactive-stream-p ((stream col-gray::fundamental-stream))
   nil)
 (defmethod interactive-stream-p ((stream t))
-  (error "INTERACTIVE-STREAM-P: ~S is not a stream" stream))
+  (%type-error stream 'stream))
 
 (defgeneric stream-element-type (stream))
 (defmethod stream-element-type ((stream stream))
@@ -93,7 +93,7 @@
 (defmethod stream-element-type ((stream col-gray::fundamental-binary-stream))
   '(unsigned-byte 8))
 (defmethod stream-element-type ((stream t))
-  (error "STREAM-ELEMENT-TYPE: ~S is not a stream" stream))
+  (%type-error stream 'stream))
 
 (defgeneric close (stream &key abort))
 (defmethod close ((stream stream) &key abort)
@@ -105,7 +105,7 @@
     (not (null was-open))))
 (defmethod close ((stream t) &key abort)
   (declare (ignore abort))
-  (error "CLOSE: ~S is not a stream" stream))
+  (%type-error stream 'stream))
 
 ;;; ============================================================================
 ;;; Character Input Generic Functions

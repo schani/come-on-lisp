@@ -103,7 +103,7 @@
         nil
         (error "LOAD-LOGICAL-PATHNAME-TRANSLATIONS: no translations found for host ~S" host))))
 
-(defun %parse-logical-namestring (host-str rest-str)
+(defun %parse-logical-namestring (host-str rest-str &optional junk-allowed)
   (let* ((h (string-upcase host-str))
          (len (length rest-str)))
     (when (= len 0)
@@ -133,21 +133,34 @@
                (n (first fparts))
                (ty (second fparts))
                (v (third fparts)))
-          (when (and n (> (length n) 0))
+          (when (plusp (length n))
             (setq name (if (string= n "*") :wild n)))
-          (when (and ty (> (length ty) 0))
-            (setq type (if (string= ty "*") :wild ty)))
-          (when (and v (> (length v) 0))
-            (setq version (cond
-                            ((string= v "*") :wild)
-                            ((string= v "NEWEST") :newest)
-                            (t (let ((num (parse-integer v :junk-allowed t)))
-                                 (or num :newest))))))))
+          (when ty
+            (if (zerop (length ty))
+                (if junk-allowed
+                    (return-from %parse-logical-namestring (values nil (+ (- len (length u)) (length n) 1)))
+                    (error 'parse-error))
+                (setq type (if (string= ty "*") :wild ty))))
+          (when v
+            (let* ((start (+ (- len (length u)) (length n) (length ty) 2))
+                   (end (or (position-if-not #'digit-char-p v) (length v))))
+              (setq version (cond ((string= v "*") :wild)
+                                  ((string= v "NEWEST") :newest)
+                                  ((plusp end)
+                                   (let ((num (parse-integer v :end end))) (when (plusp num) num)))))
+              (unless (and version (null (cdddr fparts))
+                           (or (symbolp version) (= end (length v))))
+                (unless junk-allowed (error 'parse-error))
+                (return-from %parse-logical-namestring
+                  (values (when (and version (null (cdddr fparts)))
+                            (%alloc-pathname h :unspecific dir-list name type version))
+                          (+ start (if (keywordp version) (length v) end)))))))))
       (%alloc-pathname h :unspecific dir-list name type version))))
 
 (defun parse-namestring (thing &optional host (default-pathname *default-pathname-defaults*)
                                &key (start 0) end junk-allowed)
-  (declare (ignore default-pathname junk-allowed))
+  (declare (ignore default-pathname))
+  (when (and host (not (stringp host))) (%type-error host '(or null string)))
   (cond
     ((pathnamep thing)
      (when (and host (not (equalp host (pathname-host thing))))
@@ -163,18 +176,21 @@
        (when (= len 0)
          (return-from parse-namestring
            (values (%alloc-pathname (when (stringp host) (string-upcase host)) nil nil nil nil nil) e)))
-       ;; Check logical pathname syntax: HOST:... or explicit string host
-       (let ((colon (position #\: s))
-             (slash (position #\/ s)))
-         (when (and colon (or (null slash) (< colon slash)))
-           (let ((hpart (subseq s 0 colon)))
-             (when (or (and (stringp host) (string-equal host hpart))
-                       (%logical-host-p hpart))
-               (return-from parse-namestring
-                 (values (%parse-logical-namestring hpart (subseq s (+ colon 1))) e)))))
-         (when (and (stringp host) (%logical-host-p host))
-           (return-from parse-namestring
-             (values (%parse-logical-namestring host s) e))))
+       (flet ((parse-logical (h rest)
+                (multiple-value-bind (p offset) (%parse-logical-namestring h rest junk-allowed)
+                  (values p (if offset (+ (- e (length rest)) offset) e)))))
+         ;; Check logical pathname syntax: HOST:... or explicit string host
+         (let ((colon (position #\: s))
+               (slash (position #\/ s)))
+           (when (and colon (or (null slash) (< colon slash)))
+             (let ((hpart (subseq s 0 colon)))
+               (when (or (and (stringp host) (string-equal host hpart))
+                         (%logical-host-p hpart))
+                 (return-from parse-namestring
+                   (parse-logical hpart (subseq s (+ colon 1)))))))
+           (when (and (stringp host) (%logical-host-p host))
+             (return-from parse-namestring
+               (parse-logical host s)))))
        (let* ((abs-p (char= (char s 0) #\/))
               (parts (%split-string-by-slash s (if abs-p 1 0) len))
               (file-part (car (last parts)))

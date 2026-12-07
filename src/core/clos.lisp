@@ -211,13 +211,6 @@
        (= (length x) 10)
        (eq (svref x 0) :%clos-method)))
 
-(defun method-qualifiers (m)               (svref m 1))
-(defun col-mop::method-specializers (m)    (svref m 2))
-(defun col-mop::method-function (m)        (svref m 8))
-(defun col-mop::method-lambda-list (m)     (svref m 4))
-(defun col-mop::method-generic-function (m)(svref m 5))
-(defun col-mop::accessor-method-slot-definition (m) (svref m 6))
-
 (defun function-keywords (method)
   (let ((ll (col-mop::method-lambda-list method))
         (in-key nil)
@@ -1517,6 +1510,9 @@
             (unless (and var (symbolp var) patterns)
               (error "Invalid method group ~S" group))
             (push `((%mc-qualifiers-match-p (method-qualifiers %method) ',patterns)
+                    (when (find (col-mop::method-specializers %method) ,var
+                                :key #'col-mop::method-specializers :test #'equal)
+                      (invalid-method-error %method "Ambiguous method order in group ~S" ',var))
                     (push %method ,var)) clauses)
             (push `(progn
                      ,@(when (getf opts :required)
@@ -2097,7 +2093,7 @@
     (values nreq nopt has-rest has-key key-names has-aok)))
 
 (defun %check-method-congruence (gf-ll meth-ll gf-name)
-  (when (and *%clos-strict-gf* gf-ll meth-ll)
+  (when *%clos-strict-gf*
     (multiple-value-bind (gnreq gnopt grest gkey gkeys gaok) (%parse-ll-shape gf-ll)
       (declare (ignore gaok))
       (multiple-value-bind (mnreq mnopt mrest mkey mkeys maok) (%parse-ll-shape meth-ll)
@@ -2124,13 +2120,20 @@
                      :format-control "Method on ~S missing required keyword ~S from generic function"
                      :format-arguments (list gf-name k)))))))))
 
+(defun %implicit-generic-lambda-list (method-ll)
+  (let ((result nil))
+    (dolist (arg method-ll (nreverse result))
+      (when (eq arg '&aux) (return (nreverse result)))
+      (push (if (consp arg) (first arg) arg) result)
+      (when (eq arg '&key) (return (nreverse result))))))
+
 (defun %add-method (name qualifiers raw-specs fn &optional (fixed-arity-p t) lambda-list
                                                        role slot doc processed-p extra-initargs)
   (let* ((nreq (length raw-specs))
          (ll (if *%clos-protocol-ready* (col-mop::extract-lambda-list lambda-list) lambda-list))
          (gf (or (gethash name *clos-generic-functions*)
                  (if *%clos-protocol-ready*
-                     (%gf-desc-of (ensure-generic-function name :lambda-list ll))
+                     (%gf-desc-of (ensure-generic-function name :lambda-list (%implicit-generic-lambda-list ll)))
                      (%ensure-generic-function name nreq fixed-arity-p ll))))
          (function (svref gf 8))
          (specs (mapcar #'%resolve-specializer raw-specs))
@@ -2459,6 +2462,24 @@
 ;;; Standard CLOS Generic Functions
 ;;; ============================================================================
 
+(defgeneric method-qualifiers (method))
+(defmethod method-qualifiers ((method standard-method)) (svref method 1))
+
+(defgeneric col-mop::method-specializers (method))
+(defmethod col-mop::method-specializers ((method standard-method)) (svref method 2))
+
+(defgeneric col-mop::method-function (method))
+(defmethod col-mop::method-function ((method standard-method)) (svref method 8))
+
+(defgeneric col-mop::method-lambda-list (method))
+(defmethod col-mop::method-lambda-list ((method standard-method)) (svref method 4))
+
+(defgeneric col-mop::method-generic-function (method))
+(defmethod col-mop::method-generic-function ((method standard-method)) (svref method 5))
+
+(defgeneric col-mop::accessor-method-slot-definition (method))
+(defmethod col-mop::accessor-method-slot-definition ((method col-mop::standard-accessor-method)) (svref method 6))
+
 (defgeneric class-name (class))
 (defmethod class-name ((class class)) (%cls-name class))
 (defgeneric (setf class-name) (new-name class))
@@ -2561,7 +2582,8 @@
 
 (defgeneric make-load-form (object &optional environment))
 (defmethod make-load-form ((object structure-object) &optional env)
-  (make-load-form-saving-slots object :environment env))
+  (declare (ignore env))
+  (error "No MAKE-LOAD-FORM method defined for ~S" object))
 (defmethod make-load-form ((object t) &optional env)
   (declare (ignore env))
   (error "No MAKE-LOAD-FORM method defined for ~S" object))
@@ -2635,6 +2657,12 @@
          (specs (svref method 2)))
     (when (and (svref method 5) (not (eq gf (svref method 5))))
       (error "Method already belongs to another generic function"))
+    ;; A newly allocated GF without a lambda list adopts its first method's arity.
+    (unless (or (svref d 10) (svref d 11))
+      (let ((ll (%implicit-generic-lambda-list (svref method 4))))
+        (%svset d 1 (%count-req-params ll))
+        (%svset d 10 (%ll-fixed-arity-p ll))
+        (%svset d 11 ll)))
     (unless (= (length specs) (svref d 1))
       (error "Method specializers do not match ~S" (svref d 0)))
     (%check-method-congruence (svref d 11) (svref method 4) (svref d 0))
@@ -2714,6 +2742,8 @@
                       (generic-function-class (find-class generic-function-class))
                       (t *class-standard-generic-function*)))
          (args (copy-list keys)))
+    (when (and gf generic-function-class (not (eq class (class-of gf))))
+      (error "Cannot change the generic function class of ~S to ~S" name class))
     (remf args :generic-function-class)
     (remf args :environment)
     (when (member :declare args)
