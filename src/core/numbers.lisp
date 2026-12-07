@@ -226,12 +226,11 @@
   (when (and (%otherp a) (eq (%widetag-of a) 4)
              (%otherp b) (eq (%widetag-of b) 4))
     (return-from %add2 (%dfloat-add a b)))
+  (when (and (integerp a) (integerp b))
+    (return-from %add2 (%int-add a b)))
   (unless (numberp a) (%type-error a 'number))
   (unless (numberp b) (%type-error b 'number))
   (cond
-    ;; Integer + Integer (fixnum overflow or bignum)
-    ((and (integerp a) (integerp b))
-     (%int-add a b))
     ;; Complex
     ((or (complexp a) (complexp b))
      (complex (%add2 (realpart a) (realpart b))
@@ -388,6 +387,16 @@
       (let ((acc number))
         (dolist (n more acc)
           (setq acc (%sub2 acc n))))))
+
+(defun %minus-compiler-macro (form env)
+  (declare (ignore env))
+  (if (and (cdr form) (null (cddr form)))
+      (let ((n (gensym)))
+        `(let ((,n ,(second form)))
+           (if (%fixnump ,n) (- 0 (the fixnum ,n)) (%sub2 0 ,n))))
+      form))
+
+(setf (compiler-macro-function '-) #'%minus-compiler-macro)
 
 (defun * (&rest numbers)
   (let ((acc (if numbers (car numbers) 1)))
@@ -1097,18 +1106,26 @@
 (defun %complex-like (re im prototype)
   (complex (%ret-float-like re prototype) (%ret-float-like im prototype)))
 
+(defun %isqrt-approx (n bits)
+  ;; Refine a root of the high half with one division. The result
+  ;; differs from the true root by less than one.
+  (if (<= bits 52)
+      (let ((a (truncate (%dfloat-sqrt (%dfloat-from-fixnum n)))))
+        (if (> (%int-mul a a) n) (1- a) a))
+      (let* ((k (ash (- bits 1) -2))
+             (shift (+ k k))
+             (a (%isqrt-approx (ash n (- shift)) (- bits shift))))
+        (%int-add (ash a (1- k))
+                  (%int-trunc-q (ash n (- -1 k)) a)))))
+
 (defun isqrt (n)
-  (when (or (not (integerp n)) (< n 0))
+  (when (or (not (integerp n)) (minusp n))
     (%type-error n '(integer 0 *)))
-  (if (< n 2)
-      n
-      (let ((x (ash 1 (ash (+ (integer-length n) 1) -1))))
-        (tagbody
-         lp
-           (let ((nx (ash (+ x (%int-trunc-q n x)) -1)))
-             (when (>= nx x) (return-from isqrt x))
-             (setq x nx)
-             (go lp))))))
+  (when (bignump n)
+    (let ((root (%rt-call 130 n)))
+      (when root (return-from isqrt root))))
+  (let ((a (%isqrt-approx n (integer-length n))))
+    (if (> (%int-mul a a) n) (1- a) a)))
 
 (defun sqrt (z)
   (unless (numberp z) (%type-error z 'number))
@@ -1243,6 +1260,16 @@
                 (%negate-float zero)
                 zero)))
          (t 0))))
+    ((and (integerp base) (fixnump power) (> (the fixnum power) 0))
+     (when (fixnump base)
+       (let ((result (%rt-call 126 base power)))
+         (when result (return-from expt result))))
+     (let ((res base))
+       (do ((bit (1- (integer-length power)) (1- bit)))
+           ((<= bit 0) res)
+         (setq res (%int-mul res res))
+         (when (logbitp (1- bit) power)
+           (setq res (%int-mul res base))))))
     ;; Positive integer power with exact base
     ((and (integerp power) (> power 0) (or (rationalp base) (complexp base)))
      (let ((res 1)
@@ -1477,8 +1504,8 @@
   (unless (integerp integer) (%type-error integer 'integer))
   (unless (integerp count) (%type-error count 'integer))
   (cond
-    ((= integer 0) 0)
-    ((and (< count 0) (not (fixnump count)))
+    ((eq integer 0) 0)
+    ((and (not (fixnump count)) (< count 0))
      (if (< integer 0) -1 0))
     ((and (fixnump integer) (fixnump count) (<= count 0))
      (if (<= count -63)
@@ -1504,8 +1531,11 @@
   (if (fixnump a) (%fixnum-lognot a) (%rt-call 11 a)))
 
 (defun logand (&rest integers)
-  (let ((acc -1))
-    (dolist (n integers acc) (setq acc (%logand2 acc n)))))
+  (if integers
+      (let ((acc (car integers)))
+        (unless (integerp acc) (%type-error acc 'integer))
+        (dolist (n (cdr integers) acc) (setq acc (%logand2 acc n))))
+      -1))
 
 (defun logior (&rest integers)
   (let ((acc 0))
@@ -1576,13 +1606,13 @@
   (locally
       (declare (optimize (speed 3) (safety 0)))
     (if (fixnump integer)
-        (let ((v (if (< integer 0) (lognot integer) integer))
+        (let ((v (if (< (the fixnum integer) 0) (%fixnum-lognot integer) integer))
               (cnt 0))
           (declare (type fixnum v cnt))
           (tagbody
            lp
              (when (= v 0) (return-from logcount cnt))
-             (setq v (logand v (- v 1)))
+             (setq v (%fixnum-logand v (- v 1)))
              (setq cnt (+ cnt 1))
              (go lp)))
         (let ((v (if (< integer 0) (lognot integer) integer))
@@ -1593,6 +1623,27 @@
              (setq v (logand v (- v 1)))
              (setq cnt (+ cnt 1))
              (go lp))))))
+
+(defun %logcount-compiler-macro (form env)
+  (let ((arg (second form)))
+    (if (and (null (cddr form)) (consp arg) (eq (car arg) 'logand)
+             (= (length arg) 3) (not (assoc 'logand (caddr env))))
+        (let* ((left (second arg))
+               (shifted (and (consp left) (eq (car left) 'ash) (= (length left) 3)
+                             (not (assoc 'ash (caddr env)))))
+               (a (gensym)) (b (gensym)) (shift (gensym)))
+          `(let* ((,a ,(if shifted (second left) left))
+                  (,shift ,(if shifted (third left) 0)))
+             ,@(when shifted
+                 `((unless (and (%fixnump ,shift) (<= ,shift 0) (integerp ,a))
+                     (setq ,a (ash ,a ,shift) ,shift 0))))
+             (let ((,b ,(third arg)))
+               (or (%rt-call 131 ,a ,b ,shift)
+                   (locally (declare (notinline logcount))
+                     (logcount (logand ,(if shifted `(ash ,a ,shift) a) ,b)))))))
+        form)))
+
+(setf (compiler-macro-function 'logcount) #'%logcount-compiler-macro)
 
 (defun boole (op a b)
   (unless (and (integerp op) (<= 0 op 15)) (%type-error op '(integer 0 15)))

@@ -63,21 +63,7 @@
        (%fixnum-logxor ,low (%fixnum-logxor ,high (%fixnum-ash ,high -12))))))
 
 (defun %hash-bignum (obj)
-  (declare (optimize (speed 3) (safety 0)))
-  (let* ((hd (%hdr-data obj))
-         (i (%fixnum-logand hd #x7FFFFFFFFFFFF))
-         (h (%fixnum-ash hd -51)))
-    (declare (fixnum h i))
-    (tagbody
-     lp
-       (decf i)
-       (let ((word (%raw-u64-ref obj i)))
-         (declare (fixnum word))
-         (setq h (+ (%fixnum-mul h 2654435761)
-                    (%fixnum-logxor word (%fixnum-ash word -32)))))
-       (unless (= i 0) (go lp)))
-    (%fixnum-logand (%fixnum-logxor h (%fixnum-ash h -16))
-                    #x1FFFFFFFFFFFFFFF)))
+  (%rt-call 132 obj))
 
 (defun %sxhash-depth (obj depth)
   (declare (optimize (speed 3) (safety 0))
@@ -526,6 +512,10 @@
                 (return-from col::%gethash3 (values default nil))))
             (setq idx (%fixnum-logand (+ idx 1) mask))
             (go lp-fx))))
+     (when (and (eq test 'eql) (%otherp key) (= (%widetag-of key) 5))
+       (let ((slot (%rt-call 133 key keys unused)))
+         (return-from col::%gethash3
+           (if slot (values (%svref (%obj-ref ht 4) slot) t) (values default nil)))))
      (let ((vals (%obj-ref ht 4)))
        (if (eq test 'eq)
            (progn

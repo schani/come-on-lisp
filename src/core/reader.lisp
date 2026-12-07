@@ -312,9 +312,25 @@
 
 (defun %parse-integer-compiler-macro (form env)
   (declare (ignore env))
-  (if (and (eq (car form) 'parse-integer) (consp (cdr form)) (null (cddr form)))
-      (cons '%parse-decimal-integer (cdr form))
-      form))
+  (cond
+    ((not (eq (car form) 'parse-integer)) form)
+    ((and (consp (cdr form)) (null (cddr form)))
+     (cons '%parse-decimal-integer (cdr form)))
+    ((and (= (length form) 4) (eq (third form) :radix)
+          (integerp (fourth form)) (<= 2 (fourth form) 36))
+     (let ((str (gensym))
+           (len (gensym))
+           (value (gensym))
+           (radix (fourth form)))
+       `(block %parse-small
+          (let ((,str ,(second form)))
+            (when (simple-base-string-p ,str)
+              (let* ((,len (%hdr-data ,str))
+                     (,value (%rt-call 124 ,str 0 ,len ,radix)))
+                (when ,value
+                  (return-from %parse-small (values ,value ,len)))))
+            (funcall (fdefinition 'parse-integer) ,str :radix ,radix)))))
+    (t form)))
 
 (setf (compiler-macro-function 'parse-integer) #'%parse-integer-compiler-macro)
 
