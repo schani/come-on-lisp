@@ -1058,6 +1058,18 @@
                p (+ (* p k) r) r p q (+ (* q k) s) s q) (go next)))))
 
 (defun rationalize (x)
+  (when (double-float-p x)
+    (let* ((hi (%raw-u32-ref x 1))
+           (e (%fixnum-logand (%fixnum-ash hi -20) 2047)))
+      ;; Both rounding midpoints and their common denominator fit in fixnums.
+      (when (<= 1017 e 1074)
+        (let* ((sig (%fixnum-logior (ash 1 52) (%fixnum-logand (%dfloat-bits x) #xfffffffffffff)))
+               (shift (if (eq sig (ash 1 52)) 2 1))
+               (mid (%fixnum-ash sig shift))
+               (d (%fixnum-ash 1 (the fixnum (- (+ 1075 shift) e))))
+               (r (%small-dyadic-interval (the fixnum (1- mid)) (the fixnum (+ mid shift))
+                                          d (eq (%fixnum-logand sig 1) 0))))
+          (return-from rationalize (if (< (the fixnum hi) #x80000000) r (- r)))))))
   (cond
     ((rationalp x) x)
     ((not (floatp x)) (%type-error x 'real))
