@@ -6,23 +6,45 @@
 ;;; GC-Safe Hash Functions (Safe Across Cheney Copying GC!)
 ;;; ============================================================================
 
+(defmacro %hash-string-word (hash word)
+  (let ((mixed (gensym)))
+    `(let ((,mixed (%fixnum-mul ,word 2654435761)))
+       (declare (fixnum ,mixed))
+       (%fixnum-mul (%fixnum-logxor ,hash
+                                   (%fixnum-logxor ,mixed (%fixnum-ash ,mixed -16)))
+                    16777619))))
+
+(defmacro %hash-string-pack (ref s i)
+  `(%fixnum-logxor
+    (%fixnum-logxor (,ref ,s ,i) (%fixnum-ash (,ref ,s (+ ,i 1)) 8))
+    (%fixnum-logxor (%fixnum-ash (,ref ,s (+ ,i 2)) 16)
+                    (%fixnum-ash (,ref ,s (+ ,i 3)) 24))))
+
 (defun %hash-bstring (s)
   (declare (optimize (speed 3) (safety 0)))
-  (let ((n (%hdr-data s))
-        (h 2166136261)
-        (i 0))
-    (declare (type fixnum n h i))
-    (tagbody
-     lp
-       (when (>= i n) (return-from %hash-bstring (%fixnum-logand h #x1FFFFFFFFFFFFFFF)))
-       (setq h (%fixnum-mul (%fixnum-logxor h (%raw-u8-ref s i)) 16777619))
-       (setq i (+ i 1))
-       (go lp))))
+  (let* ((n (%hdr-data s))
+         (words (%fixnum-ash n -2))
+         (h 2166136261))
+    (declare (fixnum n words h))
+    (dotimes (i words)
+      (setq h (%hash-string-word h (%raw-u32-ref s i))))
+    (do ((i (%fixnum-ash words 2) (1+ i))) ((>= i n))
+      (declare (fixnum i))
+      (setq h (%fixnum-mul (%fixnum-logxor h (%raw-u8-ref s i)) 16777619)))
+    (%fixnum-logand h #x1FFFFFFFFFFFFFFF)))
 
 (defmacro %hash-string-codes (ref fold-case)
   `(let ((h 2166136261)
           (i 0))
      (declare (type fixnum h i))
+     ,@(unless fold-case
+         `((tagbody
+            words
+              (when (> (+ i 4) n) (go bytes))
+              (setq h (%hash-string-word h (%hash-string-pack ,ref s i)))
+              (incf i 4)
+              (go words)
+            bytes)))
      (tagbody
       lp
         (when (>= i n) (go done))
@@ -65,6 +87,19 @@
 (defun %hash-bignum (obj)
   (%rt-call 132 obj))
 
+(defmacro %sxhash-cons-element (element depth)
+  `(cond
+     ((%fixnump ,element) ,element)
+     ((null ,element) 17)
+     ((symbolp ,element) (%hash-bstring (%sym-name ,element)))
+     ((%otherp ,element)
+      (let ((tag (%widetag-of ,element)))
+        (declare (fixnum tag))
+        (cond ((= tag +wt-simple-base-string+) (%hash-bstring ,element))
+              ((= tag +wt-double-float+) (%hash-double-bits ,element))
+              (t (%sxhash-depth ,element ,depth)))))
+     (t (%sxhash-depth ,element ,depth))))
+
 (defun %sxhash-depth (obj depth)
   (declare (optimize (speed 3) (safety 0))
            (type fixnum depth))
@@ -80,23 +115,14 @@
            (tagbody
             clp
               (let* ((a (car cur))
-                     (ha (cond
-                           ((%fixnump a) a)
-                           ((null a) 17)
-                           ((symbolp a) (%hash-bstring (%sym-name a)))
-                           ((simple-base-string-p a) (%hash-bstring a))
-                           (t (%sxhash-depth a (- rem 1))))))
+                     (ha (%sxhash-cons-element a (- rem 1))))
                 (declare (type fixnum ha))
                 (setq h (+ (%fixnum-mul h 2654435761) ha)))
               (setq cur (cdr cur) rem (- rem 1))
               (when (and (consp cur) (> rem 0)) (go clp))
-              (let ((ht (cond
-                          ((null cur) 17)
-                          ((<= rem 0) 31)
-                          ((%fixnump cur) cur)
-                          ((symbolp cur) (%hash-bstring (%sym-name cur)))
-                          ((simple-base-string-p cur) (%hash-bstring cur))
-                          (t (%sxhash-depth cur rem)))))
+              (let ((ht (cond ((null cur) 17)
+                              ((<= rem 0) 31)
+                              (t (%sxhash-cons-element cur rem)))))
                 (declare (type fixnum ht))
                 (return-from %sxhash-depth
                   (%mix-hash (+ (%fixnum-mul h 2654435761) ht))))))))
@@ -144,8 +170,23 @@
         (unless (characterp c) (return nil))
         (setq h (%fixnum-mul (%fixnum-logxor h (%case-code-up (%unbox-char c))) 16777619))))))
 
+(defun %equalp-hash-simple-vector (obj depth)
+  (declare (optimize (speed 3) (safety 0)) (fixnum depth))
+  (let* ((length (%hdr-data obj))
+         (n (if (< length 8) length 8))
+         (h 13))
+    (declare (fixnum length n h))
+    (dotimes (i n (%fixnum-logand h #x1FFFFFFFFFFFFFFF))
+      (let* ((element (%svref obj i))
+             (hash (if (%fixnump element)
+                       (%mix-hash (%fixnum-logand element most-positive-fixnum))
+                       (%equalp-hash element (1- depth)))))
+        (declare (fixnum hash))
+        (setq h (+ (%fixnum-mul h 31) hash))))))
+
 (defun %equalp-hash (obj depth)
   (cond
+    ((%fixnump obj) (%mix-hash (%fixnum-logand obj most-positive-fixnum)))
     ((characterp obj) (%mix-hash (+ (%char-code-up obj) 1000003)))
     ((numberp obj)
      (if (complexp obj)
@@ -162,6 +203,9 @@
      (cond
        ((<= depth 0) 13)
        ((stringp obj) (%hash-string obj t))
+       ((and (simple-vector-p obj) (> (%hdr-data obj) 0)
+             (not (characterp (%svref obj 0))))
+        (%equalp-hash-simple-vector obj depth))
        ((%hash-character-vector obj))
        (t
         (let ((n (min (length obj) 8)) (h 13))
@@ -171,7 +215,7 @@
     (t (%sxhash-depth obj depth))))
 
 ;;; ============================================================================
-;;; Hash Table Layout (WT_HASH_TABLE = 21, 10 slots)
+;;; Hash Table Layout (WT_HASH_TABLE = 21, 12 slots)
 ;;;   slot 0: test symbol (eq / eql / equal / equalp)
 ;;;   slot 1: count (active entries)
 ;;;   slot 2: used  (active + tombstones)
@@ -182,6 +226,8 @@
 ;;;   slot 7: EQ gc-epoch, or -1
 ;;;   slot 8: probe mask (capacity - 1)
 ;;;   slot 9: used-slot limit
+;;;   slot 10: weak entry mode, or NIL
+;;;   slot 11: weak-table GC epoch
 ;;; ============================================================================
 
 (defun %next-pow2 (n)
@@ -212,7 +258,7 @@
   (let* ((cap (cond ((<= size 8) 8)
                     ((<= size 16) 16)
                     (t (%next-pow2 (+ size size)))))
-         (ht (%alloc-vec 21 10 8))
+         (ht (%alloc-vec 21 12 8))
          (keys (%alloc-vec 8 cap 8))
          (vals (%alloc-vec 8 cap 8))
          (unused (%make-unused))
@@ -237,17 +283,30 @@
     (%obj-set ht 9 (%ht-used-limit cap))
     ht))
 
-(defun make-hash-table (&key (test 'eql) (size 8) (rehash-size 2.0) (rehash-threshold 0.7))
-  (let ((ht (col::%make-ht-fast (%normalize-ht-test test) size)))
+(defun make-hash-table (&key (test 'eql) (size 8) (rehash-size 2.0) (rehash-threshold 0.7) weakness)
+  (let ((mode (ecase weakness ((nil) nil) (:key 1) (:value 2)
+                         (:key-and-value 3) (:key-or-value 4)))
+        (ht (col::%make-ht-fast (%normalize-ht-test test) size)))
     (%obj-set ht 5 rehash-size)
     (%obj-set ht 6 rehash-threshold)
+    (when mode
+      (%obj-set ht 7 -1)
+      (%obj-set ht 10 mode)
+      (%obj-set ht 11 (%gc-count)))
     ht))
+
+(defun col::hash-table-weakness (ht)
+  (unless (hash-table-p ht) (%type-error ht 'hash-table))
+  (case (%obj-ref ht 10)
+    (1 :key) (2 :value) (3 :key-and-value) (4 :key-or-value)))
+
 
 (defun hash-table-test (ht)
   (unless (hash-table-p ht) (%type-error ht 'hash-table))
   (%obj-ref ht 0))
 (defun hash-table-count (ht)
   (unless (hash-table-p ht) (%type-error ht 'hash-table))
+  (when (%obj-ref ht 10) (%weak-ht-keys ht))
   (%obj-ref ht 1))
 (defun hash-table-size (ht)
   (unless (hash-table-p ht) (%type-error ht 'hash-table))
@@ -262,15 +321,16 @@
 (defun clrhash (ht)
   (unless (hash-table-p ht) (%type-error ht 'hash-table))
   (let* ((keys (%obj-ref ht 3))
+         (weak (%obj-ref ht 10))
          (vals (%obj-ref ht 4))
          (cap (%hdr-data keys))
          (unused (%make-unused)))
     (dotimes (i cap)
       (%svset keys i unused)
-      (%svset vals i nil))
+      (unless weak (%svset vals i nil)))
     (%obj-set ht 1 0)
     (%obj-set ht 2 0)
-    (%obj-set ht 7 (if (eq (%obj-ref ht 0) 'eq) (%gc-count) -1))
+    (%obj-set ht 7 (if (and (not weak) (eq (%obj-ref ht 0) 'eq)) (%gc-count) -1))
     ht))
 
 (defun %ht-hash (test key)
@@ -285,6 +345,9 @@
                 (declare (fixnum n))
                 (%hash-string-codes %raw-u8-ref t))
               (%hash-bstring key))))
+      (when (and (= tag 8) (eq test 'equalp)
+                 (> (%hdr-data key) 0) (not (characterp (%svref key 0))))
+        (return-from %ht-hash (%equalp-hash-simple-vector key 6)))
       (unless (eq test 'equalp)
         (case tag
           (4 (return-from %ht-hash (%hash-double-bits key)))
@@ -352,6 +415,17 @@
                      ((or (= tag +wt-ratio+) (= tag +wt-complex+))
                       (eql ,a ,b))))))))
 
+(defun %ht-equalp-simple-vectors (a b)
+  (declare (optimize (speed 3) (safety 0)))
+  (let ((n (%hdr-data a)))
+    (declare (fixnum n))
+    (when (= n (%hdr-data b))
+      (dotimes (i n t)
+        (let ((x (%svref a i)) (y (%svref b i)))
+          (unless (or (eq x y)
+                      (and (not (and (%fixnump x) (%fixnump y))) (equalp x y)))
+            (return nil)))))))
+
 (defun %ht-match-p (test a b)
   (declare (optimize (speed 3) (safety 0)))
   (cond
@@ -360,6 +434,7 @@
     ((eq test 'eql) (%ht-eql a b))
     ((eq test 'equal) (%ht-equal a b))
     ((%ht-bstrings-p a b) (%ht-equalp-bstrings a b))
+    ((and (simple-vector-p a) (simple-vector-p b)) (%ht-equalp-simple-vectors a b))
     ((and (stringp a) (stringp b)) (string-equal a b))
     (t (equalp a b))))
 
@@ -370,6 +445,129 @@
        (%fixnum-logand
         (%fixnum-logxor (%fixnum-ash ,bits -2) (%fixnum-ash ,bits -16)) ,mask))))
 
+(defun %weak-ht-index (test key mask)
+  (declare (optimize (speed 3) (safety 0)) (fixnum mask))
+  (if (eq test 'eq)
+      (%ht-eq-index key mask)
+      (%fixnum-logand (%ht-hash test key) mask)))
+
+(defun %weak-ht-probe (keys test key)
+  (declare (optimize (speed 3) (safety 0)))
+  (let* ((mask (1- (the fixnum (%hdr-data keys))))
+         (index (%weak-ht-index test key mask))
+         (hole -1))
+    (declare (fixnum mask index hole))
+    (tagbody
+     next
+       (let ((cell (%svref keys index)))
+         (cond
+           ((eq cell (%make-unused))
+            (return-from %weak-ht-probe
+              (values (if (< hole 0) index hole) nil (< hole 0))))
+           ((or (eq cell (%make-deleted)) (eql (%inst-ref cell 2) 0))
+            (when (< hole 0) (setq hole index)))
+           ((and (%ht-match-p test key (%inst-ref cell 0))
+                 (not (eql (%inst-ref cell 2) 0)))
+            (return-from %weak-ht-probe (values index cell nil)))))
+       (setq index (%fixnum-logand (1+ index) mask))
+       (go next))))
+
+(defun %weak-ht-rehash (ht capacity)
+  ;; Allocation may collect. Take the epoch and read the cells afterwards.
+  (let* ((keys (make-array capacity :initial-element (%make-unused)))
+         (epoch (%gc-count))
+         (old (%obj-ref ht 3))
+         (test (%obj-ref ht 0))
+         (count 0))
+    (declare (fixnum count))
+    (dotimes (i (%hdr-data old))
+      (let ((cell (%svref old i)))
+        (unless (or (eq cell (%make-unused)) (eq cell (%make-deleted))
+                    (eql (%inst-ref cell 2) 0))
+          (%svset keys (%weak-ht-probe keys test (%inst-ref cell 0)) cell)
+          (incf count))))
+    (%obj-set ht 2 count)
+    (unless (eql epoch (%gc-count))
+      ;; Structural hashing can collect while this vector is being rebuilt.
+      (setq count 0)
+      (dotimes (i capacity)
+        (when (%weak-entry-p (%svref keys i)) (incf count))))
+    (%obj-set ht 1 count)
+    (%obj-set ht 3 keys)
+    (%obj-set ht 9 (%ht-used-limit capacity))
+    (%obj-set ht 11 (%gc-count))
+    keys))
+
+(defun %weak-ht-keys (ht)
+  (let ((keys (%obj-ref ht 3)))
+    (if (eql (%obj-ref ht 11) (%gc-count))
+        keys
+        (%weak-ht-rehash ht (%hdr-data keys)))))
+
+(defun %weak-gethash (key ht default)
+  (let ((keys (%weak-ht-keys ht)))
+    (multiple-value-bind (index cell) (%weak-ht-probe keys (%obj-ref ht 0) key)
+      (declare (ignore index))
+      (if cell (values (%inst-ref cell 1) t) (values default nil)))))
+
+(defun %weak-ht-set (value key ht)
+  (let ((test (%obj-ref ht 0)))
+    (multiple-value-bind (index cell) (%weak-ht-probe (%weak-ht-keys ht) test key)
+      (declare (ignore index))
+      (if cell
+          (%inst-set cell 1 value)
+          ;; A zero-layout four-slot cell has conditional key and value edges.
+          (let* ((new (%alloc-instance 0 4))
+                 (keys (progn (%inst-set new 2 0) (%weak-ht-keys ht))))
+            (when (>= (1+ (%obj-ref ht 2)) (%obj-ref ht 9))
+              (let ((cap (%hdr-data keys)))
+                (setq keys (%weak-ht-rehash ht (if (< (* 2 (%obj-ref ht 1)) cap)
+                                                   cap (* 2 cap))))))
+            (multiple-value-bind (slot existing unused) (%weak-ht-probe keys test key)
+              (declare (ignore existing))
+              (%inst-set new 0 key)
+              (%inst-set new 1 value)
+              (%inst-set new 2 (%obj-ref ht 10))
+              (%svset keys slot new)
+              (%obj-set ht 1 (1+ (%obj-ref ht 1)))
+              (when unused (%obj-set ht 2 (1+ (%obj-ref ht 2)))))))))
+  value)
+
+(defun %weak-remhash (key ht)
+  (let ((keys (%weak-ht-keys ht)))
+    (multiple-value-bind (index cell) (%weak-ht-probe keys (%obj-ref ht 0) key)
+      (when cell
+        (%svset keys index (%make-deleted))
+        (%obj-set ht 1 (1- (%obj-ref ht 1)))
+        t))))
+
+(defun %weak-entry-p (cell)
+  (and (not (eq cell (%make-unused))) (not (eq cell (%make-deleted)))
+       (not (eql (%inst-ref cell 2) 0))))
+
+(defun %ht-next-index (keys index weak)
+  (declare (optimize (speed 3) (safety 0)) (fixnum index))
+  (let ((end (%hdr-data keys)))
+    (declare (fixnum end))
+    (tagbody
+     next
+       (when (>= index end) (return-from %ht-next-index -1))
+       (let ((entry (%svref keys index)))
+         (when (and (not (eq entry (%make-unused)))
+                    (not (eq entry (%make-deleted)))
+                    (or (not weak) (not (eql (%inst-ref entry 2) 0))))
+           (return-from %ht-next-index index)))
+       (incf index)
+       (go next))))
+
+(defmacro %ht-fixnum-hash (key)
+  (let ((x (gensym)))
+    `(let ((,x ,key))
+       (declare (fixnum ,x))
+       (%fixnum-logxor
+        (%fixnum-logxor ,x (%fixnum-ash ,x -16))
+        (%fixnum-logxor (%fixnum-ash ,x -32) (%fixnum-ash ,x -48))))))
+
 (defun %ht-rehash (ht new-cap)
   (declare (optimize (speed 3) (safety 0))
            (type fixnum new-cap))
@@ -377,7 +575,7 @@
          (old-keys (%obj-ref ht 3))
          (old-vals (%obj-ref ht 4))
          (old-cap (%hdr-data old-keys))
-         (new-keys (%alloc-vec 8 new-cap 8))
+         (new-keys (%rt-call 113 new-cap (%make-unused)))
          (new-vals (%alloc-vec 8 new-cap 8))
          (gc-ep (%gc-count))
          (unused (%make-unused))
@@ -387,14 +585,6 @@
          (is-eq (eq test 'eq))
          (not-equalp (not (eq test 'equalp))))
     (declare (type fixnum old-cap gc-ep mask cnt))
-    (let ((i 0))
-      (declare (type fixnum i))
-      (tagbody
-       flp (when (>= i new-cap) (go fdn))
-           (%svset new-keys i unused)
-           (setq i (+ i 1))
-           (go flp)
-       fdn))
     (if is-eq
         (let ((i 0))
           (declare (type fixnum i))
@@ -423,9 +613,7 @@
                 (let ((k (%svref old-keys i)))
                   (when (and (not (eq k unused)) (not (eq k deleted)))
                     (let* ((h (if (and not-equalp (%fixnump k))
-                                  (let ((x (%fixnum-logxor k (%fixnum-ash k -16))))
-                                    (declare (type fixnum x))
-                                    (%fixnum-mul x 2654435761))
+                                  (%ht-fixnum-hash k)
                                   (%ht-hash test k)))
                            (idx (%fixnum-logand h mask)))
                       (declare (type fixnum h idx))
@@ -452,11 +640,19 @@
 (defun %hash-bstring-range (buf start end)
   (declare (optimize (speed 3) (safety 0))
            (fixnum start end))
-  (let ((h 2166136261))
-    (declare (fixnum h))
-    (do ((i start (+ i 1))) ((>= i end) h)
-      (declare (fixnum i))
-      (setq h (%fixnum-mul (%fixnum-logxor h (%raw-u8-ref buf i)) 16777619)))))
+  (let ((h 2166136261) (i start))
+    (declare (fixnum h i))
+    (tagbody
+     words
+       (when (> (+ i 4) end) (go bytes))
+       (setq h (%hash-string-word h (%hash-string-pack %raw-u8-ref buf i)))
+       (incf i 4)
+       (go words)
+     bytes
+       (when (>= i end) (return-from %hash-bstring-range h))
+       (setq h (%fixnum-mul (%fixnum-logxor h (%raw-u8-ref buf i)) 16777619))
+       (incf i)
+       (go bytes))))
 
 (defun %gethash-bstring-range (buf start end ht h)
   (declare (optimize (speed 3) (safety 0))
@@ -491,6 +687,7 @@
 
  (defun col::%gethash3 (key ht default)
    (declare (optimize (speed 3) (safety 0)))
+   (when (%obj-ref ht 10) (return-from col::%gethash3 (%weak-gethash key ht default)))
    (let* ((test (%obj-ref ht 0))
           (keys (%obj-ref ht 3))
           (cap (%hdr-data keys))
@@ -499,10 +696,9 @@
      ;; Fast path: EQL hash table with fixnum key (no GC-epoch check, no vals load on miss)
      (when (and (eq test 'eql) (%fixnump key))
        (let* ((mask (- cap 1))
-              (x (%fixnum-logxor key (%fixnum-ash key -16)))
-              (h (%fixnum-mul x 2654435761))
+              (h (%ht-fixnum-hash key))
               (idx (%fixnum-logand h mask)))
-         (declare (type fixnum mask x h idx))
+         (declare (type fixnum mask h idx))
          (tagbody
           lp-fx
             (let ((k (%svref keys idx)))
@@ -543,9 +739,7 @@
                   (go lp-eq))))
            (let* ((mask (- cap 1))
                   (h (if (and (%fixnump key) (not (eq test 'equalp)))
-                         (let ((x (%fixnum-logxor key (%fixnum-ash key -16))))
-                           (declare (type fixnum x))
-                           (%fixnum-mul x 2654435761))
+                         (%ht-fixnum-hash key)
                          (%ht-hash test key)))
                   (idx (%fixnum-logand h mask)))
              (declare (type fixnum mask h idx))
@@ -577,7 +771,7 @@
                             (when (eq k unused)
                               (return-from col::%gethash3 (values default nil)))
                             (when (or (eq key k)
-                                       (and (not (eq k deleted)) (%ht-match-p test key k)))
+                           (and (not (eq k deleted)) (%ht-match-p test key k)))
                               (return-from col::%gethash3 (values (%svref vals idx) t))))
                           (setq idx (%fixnum-logand (+ idx 1) mask))
                           (go lp))))))))))
@@ -619,6 +813,7 @@
 
  (defun col::%ht-set (val key ht)
    (declare (optimize (speed 3) (safety 0)))
+   (when (%obj-ref ht 10) (return-from col::%ht-set (%weak-ht-set val key ht)))
    (let* ((test (%obj-ref ht 0))
           (keys (%obj-ref ht 3))
           (cap (%hdr-data keys)))
@@ -628,11 +823,10 @@
        (let* ((mask (- cap 1))
               (unused (%make-unused))
               (deleted (%make-deleted))
-              (x (%fixnum-logxor key (%fixnum-ash key -16)))
-              (h (%fixnum-mul x 2654435761))
+              (h (%ht-fixnum-hash key))
               (idx (%fixnum-logand h mask))
               (first-del -1))
-         (declare (type fixnum mask x h idx first-del))
+         (declare (type fixnum mask h idx first-del))
          (tagbody
           lp-fx
             (let ((k (%svref keys idx)))
@@ -717,9 +911,7 @@
                (unused (%make-unused))
                (deleted (%make-deleted))
                (h (if (and (%fixnump key) (not (eq test 'equalp)))
-                      (let ((x (%fixnum-logxor key (%fixnum-ash key -16))))
-                        (declare (type fixnum x))
-                        (%fixnum-logand (%fixnum-mul x 2654435761) #x1FFFFFFFFFFFFFFF))
+                      (%ht-fixnum-hash key)
                       (%ht-hash test key)))
                (idx (%fixnum-logand h mask))
                (first-del -1))
@@ -806,6 +998,7 @@
 
 (defun remhash (key ht)
   (unless (and (%otherp ht) (= (%widetag-of ht) 21)) (%type-error ht 'hash-table))
+  (when (%obj-ref ht 10) (return-from remhash (%weak-remhash key ht)))
   (locally
       (declare (optimize (speed 3) (safety 0)))
     (let* ((test (%obj-ref ht 0))
@@ -845,9 +1038,7 @@
                  (go lp-eq))))
           (let* ((mask (- cap 1))
                  (h (if (and (%fixnump key) (not (eq test 'equalp)))
-                        (let ((x (%fixnum-logxor key (%fixnum-ash key -16))))
-                          (declare (type fixnum x))
-                          (%fixnum-logand (%fixnum-mul x 2654435761) #x1FFFFFFFFFFFFFFF))
+                        (%ht-fixnum-hash key)
                         (%ht-hash test key)))
                  (idx (%fixnum-logand h mask)))
             (declare (type fixnum mask h idx))
@@ -856,7 +1047,7 @@
                (let ((k (%svref keys idx)))
                  (when (eq k unused) (return-from remhash nil))
                  (when (or (eq key k)
-                                       (and (not (eq k deleted)) (%ht-match-p test key k)))
+                           (and (not (eq k deleted)) (%ht-match-p test key k)))
                    (%svset keys idx deleted)
                    (%svset vals idx nil)
                    (let ((c (%obj-ref ht 1)))
@@ -876,6 +1067,12 @@
          (unused (%make-unused))
          (deleted (%make-deleted)))
     (declare (fixnum cap))
+    (when (%obj-ref ht 10)
+      (return-from maphash
+        (dotimes (i cap)
+          (let ((cell (%svref keys i)))
+            (when (%weak-entry-p cell)
+              (funcall f (%inst-ref cell 0) (%inst-ref cell 1)))))))
     (dotimes (i cap nil)
       (let ((k (%svref keys i)))
         (when (and (not (eq k unused)) (not (eq k deleted)))
@@ -887,6 +1084,7 @@
         (keys (gensym "KEYS-"))
         (vals (gensym "VALS-"))
         (cap (gensym "CAP-"))
+        (weak (gensym "WEAK-"))
         (idx (gensym "IDX-"))
         (unused (gensym "UN-"))
         (deleted (gensym "DEL-")))
@@ -896,6 +1094,7 @@
             (,keys (%obj-ref ,ht 3))
             (,vals (%obj-ref ,ht 4))
             (,cap (%hdr-data ,keys))
+            (,weak (%obj-ref ,ht 10))
             (,idx 0)
             (,unused (%make-unused))
             (,deleted (%make-deleted)))
@@ -904,10 +1103,13 @@
                  lp
                    (when (>= ,idx ,cap) (return-from ,next nil))
                    (let ((k (%svref ,keys ,idx))
-                         (v (%svref ,vals ,idx)))
+                         (i ,idx))
                      (setq ,idx (+ ,idx 1))
-                     (when (and (not (eq k ,unused)) (not (eq k ,deleted)))
-                       (return-from ,next (values t k v))))
+                     (if ,weak
+                         (when (%weak-entry-p k)
+                           (return-from ,next (values t (%inst-ref k 0) (%inst-ref k 1))))
+                         (when (and (not (eq k ,unused)) (not (eq k ,deleted)))
+                           (return-from ,next (values t k (%svref ,vals i))))))
                    (go lp))))
          (macrolet ((,name () '(,next)))
            ,@body)))))

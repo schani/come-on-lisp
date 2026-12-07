@@ -408,6 +408,13 @@
 (defsysfun rt-os-unix-time (th)
   (shl (got-call "_time" 0) 1))
 
+(defsysfun rt-os-universal-time (th)
+  (stack-buf tv 16
+    (let ((sec (if (= (got-call "_gettimeofday" tv 0) 0)
+                   (u64 tv 0)
+                   (got-call "_time" 0))))
+      (shl (+ sec 2208988800) 1))))
+
 (defsysfun rt-os-sleep-ns (th ns-fix)
   (let ((ns (asr ns-fix 1)))
     (when (> ns 0)
@@ -644,7 +651,9 @@
                             ((= wt +wt-hash-table+)
                              (call reloc-range (+ scan 8) (+ scan 8 (shl data 3)) hdr from-base new-nil)
                              (when (u>= data 8)
-                               (set-u64 scan 64 -2))) ; box_fixnum(-1): force rehash after core load
+                               (set-u64 scan 64 -2)) ; box_fixnum(-1): force rehash after core load
+                             (when (u>= data 12)
+                               (set-u64 scan 96 -2)))
                             ((or (= wt +wt-simple-vector+)
                                  (= wt +wt-package+)
                                  (= wt +wt-stream+) (= wt +wt-readtable+)
@@ -791,6 +800,7 @@
     (set-u64 rt (* 8 +rt-os-real-time-ns+)    (func-addr rt-os-real-time-ns))
     (set-u64 rt (* 8 +rt-os-run-time-ns+)     (func-addr rt-os-run-time-ns))
     (set-u64 rt (* 8 +rt-os-unix-time+)       (func-addr rt-os-unix-time))
+    (set-u64 rt (* 8 col-abi::+rt-os-universal-time+) (func-addr rt-os-universal-time))
     (set-u64 rt (* 8 +rt-os-sleep-ns+)        (func-addr rt-os-sleep-ns))
     (set-u64 rt (* 8 +rt-os-exit+)            (func-addr rt-os-exit))
     (set-u64 rt (* 8 +rt-os-args+)            (func-addr rt-os-args))

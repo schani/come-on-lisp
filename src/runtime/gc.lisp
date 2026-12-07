@@ -34,6 +34,7 @@
 (defsysvar g-nursery-target 8)
 (defsysvar g-evac-base 8)
 (defsysvar g-weak-head 8)
+(defsysvar g-weak-pairs 8)
 (defsysvar g-cards 8)        ; per page: first overlapping object, protection state
 (defsysvar g-dirty-list 8)   ; indices of writable old pages, under the GIL
 (defsysvar g-dirty-count 8)
@@ -363,7 +364,14 @@
                  (setq start (+ scan 24))
                  (when (and (u>= (+ scan 16) low) (or (= limit 0) (u< (+ scan 16) limit)))
                    (set-u64 scan 8 (gref g-weak-head))
-                   (gset g-weak-head scan))))
+                   (gset g-weak-head scan)))
+               (when (and (= n 4) (or (= (u64 scan 8) 0) (= (logand (u64 scan 8) 15) 14)))
+                 (setq start end)
+                 (when (and (= (u64 scan 8) 0) (/= (u64 scan 32) 0)
+                            (u>= (+ scan 32) low) (or (= limit 0) (u< (+ scan 16) limit)))
+                   (when limit (call gc-writable-buffer (+ scan 8) 32 0))
+                   (set-u64 scan 8 (logior (gref g-weak-pairs) 14))
+                   (gset g-weak-pairs scan))))
               ((or (= wt +wt-ratio+) (= wt +wt-complex+)) (setq end (+ scan 24)))
               ((= wt +wt-array-header+) (incf end 40))
               ((= wt +wt-cell+) (setq end (+ scan 16)))
@@ -376,8 +384,50 @@
       (call gc-evac-range start end)
       (incf scan size))))
 
+(defsysfun gc-weak-live (value)
+  (let ((tag (logand value 15)) (obj (logand value +untag-mask+)))
+    (if (and (or (= tag +tag-cons+) (= tag +tag-instance+) (= tag +tag-symbol+)
+                 (= tag +tag-other+) (= tag +tag-func+))
+             (u>= obj (gref g-evac-base)) (u< obj (gref g-from-end)))
+        (= (logand (u64 obj 0) 15) +tag-forward+)
+        1)))
+
+(defsysfun gc-weak-pair-live (pair)
+  ;; Mode is a boxed integer: key, value, both, or either.
+  (let ((mode (u64 pair 32))
+        (key-live (call gc-weak-live (u64 pair 16)))
+        (value-live (call gc-weak-live (u64 pair 24))))
+    (cond ((= mode 2) key-live)
+          ((= mode 4) value-live)
+          ((= mode 6) (and key-live value-live))
+          (t (or key-live value-live)))))
+
+(defsysfun gc-trace-weak-pairs (th)
+  ;; Conditional edges can make other weak entries live. Drain ordinary
+  ;; edges between passes, until no conditional edge copies a new object.
+  (let ((again 1))
+    (while again
+      (let ((scan (gref g-free-ptr)) (pair (gref g-weak-pairs)))
+        (while pair
+          (when (call gc-weak-pair-live pair)
+            (call gc-evac-range (+ pair 16) (+ pair 32)))
+          (setq pair (logand (u64 pair 8) +untag-mask+)))
+        (setq again (u< scan (gref g-free-ptr)))
+        (when again (call gc-scan scan 0 0)))))
+  (let ((pair (gref g-weak-pairs)))
+    (gset g-weak-pairs 0)
+    (while pair
+      (let ((next (logand (u64 pair 8) +untag-mask+)))
+        (unless (call gc-weak-pair-live pair)
+          (set-u64 pair 16 (u64 th +th-nil+))
+          (set-u64 pair 24 (u64 th +th-nil+))
+          (set-u64 pair 32 0))
+        (set-u64 pair 8 0)
+        (setq pair next)))))
+
 (defsysfun gc-scan-to-space (th start-scan)
   (call gc-scan start-scan 0 0)
+  (when (gref g-weak-pairs) (call gc-trace-weak-pairs th))
   (let ((weak (gref g-weak-head)))
     (gset g-weak-head 0)
     (while (/= weak 0)

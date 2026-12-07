@@ -319,3 +319,4 @@
 (defconstant +rt-ffi-vec-ptr+        108)
 (defconstant +rt-ffi-copy-to-sap+    109)
 (defconstant +rt-alloc-filled-sv+    113)
+(defconstant +rt-os-universal-time+ 184)
