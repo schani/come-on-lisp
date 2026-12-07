@@ -1010,6 +1010,28 @@
     (dotimes (i 100)
       (check= (svref live-vec i) (format nil "item-~D" i)))))
 
+#+col
+(deftest gc-remembered-stores
+  (let ((v (make-array 65536)) (cell (list nil)) (sink (vector nil)))
+    (labels ((collect-on-allocation ()
+               (let ((epoch (%gc-count)))
+                 (loop while (= epoch (%gc-count)) do
+                   (setf (svref sink 0) (make-array 8192))))))
+      (collect-on-allocation)
+      (collect-on-allocation)
+      (let ((worker (col::make-thread
+                     (lambda ()
+                       (dolist (i '(0 2048 32768 65535))
+                         (setf (svref v i) (list i)))
+                       (setf (car cell) (list :young))
+                       (collect-on-allocation)
+                       :done))))
+        (collect-on-allocation)
+        (check (eq (col::join-thread worker) :done)))
+      (collect-on-allocation)
+      (dolist (i '(0 2048 32768 65535)) (check= (svref v i) (list i)))
+      (check= cell '((:young))))))
+
 ;;; ----------------------------------------------------------------------------
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
