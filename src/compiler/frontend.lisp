@@ -1269,7 +1269,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
     (when def
       (case (ir-insn-op def)
         ((:add-generic :sub-generic :mul-generic :div-generic :sqrt-generic
-          :logand-generic :logior-generic :logxor-generic :ash-generic :aref-generic :aref2-generic) t)
+          :logand-generic :logior-generic :logxor-generic :ash-generic :aref-generic :aref2-generic
+          :checked-svset :alloc-small-string :alloc-sized-sv) t)
         (:call-sym (member (ir-insn-aux def) '(cl:sbit cl:float cl:sin cl:cos)))
         (:call (let ((callee (ir-val-def (first (ir-insn-args def)))))
                  (and callee (eq (ir-insn-op callee) :sym-setf-fn)
@@ -2157,7 +2158,11 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
        (when (and (= n 1) (eq op-sym 'cl:length)
                   (not (eq (ir-func-name fn) 'cl:length)))
          (multiple-value-bind (vs bb) (compile-args-list args env)
-           (values t (ir-emit fn bb :length-generic :args vs :rep :tagged :type :fixnum) bb))))
+           (let ((def (ir-val-def (first vs))))
+             (values t (case (and def (ir-insn-op def))
+                         (:alloc-small-string (emit-const-literal fn bb (first (ir-insn-aux def))))
+                         (:alloc-sized-sv (first (ir-insn-args def)))
+                         (otherwise (ir-emit fn bb :length-generic :args vs :rep :tagged :type :fixnum))) bb)))))
       (:member
        (when (and (eq op-sym 'cl:member)
                   (not (member (ir-func-name fn)
@@ -2425,6 +2430,15 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                   :args (list sym-v tn-v sz-v)
                                   :aux 'col::%make-ht-fast :rep :tagged :type :top)
                        bb))))))
+      (:make-string
+       (when (and (eq op-sym 'cl:make-string)
+                  (or (= n 1) (and (= n 3) (eq (second args) :initial-element)
+                                    (characterp (third args))))
+                  (typep (first args) '(integer 0 96)))
+         (let ((bb (comp-env-cur-bb env)))
+           (values t (ir-emit fn bb :alloc-small-string
+                              :aux (list (first args) (char-code (or (third args) #\Space)))
+                              :type :simple-string) bb))))
       (:make-array
        (when (and (eq op-sym 'cl:make-array) (>= n 1) (oddp n)
                   (not (member (ir-func-name fn)
@@ -2483,6 +2497,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                         (:f64 0.0d0)))))
                   (multiple-value-bind (vs bb)
                       (compile-args-list (list (first args) init-expr) env)
+                    (when (and (eq et-kind :t) (typep (first args) '(integer 0 #x3fffffff)))
+                      (return-from try-compile-builtin
+                        (values t (ir-emit fn bb :alloc-sized-sv :args vs
+                                           :aux col-abi::+rt-alloc-filled-sv+ :type :simple-vector) bb)))
                     (let* ((sym-v (emit-const-literal fn bb helper))
                            (call-op (if tail-p :tail-call-sym :call-sym)))
                       (values t (ir-emit fn bb call-op
@@ -2661,6 +2679,13 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                     :rep :tagged :type res-ty)
                          bb)))))))
       (:funcall
+       (when (and (= n 4) (eq op-sym 'cl:funcall)
+                  (equal (first args) '(function (setf svref)))
+                  (not (env-find-fn env '(setf svref)))
+                  (not (env-notinline-p env '(setf svref))))
+         (multiple-value-bind (vs bb) (compile-args-list (cdr args) env)
+           (return-from try-compile-builtin
+             (values t (ir-emit fn bb :checked-svset :args vs :type (ir-val-type (first vs))) bb))))
        (when (>= n 1)
          (let* ((farg (first args))
                 (setter-acc

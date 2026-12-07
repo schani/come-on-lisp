@@ -318,3 +318,4 @@
 (defconstant +rt-cond-signal+        107)
 (defconstant +rt-ffi-vec-ptr+        108)
 (defconstant +rt-ffi-copy-to-sap+    109)
+(defconstant +rt-alloc-filled-sv+    111)

@@ -357,7 +357,9 @@
   (declare (optimize (speed 3) (safety 0)))
   (unless (fixnump n)
     (return-from col::%make-sv-init (make-array n :initial-element init)))
-  (%fill-simple-vector (%alloc-vec 8 n 8) n init))
+  (unless (and (<= 0 (the fixnum n)) (< (the fixnum n) array-dimension-limit))
+    (%type-error n `(integer 0 (,array-dimension-limit))))
+  (%rt-call 111 n init))
 
 (defun col::%make-u8-init (n init)
   (declare (optimize (speed 3) (safety 0)))

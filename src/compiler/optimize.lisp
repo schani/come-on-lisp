@@ -67,7 +67,7 @@
   (case op
     ((:const-nil :const-t :const-tagged :const-i64 :const-f64 :const-f32
       :const-pool :arg :opt-arg :nargs :rest-list :rest-length :arg-dyn-idx :env-ref :phi :copy :mv-ref
-      :box-fixnum :unbox-fixnum :box-f64 :unbox-f64 :box-f32 :unbox-f32
+      :cons :alloc-sized-sv :alloc-small-string :box-fixnum :unbox-fixnum :box-f64 :unbox-f64 :box-f32 :unbox-f32
       :i64->f64 :f64->i64 :f32->f64 :f64->f32
       :iadd :isub :imul :ineg :iand :ior :ixor :inot :ishl :ishl-imm :ishr :ishr-imm
       :iash :imod :icmp :icmp-bool :matrix-storage :integer-low-word :box-s64 :box-u64
@@ -2119,13 +2119,13 @@
                              :fsin :fcos
                              :apply-vec :tail-apply-vec :mv-call :mv-save-all :mv-restore-all
                              :div-generic :sqrt-generic :float-df-generic :rem-generic
-                             :alloc-vec :alloc-instance :alloc-symbol :alloc-ratio
+                             :alloc-sized-sv :alloc-small-string :alloc-vec :alloc-instance :alloc-symbol :alloc-ratio
                              :alloc-complex :alloc-func :rest-list :key-lookup :values
                              :progv-bind :unwind-push :cons :box-f64 :cell-make :make-closure)
                             (setf local-cp nil))))
                        (when mem-alist
                          (case op
-                           ((:rplaca :rplacd :aset-generic :vector-push-extend
+                           ((:rplaca :rplacd :checked-svset :aset-generic :vector-push-extend
                              :call :call-sym :call-self :call-local :call-c :call-c-f64
                              :apply-vec :tail-apply-vec :mv-call :mv-save-all :mv-restore-all
                              :div-generic :sqrt-generic :float-df-generic :rem-generic

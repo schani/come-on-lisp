@@ -13,7 +13,7 @@
       :fsin :fcos
       :apply-vec :tail-apply-vec :mv-call :mv-save-all :mv-restore-all
       :div-generic :sqrt-generic :float-df-generic :rem-generic
-      :alloc-vec :rest-list :key-lookup :values :upcase-ascii-blocks
+      :alloc-sized-sv :alloc-vec :rest-list :key-lookup :values :upcase-ascii-blocks
       :progv-bind :unwind-push :throw)
      t)
     (:alloc-instance
@@ -32,7 +32,7 @@
       :cmp-generic :br-cmp-generic
       :ash-imm-generic :ash-generic
       :logand-generic :logior-generic :logxor-generic
-      :aref-generic :aref2-generic :aset-generic :checked-char :length-generic
+      :aref-generic :aref2-generic :aset-generic :checked-char :checked-svset :length-generic
       :vector-push-extend :checked-sym-val)
      t)
     (otherwise nil)))
@@ -44,7 +44,7 @@
     ((:fmul-checked :fdiv-checked :cons :box-f64 :box-s64 :box-u64 :cell-make :make-closure :fixnum->dfloat
       :sfloat->dfloat :df-add :df-sub :df-mul :df-div
       :df-sqrt :df-abs :df-neg
-      :alloc-instance :alloc-symbol :alloc-ratio :alloc-complex :alloc-func :short-list-vector
+      :alloc-small-string :alloc-instance :alloc-symbol :alloc-ratio :alloc-complex :alloc-func :short-list-vector
       :alloc-wide-string-for-overwrite
       :rest-list :call-c-f64)
      t)
