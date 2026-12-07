@@ -1054,6 +1054,8 @@
     (t (%ret-float-like (%dfloat-sqrt (%to-double z)) z))))
 
 (defun exp (z)
+  (when (and (double-float-p z) (< -700d0 (the double-float z) 700d0))
+    (return-from exp (%rt-call-f64 28 z)))
   (unless (numberp z) (%type-error z 'number))
   (if (complexp z)
       (let* ((x (realpart z))
@@ -1103,6 +1105,8 @@
          (+ (%rt-call-f64 29 large) (* 0.5d0 (%rt-call-f64 29 (+ 1.0d0 (* r r))))))))))
 
 (defun log (number &optional (base nil base-p))
+  (when (and (not base-p) (double-float-p number) (> (the double-float number) 0d0))
+    (return-from log (%rt-call-f64 29 number)))
   (unless (numberp number) (%type-error number 'number))
   (when base-p
     (unless (numberp base) (%type-error base 'number)))
@@ -1135,6 +1139,10 @@
       (and (< (abs x) 9007199254740992.0d0) (oddp (truncate x)))))
 
 (defun expt (base power)
+  (when (and (double-float-p base) (double-float-p power) (> (the double-float base) 0d0))
+    (let ((r (%rt-call-f64 30 base power)))
+      (when (and (> r 0d0) (<= r most-positive-double-float))
+        (return-from expt r))))
   (unless (numberp base) (%type-error base 'number))
   (unless (numberp power) (%type-error power 'number))
   (cond
