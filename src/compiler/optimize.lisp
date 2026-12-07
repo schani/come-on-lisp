@@ -68,7 +68,7 @@
     ((:const-nil :const-t :const-tagged :const-i64 :const-f64 :const-f32
       :const-pool :arg :opt-arg :nargs :rest-list :rest-length :arg-dyn-idx :env-ref :make-closure :phi :copy :mv-ref
       :cons :alloc-sized-sv :alloc-small-string :box-fixnum :unbox-fixnum :box-f64 :unbox-f64 :box-f32 :unbox-f32
-      :i64->f64 :f64->i64 :f32->f64 :f64->f32
+      :i64->f64 :i64->f32 :f64->i64 :f32->f64 :f64->f32
       :iadd :isub :imul :ineg :iand :ior :ixor :inot :ishl :ishl-imm :ishr :ishr-imm
       :iash :imod :icmp :icmp-bool :matrix-storage :integer-low-word :box-s64 :box-u64
       :simple-vector-limit :row-major-storage :word-ash :iushr-imm :f32-add :f32-sub :f32-mul :fmul-rounded
@@ -826,6 +826,12 @@
                            (cargs (cdr args)))
                        (when (and (symbolp sym) (not (eq sym (ir-func-name fn))))
                          (cond
+                           ((and (member sym '(cl:min cl:max)) (= (length cargs) 2)
+                                 (every (lambda (v) (eq (ir-val-type v) :fixnum)) cargs))
+                            (setf new-ty :fixnum))
+                           ((and (eq sym 'cl:signum) (= (length cargs) 1)
+                                 (eq (ir-val-type (first cargs)) :fixnum))
+                            (setf new-ty :fixnum new-lo -1 new-hi 1))
                            ((and (eq sym 'cl:sbit) (= (length cargs) 2)
                                  (eq (ir-val-type (first cargs)) :simple-bit-vec))
                             (setf new-ty :fixnum new-lo 0 new-hi 1))
@@ -833,8 +839,8 @@
                                  (simple-1d-vec-type-p (ir-val-type (first cargs))))
                             (setf new-ty :fixnum new-lo 0 new-hi max-vlen))
                            ((and (eq sym 'cl:float) (= (length cargs) 2)
-                                 (eq (ir-val-type (second cargs)) :double-float))
-                            (setf new-ty :double-float))
+                                 (member (ir-val-type (second cargs)) '(:double-float :single-float)))
+                            (setf new-ty (ir-val-type (second cargs))))
                            ((and (member sym '(cl:sin cl:cos)) (= (length cargs) 1)
                                  (eq (ir-val-type (first cargs)) :double-float))
                             (setf new-ty :double-float))
@@ -1040,7 +1046,7 @@
                                     (equal (ir-insn-aux def) '(setf sbit)))))
                       (:call-sym
                        (case (ir-insn-aux insn)
-                         ((cl:sbit cl:eql cl:length cl:float cl:sin cl:cos cl:ash
+                         ((cl:min cl:max cl:signum cl:sbit cl:eql cl:length cl:float cl:sin cl:cos cl:ash
                            cl:logand cl:logior cl:logxor cl:lognot cl:abs cl:rem cl:mod)
                           t)
                          (otherwise nil)))
@@ -1334,6 +1340,12 @@
                      (let ((sym aux)
                            (cargs (cdr args)))
                        (cond
+                         ((and (member sym '(cl:min cl:max)) (= (length cargs) 2)
+                               (every (lambda (v) (eq (ir-val-type v) :fixnum)) cargs))
+                          (push-i :fixnum-minmax dst cargs sym))
+                         ((and (eq sym 'cl:signum) (= (length cargs) 1)
+                               (eq (ir-val-type (first cargs)) :fixnum))
+                          (push-i :fixnum-signum dst cargs nil))
                          ((and (eq sym 'cl:sbit) (= (length cargs) 2)
                                (eq (ir-val-type (first cargs)) :simple-bit-vec)
                                (eq (ir-val-type (second cargs)) :fixnum))
@@ -1351,6 +1363,12 @@
                           (let ((ires (ir-new-val fn :rep :i64 :type :fixnum)))
                             (push-i :vlen ires (list (first cargs)) nil)
                             (push-i :box-fixnum dst (list ires) nil)))
+                         ((and (eq sym 'cl:float) (= (length cargs) 2)
+                               (eq (ir-val-type (first cargs)) :fixnum)
+                               (eq (ir-val-type (second cargs)) :single-float))
+                          (let ((raw (ir-new-val fn :rep :f32 :type :single-float)))
+                            (push-i :i64->f32 raw (list (ensure-i64 (first cargs))) nil)
+                            (push-i :box-f32 dst (list raw) nil)))
                          ((and (eq sym 'cl:float) (not (eq sym (ir-func-name fn)))
                                (= (length cargs) 2)
                                (eq (ir-val-type (second cargs)) :double-float))

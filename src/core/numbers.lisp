@@ -860,6 +860,13 @@
               (%float-from-bits next (if negativep -1 1) doublep))))))
 
 (defun %rational-to-float (x doublep)
+  (when (and doublep (ratiop x))
+    (let ((n (%obj-ref x 0)) (d (%obj-ref x 1)))
+      (when (and (fixnump n) (fixnump d)
+                 (<= -9007199254740992 (the fixnum n) 9007199254740992)
+                 (<= (the fixnum d) 9007199254740992))
+        (return-from %rational-to-float
+          (%raw-dfloat-div (%dfloat-from-fixnum n) (%dfloat-from-fixnum d))))))
   (%ratio-to-float (abs (numerator x)) (denominator x) (if (minusp x) -1 1) doublep))
 
 (defun %ratio-to-float (n d sign doublep)
@@ -932,6 +939,14 @@
       (t (values (+ (ash 1 fraction-bits) frac) (- exp bias fraction-bits) sign)))))
 
 (defun integer-decode-float (f)
+  (when (double-float-p f)
+    (let* ((hi (%raw-u32-ref f 1))
+           (e (ldb (byte 11 20) hi)))
+      (when (and (> e 0) (< e 2047))
+        (return-from integer-decode-float
+          (values (+ (ash (logior #x100000 (logand hi #xfffff)) 32)
+                     (%raw-u32-ref f 0))
+                  (- e 1075) (if (logbitp 31 hi) -1 1))))))
   (multiple-value-bind (sig exp sign) (%float-integer-parts f)
     (if (= sig 0)
         (values sig exp sign)
@@ -939,6 +954,16 @@
           (values (ash sig shift) (- exp shift) sign)))))
 
 (defun decode-float (f)
+  (when (double-float-p f)
+    (let* ((hi (%raw-u32-ref f 1))
+           (e (ldb (byte 11 20) hi)))
+      (when (and (> e 0) (< e 2047))
+        (let ((v (%alloc-vec 12 1 8)))
+          (%raw-u32-set v 0 (%raw-u32-ref f 0))
+          (%raw-u32-set v 1 (logior #x3fe00000 (logand hi #xfffff)))
+          (return-from decode-float
+            (values (%raw-f64-ref v 0) (- e 1022)
+                    (if (logbitp 31 hi) -1d0 1d0)))))))
   (multiple-value-bind (sig exp sign) (%float-integer-parts f)
     (if (= sig 0)
         (values (float 0 f) 0 (float sign f))
@@ -955,17 +980,23 @@
        (let ((s (* sign sig)))
          (if (>= exp 0)
              (ash s exp)
-             (%make-canonical-ratio s (ash 1 (- exp)))))))
+             (let ((shift (min (- exp) (1- (integer-length (logand sig (- sig)))))))
+               (if (= shift (- exp))
+                   (ash s exp)
+                   (%alloc-ratio (ash s (- shift)) (ash 1 (- (+ exp shift))))))))))
     (t (%type-error x 'real))))
 
-(defun %simplest-rational (lo hi lo-closed hi-closed)
-  (multiple-value-bind (q r) (floor lo)
-    (let ((n (if (and (zerop r) lo-closed) q (1+ q))))
-      (if (or (null hi) (< n hi) (and hi-closed (= n hi)))
-          n
-          (+ q (/ (%simplest-rational (/ (- hi q))
-                                       (unless (zerop r) (/ r))
-                                       hi-closed lo-closed)))))))
+(defun %simplest-dyadic-interval (a b d closed)
+  ;; Track the continued fraction as (p*x+r)/(q*x+s).
+  (let ((c d) (p 1) (r 0) (q 0) (s 1))
+    (tagbody next
+      (multiple-value-bind (k rem) (floor a c)
+        (let* ((n (if (and closed (zerop rem)) k (1+ k)))
+               (test (* n d)))
+          (when (or (zerop d) (< test b) (and closed (= test b)))
+            (return-from %simplest-dyadic-interval (/ (+ (* p n) r) (+ (* q n) s)))))
+        (psetq a d c (- b (* k d)) b c d rem
+               p (+ (* p k) r) r p q (+ (* q k) s) s q) (go next)))))
 
 (defun rationalize (x)
   (cond
@@ -978,14 +1009,11 @@
          (return-from rationalize (* sign (ash sig exp))))
        (let* ((digits (float-digits x))
               (min-exp (if (double-float-p x) -1074 -149))
-              (unit (expt 2 exp))
-              (mid (* sig unit))
-              (half (/ unit 2))
-              (lower-half (if (and (> exp min-exp) (= sig (ash 1 (1- digits))))
-                              (/ half 2)
-                              half))
-              (even (evenp sig)))
-         (* sign (%simplest-rational (- mid lower-half) (+ mid half) even even)))))))
+              (asymmetric (and (> exp min-exp) (= sig (ash 1 (1- digits)))))
+              (shift (if asymmetric 2 1))
+              (mid (ash sig shift)))
+         (* sign (%simplest-dyadic-interval (1- mid) (+ mid (if asymmetric 2 1))
+                                            (ash 1 (- shift exp)) (evenp sig))))))))
 
 ;;; ============================================================================
 ;;; Transcendental & Power Functions (via C libm + complex extensions)

@@ -1513,6 +1513,9 @@
 (setf (compiler-macro-function 'subtypep) #'%subtypep-compiler-macro)
 
 (defun coerce (obj result-type)
+  (when (eq result-type 'double-float)
+    (unless (realp obj) (%type-error obj result-type))
+    (return-from coerce (float obj 1.0d0)))
   (when (and (or (eq result-type 'vector) (eq result-type 'simple-vector))
              (listp obj))
     (return-from coerce (%coerce-list-to-simple-vector obj)))

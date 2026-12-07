@@ -1376,16 +1376,34 @@ must materialize (x0=val, x6=1) before branching."
              (emit-str-d-imm buf da ptr 8)
              (emit-add-imm buf rd ptr +tag-other+)))
          (store-gp-dst ctx dst rd)))
+      (:fixnum-minmax
+       (let ((a (val-gp-reg ctx (first args) +reg-tmp0+))
+             (b (val-gp-reg ctx (second args) +reg-tmp1+))
+             (rd (dst-gp-reg dst +reg-tmp0+)))
+         (emit-cmp-reg buf a b)
+         (emit-csel buf rd a b (if (eq aux 'cl:min) +cc-lt+ +cc-gt+))
+         (store-gp-dst ctx dst rd)))
+      (:fixnum-signum
+       (let ((a (val-gp-reg ctx (first args) +reg-tmp0+))
+             (rd (dst-gp-reg dst +reg-tmp0+)))
+         (emit-cmp-imm buf a 0)
+         (emit-mov-imm buf rd 2)
+         (emit-csel buf rd rd 31 +cc-gt+)
+         (emit-mov-imm buf +reg-tmp1+ -2)
+         (emit-csel buf rd +reg-tmp1+ rd +cc-lt+)
+         (store-gp-dst ctx dst rd)))
       (:unbox-f64
        (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
              (dd (dst-fp-reg dst +fp-tmp0+)))
          ;; double-float is TAG_OTHER (+11), val at untagged +8 => [ra, #-3]
          (emit-ldur-d buf dd ra -3)
          (store-fp-dst ctx dst dd)))
-      (:i64->f64
+      ((:i64->f64 :i64->f32)
        (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
              (dd (dst-fp-reg dst +fp-tmp0+)))
-         (emit-scvtf-d buf dd ra)
+         (if (eq op :i64->f32)
+             (emit-scvtf-s buf dd ra)
+             (emit-scvtf-d buf dd ra))
          (store-fp-dst ctx dst dd)))
       (:f64->i64
        (let ((da (val-fp-reg ctx (first args) +fp-tmp0+))
