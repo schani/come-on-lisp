@@ -1071,8 +1071,9 @@
               (asymmetric (and (> exp min-exp) (= sig (ash 1 (1- digits)))))
               (shift (if asymmetric 2 1))
               (mid (ash sig shift)))
-         (* sign (%simplest-dyadic-interval (1- mid) (+ mid (if asymmetric 2 1))
-                                            (ash 1 (- shift exp)) (evenp sig))))))))
+         (let ((result (%simplest-dyadic-interval (1- mid) (+ mid (if asymmetric 2 1))
+                                                  (ash 1 (- shift exp)) (evenp sig))))
+           (if (eq sign 1) result (- result))))))))
 
 ;;; ============================================================================
 ;;; Transcendental & Power Functions (via C libm + complex extensions)
