@@ -481,6 +481,79 @@
                     (incf i 1)))
                 (logior code +tag-other+)))))))))
 
+(defsysfun rt-ascii-tail (th vec start-fix end-fix)
+  (let ((src (+ (logand vec +untag-mask+) 8 (asr start-fix 1)))
+        (count (asr (- end-fix start-fix) 1))
+        (i 0))
+    (while (u<= (+ i 32) count)
+      (let ((bits (logior (logior (u64 src i) (u64 src (+ i 8)))
+                          (logior (u64 src (+ i 16)) (u64 src (+ i 24))))))
+        (when (/= (logand bits #x8080808080808080) 0) (return -4)))
+      (incf i 32))
+    (while (u< i count)
+      (when (u>= (u8 src i) 128) (return -4))
+      (incf i 1))
+    (while (u>= i 4)
+      (let ((word (logxor (u32 src (- i 4)) #x0a0a0a0a)))
+        (when (/= (logand (logand (- word #x01010101) (lognot word)) #x80808080) 0)
+          (break)))
+      (decf i 4))
+    (while (> i 0)
+      (when (= (u8 src (- i 1)) 10) (return (shl (- count i) 1)))
+      (decf i 1))
+    -2))
+
+(defsysasm rt-copy-ascii-wide (buf ctx)
+  (declare (ignore ctx))
+  (let ((vector-loop (asm-make-label buf))
+        (tail (asm-make-label buf))
+        (byte-loop (asm-make-label buf))
+        (done (asm-make-label buf)))
+    ;; x1/x3 hold the payload pointers. x2 counts unconsumed bytes.
+    (emit-and-imm buf 1 1 #xfffffffffffffff0)
+    (emit-add-imm buf 1 1 8)
+    (emit-add-shifted buf 1 1 2 0 1)
+    (emit-and-imm buf 3 3 #xfffffffffffffff0)
+    (emit-add-imm buf 3 3 8)
+    (emit-asr-imm buf 4 4 1)
+    (emit-add-reg buf 3 3 4)
+    (emit-asr-imm buf 2 5 1)
+    (emit-cmp-imm buf 2 16)
+    (emit-b-cond buf +cc-lo+ tail)
+    (asm-bind-label buf vector-loop)
+    (asm-emit32 buf #x3dc00060) ; ldr q0, [x3]
+    (asm-emit32 buf #x6e30a801) ; umaxv b1, v0.16b
+    (asm-emit32 buf #x0e013c29) ; umov w9, v1.b[0]
+    (emit-cmp-imm buf 9 128)
+    (emit-b-cond buf +cc-hs+ tail)
+    (asm-emit32 buf #x2f08a401) ; uxtl v1.8h, v0.8b
+    (asm-emit32 buf #x6f08a402) ; uxtl2 v2.8h, v0.16b
+    (asm-emit32 buf #x2f10a423) ; uxtl v3.4s, v1.4h
+    (asm-emit32 buf #x6f10a424) ; uxtl2 v4.4s, v1.8h
+    (asm-emit32 buf #x2f10a445) ; uxtl v5.4s, v2.4h
+    (asm-emit32 buf #x6f10a446) ; uxtl2 v6.4s, v2.8h
+    (asm-emit32 buf #xad001023) ; stp q3, q4, [x1]
+    (asm-emit32 buf #xad011825) ; stp q5, q6, [x1, #32]
+    (emit-add-imm buf 1 1 64)
+    (emit-add-imm buf 3 3 16)
+    (emit-sub-imm buf 2 2 16)
+    (emit-cmp-imm buf 2 16)
+    (emit-b-cond buf +cc-hs+ vector-loop)
+    (asm-bind-label buf tail)
+    (emit-cbz buf 2 done)
+    (asm-bind-label buf byte-loop)
+    (emit-ldrb-imm buf 9 3 0)
+    (emit-cmp-imm buf 9 128)
+    (emit-b-cond buf +cc-hs+ done)
+    (emit-str-w-imm buf 9 1 0)
+    (emit-add-imm buf 1 1 4)
+    (emit-add-imm buf 3 3 1)
+    (emit-subs-imm buf 2 2 1)
+    (emit-b-cond buf +cc-ne+ byte-loop)
+    (asm-bind-label buf done)
+    (emit-sub-shifted buf 0 5 2 0 1)
+    (emit-ret buf)))
+
 (defsysfun rt-memcpy-raw (th dst-vec dst-off src-vec src-off nbytes)
   (let ((d (+ (logand dst-vec +untag-mask+) 8 (asr dst-off 1)))
         (s (+ (logand src-vec +untag-mask+) 8 (asr src-off 1)))
@@ -869,6 +942,8 @@
     (set-u64 rt (* 8 156) (func-addr rt-assoc-fixnum))
     (set-u64 rt (* 8 155) (func-addr rt-rassoc-eq))
     (set-u64 rt (* 8 154) (func-addr rt-reverse-words))
+    (set-u64 rt (* 8 175)                     (func-addr rt-ascii-tail))
+    (set-u64 rt (* 8 174)                     (func-addr rt-copy-ascii-wide))
     (set-u64 rt (* 8 +rt-memcpy-raw+)         (func-addr rt-memcpy-raw))
     (set-u64 rt (* 8 +rt-memset-raw+)         (func-addr rt-memset-raw))
     (set-u64 rt (* 8 +rt-error-trap+)         (func-addr rt-error-trap))
