@@ -728,6 +728,7 @@
     (set-u64 rt (* 8 +rt-bignum-sub+)         (func-addr col-bignum-sub))
     (set-u64 rt (* 8 +rt-bignum-mul+)         (func-addr col-bignum-mul))
     (set-u64 rt (* 8 +rt-bignum-trunc+)       (func-addr rt-bignum-trunc))
+    (set-u64 rt (* 8 +rt-bignum-gcd+)         (func-addr rt-bignum-gcd))
     (set-u64 rt (* 8 +rt-bignum-quot+)        (func-addr rt-bignum-quot))
     (set-u64 rt (* 8 +rt-bignum-cmp+)         (func-addr rt-bignum-cmp))
     (set-u64 rt (* 8 +rt-bignum-ash+)         (func-addr rt-bignum-ash))

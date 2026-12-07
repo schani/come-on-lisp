@@ -334,6 +334,63 @@
   (check= (ldb (byte 4 4) #xAB) #xA)
   (check= (dpb #x5 (byte 4 4) #xAB) #x5B))
 
+(deftest numbers-gcd-and-ratio-cancellation
+  (let* ((factor (ash (+ (ash 1 137) 17) 71))
+         (a (* factor (+ (ash 1 263) 7)))
+         (b (* factor (+ (ash 1 263) 8))))
+    (check= (gcd a (- b)) factor)
+    (check= (gcd 0 (- a)) a)
+    (check= (gcd a 7) (gcd (rem a 7) 7))
+    (check= (gcd most-negative-fixnum) (- most-negative-fixnum)))
+  (let* ((g (+ (ash 1 193) 1))
+         (a (/ 1 (* 2 g)))
+         (b (/ 1 (* 3 g))))
+    (check= (+ a b) (/ 5 (* 6 g)))
+    (check= (- a b) (/ 1 (* 6 g)))
+    (check= (+ a (- a)) 0)
+    (check= (- (+ a 1) a) 1))
+  (dolist (i '(32 62 63 64 65 1024))
+    (let ((p (ash 1 i)))
+      (check= (integer-length p) (1+ i))
+      (check= (integer-length (- p)) i)
+      (check= (integer-length (- (1+ p))) (1+ i)))))
+
+(deftest numbers-unit-float-rounding
+  (check= (multiple-value-list (floor -1.25d0)) '(-2 0.75d0))
+  (check= (multiple-value-list (ceiling 1.25f0)) '(2 -0.75f0))
+  (check= (multiple-value-list (truncate -1.25f0)) '(-1 -0.25f0))
+  (check= (multiple-value-list (round -2.5d0)) '(-2 -0.5d0))
+  (check= (multiple-value-list (round -3.5d0)) '(-4 0.5d0))
+  (check= (floor 4611686018427387904d0) 4611686018427387904)
+  (check= (floor -4611686018427387904d0) -4611686018427387904)
+  (check= (floor least-positive-double-float) 0)
+  (check= (ceiling least-positive-double-float) 1))
+
+(deftest numbers-print-round-trip
+  (dolist (base '(2 3 10 16 36))
+    (let ((*print-base* base) (*print-radix* t))
+      (dolist (n (list 0 -1 most-negative-fixnum most-positive-fixnum
+                       (- (expt 10 99)) (+ (expt 10 100) 3)))
+        (check= (read-from-string (prin1-to-string n)) n))))
+  (dolist (default '(single-float double-float))
+    (let ((*read-default-float-format* default))
+      (dolist (f (list 1d23 0.1d0 -0.0d0 least-positive-double-float
+                       least-positive-normalized-double-float most-positive-double-float
+                       1.0000001f0 -0.0f0 least-positive-single-float
+                       least-positive-normalized-single-float most-positive-single-float))
+        (check (eql f (read-from-string (prin1-to-string f))))))))
+
+(deftest numbers-random-state-round-trip
+  (let* ((a (make-random-state nil))
+         (b (let ((*print-readably* t)) (read-from-string (prin1-to-string a)))))
+    (dolist (limit (list 1 997 most-positive-fixnum (+ (ash 1 129) 23)
+                         1.0d0 1.0f0))
+      (dotimes (i 50)
+        (let ((r (random limit a)))
+          (check (<= 0 r))
+          (check (< r limit))
+          (check (eql r (random limit b))))))))
+
 ;;; ----------------------------------------------------------------------------
 ;;; 6. Conses & Lists
 ;;; ----------------------------------------------------------------------------

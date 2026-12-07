@@ -132,18 +132,17 @@
 
 (defun %make-canonical-ratio (num den)
   ;; Ensure den > 0 and reduced by gcd; return integer if den == 1.
-  (when (= den 0) (error "Division by zero"))
-  (when (= num 0) (return-from %make-canonical-ratio 0))
+  (when (eq den 0) (error "Division by zero"))
+  (when (eq num 0) (return-from %make-canonical-ratio 0))
+  (when (eq den 1) (return-from %make-canonical-ratio num))
   (when (< den 0)
     (setq num (- 0 num)
           den (- 0 den)))
-  (let ((g (%int-gcd (if (< num 0) (- 0 num) num) den)))
-    (when (> g 1)
+  (let ((g (%int-gcd num den)))
+    (unless (eq g 1)
       (setq num (%int-trunc-q num g)
             den (%int-trunc-q den g)))
-    (if (= den 1)
-        num
-        (%alloc-ratio num den))))
+    (if (eq den 1) num (%alloc-ratio num den))))
 
 ;;; ============================================================================
 ;;; Integer Exact Arithmetic Helpers (Fixnum + Bignum via C Runtime)
@@ -159,7 +158,8 @@
     (when (= b 0) (error "Division by zero"))
     (if (and (= a most-negative-fixnum) (= b -1))
         (return-from %int-trunc (values (%int-sub 0 a) 0))
-        (return-from %int-trunc (values (%fixnum-div a b) (%fixnum-rem a b)))))
+        (let ((q (%fixnum-div a b)))
+          (return-from %int-trunc (values q (- (the fixnum a) (%fixnum-mul q b)))))))
   (let ((pair (%rt-call 5 a b))) ; returns (q . r)
     (values (car pair) (cdr pair))))
 
@@ -189,16 +189,39 @@
      (cond ((< a b) -1) ((> a b) 1) (t 0)))
     (t (%rt-call 6 a b))))
 
+(defmacro %fixnum-remainder (a b)
+  (let ((x (gensym)) (y (gensym)))
+    `(let ((,x ,a) (,y ,b))
+       (- (the fixnum ,x) (%fixnum-mul (%fixnum-div ,x ,y) ,y)))))
+
 (defun %int-gcd (a b)
-  (let ((x (if (< a 0) (- 0 a) a))
-        (y (if (< b 0) (- 0 b) b)))
-    (tagbody
-     lp
-       (when (= y 0) (return-from %int-gcd x))
-       (multiple-value-bind (q r) (%int-trunc x y)
-         (declare (ignore q))
-         (setq x y y r))
-       (go lp))))
+  (when (and (fixnump a) (fixnump b)
+             (not (eq a most-negative-fixnum)) (not (eq b most-negative-fixnum)))
+    (locally
+        (declare (optimize (speed 3) (safety 0)) (fixnum a b))
+      (let ((x (if (< a 0) (- a) a))
+            (y (if (< b 0) (- b) b)))
+        (declare (fixnum x y))
+        (do () ((eq y 0) (return-from %int-gcd x))
+          (psetq x y y (%fixnum-remainder x y))))))
+  (%rt-call 110 a b))
+
+(defun %add-rationals (na da nb db subtractp)
+  ;; After removing the shared denominator factor, only that factor can
+  ;; still divide the numerator. No GCD of the full cross-products is needed.
+  (let ((g (%int-gcd da db)))
+    (unless (eq g 1)
+      (setq da (%int-trunc-q da g) db (%int-trunc-q db g)))
+    (let* ((left (* na db))
+           (right (* nb da))
+           (num (if subtractp (- left right) (+ left right))))
+      (when (eq num 0) (return-from %add-rationals 0))
+      (unless (eq g 1)
+        (let ((h (%int-gcd num g)))
+          (unless (eq h 1)
+            (setq num (%int-trunc-q num h) g (%int-trunc-q g h)))))
+      (let ((den (* da db g)))
+        (if (eq den 1) num (%alloc-ratio num den))))))
 
 ;;; ============================================================================
 ;;; Binary Generic Arithmetic: +, -, *, /
@@ -224,10 +247,7 @@
      (%dfloat-to-sfloat (%dfloat-add (%to-double a) (%to-double b))))
     ;; Ratio + Rational
     ((or (ratiop a) (ratiop b))
-     (let ((na (numerator a)) (da (denominator a))
-           (nb (numerator b)) (db (denominator b)))
-       (%make-canonical-ratio (%add2 (%mul2 na db) (%mul2 nb da))
-                              (%mul2 da db))))
+     (%add-rationals (numerator a) (denominator a) (numerator b) (denominator b) nil))
     (t (error "+: invalid numeric arguments ~S ~S" a b))))
 
 (defun %negate-float (f)
@@ -250,17 +270,14 @@
     ((or (single-float-p a) (single-float-p b))
      (%dfloat-to-sfloat (%dfloat-sub (%to-double a) (%to-double b))))
     ((or (ratiop a) (ratiop b))
-     (let ((na (numerator a)) (da (denominator a))
-           (nb (numerator b)) (db (denominator b)))
-       (%make-canonical-ratio (%sub2 (%mul2 na db) (%mul2 nb da))
-                              (%mul2 da db))))
+     (%add-rationals (numerator a) (denominator a) (numerator b) (denominator b) t))
     (t (error "-: invalid numeric arguments ~S ~S" a b))))
 
 (defun %multiply-double (a b)
-  (let ((product (%dfloat-mul a b)))
-    (when (and (> (%dfloat-abs product) most-positive-double-float)
-               (<= (%dfloat-abs a) most-positive-double-float)
-               (<= (%dfloat-abs b) most-positive-double-float))
+  (let ((product (%raw-dfloat-mul a b)))
+    (when (and (eq (%dfloat-cmp (%dfloat-abs product) most-positive-double-float) 1)
+               (<= (%dfloat-cmp (%dfloat-abs a) most-positive-double-float) 0)
+               (<= (%dfloat-cmp (%dfloat-abs b) most-positive-double-float) 0))
       (error 'floating-point-overflow :operation '* :operands (list a b)))
     product))
 
@@ -268,6 +285,10 @@
   (cond
     ((and (double-float-p a) (double-float-p b))
      (%multiply-double a b))
+    ((and (double-float-p a) (fixnump b))
+     (%multiply-double a (%dfloat-from-fixnum b)))
+    ((and (fixnump a) (double-float-p b))
+     (%multiply-double (%dfloat-from-fixnum a) b))
     ((and (integerp a) (integerp b))
      (%int-mul a b))
     ((or (complexp a) (complexp b))
@@ -519,11 +540,37 @@
 ;;; ============================================================================
 
 (defun %float-to-int (d)
-  (if (and (>= d -4.611686018427387d18) (<= d 4.611686018427387d18))
+  (if (and (<= (%dfloat-cmp -4611686018427387904d0 d) 0)
+           (eq (%dfloat-cmp d 4611686018427387904d0) -1))
       (%dfloat-trunc-fixnum d)
       (%rt-call 13 d))) ; RT_BIGNUM_FROM_DOUBLE
 
+(defmacro %round-unit-float (number divisor mode)
+  ;; Truncation and subtraction are exact here. Only the adjustment by
+  ;; one may round, and single-float remainders round at the destination.
+  `(when (and (eq ,divisor 1) (floatp ,number))
+     (let* ((doublep (double-float-p ,number))
+            (d (if doublep ,number (%sfloat-to-dfloat ,number))))
+       (when (and (<= (%dfloat-cmp -4611686018427387904d0 d) 0)
+                  (eq (%dfloat-cmp d 4611686018427387904d0) -1))
+         (let* ((q (%dfloat-trunc-fixnum d))
+                (r (%dfloat-sub d (%dfloat-from-fixnum q))))
+           (declare (fixnum q))
+           ,@(case mode
+               (floor '((when (eq (%dfloat-cmp r 0d0) -1)
+                          (setq q (1- q) r (%dfloat-add r 1d0)))))
+               (ceiling '((when (eq (%dfloat-cmp r 0d0) 1)
+                            (setq q (1+ q) r (%dfloat-sub r 1d0)))))
+               (round '((let* ((comparison (%dfloat-cmp (%dfloat-abs r) 0.5d0)))
+                          (when (or (eq comparison 1)
+                                    (and (eq comparison 0) (eq (%fixnum-logand q 1) 1)))
+                            (if (eq (%dfloat-cmp r 0d0) -1)
+                                (setq q (1- q) r (%dfloat-add r 1d0))
+                                (setq q (1+ q) r (%dfloat-sub r 1d0))))))))
+           (return-from ,mode (values q (if doublep r (%dfloat-to-sfloat r)))))))))
+
 (defun truncate (number &optional (divisor 1))
+  (%round-unit-float number divisor truncate)
   (unless (realp number) (%type-error number 'real))
   (unless (realp divisor) (%type-error divisor 'real))
   (when (zerop divisor)
@@ -555,6 +602,7 @@
                (zerop (ldb (byte (- bits 53) 0) product)))))))
 
 (defun floor (number &optional (divisor 1))
+  (%round-unit-float number divisor floor)
   (multiple-value-bind (q r) (truncate number divisor)
     (if (and (not (zerop r))
              (if (< divisor 0) (> r 0) (< r 0)))
@@ -567,6 +615,7 @@
         (values q r))))
 
 (defun ceiling (number &optional (divisor 1))
+  (%round-unit-float number divisor ceiling)
   (multiple-value-bind (q r) (truncate number divisor)
     (if (and (not (zerop r))
              (if (< divisor 0) (< r 0) (> r 0)))
@@ -574,6 +623,7 @@
         (values q r))))
 
 (defun round (number &optional (divisor 1))
+  (%round-unit-float number divisor round)
   (multiple-value-bind (q r) (truncate number divisor)
     (when (zerop r) (return-from round (values q r)))
     (let* ((half (/ (abs divisor) 2))
@@ -698,7 +748,13 @@
   (%ratio-to-float (abs (numerator x)) (denominator x) (if (minusp x) -1 1) doublep))
 
 (defun %ratio-to-float (n d sign doublep)
-  ;; Round the exact rational once rather than rounding both operands first.
+  ;; A hardware division rounds exactly when both inputs are representable.
+  (when (and doublep (fixnump n) (fixnump d)
+             (<= (the fixnum n) 9007199254740992)
+             (<= (the fixnum d) 9007199254740992))
+    (let ((f (%raw-dfloat-div (%dfloat-from-fixnum n) (%dfloat-from-fixnum d))))
+      (return-from %ratio-to-float (if (eq sign -1) (%dfloat-neg f) f))))
+  ;; Otherwise round the exact rational once, without rounding its operands.
   (let* ((bias (if doublep 1023 127))
          (fraction-bits (if doublep 52 23))
          (e (- (integer-length n) (integer-length d)))
@@ -1253,29 +1309,44 @@
   (unless (integerp integer) (%type-error integer 'integer))
   (not (= (%logand2 (ash integer (- index)) 1) 0)))
 
+(defun %fixnum-length (v)
+  (declare (optimize (speed 3) (safety 0)) (fixnum v))
+  (let ((n 0))
+    (declare (fixnum n))
+    (when (>= v 4294967296) (setq v (%fixnum-ash v -32) n (+ n 32)))
+    (when (>= v 65536)      (setq v (%fixnum-ash v -16) n (+ n 16)))
+    (when (>= v 256)        (setq v (%fixnum-ash v -8)  n (+ n 8)))
+    (when (>= v 16)         (setq v (%fixnum-ash v -4)  n (+ n 4)))
+    (when (>= v 4)          (setq v (%fixnum-ash v -2)  n (+ n 2)))
+    (when (>= v 2)          (setq v (%fixnum-ash v -1)  n (+ n 1)))
+    (if (eq v 0) n (1+ n))))
+
 (defun integer-length (integer)
-  (unless (integerp integer) (%type-error integer 'integer))
-  (locally
-      (declare (optimize (speed 3) (safety 0)))
-    (if (fixnump integer)
-        (let ((v (if (< integer 0) (lognot integer) integer))
-              (n 0))
-          (declare (type fixnum v n))
-          (when (>= v 4294967296) (setq v (ash v -32) n (+ n 32)))
-          (when (>= v 65536)      (setq v (ash v -16) n (+ n 16)))
-          (when (>= v 256)        (setq v (ash v -8)  n (+ n 8)))
-          (when (>= v 16)         (setq v (ash v -4)  n (+ n 4)))
-          (when (>= v 4)          (setq v (ash v -2)  n (+ n 2)))
-          (when (>= v 2)          (setq v (ash v -1)  n (+ n 1)))
-          (if (/= v 0) (+ n 1) n))
-        (let ((v (if (< integer 0) (lognot integer) integer))
-              (len 0))
-          (tagbody
-           lp
-             (when (= v 0) (return-from integer-length len))
-             (setq v (ash v -1))
-             (setq len (+ len 1))
-             (go lp))))))
+  (cond
+    ((fixnump integer)
+     (%fixnum-length (if (< (the fixnum integer) 0)
+                         (%fixnum-lognot integer) integer)))
+    ((bignump integer)
+     (locally
+         (declare (optimize (speed 3) (safety 0)))
+       (let* ((header (%hdr-data integer))
+              (words (* 2 (%fixnum-logand header #x7FFFFFFFFFFFF)))
+              (i (1- words))
+              (top (%raw-u32-ref integer i)))
+         (declare (fixnum header words i top))
+         (when (eq top 0)
+           (decf i)
+           (setq top (%raw-u32-ref integer i)))
+         (let ((bits (+ (* i 32) (%fixnum-length top))))
+           ;; INTEGER-LENGTH of a negative integer uses its complement,
+           ;; whose magnitude is one less. Only powers of two lose a bit.
+           (if (and (>= header #x8000000000000)
+                    (eq (%fixnum-logand top (1- top)) 0)
+                    (do ((j 0 (1+ j))) ((>= j i) t)
+                      (declare (fixnum j))
+                      (unless (eq (%raw-u32-ref integer j) 0) (return nil))))
+               (1- (the fixnum bits)) bits)))))
+    (t (%type-error integer 'integer))))
 
 (defun logcount (integer)
   (unless (integerp integer) (%type-error integer 'integer))
@@ -1369,7 +1440,7 @@
               `(ldb ,bg ,reader)))))
 
 ;;; ============================================================================
-;;; Random Numbers (xorshift64* PRNG)
+;;; Random Numbers
 ;;; ============================================================================
 
 (defvar *random-state* nil)
@@ -1401,36 +1472,66 @@
 
 (setq *random-state* (make-random-state nil))
 
-(defun %random-next-u60 (rs)
-  (let ((x (%obj-ref rs 0)))
-    (setq x (logxor x (ash x -12)))
-    (setq x (logand (logxor x (ash x 25)) #xFFFFFFFFFFFFFFF))
-    (setq x (logxor x (ash x -27)))
-    (when (= x 0) (setq x 88172645463325252))
-    (%obj-set rs 0 x)
-    x))
+(defun %random-next-u62 (state)
+  (declare (optimize (speed 3) (safety 0)))
+  ;; An odd Weyl step and a bijective xor/multiply mixer, modulo 2^62.
+  ;; Both words are fixnums, including those in older readable states.
+  (let* ((counter (%fixnum-logand
+                   (1- (the fixnum (+ (the fixnum (- (the fixnum (%obj-ref state 0)) most-positive-fixnum))
+                                      (%fixnum-logior (%obj-ref state 1) 1))))
+                   most-positive-fixnum))
+         (x counter))
+    (%obj-set state 0 counter)
+    (setq x (%fixnum-mul (%fixnum-logxor x (%fixnum-ash x -30)) #x3F58476D1CE4E5B9)
+          x (%fixnum-logand x most-positive-fixnum)
+          x (%fixnum-mul (%fixnum-logxor x (%fixnum-ash x -27)) #x14D049BB133111EB)
+          x (%fixnum-logand x most-positive-fixnum))
+    (%fixnum-logxor x (%fixnum-ash x -31))))
+
+(defun %random-fixnum (limit state)
+  (declare (optimize (speed 3) (safety 0)) (fixnum limit))
+  (let ((mask (1- limit)))
+    (declare (fixnum mask))
+    (if (eq (%fixnum-logand limit mask) 0)
+        (%fixnum-logand (%random-next-u62 state) mask)
+        ;; Reject the incomplete residue cycle before taking the remainder.
+        (let ((cutoff (%fixnum-remainder (- most-positive-fixnum mask) limit)))
+          (do ((r (%random-next-u62 state) (%random-next-u62 state)))
+              ((>= r cutoff) (%fixnum-remainder r limit))
+            (declare (fixnum r)))))))
+
+(defun %random-bignum (limit state)
+  (let* ((bits (integer-length (1- limit)))
+         (chunks (%fixnum-div bits 62))
+         (high-bits (%fixnum-remainder bits 62)))
+    (do () (nil)
+      (let ((acc (if (eq high-bits 0) 0
+                     (%fixnum-ash (%random-next-u62 state) (- high-bits 62)))))
+        (dotimes (i chunks)
+          (setq acc (+ (ash acc 62) (%random-next-u62 state))))
+        (when (< acc limit) (return acc))))))
 
 (defun random (limit &optional (state *random-state*))
   (unless (random-state-p state)
     (%type-error state 'random-state))
-  (unless (and (or (integerp limit) (floatp limit)) (> limit 0))
-    (%type-error limit '(or (integer 1 *) (float (0.0) *))))
   (cond
-    ((bignump limit)
-     (let* ((chunks (truncate (+ (integer-length limit) 119) 60))
-            (acc 0))
-       (dotimes (i chunks (rem acc limit))
-         (setq acc (+ (ash acc 60) (%random-next-u60 state))))))
-    (t
-     (let ((r (%random-next-u60 state)))
-       (cond
-         ((integerp limit)
-          (rem r limit))
-         ((double-float-p limit)
-          (* limit (/ (%dfloat-from-fixnum (logand r #x1FFFFFFFFFFFFF))
-                      9007199254740992.0d0)))
-         ((single-float-p limit)
-          (%dfloat-to-sfloat
-           (* (%to-double limit)
-              (/ (%dfloat-from-fixnum (logand r #xFFFFFF)) 16777216.0d0))))
-         (t (%type-error limit '(or (integer 1 *) (float (0.0) *)))))))))
+    ((and (fixnump limit) (> (the fixnum limit) 0))
+     (%random-fixnum limit state))
+    ((and (double-float-p limit) (eq (%dfloat-cmp limit 0d0) 1)
+          (<= (%dfloat-cmp limit most-positive-double-float) 0))
+     (do () (nil)
+       (let* ((bits (%fixnum-ash (%random-next-u62 state) -9))
+              (fraction (%raw-dfloat-mul (%dfloat-from-fixnum bits) 1.1102230246251565d-16))
+              (result (%raw-dfloat-mul limit fraction)))
+         ;; Rounding can return LIMIT itself near the subnormal range.
+         (when (eq (%dfloat-cmp result limit) -1) (return result)))))
+    ((and (single-float-p limit) (> limit 0) (<= limit most-positive-single-float))
+     (let ((d (%sfloat-to-dfloat limit)))
+       (do () (nil)
+         (let* ((bits (%fixnum-ash (%random-next-u62 state) -38))
+                (fraction (%raw-dfloat-mul (%dfloat-from-fixnum bits) 5.960464477539063d-8))
+                (result (%dfloat-to-sfloat (%raw-dfloat-mul d fraction))))
+           (when (eq (%dfloat-cmp (%sfloat-to-dfloat result) d) -1) (return result))))))
+    ((and (bignump limit) (> limit 0))
+     (%random-bignum limit state))
+    (t (%type-error limit '(or (integer 1 *) (float (0.0) *))))))
