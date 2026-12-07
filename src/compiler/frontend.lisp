@@ -1647,9 +1647,9 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (:%raw-octets=
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :raw-octets= :args vs :rep :tagged :type :symbol) bb)))
-      (:%upcase-ascii-blocks
+      ((:%upcase-ascii-blocks :%downcase-ascii-blocks)
        (multiple-value-bind (vs bb) (compile-args-list args env)
-         (values t (ir-emit fn bb :upcase-ascii-blocks :args vs :rep :tagged :type :symbol) bb)))
+         (values t (ir-emit fn bb :upcase-ascii-blocks :args vs :aux (eq kw :%downcase-ascii-blocks) :rep :tagged :type :symbol) bb)))
       (:%alloc-wide-string-for-overwrite
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :alloc-wide-string-for-overwrite :args vs :rep :tagged :type :simple-string) bb)))

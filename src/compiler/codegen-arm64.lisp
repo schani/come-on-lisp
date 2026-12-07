@@ -2923,7 +2923,7 @@ must materialize (x0=val, x6=1) before branching."
          (emit-mov-reg buf count n)
          (emit-sub-imm buf src (val-gp-reg ctx (first args) src) 3)
          (emit-sub-imm buf out (val-gp-reg ctx (second args) out) 3)
-         (asm-emit32 buf #x4f03043a) ; movi v26.4s, #97
+         (asm-emit32 buf (if (ir-insn-aux insn) #x4f02043a #x4f03043a)) ; movi v26.4s, #65 or #97
          (asm-emit32 buf #x4f00075b) ; movi v27.4s, #26
          (asm-emit32 buf #x4f01041c) ; movi v28.4s, #32
          (asm-emit32 buf #x4f00041d) ; movi v29.4s, #0
