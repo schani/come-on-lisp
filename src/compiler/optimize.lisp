@@ -68,7 +68,7 @@
     ((:const-nil :const-t :const-tagged :const-i64 :const-f64 :const-f32
       :const-pool :arg :opt-arg :nargs :rest-list :rest-length :arg-dyn-idx :env-ref :make-closure :phi :copy :mv-ref
       :cons :alloc-sized-sv :alloc-small-string :box-fixnum :unbox-fixnum :box-f64 :unbox-f64 :box-f32 :unbox-f32
-      :i64->f64 :i64->f32 :f64->i64 :f32->f64 :f64->f32
+      :fixnum-length :i64->f64 :i64->f32 :f64->i64 :f32->f64 :f64->f32
       :iadd :isub :imul :ineg :iand :ior :ixor :inot :ishl :ishl-imm :ishr :ishr-imm
       :iash :imod :icmp :icmp-bool :matrix-storage :integer-low-word :box-s64 :box-u64
       :simple-vector-limit :row-major-storage :word-ash :iushr-imm :f32-add :f32-sub :f32-mul :fmul-rounded
@@ -857,6 +857,9 @@
                            (cargs (cdr args)))
                        (when (and (symbolp sym) (not (eq sym (ir-func-name fn))))
                          (cond
+                           ((and (eq sym 'cl:integer-length) (= (length cargs) 1)
+                                 (eq (ir-val-type (first cargs)) :fixnum))
+                            (setf new-ty :fixnum new-lo 0 new-hi 62))
                            ((double-coercion-p fn sym cargs)
                             (setf new-ty :double-float))
                            ((and (member sym '(cl:min cl:max)) (= (length cargs) 2)
@@ -1087,7 +1090,7 @@
                                     (equal (ir-insn-aux def) '(setf sbit)))))
                       (:call-sym
                        (case (ir-insn-aux insn)
-                         ((cl:coerce cl:min cl:max cl:signum cl:sbit cl:eql cl:length cl:float cl:sin cl:cos cl:atan cl:ash
+                         ((cl:integer-length cl:coerce cl:min cl:max cl:signum cl:sbit cl:eql cl:length cl:float cl:sin cl:cos cl:atan cl:ash
                            cl:logand cl:logior cl:logxor cl:lognot cl:abs cl:rem cl:mod)
                           t)
                          (otherwise nil)))
@@ -1389,6 +1392,9 @@
                      (let ((sym aux)
                            (cargs (cdr args)))
                        (cond
+                         ((and (eq sym 'cl:integer-length) (= (length cargs) 1)
+                               (eq (ir-val-type (first cargs)) :fixnum))
+                          (push-i :fixnum-length dst cargs nil))
                          ((and (double-coercion-p fn sym cargs)
                                (exact-double-quotient-operands (first cargs)))
                           (let* ((v (first cargs))

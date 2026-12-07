@@ -1376,6 +1376,17 @@ must materialize (x0=val, x6=1) before branching."
              (emit-str-d-imm buf da ptr 8)
              (emit-add-imm buf rd ptr +tag-other+)))
          (store-gp-dst ctx dst rd)))
+      (:fixnum-length
+       (let ((a (val-gp-reg ctx (first args) +reg-tmp0+))
+             (rd (dst-gp-reg dst +reg-tmp0+)))
+         (emit-asr-imm buf +reg-tmp0+ a 1)
+         (emit-asr-imm buf +reg-tmp1+ +reg-tmp0+ 63)
+         (emit-eor-reg buf rd +reg-tmp0+ +reg-tmp1+)
+         (emit-clz buf rd rd)
+         (emit-mov-imm buf +reg-tmp1+ 64)
+         (emit-sub-reg buf rd +reg-tmp1+ rd)
+         (emit-lsl-imm buf rd rd 1)
+         (store-gp-dst ctx dst rd)))
       (:fixnum-minmax
        (let ((a (val-gp-reg ctx (first args) +reg-tmp0+))
              (b (val-gp-reg ctx (second args) +reg-tmp1+))
