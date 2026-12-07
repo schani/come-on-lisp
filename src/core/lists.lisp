@@ -165,7 +165,7 @@
               (rplacd tail nc)
               (setq tail nc)))))))
 
-(defun list-length (list)
+(defun %list-length-or-dotted (list)
   ;; Floyd's tortoise-and-hare cycle detection (returns NIL for circular lists)
   (let ((n 0)
         (fast list)
@@ -173,16 +173,25 @@
     (declare (type fixnum n))
     (tagbody
      lp
-       (when (null fast) (return-from list-length n))
-       (when (not (consp fast)) (%type-error list 'list))
+       (when (null fast) (return-from %list-length-or-dotted n))
+       (when (not (consp fast)) (return-from %list-length-or-dotted :dotted))
        (setq fast (cdr fast))
-       (when (null fast) (return-from list-length (+ n 1)))
-       (when (not (consp fast)) (%type-error list 'list))
+       (when (null fast) (return-from %list-length-or-dotted (+ n 1)))
+       (when (not (consp fast)) (return-from %list-length-or-dotted :dotted))
        (setq fast (cdr fast))
        (setq slow (cdr slow))
-       (when (eq fast slow) (return-from list-length nil))
+       (when (eq fast slow) (return-from %list-length-or-dotted nil))
        (setq n (+ n 2))
        (go lp))))
+
+(defun %proper-or-circular-list-p (list)
+  (not (eq (%list-length-or-dotted list) :dotted)))
+
+(defun list-length (list)
+  (let ((length (%list-length-or-dotted list)))
+    (if (eq length :dotted)
+        (%type-error list '(satisfies %proper-or-circular-list-p))
+        length)))
 
 (defun nthcdr (n list)
   (unless (and (integerp n) (>= n 0)) (%type-error n '(integer 0)))

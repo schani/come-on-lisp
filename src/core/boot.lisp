@@ -535,7 +535,7 @@
     ((symbolp sym)
      (let ((f (%sym-fn sym)))
        (if (%unboundp f)
-           (let ((mf (and *%macro-fn-key* (get sym *%macro-fn-key*))))
+           (let ((mf (and *%macro-functions* (gethash sym *%macro-functions*))))
              (cond
                (mf mf)
                ((special-operator-p sym) sym)
@@ -550,6 +550,7 @@
     (error 'simple-program-error
            :format-control "Cannot set symbol-function of NIL"
            :format-arguments nil))
+  (when *%macro-functions* (remhash sym *%macro-functions*))
   (%sym-set-fn sym fn))
 
 (defun %valid-function-name-p (name)
@@ -560,17 +561,17 @@
            (symbolp (car (cdr name)))
            (null (cdr (cdr name))))))
 
-(defvar *%macro-fn-key* nil)
-(defvar *%cmacro-fn-key* nil)
-(defvar *%setf-cmacro-fn-key* nil)
-(defvar *%sym-macro-key* nil)
+(defvar *%macro-functions* nil)
+(defvar *%compiler-macros* nil)
+(defvar *%setf-compiler-macros* nil)
+(defvar *%symbol-macros* nil)
 
 (defun fboundp (name)
   (cond
     ((null name) nil)
     ((symbolp name)
      (or (not (%unboundp (%sym-fn name)))
-         (and *%macro-fn-key* (not (null (get name *%macro-fn-key*))))
+         (and *%macro-functions* (not (null (gethash name *%macro-functions*))))
          (special-operator-p name)))
     ((%valid-function-name-p name)
      (not (%unboundp (%sym-setf-fn (car (cdr name))))))
@@ -589,9 +590,7 @@
 (defun (setf fdefinition) (fn name)
   (unless (functionp fn) (%type-error fn 'function))
   (cond
-    ((symbolp name)
-     (when *%macro-fn-key* (remprop name *%macro-fn-key*))
-     (setf (symbol-function name) fn))
+    ((symbolp name) (setf (symbol-function name) fn))
     ((%valid-function-name-p name)
      (%sym-set-setf-fn (car (cdr name)) fn))
     (t (%type-error name '(or symbol (cons (eql setf) (cons symbol null)))))))
@@ -601,7 +600,7 @@
     ((symbolp name)
      (unless (null name)
        (%sym-set-fn name (%make-unbound))
-       (when *%macro-fn-key* (remprop name *%macro-fn-key*)))
+       (when *%macro-functions* (remhash name *%macro-functions*)))
      name)
     ((%valid-function-name-p name)
      (%sym-set-setf-fn (car (cdr name)) (%make-unbound))
@@ -820,28 +819,18 @@
     (not (apply fn args))))
 
 (defun %values-vec (vec n)
-  (cond
-    ((= n 9)  (values (%svref vec 0) (%svref vec 1) (%svref vec 2) (%svref vec 3) (%svref vec 4) (%svref vec 5) (%svref vec 6) (%svref vec 7) (%svref vec 8)))
-    ((= n 10) (values (%svref vec 0) (%svref vec 1) (%svref vec 2) (%svref vec 3) (%svref vec 4) (%svref vec 5) (%svref vec 6) (%svref vec 7) (%svref vec 8) (%svref vec 9)))
-    ((= n 11) (values (%svref vec 0) (%svref vec 1) (%svref vec 2) (%svref vec 3) (%svref vec 4) (%svref vec 5) (%svref vec 6) (%svref vec 7) (%svref vec 8) (%svref vec 9) (%svref vec 10)))
-    ((= n 12) (values (%svref vec 0) (%svref vec 1) (%svref vec 2) (%svref vec 3) (%svref vec 4) (%svref vec 5) (%svref vec 6) (%svref vec 7) (%svref vec 8) (%svref vec 9) (%svref vec 10) (%svref vec 11)))
-    ((= n 13) (values (%svref vec 0) (%svref vec 1) (%svref vec 2) (%svref vec 3) (%svref vec 4) (%svref vec 5) (%svref vec 6) (%svref vec 7) (%svref vec 8) (%svref vec 9) (%svref vec 10) (%svref vec 11) (%svref vec 12)))
-    ((= n 14) (values (%svref vec 0) (%svref vec 1) (%svref vec 2) (%svref vec 3) (%svref vec 4) (%svref vec 5) (%svref vec 6) (%svref vec 7) (%svref vec 8) (%svref vec 9) (%svref vec 10) (%svref vec 11) (%svref vec 12) (%svref vec 13)))
-    ((= n 15) (values (%svref vec 0) (%svref vec 1) (%svref vec 2) (%svref vec 3) (%svref vec 4) (%svref vec 5) (%svref vec 6) (%svref vec 7) (%svref vec 8) (%svref vec 9) (%svref vec 10) (%svref vec 11) (%svref vec 12) (%svref vec 13) (%svref vec 14)))
-    ((= n 16) (values (%svref vec 0) (%svref vec 1) (%svref vec 2) (%svref vec 3) (%svref vec 4) (%svref vec 5) (%svref vec 6) (%svref vec 7) (%svref vec 8) (%svref vec 9) (%svref vec 10) (%svref vec 11) (%svref vec 12) (%svref vec 13) (%svref vec 14) (%svref vec 15)))
-    ((= n 17) (values (%svref vec 0) (%svref vec 1) (%svref vec 2) (%svref vec 3) (%svref vec 4) (%svref vec 5) (%svref vec 6) (%svref vec 7) (%svref vec 8) (%svref vec 9) (%svref vec 10) (%svref vec 11) (%svref vec 12) (%svref vec 13) (%svref vec 14) (%svref vec 15) (%svref vec 16)))
-    ((= n 18) (values (%svref vec 0) (%svref vec 1) (%svref vec 2) (%svref vec 3) (%svref vec 4) (%svref vec 5) (%svref vec 6) (%svref vec 7) (%svref vec 8) (%svref vec 9) (%svref vec 10) (%svref vec 11) (%svref vec 12) (%svref vec 13) (%svref vec 14) (%svref vec 15) (%svref vec 16) (%svref vec 17)))
-    ((= n 19) (values (%svref vec 0) (%svref vec 1) (%svref vec 2) (%svref vec 3) (%svref vec 4) (%svref vec 5) (%svref vec 6) (%svref vec 7) (%svref vec 8) (%svref vec 9) (%svref vec 10) (%svref vec 11) (%svref vec 12) (%svref vec 13) (%svref vec 14) (%svref vec 15) (%svref vec 16) (%svref vec 17) (%svref vec 18)))
-    ((= n 20) (values (%svref vec 0) (%svref vec 1) (%svref vec 2) (%svref vec 3) (%svref vec 4) (%svref vec 5) (%svref vec 6) (%svref vec 7) (%svref vec 8) (%svref vec 9) (%svref vec 10) (%svref vec 11) (%svref vec 12) (%svref vec 13) (%svref vec 14) (%svref vec 15) (%svref vec 16) (%svref vec 17) (%svref vec 18) (%svref vec 19)))
-    ((= n 21) (values (%svref vec 0) (%svref vec 1) (%svref vec 2) (%svref vec 3) (%svref vec 4) (%svref vec 5) (%svref vec 6) (%svref vec 7) (%svref vec 8) (%svref vec 9) (%svref vec 10) (%svref vec 11) (%svref vec 12) (%svref vec 13) (%svref vec 14) (%svref vec 15) (%svref vec 16) (%svref vec 17) (%svref vec 18) (%svref vec 19) (%svref vec 20)))
-    ((= n 22) (values (%svref vec 0) (%svref vec 1) (%svref vec 2) (%svref vec 3) (%svref vec 4) (%svref vec 5) (%svref vec 6) (%svref vec 7) (%svref vec 8) (%svref vec 9) (%svref vec 10) (%svref vec 11) (%svref vec 12) (%svref vec 13) (%svref vec 14) (%svref vec 15) (%svref vec 16) (%svref vec 17) (%svref vec 18) (%svref vec 19) (%svref vec 20) (%svref vec 21)))
-    ((= n 23) (values (%svref vec 0) (%svref vec 1) (%svref vec 2) (%svref vec 3) (%svref vec 4) (%svref vec 5) (%svref vec 6) (%svref vec 7) (%svref vec 8) (%svref vec 9) (%svref vec 10) (%svref vec 11) (%svref vec 12) (%svref vec 13) (%svref vec 14) (%svref vec 15) (%svref vec 16) (%svref vec 17) (%svref vec 18) (%svref vec 19) (%svref vec 20) (%svref vec 21) (%svref vec 22)))
-    ((= n 24) (values (%svref vec 0) (%svref vec 1) (%svref vec 2) (%svref vec 3) (%svref vec 4) (%svref vec 5) (%svref vec 6) (%svref vec 7) (%svref vec 8) (%svref vec 9) (%svref vec 10) (%svref vec 11) (%svref vec 12) (%svref vec 13) (%svref vec 14) (%svref vec 15) (%svref vec 16) (%svref vec 17) (%svref vec 18) (%svref vec 19) (%svref vec 20) (%svref vec 21) (%svref vec 22) (%svref vec 23)))
-    (t (values (%svref vec 0) (%svref vec 1) (%svref vec 2) (%svref vec 3) (%svref vec 4) (%svref vec 5) (%svref vec 6) (%svref vec 7) (%svref vec 8) (%svref vec 9) (%svref vec 10) (%svref vec 11) (%svref vec 12) (%svref vec 13) (%svref vec 14) (%svref vec 15) (%svref vec 16) (%svref vec 17) (%svref vec 18) (%svref vec 19) (%svref vec 20) (%svref vec 21) (%svref vec 22) (%svref vec 23) (%svref vec 24)))))
+  (macrolet ((dispatch (limit)
+               `(cond
+                  ,@(loop for count from 9 below limit
+                          collect `((= n ,count) (values ,@(loop for i below count
+                                                               collect `(%svref vec ,i)))))
+                  (t (error 'program-error)))))
+    (dispatch 64)))
 
 (defun values-list (list)
   (unless (listp list) (%type-error list 'list))
   (let ((n (length list)))
+    (when (>= n multiple-values-limit) (error 'program-error))
     (cond
       ((= n 0) (values))
       ((= n 1) (values (car list)))
@@ -928,40 +917,42 @@
 ;;; Runtime Macro Registry & MACROEXPAND
 ;;; ============================================================================
 
-(setq *%macro-fn-key* (make-symbol "%MACRO-FUNCTION"))
-(setq *%cmacro-fn-key* (make-symbol "%COMPILER-MACRO-FUNCTION"))
-(setq *%setf-cmacro-fn-key* (make-symbol "%SETF-COMPILER-MACRO-FUNCTION"))
-(setq *%sym-macro-key* (make-symbol "%SYMBOL-MACRO"))
+;; Keep function and variable definitions independent of user symbol plists.
+(setq *%macro-functions* (make-hash-table :test 'eq))
+(setq *%compiler-macros* (make-hash-table :test 'eq))
+(setq *%setf-compiler-macros* (make-hash-table :test 'eq))
+(setq *%symbol-macros* (make-hash-table :test 'eq))
 
 (defvar *macro-table* nil)
 (defvar *macroexpand-hook* #'funcall)
 
 (defun %install-macro (name fn)
-  (setf (get name *%macro-fn-key*) fn)
+  (setf (macro-function name) fn)
   name)
 
 (defun macro-function (sym &optional env)
   (when (symbolp sym)
-    (if (and env (consp env) (eq (car env) :%col-env))
-        (let ((entry (assoc sym (caddr env) :test #'eq)))
-          (if entry (cdr entry) (get sym *%macro-fn-key*)))
-        (get sym *%macro-fn-key*))))
+    (when (and env (consp env) (eq (car env) :%col-env))
+      (let ((entry (assoc sym (caddr env) :test #'eq)))
+        (when entry (return-from macro-function (cdr entry)))))
+    (when (and sym (%unboundp (%sym-fn sym)))
+      (values (gethash sym *%macro-functions*)))))
 
 (defun (setf macro-function) (fn sym &optional env)
   (declare (ignore env))
   (if (null fn)
-      (remprop sym *%macro-fn-key*)
+      (remhash sym *%macro-functions*)
       (progn
         (unless (null sym) (%sym-set-fn sym (%make-unbound)))
-        (setf (get sym *%macro-fn-key*) fn)))
+        (setf (gethash sym *%macro-functions*) fn)))
   fn)
 
 (defun compiler-macro-function (name &optional env)
   (declare (ignore env))
   (cond
-    ((symbolp name) (get name *%cmacro-fn-key*))
+    ((symbolp name) (values (gethash name *%compiler-macros*)))
     ((and (consp name) (eq (car name) 'setf) (symbolp (cadr name)))
-     (get (cadr name) *%setf-cmacro-fn-key*))
+     (values (gethash (cadr name) *%setf-compiler-macros*)))
     (t nil)))
 
 (defun (setf compiler-macro-function) (fn name &optional env)
@@ -969,12 +960,12 @@
   (cond
     ((symbolp name)
      (if (null fn)
-         (remprop name *%cmacro-fn-key*)
-         (setf (get name *%cmacro-fn-key*) fn)))
+         (remhash name *%compiler-macros*)
+         (setf (gethash name *%compiler-macros*) fn)))
     ((and (consp name) (eq (car name) 'setf) (symbolp (cadr name)))
      (if (null fn)
-         (remprop (cadr name) *%setf-cmacro-fn-key*)
-         (setf (get (cadr name) *%setf-cmacro-fn-key*) fn))))
+         (remhash (cadr name) *%setf-compiler-macros*)
+         (setf (gethash (cadr name) *%setf-compiler-macros*) fn))))
   fn)
 
 (defun %symbol-macro-expansion (sym &optional env)
@@ -985,13 +976,18 @@
         (if (eq (cdr entry) :%shadowed)
             (return-from %symbol-macro-expansion (values nil nil))
             (return-from %symbol-macro-expansion (values (cdr entry) t))))))
-  (let ((cell (get sym *%sym-macro-key*)))
+  (let ((cell (gethash sym *%symbol-macros*)))
     (if (consp cell)
         (values (car cell) t)
         (values nil nil))))
 
 (defun %install-symbol-macro (sym expansion)
-  (setf (get sym *%sym-macro-key*) (cons expansion nil))
+  (unless (symbolp sym) (%type-error sym 'symbol))
+  (when (or (constantp sym) (logbitp 0 (%sym-flags sym)))
+    (error 'simple-program-error
+           :format-control "Cannot define a symbol macro for ~S"
+           :format-arguments (list sym)))
+  (setf (gethash sym *%symbol-macros*) (cons expansion nil))
   sym)
 
 (defun special-operator-p (sym)
@@ -1038,7 +1034,7 @@
     (t t)))
 
 (defun proclaim (decl-spec)
-  (unless (and (consp decl-spec) (symbolp (car decl-spec)))
+  (unless (and (consp decl-spec) (symbolp (car decl-spec)) (list-length decl-spec))
     (%type-error decl-spec 'cons))
   (let ((head (car decl-spec)))
     (cond
