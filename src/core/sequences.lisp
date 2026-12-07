@@ -12,15 +12,9 @@
     (cond
       ((null seq) 0)
       ((consp seq)
-       (let ((n 0) (cur seq))
-         (declare (type fixnum n))
-         (tagbody
-          lp
-            (when (null cur) (return-from length n))
-            (unless (consp cur) (%type-error cur 'list))
-            (setq n (+ n 1))
-            (setq cur (cdr cur))
-            (go lp))))
+       (multiple-value-bind (n tail) (%list-spine-length seq)
+         (when tail (%type-error tail 'list))
+         n))
       ((%otherp seq)
        (let ((wt (%widetag-of seq)))
          (declare (type fixnum wt))
@@ -67,7 +61,7 @@
 (defun copy-seq (seq)
   (cond
     ((null seq) nil)
-    ((consp seq) (copy-list seq))
+    ((consp seq) (length seq) (copy-list seq))
     ((simple-base-string-p seq)
      (let* ((n (%hdr-data seq))
             (res (%alloc-vec 9 n 1)))
@@ -118,6 +112,7 @@
   (cond
     ((null seq) nil)
     ((consp seq)
+     (length seq)
      (let ((res nil) (cur seq))
        (tagbody
         lp
@@ -134,7 +129,7 @@
 (defun nreverse (seq)
   (cond
     ((null seq) nil)
-    ((consp seq) (nreconc seq nil))
+    ((consp seq) (length seq) (nreconc seq nil))
     (t
      (let ((i 0)
            (j (- (length seq) 1)))
@@ -212,19 +207,22 @@
             (make-array size :element-type et)))))
 
 (defun concatenate (result-type &rest sequences)
-  (multiple-value-bind (kind et) (%result-type-kind result-type)
-    (if (eq kind :list)
-        (let ((head (cons nil nil)))
-          (let ((tail head))
-            (dolist (s sequences (cdr head))
-              (if (listp s)
-                  (dolist (x s)
-                    (let ((nc (cons x nil))) (rplacd tail nc) (setq tail nc)))
-                  (let ((n (length s)))
-                    (dotimes (i n)
-                      (let ((nc (cons (aref s i) nil))) (rplacd tail nc) (setq tail nc))))))))
-        (let ((total 0))
-          (dolist (s sequences) (setq total (+ total (length s))))
+  (let ((total 0))
+    (dolist (s sequences) (incf total (length s)))
+    (multiple-value-bind (kind et) (%result-type-kind result-type total)
+      (if (eq kind :list)
+          (let ((head (cons nil nil)))
+            (let ((tail head))
+              (dolist (s sequences)
+                (if (listp s)
+                    (dolist (x s)
+                      (let ((nc (cons x nil))) (rplacd tail nc) (setq tail nc)))
+                    (let ((n (length s)))
+                      (dotimes (i n)
+                        (let ((nc (cons (aref s i) nil))) (rplacd tail nc) (setq tail nc))))))
+              (unless (or (eq result-type 'list) (typep (cdr head) result-type))
+                (%type-error (cdr head) result-type))
+              (cdr head)))
           (let ((res (make-array total :element-type et))
                 (pos 0))
             (dolist (s sequences res)
@@ -281,11 +279,15 @@
        (dotimes (i n nil)
          (apply f (mapcar (lambda (s) (elt s i)) seqs))))
       (t
-       (multiple-value-bind (kind et) (%result-type-kind result-type)
+       (multiple-value-bind (kind et) (%result-type-kind result-type n)
          (if (eq kind :list)
              (let ((head (cons nil nil)))
                (let ((tail head))
-                 (dotimes (i n (cdr head))
+                 (dotimes (i n
+                             (let ((res (cdr head)))
+                               (unless (or (eq result-type 'list) (typep res result-type))
+                                 (%type-error res result-type))
+                               res))
                    (let ((nc (cons (apply f (mapcar (lambda (s) (elt s i)) seqs)) nil)))
                      (rplacd tail nc)
                      (setq tail nc)))))
@@ -312,7 +314,9 @@
 
 (defun reduce (fn seq &key key from-end (start 0) end (initial-value nil iv-p))
   (let* ((f (%coerce-fn fn))
-         (e (or end (length seq)))
+         (e (if (or (consp seq) (null end))
+                (let ((n (length seq))) (or end n))
+                end))
          (n (- e start)))
     (cond
       ((<= n 0)
@@ -454,7 +458,9 @@
 
 (defun position-if (pred seq &key from-end (start 0) end key)
   (let* ((f (%coerce-fn pred))
-         (e (or end (length seq))))
+         (e (if (or (consp seq) (null end))
+                (let ((n (length seq))) (or end n))
+                end)))
     (if from-end
         (do ((i (- e 1) (- i 1)))
             ((< i start) nil)
@@ -479,6 +485,7 @@
   (declare (optimize (speed 3) (safety 0)))
   (if (listp seq)
       (let ((cur seq))
+        (length seq)
         (tagbody
          lp
            (when (null cur) (return-from col::%find-eq nil))
@@ -502,6 +509,7 @@
   (let ((kf (%coerce-fn key)))
     (if (listp seq)
         (let ((cur seq))
+          (length seq)
           (tagbody
            lp
              (when (null cur) (return-from col::%find-key-eq nil))
@@ -525,6 +533,7 @@
   (let ((kf (%coerce-fn key)))
     (if (listp seq)
         (let ((cur seq))
+          (length seq)
           (tagbody
            lp
              (when (null cur) (return-from col::%find-key-equal nil))
@@ -552,6 +561,7 @@
            (type fixnum slot-idx))
   (if (listp seq)
       (let ((cur seq))
+        (length seq)
         (tagbody
          lp
            (when (null cur) (return-from col::%find-slot-eq nil))
@@ -577,6 +587,7 @@
            (type fixnum slot-idx))
   (if (listp seq)
       (let ((cur seq))
+        (length seq)
         (tagbody
          lp
            (when (null cur) (return-from col::%find-slot-equal nil))
@@ -610,6 +621,7 @@
       ((null seq) nil)
       ((consp seq)
        (let ((cur seq))
+         (length seq)
          (tagbody
           lp
             (when (null cur) (return-from col::%find-if2 nil))
@@ -662,6 +674,7 @@
             (col::%find-key-equal item seq key)
             (if (listp seq)
                 (let ((cur seq))
+                  (length seq)
                   (tagbody
                    lp
                      (when (null cur) (return-from find nil))

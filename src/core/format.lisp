@@ -638,10 +638,10 @@
                  ((char= dc #\C)
                   (let ((c (next-arg)))
                     (cond
-                      (at-p (%write-char-escaped c stream))
                       (colon-p
                        (let ((nm (char-name c)))
                          (if nm (write-string nm stream) (write-char c stream))))
+                      (at-p (%write-char-escaped c stream))
                       (t (write-char c stream)))))
                  ;; ~% newline
                  ((char= dc #\%)

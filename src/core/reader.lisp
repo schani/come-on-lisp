@@ -120,7 +120,9 @@
   (let* ((r (or rt *%standard-readtable*))
          (tbl (gethash disp-char (%rt-dispatch r)))
          (c (char-code (char-upcase sub-char))))
-    (when (and tbl (< c 128))
+    (unless tbl
+      (error "GET-DISPATCH-MACRO-CHARACTER: ~S is not a dispatch macro character" disp-char))
+    (when (< c 128)
       (svref tbl c))))
 
 (defun set-dispatch-macro-character (disp-char sub-char new-fn &optional (rt *readtable*))
@@ -132,12 +134,17 @@
       (%svset tbl c new-fn)))
   t)
 
-(defun set-syntax-from-char (to-char from-char &optional (to-rt *readtable*) (from-rt *%standard-readtable*))
-  (let ((tc (char-code to-char))
-        (fc (char-code from-char)))
+(defun set-syntax-from-char (to-char from-char &optional (to-rt *readtable*) from-rt)
+  (let* ((src (or from-rt *%standard-readtable*))
+         (tc (char-code to-char))
+         (fc (char-code from-char)))
     (when (and (< tc 128) (< fc 128))
-      (%svset (%rt-syntax to-rt) tc (svref (%rt-syntax from-rt) fc))
-      (%svset (%rt-macros to-rt) tc (svref (%rt-macros from-rt) fc))))
+      (%svset (%rt-syntax to-rt) tc (svref (%rt-syntax src) fc))
+      (%svset (%rt-macros to-rt) tc (svref (%rt-macros src) fc))
+      (let ((dispatch (gethash from-char (%rt-dispatch src))))
+        (if dispatch
+            (setf (gethash to-char (%rt-dispatch to-rt)) (copy-seq dispatch))
+            (remhash to-char (%rt-dispatch to-rt))))))
   t)
 
 ;;; ============================================================================
@@ -183,7 +190,7 @@
         lp
           (when (null cur) (go dn))
           (when (not (consp cur))
-            (setq tail-form (list *%bq-quote-tag* cur))
+            (setq tail-form (%bq-process cur))
             (go dn))
           (when (%bq-comma-p cur)
             (setq tail-form (cdr cur))
@@ -237,7 +244,8 @@
                  (flush-run)
                  (when tail-form (push tail-form chunks))
                  (setq chunks (nreverse chunks))
-                 (if (= (length chunks) 1)
+                 (if (and (null (cdr chunks))
+                          (not (or (%bq-splice-p (car chunks)) (%bq-nconc-p (car chunks)))))
                      (car chunks)
                      (cons *%bq-append-tag* chunks))))))))))
 
@@ -402,50 +410,46 @@
                        (eq *read-default-float-format* 'long-float))))))
         (if is-double val (%dfloat-to-sfloat val))))))
 
+(defun %parse-ratio-token (str len base)
+  (declare (optimize (speed 3) (safety 0))
+           (type fixnum len base))
+  (do ((i 1 (+ i 1)))
+      ((>= i (- len 1)) nil)
+    (declare (type fixnum i))
+    (when (= (%raw-u8-ref str i) 47)
+      (let ((num (%parse-integer-token str 0 i base))
+            (den (%parse-integer-token str (+ i 1) len base)))
+        (return (when (and num den (> den 0)) (/ num den)))))))
+
 (defun %try-parse-number-range (str len)
   "Try parsing STR[0..LEN) as an integer, ratio, or float in *read-base*. Returns (values num ok-p)."
   (declare (optimize (speed 3) (safety 0))
            (type fixnum len))
   (when (= len 0) (return-from %try-parse-number-range (values nil nil)))
   (let ((base *read-base*))
-    (declare (type fixnum base))
-    ;; Fast rejection for base 10: a number must start with 0-9, +, -, or .
-    (when (= base 10)
-      (let ((c0 (%raw-u8-ref str 0)))
-        (declare (type fixnum c0))
-        (unless (or (and (>= c0 48) (<= c0 57)) (= c0 43) (= c0 45) (= c0 46))
-          (return-from %try-parse-number-range (values nil nil)))))
-    ;; Trailing dot: e.g. 123. -> base 10 integer!
-    (when (and (> len 1) (= (%raw-u8-ref str (- len 1)) 46))
-      (let ((n (%parse-integer-token str 0 (- len 1) 10)))
-        (when n (return-from %try-parse-number-range (values n t)))))
-    ;; Plain integer in *read-base*
-    (let ((n (%parse-integer-token str 0 len base)))
-      (when n (return-from %try-parse-number-range (values n t))))
-    ;; Ratio: num/den in *read-base* (scan for single #\/ in 0..len)
-    (let ((slash -1)
-          (second-slash nil)
-          (i 0))
-      (declare (type fixnum slash i))
-      (tagbody
-       slp
-         (when (>= i len) (go sdn))
-         (when (= (%raw-u8-ref str i) 47)
-           (if (< slash 0)
-               (setq slash i)
-               (progn (setq second-slash t) (go sdn))))
-         (setq i (+ i 1))
-         (go slp)
-       sdn)
-      (when (and (not second-slash) (> slash 0) (< slash (- len 1)))
-        (let ((num (%parse-integer-token str 0 slash base))
-              (den (%parse-integer-token str (+ slash 1) len base)))
-          (when (and num den (> den 0))
-            (return-from %try-parse-number-range (values (/ num den) t))))))
-    ;; Float (always base 10)
-    (let ((f (%parse-float-token str 0 len)))
-      (when f (return-from %try-parse-number-range (values f t))))
-    (values nil nil)))
+    (unless (and (fixnump base) (<= 2 base 36))
+      (%type-error base '(integer 2 36)))
+    (locally
+      (declare (type fixnum base))
+      ;; Fast rejection for base 10: a number must start with 0-9, +, -, or .
+      (when (= base 10)
+        (let ((c0 (%raw-u8-ref str 0)))
+          (declare (type fixnum c0))
+          (unless (or (and (>= c0 48) (<= c0 57)) (= c0 43) (= c0 45) (= c0 46))
+            (return-from %try-parse-number-range (values nil nil)))))
+      ;; Trailing dot: e.g. 123. -> base 10 integer!
+      (when (and (> len 1) (= (%raw-u8-ref str (- len 1)) 46))
+        (let ((n (%parse-integer-token str 0 (- len 1) 10)))
+          (when n (return-from %try-parse-number-range (values n t)))))
+      ;; Plain integer in *read-base*
+      (let ((n (%parse-integer-token str 0 len base)))
+        (when n (return-from %try-parse-number-range (values n t))))
+      (let ((ratio (%parse-ratio-token str len base)))
+        (when ratio (return-from %try-parse-number-range (values ratio t))))
+      ;; Float (always base 10)
+      (let ((f (%parse-float-token str 0 len)))
+        (when f (return-from %try-parse-number-range (values f t))))
+      (values nil nil))))
 
 (defun %try-parse-number (str)
   (let ((wt (%widetag-of str)))
@@ -502,18 +506,18 @@
     (dotimes (i len nbuf)
       (%raw-u32-set nbuf i (%raw-u8-ref buf i)))))
 
-(defun %apply-invert-to-buf (buf len esc-flags)
+(defun %apply-invert-to-buf (buf start end esc-flags)
   (let ((has-up nil)
         (has-lo nil)
         (is-u8 (= (%widetag-of buf) 9)))
-    (dotimes (i len)
+    (do ((i start (+ i 1))) ((= i end))
       (unless (and esc-flags (= (%raw-u8-ref esc-flags i) 1))
         (let ((c (if is-u8 (%raw-u8-ref buf i) (%raw-u32-ref buf i))))
           (cond ((and (>= c 65) (<= c 90)) (setq has-up t))
                 ((and (>= c 97) (<= c 122)) (setq has-lo t))))))
     (cond
       ((and has-up (not has-lo))
-       (dotimes (i len)
+       (do ((i start (+ i 1))) ((= i end))
          (unless (and esc-flags (= (%raw-u8-ref esc-flags i) 1))
            (let ((c (if is-u8 (%raw-u8-ref buf i) (%raw-u32-ref buf i))))
              (when (and (>= c 65) (<= c 90))
@@ -521,7 +525,7 @@
                    (%raw-u8-set buf i (+ c 32))
                    (%raw-u32-set buf i (+ c 32))))))))
       ((and has-lo (not has-up))
-       (dotimes (i len)
+       (do ((i start (+ i 1))) ((= i end))
          (unless (and esc-flags (= (%raw-u8-ref esc-flags i) 1))
            (let ((c (if is-u8 (%raw-u8-ref buf i) (%raw-u32-ref buf i))))
              (when (and (>= c 97) (<= c 122))
@@ -664,9 +668,15 @@
                    (setq code ncode)
                    (go lp)))))))
        dn))
+    (when (and colon-pos (cdr colon-pos))
+      (setq colon-pos (nreverse colon-pos)))
     (when invert-p
-      (%apply-invert-to-buf buf len esc-flags))
-    (values buf len escaped (if (and colon-pos (cdr colon-pos)) (nreverse colon-pos) colon-pos))))
+      (let ((start 0))
+        (dolist (colon colon-pos)
+          (%apply-invert-to-buf buf start colon esc-flags)
+          (setq start (+ colon 1)))
+        (%apply-invert-to-buf buf start len esc-flags)))
+    (values buf len escaped colon-pos)))
 
 (defun %read-token (stream first-ch)
   "Read a token starting with FIRST-CH. Returns (values string had-escape-p colon-positions)."
@@ -727,6 +737,10 @@
             (t (error 'reader-error))))))
   ;; Numbers (only if no escape and no unescaped colons)
   (when (and (not escaped) (null colon-pos))
+    (when (and (> len 0) (= (%raw-u8-ref buf 0) 46)
+               (do ((i 1 (+ i 1))) ((>= i len) t)
+                 (unless (= (%raw-u8-ref buf i) 46) (return nil))))
+      (error 'reader-error))
     (multiple-value-bind (num ok) (%try-parse-number-range buf len)
       (when ok (return-from %interpret-token-buf num))))
   ;; Symbols with package markers (zero string allocation for existing symbols!)
@@ -770,12 +784,16 @@
 ;;; Core READ Loop & Standard Reader Macros
 ;;; ============================================================================
 
-(defvar *%dot-sentinel* (make-symbol "%READ-DOT"))
 (defvar *%rparen-sentinel* (make-symbol "%READ-RPAREN"))
+
+(defun %current-readtable ()
+  (let ((rt (or *readtable* *%standard-readtable*)))
+    (unless (readtablep rt) (%type-error rt 'readtable))
+    rt))
 
 (defun %read-object (stream eof-error-p eof-value)
   (declare (optimize (speed 3) (safety 0)))
-  (let* ((rt (or *readtable* *%standard-readtable*))
+  (let* ((rt (%current-readtable))
          (syn-vec (%obj-ref rt 1))
          (mac-vec (%obj-ref rt 2))
          (case-mode (%obj-ref rt 0))
@@ -843,7 +861,7 @@
                      (let ((res (%interpret-token-buf buf len esc cols)))
                        (return-from %read-object (if *read-suppress* nil res)))))
                   ((eq fn fn-lparen)
-                   (let ((res (read-delimited-list #\) stream t)))
+                   (let ((res (%read-list-contents #\) stream t)))
                      (return-from %read-object (if *read-suppress* nil res))))
                   ((eq fn fn-comment)
                    (%read-comment stream (%box-char code))
@@ -869,8 +887,6 @@
               (multiple-value-bind (buf len esc cols) (%read-token-buf stream code syn-vec case-mode)
                 (when *read-suppress*
                   (return-from %read-object nil))
-                (when (and (not esc) (= len 1) (= (%widetag-of buf) 9) (= (%raw-u8-ref buf 0) 46))
-                  (return-from %read-object *%dot-sentinel*))
                 (return-from %read-object (%interpret-token-buf buf len esc cols))))))))))
 
 ;;; ============================================================================
@@ -935,7 +951,7 @@
 (defun %maybe-consume-trailing-ws (s)
   (let ((ch (%read-char-raw s)))
     (when ch
-      (let ((rt (or *readtable* *%standard-readtable*)))
+      (let ((rt (%current-readtable)))
         (unless (eq (%char-syntax ch rt) :whitespace)
           (unread-char ch s))))))
 
@@ -974,10 +990,13 @@
 (defun read-delimited-list (char &optional input-stream recursive-p)
   (declare (ignore recursive-p))
   (unless (characterp char) (%type-error char 'character))
+  (%read-list-contents char input-stream nil))
+
+(defun %read-list-contents (char input-stream allow-dot)
   (locally
       (declare (optimize (speed 3) (safety 0)))
     (let* ((s (%resolve-in-stream input-stream))
-           (rt (or *readtable* *%standard-readtable*))
+           (rt (%current-readtable))
            (syn-vec (%obj-ref rt 1))
            (mac-vec (%obj-ref rt 2))
            (case-mode (%obj-ref rt 0))
@@ -1030,7 +1049,7 @@
                  (error 'end-of-file :stream s))
                (setq code (%unbox-char ch))))
          (when (= code delim-code)
-           (return-from read-delimited-list (nreverse items)))
+           (return-from %read-list-contents (nreverse items)))
          (let ((syn (if (< code 128) (svref syn-vec code) :constituent)))
            (cond
              ((eq syn :whitespace) (go lp))
@@ -1041,7 +1060,7 @@
                    (multiple-value-bind (buf len esc cols) (%read-token-buf s code syn-vec case-mode)
                      (push (%interpret-token-buf buf len esc cols) items)))
                   ((eq fn fn-lparen)
-                   (push (read-delimited-list #\) s t) items))
+                   (push (%read-list-contents #\) s t) items))
                   ((eq fn fn-comment)
                    (%read-comment s (%box-char code)))
                   ((eq fn fn-quote)
@@ -1060,7 +1079,10 @@
              (t
               (multiple-value-bind (buf len esc cols) (%read-token-buf s code syn-vec case-mode)
                 (if (and (not *read-suppress*) (not esc) (= len 1) (= (%widetag-of buf) 9) (= (%raw-u8-ref buf 0) 46))
-                    (let ((cdr-val (%read-object s t nil)))
+                    (let ((cdr-val (progn
+                                     (unless (and allow-dot items)
+                                       (error 'reader-error :stream s))
+                                     (%read-object s t nil))))
                       ;; Consume closing delimiter
                       (tagbody
                        dl
@@ -1072,7 +1094,7 @@
                              (cond
                                ((eq dsyn :whitespace) (go dl))
                                ((= dcode delim-code)
-                                (return-from read-delimited-list
+                                (return-from %read-list-contents
                                   (nconc (nreverse items) cdr-val)))
                                ((= dcode 59)
                                 (%read-comment s dc)
@@ -1088,7 +1110,7 @@
 
 (defun %read-lparen (stream ch)
   (declare (ignore ch))
-  (read-delimited-list #\) stream t))
+  (%read-list-contents #\) stream t))
 
 (defun %read-rparen (stream ch)
   (declare (ignore ch))
@@ -1254,7 +1276,7 @@
 ;;; ============================================================================
 
 (defun %dispatch-macro-reader (stream disp-char)
-  (let* ((rt (or *readtable* *%standard-readtable*))
+  (let* ((rt (%current-readtable))
          (tbl (gethash disp-char (%rt-dispatch rt)))
          (arg nil)
          (ch nil))
@@ -1275,6 +1297,10 @@
             (error 'reader-error :stream stream)))
       (funcall fn stream ch arg))))
 
+(defun %read-invalid-dispatch (stream sub arg)
+  (declare (ignore sub arg))
+  (unless *read-suppress* (error 'reader-error :stream stream)))
+
 (defun %read-sharp-quote (stream sub arg)
   (declare (ignore sub arg))
   (let ((obj (read stream t nil t)))
@@ -1286,13 +1312,15 @@
     (when *read-suppress* (return-from %read-sharp-lparen nil))
     (let* ((n (length items))
            (len (if arg arg n))
-           (v (%alloc-vec 8 len 8))
+           (v (progn
+                (when (or (> n len) (and (= n 0) (> len 0)))
+                  (error 'reader-error :stream stream))
+                (%alloc-vec 8 len 8)))
            (last-val nil)
            (i 0))
       (dolist (x items)
-        (when (< i len)
-          (%svset v i x)
-          (setq last-val x i (+ i 1))))
+        (%svset v i x)
+        (setq last-val x i (+ i 1)))
       (do ((k i (+ k 1)))
           ((>= k len) v)
         (%svset v k last-val)))))
@@ -1301,7 +1329,7 @@
   (declare (ignore sub arg))
   (let ((c1 (%read-char-raw stream)))
     (when (null c1) (error 'end-of-file :stream stream))
-    (let ((rt (or *readtable* *%standard-readtable*))
+    (let ((rt (%current-readtable))
           (next (%read-char-raw stream)))
       (when (or (null next)
                 (not (eq (%char-syntax next rt) :constituent)))
@@ -1335,14 +1363,15 @@
       (if *read-suppress* nil (make-symbol str)))))
 
 (defun %read-sharp-radix (stream base)
-  (let ((*read-base* base))
-    (let ((ch (%read-char-raw stream)))
-      (when (null ch) (error 'end-of-file :stream stream))
-      (multiple-value-bind (str esc cols) (%read-token stream ch)
-        (declare (ignore esc cols))
-        (when *read-suppress* (return-from %read-sharp-radix nil))
-        (let ((n (%parse-integer-token str 0 (length str) base)))
-          (if n n (error "Invalid base-~D integer: ~A" base str)))))))
+  (let ((ch (%read-char-raw stream)))
+    (when (null ch) (error 'end-of-file :stream stream))
+    (multiple-value-bind (str esc cols) (%read-token stream ch)
+      (unless *read-suppress*
+        (or (and (not esc) (not cols) (simple-base-string-p str)
+                 (let ((len (length str)))
+                   (or (%parse-integer-token str 0 len base)
+                       (%parse-ratio-token str len base))))
+            (error 'reader-error :stream stream))))))
 
 (defun %read-sharp-x (stream sub arg) (declare (ignore sub arg)) (%read-sharp-radix stream 16))
 (defun %read-sharp-o (stream sub arg) (declare (ignore sub arg)) (%read-sharp-radix stream 8))
@@ -1359,7 +1388,7 @@
 
 (defun %read-sharp-star (stream sub arg)
   (declare (ignore sub))
-  (let ((rt (or *readtable* *%standard-readtable*))
+  (let ((rt (%current-readtable))
         (bits nil))
     (tagbody
      lp
@@ -1381,13 +1410,14 @@
     (setq bits (nreverse bits))
     (let* ((n (length bits))
            (len (if arg arg n))
-           (bv (make-array len :element-type 'bit :initial-element 0))
+           (bv (progn
+                 (when (> n len) (error 'reader-error :stream stream))
+                 (make-array len :element-type 'bit :initial-element 0)))
            (last-b 0)
            (i 0))
       (dolist (b bits)
-        (when (< i len)
-          (setf (sbit bv i) b)
-          (setq last-b b i (+ i 1))))
+        (setf (sbit bv i) b)
+        (setq last-b b i (+ i 1)))
       (do ((k i (+ k 1)))
           ((>= k len) bv)
         (setf (sbit bv k) last-b)))))
@@ -1466,11 +1496,20 @@
   (declare (ignore sub arg))
   (%read-sharp-feature stream nil))
 
+(defun %bq-unquote-present-p (form)
+  (cond
+    ((or (%bq-comma-p form) (%bq-splice-p form) (%bq-nconc-p form)) t)
+    ((consp form)
+     (or (%bq-unquote-present-p (car form)) (%bq-unquote-present-p (cdr form))))
+    ((simple-vector-p form) (some #'%bq-unquote-present-p form))))
+
 (defun %read-sharp-a (stream sub arg)
   (declare (ignore sub))
   (let ((rank (or arg 0))
         (init (read stream t nil t)))
     (when *read-suppress* (return-from %read-sharp-a nil))
+    (when (and (> *%read-backquote-depth* 0) (%bq-unquote-present-p init))
+      (error 'reader-error :stream stream))
     (if (= rank 0)
         (make-array nil :initial-element init)
         (let ((dims nil)
@@ -1484,6 +1523,8 @@
   (declare (ignore sub arg))
   (let ((spec (read stream t nil t)))
     (when *read-suppress* (return-from %read-sharp-s nil))
+    (when (and (> *%read-backquote-depth* 0) (%bq-unquote-present-p spec))
+      (error 'reader-error :stream stream))
     (let* ((sname (car spec))
            (lay (gethash sname *struct-layouts*)))
       (unless lay (error "#S: unknown structure type ~S" sname))
@@ -1579,6 +1620,8 @@
     (set-dispatch-macro-character #\# #\s #'%read-sharp-s rt)
     (set-dispatch-macro-character #\# #\= #'%read-sharp-equal rt)
     (set-dispatch-macro-character #\# #\# #'%read-sharp-sharp rt)
+    (dolist (ch '(#\Space #\Tab #\Newline #\Return #\Page #\) #\<))
+      (set-dispatch-macro-character #\# ch #'%read-invalid-dispatch rt))
     rt))
 
 (setq *%standard-readtable* (%make-standard-readtable))
