@@ -21,6 +21,7 @@
 (defvar *compile-safety* 1)
 (defvar *compile-debug* 1)
 (defvar *jit-runtime-mode* nil)
+(defvar *cold-compiling* nil)
 
 (defvar *sym-kw-cache* (make-hash-table :test 'eq))
 

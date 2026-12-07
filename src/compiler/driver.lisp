@@ -485,6 +485,7 @@
 (defun compile-forms-to-core (forms out-path &key (speed 2) (safety 1) (debug 1) entry-form install-runtime-macros)
   "Compile a list of top-level Lisp FORMS directly into a standalone executable .core image!"
   (let ((*jit-runtime-mode* nil)
+        (*cold-compiling* t)
         (*compile-speed* speed)
         (*compile-safety* safety)
         (*compile-debug* debug)
@@ -507,6 +508,7 @@
 (defun compile-files-to-core (files out-path &key (speed 2) (safety 1) (debug 1) entry-form install-runtime-macros)
   "Read and compile a list of Common Lisp source FILES into a standalone .core image!"
   (let ((*jit-runtime-mode* nil)
+        (*cold-compiling* t)
         (*compile-speed* speed)
         (*compile-safety* safety)
         (*compile-debug* debug)

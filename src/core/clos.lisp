@@ -2410,8 +2410,13 @@
        (fdefinition ',name))))
 
 (defmacro %define-method-function (name qualifiers specs raw-lambda fixed-p sll doc &environment env)
-  (let ((gf (and (boundp '*%clos-protocol-ready*) *%clos-protocol-ready*
-                 (gethash (second name) *clos-generic-functions*))))
+  (let* ((cold-p (let ((pkg (find-package "COL-COMP")))
+                   (and pkg
+                        (let ((sym (find-symbol "*COLD-COMPILING*" pkg)))
+                          (and sym (boundp sym) (symbol-value sym))))))
+         (gf (and (not cold-p)
+                  (boundp '*%clos-protocol-ready*) *%clos-protocol-ready*
+                  (gethash (second name) *clos-generic-functions*))))
     (if gf
         (multiple-value-bind (form initargs)
             (col-mop::make-method-lambda (svref gf 8)
