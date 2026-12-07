@@ -82,7 +82,10 @@ test-random: build/col build/col.core
 test-quicklisp: build/col build/col.core
 	./build/col --core build/col.core --non-interactive --load tests/run-quicklisp-suites.lisp
 
-test-all: test test-random test-sacla test-mop test-quicklisp test-clisp
+test-ansi: build/col build/col.core
+	./build/col --core build/col.core --non-interactive --load tests/run-ansi.lisp
+
+test-all: test test-random test-sacla test-mop test-quicklisp test-clisp test-ansi
 
 bench: build/col build/col.core
 	@echo "=== Come On Lisp (build/col.core) ==="
