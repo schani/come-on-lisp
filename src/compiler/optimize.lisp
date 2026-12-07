@@ -598,6 +598,24 @@
       (when (and candidate (every (lambda (p) (eq candidate (infer (cdr p) 0))) pairs))
         candidate))))
 
+(defun exact-double-quotient-operands (value)
+  (let ((def (ir-val-def value)))
+    (when (and def (eq (ir-insn-op def) :div-generic))
+      (let ((args (ir-insn-args def)))
+        (when (and (every (lambda (v)
+                            (and (eq (ir-val-type v) :fixnum)
+                                 (ir-val-lo v) (ir-val-hi v)
+                                 (<= (- (ash 1 53)) (ir-val-lo v) (ir-val-hi v) (ash 1 53))))
+                          args)
+                   (plusp (ir-val-lo (second args))))
+          args)))))
+
+(defun double-coercion-p (fn sym args)
+  (and (eq sym 'cl:coerce) (= (length args) 2)
+       (let ((def (ir-val-def (second args))))
+         (and def (eq (ir-insn-op def) :const-pool)
+              (eq (aref (ir-func-consts fn) (ir-insn-aux def)) 'double-float)))))
+
 (defun ir-propagate-types (fn)
   "Forward dataflow type & sound integer-interval inference until fixed point."
   ;; Seed constant ranges once
@@ -827,6 +845,8 @@
                            (cargs (cdr args)))
                        (when (and (symbolp sym) (not (eq sym (ir-func-name fn))))
                          (cond
+                           ((double-coercion-p fn sym cargs)
+                            (setf new-ty :double-float))
                            ((and (member sym '(cl:min cl:max)) (= (length cargs) 2)
                                  (every (lambda (v) (eq (ir-val-type v) :fixnum)) cargs))
                             (setf new-ty :fixnum))
@@ -1047,7 +1067,7 @@
                                     (equal (ir-insn-aux def) '(setf sbit)))))
                       (:call-sym
                        (case (ir-insn-aux insn)
-                         ((cl:min cl:max cl:signum cl:sbit cl:eql cl:length cl:float cl:sin cl:cos cl:ash
+                         ((cl:coerce cl:min cl:max cl:signum cl:sbit cl:eql cl:length cl:float cl:sin cl:cos cl:ash
                            cl:logand cl:logior cl:logxor cl:lognot cl:abs cl:rem cl:mod)
                           t)
                          (otherwise nil)))
@@ -1341,6 +1361,14 @@
                      (let ((sym aux)
                            (cargs (cdr args)))
                        (cond
+                         ((and (double-coercion-p fn sym cargs)
+                               (exact-double-quotient-operands (first cargs)))
+                          (let* ((v (first cargs))
+                                 (inputs (ir-insn-args (ir-val-def v)))
+                                 (raw (ir-new-val fn :rep :f64 :type :double-float)))
+                            (setf (ir-insn-aux (ir-val-def v)) :exact-double-operands)
+                            (push-i :fdiv raw (mapcar #'ensure-f64 inputs) nil)
+                            (push-i :box-f64 dst (list raw) nil)))
                          ((and (member sym '(cl:min cl:max)) (= (length cargs) 2)
                                (every (lambda (v) (eq (ir-val-type v) :fixnum)) cargs))
                           (push-i :fixnum-minmax dst cargs sym))
@@ -2315,7 +2343,9 @@
           (loop for insn across (ir-block-insns bb) do
             (when (and (not (ir-insn-dead-p insn))
                        (or (null (ir-insn-dst insn))
-                           (not (ir-insn-pure-p (ir-insn-op insn)))))
+                           (and (not (ir-insn-pure-p (ir-insn-op insn)))
+                                (not (and (eq (ir-insn-op insn) :div-generic)
+                                          (eq (ir-insn-aux insn) :exact-double-operands))))))
               (mark insn))))
         ;; Propagate liveness backwards through operands
         (loop while wl do
