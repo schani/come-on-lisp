@@ -449,6 +449,36 @@
     (check= (bit bits 1) 0)
     (check= (bit bits 3) 1)))
 
+(deftest packed-bit-operations
+  (dolist (dims '(0 1 31 32 33 63 64 65 (3 43) ()))
+    (let* ((a (make-array dims :element-type 'bit :initial-element 1))
+           (b (make-array dims :element-type 'bit :initial-element 0))
+           (out (make-array dims :element-type 'bit :initial-element 1))
+           (n (array-total-size a)))
+      (dotimes (i n)
+        (setf (row-major-aref b i) (mod i 2)))
+      (let ((inverted (bit-not b)))
+        (check (not (eq inverted b)))
+        (check (eq (bit-xor a b t) a))
+        (check-equalp inverted a))
+      (dotimes (i n)
+        (setf (row-major-aref a i) (mod (floor i 2) 2)))
+      (loop for (op ref) in (list (list #'bit-and #'logand) (list #'bit-ior #'logior)
+                                 (list #'bit-xor #'logxor) (list #'bit-eqv #'logeqv)
+                                 (list #'bit-nand #'lognand) (list #'bit-nor #'lognor)
+                                 (list #'bit-andc1 #'logandc1) (list #'bit-andc2 #'logandc2)
+                                 (list #'bit-orc1 #'logorc1) (list #'bit-orc2 #'logorc2))
+            do (check (eq (funcall op a b out) out))
+               (dotimes (i n)
+                 (check= (row-major-aref out i)
+                         (logand 1 (funcall ref (mod (floor i 2) 2) (mod i 2))))))))
+  #+col
+  (let* ((backing (copy-seq #*1001011))
+         (from (make-array 5 :element-type 'bit :displaced-to backing))
+         (into (make-array 5 :element-type 'bit :displaced-to backing :displaced-index-offset 1)))
+    (check (eq (bit-not from into) into))
+    (check= backing #*1011011)))
+
 (deftest strings-and-sequences
   (check (string= "hello" "hello"))
   (check (string-equal "HeLLo" "hello"))
@@ -474,6 +504,17 @@
   (check (some #'evenp '(1 3 4 5)))
   (check (notany #'minusp '(0 1 2)))
   (check= (map 'list #'* '(1 2 3) '(4 5 6)) '(4 10 18)))
+
+(deftest string-case-ranges
+  (let* ((s (make-array 9 :element-type 'character :initial-contents "xáBC-2fOo"))
+         (view (make-array 8 :element-type 'character :displaced-to s :displaced-index-offset 1
+                            :fill-pointer 7)))
+    (check= (string-capitalize s :start 1 :end 8) "xÁbc-2foo")
+    (check= s "xáBC-2fOo")
+    (check (eq (nstring-upcase view :start 0 :end 1) view))
+    (check= s "xÁBC-2fOo")
+    (check= (string-downcase view) "ábc-2fo"))
+  (check= (string-upcase "á×÷京") "Á×÷京"))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 8. Characters
@@ -514,6 +555,30 @@
       (check= sum (- (* 3 (/ (* 1499 1500) 2)) 1500)))
     (clrhash ht)
     (check= (hash-table-count ht) 0)))
+
+(deftest string-and-bignum-hash-keys
+  (let* ((wide (make-array 6 :element-type 'character :initial-contents "_ABC!_"))
+         (view (make-array 4 :element-type 'character :displaced-to wide :displaced-index-offset 1
+                            :fill-pointer 3))
+         (base (make-array 3 :element-type 'base-char :initial-contents "ABC"))
+         (same (make-array 3 :element-type 'character :initial-contents "ABC"))
+         (equal (make-hash-table :test 'equal))
+         (equalp (make-hash-table :test 'equalp)))
+    (check= (sxhash base) (sxhash view))
+    (check= (sxhash base) (sxhash same))
+    (setf (gethash view equal) 1
+          (gethash "Ábc" equalp) 2)
+    (check= (gethash base equal) 1)
+    (check= (gethash "áBC" equalp) 2)
+    (check= (gethash #(#\á #\B #\C) equalp) 2)
+    (check (remhash #(#\Á #\b #\c) equalp))
+    (check= (hash-table-count equalp) 0))
+  (let ((ht (make-hash-table))
+        (base (expt 2 95)))
+    (setf (gethash (+ base 13) ht) :positive
+          (gethash (- -13 base) ht) :negative)
+    (check= (gethash (+ base 13) ht) :positive)
+    (check= (gethash (- -13 base) ht) :negative)))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 10. Packages & Symbols

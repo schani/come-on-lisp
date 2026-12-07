@@ -25,31 +25,54 @@
       (%box-char n)
       nil))
 
+(defmacro %upper-case-code-p (code)
+  (let ((n (gensym)))
+    `(let ((,n ,code))
+       (declare (type fixnum ,n))
+       (if (< ,n 128)
+           (and (>= ,n 65) (<= ,n 90))
+           (or (and (>= ,n #xC0) (<= ,n #xD6))
+               (and (>= ,n #xD8) (<= ,n #xDE)))))))
+
+(defmacro %lower-case-code-p (code)
+  (let ((n (gensym)))
+    `(let ((,n ,code))
+       (declare (type fixnum ,n))
+       (and (not (= (%fixnum-logand ,n 32) 0))
+            (%upper-case-code-p (%fixnum-logand ,n -33))))))
+
+(defmacro %case-code-up (code)
+  (let ((n (gensym)))
+    `(let ((,n ,code))
+       (declare (type fixnum ,n))
+       (if (%lower-case-code-p ,n) (- ,n 32) ,n))))
+
+(defmacro %case-code-down (code)
+  (let ((n (gensym)))
+    `(let ((,n ,code))
+       (declare (type fixnum ,n))
+       (if (%upper-case-code-p ,n) (+ ,n 32) ,n))))
+
+(defmacro %alpha-code-p (code)
+  `(%upper-case-code-p (%fixnum-logand ,code -33)))
+
 (defun upper-case-p (c)
-  (let ((n (char-code c)))
-    (or (<= 65 n 90) (<= #xC0 n #xD6) (<= #xD8 n #xDE))))
+  (%upper-case-code-p (char-code c)))
 
 (defun lower-case-p (c)
-  (let ((n (char-code c)))
-    (or (<= 97 n 122) (<= #xE0 n #xF6) (<= #xF8 n #xFE))))
+  (%lower-case-code-p (char-code c)))
 
 (defun both-case-p (c)
-  (or (upper-case-p c) (lower-case-p c)))
+  (%alpha-code-p (char-code c)))
 
 (defun char-upcase (c)
-  (let ((n (char-code c)))
-    (if (lower-case-p c)
-        (%box-char (- n 32))
-        c)))
+  (%box-char (%case-code-up (char-code c))))
 
 (defun char-downcase (c)
-  (let ((n (char-code c)))
-    (if (upper-case-p c)
-        (%box-char (+ n 32))
-        c)))
+  (%box-char (%case-code-down (char-code c))))
 
 (defun alpha-char-p (c)
-  (both-case-p c))
+  (%alpha-code-p (char-code c)))
 
 (defun digit-char-p (c &optional (radix 10))
   (%check-digit-radix radix)
@@ -75,7 +98,9 @@
         (%box-char (+ 65 (- weight 10))))))
 
 (defun alphanumericp (c)
-  (or (alpha-char-p c) (not (null (digit-char-p c 10)))))
+  (let ((n (char-code c)))
+    (declare (type fixnum n))
+    (or (%alpha-code-p n) (and (>= n 48) (<= n 57)))))
 
 (defun graphic-char-p (c)
   (let ((n (char-code c)))
@@ -87,8 +112,7 @@
     (or (= n 10) (and (>= n 32) (< n 127)))))
 
 (defun %char-code-up (c)
-  (let ((n (%unbox-char c)))
-    (if (lower-case-p c) (- n 32) n)))
+  (%case-code-up (%unbox-char c)))
 
 ;;; Variadic character comparisons
 (defun %check-char-arguments (first more)
