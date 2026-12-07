@@ -869,23 +869,20 @@
     (declare (fixnum n))
     (when (>= n (1- call-arguments-limit)) (error 'program-error))))
 
-(defun %apply-list (fn args)
+(defmacro %spread-short-list (block fn args &rest prefix)
+  (let ((tail (gensym "TAIL")))
+    (labels ((next (arguments)
+               `(cond ((null ,tail) (return-from ,block (funcall ,fn ,@arguments)))
+                      ,@(when (< (length arguments) 6)
+                          (let ((arg (gensym "ARG")))
+                            `(((consp ,tail)
+                               (let ((,arg (car (the cons ,tail))))
+                                 (setq ,tail (cdr (the cons ,tail)))
+                                 ,(next (append arguments (list arg)))))))))))
+      `(let ((,tail ,args)) ,(next prefix)))))
+
+(defun %apply-long-list (fn args)
   (declare (type function fn))
-  (block spread
-    (let ((tail args))
-      (macrolet ((next (&rest previous)
-                   `(cond ((null tail)
-                           (return-from %apply-list (funcall fn ,@previous)))
-                          ((consp tail) (prog1 (car tail) (setq tail (cdr tail))))
-                          (t (return-from spread nil)))))
-        (let* ((a (next))
-               (b (next a))
-               (c (next a b))
-               (d (next a b c))
-               (e (next a b c d))
-               (f (next a b c d e)))
-          (when (null tail)
-            (return-from %apply-list (funcall fn a b c d e f)))))))
   (let* ((vec (%alloc-vec 8 (%apply-list-length args 0) 8))
          (i 0))
     (dolist (arg args)
@@ -893,16 +890,24 @@
       (setq i (+ i 1)))
     (%apply-vec fn vec)))
 
+(defun %apply-list (fn args)
+  (declare (type function fn))
+  (%spread-short-list %apply-list fn args)
+  (%apply-long-list fn args))
+
 (defun funcall (fn &rest args)
   (%apply-list (%coerce-fn fn) args))
 
 (defun %apply-list-designator (fn args)
-  (%apply-list (%coerce-fn fn) args))
+  (%apply-list (if (%funcp fn) fn (%coerce-fn fn)) args))
+
+(defun %apply-one-fn (fn arg args)
+  (declare (type function fn))
+  (%spread-short-list %apply-one-fn fn args arg)
+  (%apply-long-list fn (cons arg args)))
 
 (defun %apply-one (fn arg args)
-  (if (eq fn #'+)
-      (%sum-list arg args)
-      (%apply-list (%coerce-fn fn) (cons arg args))))
+  (%apply-one-fn (%coerce-fn fn) arg args))
 
 (defun apply (fn &rest args)
   (when (null args)
@@ -910,7 +915,7 @@
   (let ((f (%coerce-fn fn)))
     (cond
       ((null (cdr args)) (%apply-list f (car args)))
-      ((null (cddr args)) (%apply-one f (car args) (cadr args)))
+      ((null (cddr args)) (%apply-one-fn f (car args) (cadr args)))
       (t
         ;; Spread leading args + final list
         (let ((lead-len 0)

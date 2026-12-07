@@ -9,7 +9,7 @@
 ;;; Dynamic Handler & Restart Stacks
 ;;; ============================================================================
 
-(defvar *%handler-clusters* nil) ; list of lists of (type . handler-fn)
+(defvar *%handler-clusters* nil) ; clusters of (test . handler) entries
 (defvar *%restart-clusters* nil) ; list of lists of restarts
 (defvar *break-on-signals* nil)
 (defvar *debugger-hook* nil)
@@ -191,15 +191,27 @@
 ;;; Coercing Datums & SIGNAL / ERROR / CERROR / WARN / BREAK / INVOKE-DEBUGGER
 ;;; ============================================================================
 
+(defvar *simple-condition-constructors* (make-hash-table :test 'eq))
+(defvar *warning-type-cache* (list nil))
+
+(defun %make-format-condition (type control arguments)
+  ;; The constructor plan guards the applicable allocation and initialization methods.
+  (let* ((site (or (gethash type *simple-condition-constructors*)
+                   (setf (gethash type *simple-condition-constructors*) (list nil))))
+         (plan (%literal-constructor site type '(:format-control :format-arguments))))
+    (or (and plan (%try-standard-constructor (%svref plan 1)
+                      (list :format-control control :format-arguments arguments)))
+        (make-condition type :format-control control :format-arguments arguments))))
+
 (defun %coerce-condition (default-type datum args)
   (cond
     ((stringp datum)
-     (make-condition default-type :format-control datum :format-arguments args))
+     (%make-format-condition default-type datum args))
     ((typep datum 'condition)
      (when args (%type-error args 'null))
      datum)
     ((functionp datum)
-     (make-condition default-type :format-control datum :format-arguments args))
+     (%make-format-condition default-type datum args))
     ((symbolp datum)
      (apply #'make-condition datum args))
     (t (%type-error datum '(or condition string function symbol)))))
@@ -214,9 +226,14 @@
        (let ((cluster (car clusters))
              (rest (cdr clusters)))
          (dolist (entry cluster)
-           (when (typep cond-obj (car entry))
-             (let ((*%handler-clusters* rest))
-               (funcall (cdr entry) cond-obj))))
+           (when (if (functionp (car entry))
+                     (funcall (car entry) cond-obj)
+                     (typep cond-obj (car entry)))
+             (let ((handler (cdr entry)))
+               (cond ((null handler) (throw clusters cond-obj))
+                     ((%fixnump handler) (throw clusters (cons handler cond-obj)))
+                     (t (let ((*%handler-clusters* rest))
+                          (funcall handler cond-obj)))))))
          (setq clusters rest)
          (go lp)))))
 
@@ -248,10 +265,12 @@
       :report "Return from BREAK."
       nil)))
 
+(defun %error-condition (condition)
+  (%signal-condition condition)
+  (invoke-debugger condition))
+
 (defun error (datum &rest args)
-  (let ((cond-obj (%coerce-condition 'simple-error datum args)))
-    (%signal-condition cond-obj)
-    (invoke-debugger cond-obj)))
+  (%error-condition (%coerce-condition 'simple-error datum args)))
 
 ;; Upgrade boot.lisp's early error hook!
 (setq *error-hook* (lambda (datum &rest args) (apply #'error datum args)))
@@ -261,43 +280,43 @@
 ;;; ============================================================================
 
 (defmacro handler-bind (bindings &body forms)
-  (let ((cluster-forms
-          (mapcar (lambda (b) `(cons ',(first b) ,(second b))) bindings)))
-    `(let ((*%handler-clusters* (cons (list ,@cluster-forms) *%handler-clusters*)))
+  (let ((entries
+          (mapcar (lambda (b)
+                    `(cons (function (lambda (condition) (typep condition ',(first b))))
+                           ,(second b)))
+                  bindings)))
+    `(let ((*%handler-clusters* (cons (list ,@entries) *%handler-clusters*)))
        ,@forms)))
 
 (defmacro handler-case (form &rest cases)
-  (let ((no-err (find :no-error cases :key #'car))
-        (err-cases (remove :no-error cases :key #'car))
-        (ctag (gensym "HCTAG-"))
-        (res (gensym "HCRES-"))
-        (blk (gensym "HCBLK-"))
-        (bind-clauses nil)
-        (dispatch-clauses nil)
-        (idx 0))
-    (dolist (c err-cases)
-      (let* ((typespec (first c))
-             (var-list (second c))
-             (cbody (cddr c))
-             (my-idx idx))
-        (setq idx (+ idx 1))
-        (push `(,typespec (lambda (%c) (throw ,ctag (cons ,my-idx %c)))) bind-clauses)
-        (push `(,my-idx
-                ,(if var-list
-                     `(let ((,(first var-list) (cdr ,res))) ,@cbody)
-                     `(locally ,@cbody)))
-              dispatch-clauses)))
-    (let ((protected `(handler-bind ,(nreverse bind-clauses) ,form)))
-      `(block ,blk
-         (let* ((,ctag (cons nil nil))
-                (,res (catch ,ctag
-                        (return-from ,blk
-                          ,(if no-err
-                               `(multiple-value-call (lambda ,(second no-err) ,@(cddr no-err))
-                                  ,protected)
-                               protected)))))
-           (case (car ,res)
-             ,@(nreverse dispatch-clauses)))))))
+  (let* ((no-err (find :no-error cases :key #'car))
+         (clauses (remove :no-error cases :key #'car))
+         (single (null (cdr clauses)))
+         (cluster (gensym "CLUSTER-"))
+         (result (gensym "RESULT-"))
+         (done (gensym "DONE-"))
+         (entries nil)
+         (dispatch nil))
+    (loop for (type vars . body) in clauses for i from 0 do
+      (push `(cons (lambda (condition) (typep condition ',type)) ,(unless single i)) entries)
+      (push (if vars
+                `(let ((,(car vars) ,(if single result `(cdr ,result)))) ,@body)
+                `(locally ,@body))
+            dispatch))
+    (let* ((protected (if clauses `(let ((*%handler-clusters* ,cluster)) ,form) form))
+           (normal (if no-err
+                       `(multiple-value-call (lambda ,(second no-err) ,@(cddr no-err)) ,protected)
+                       protected)))
+      (if clauses
+          `(block ,done
+             (let* ((,cluster (cons (load-time-value (list ,@(nreverse entries)))
+                                    *%handler-clusters*))
+                    (,result (catch ,cluster (return-from ,done ,normal))))
+               ,(if single (car dispatch)
+                    `(case (car ,result)
+                       ,@(loop for branch in (nreverse dispatch) for i from 0
+                               collect `(,i ,branch))))))
+          normal))))
 
 (defmacro ignore-errors (&body forms)
   `(handler-case (progn ,@forms)
@@ -466,18 +485,37 @@
 (defun cerror (continue-fmt datum &rest args)
   (%cerror-with-condition continue-fmt args (%coerce-condition 'simple-error datum args)))
 
+(defun %warn-condition (cond-obj)
+  (restart-case
+      (with-condition-restarts cond-obj (car *%restart-clusters*)
+        (%signal-condition cond-obj)
+        (format *error-output* "~&WARNING: ~A~%" cond-obj)
+        (finish-output *error-output*))
+    (muffle-warning () :report "Muffle warning" nil))
+  nil)
+
 (defun warn (datum &rest args)
-  (let ((cond-obj (%coerce-condition 'simple-warning datum args)))
-    (unless (typep cond-obj 'warning) (%type-error cond-obj 'warning))
-    (restart-case
-        (with-condition-restarts cond-obj (car *%restart-clusters*)
-          (%signal-condition cond-obj)
-          (format *error-output* "~&WARNING: ~A~%" cond-obj)
-          (finish-output *error-output*))
-      (muffle-warning ()
-        :report "Muffle warning"
-        (return-from warn nil)))
-    nil))
+  (let ((condition (%coerce-condition 'simple-warning datum args)))
+    (unless (%cached-class-typep condition 'warning *warning-type-cache*)
+      (%type-error condition 'warning))
+    (%warn-condition condition)))
+
+(defun %expand-format-condition (form env)
+  (declare (ignore env))
+  (let ((entry (assoc (car form) '((error simple-error %error-condition)
+                                   (warn simple-warning %warn-condition)
+                                   (signal simple-condition %signal-condition)))))
+    (if (and entry (stringp (second form)))
+        (let ((type (second entry)) (args (gensym "ARGUMENTS")))
+          `(let ((,args (list ,@(cddr form))))
+             (if (%literal-constructor (load-time-value (list nil)) ',type '(:format-control :format-arguments))
+                 (,(third entry) (make-instance ',type :format-control ,(second form) :format-arguments ,args))
+                 (funcall (function %apply-one) (function ,(car form)) ,(second form) ,args))))
+        form)))
+
+(setf (compiler-macro-function 'error) #'%expand-format-condition)
+(setf (compiler-macro-function 'warn) #'%expand-format-condition)
+(setf (compiler-macro-function 'signal) #'%expand-format-condition)
 
 ;; Standard restart invocation functions
 (defun abort (&optional condition)

@@ -140,6 +140,12 @@
   (let ((args (list 1 2 3)))
     (check= (apply (lambda (&rest xs) (rplacd xs nil) (length xs)) args) 1)
     (check= args '(1 2 3)))
+  (let ((args (list 1 2 3)))
+    (rplaca args :changed)
+    (check= (multiple-value-list (apply #'values 0 args)) '(0 :changed 2 3))
+    (rplacd args (list 4))
+    (check= (multiple-value-list (apply #'values 0 args)) '(0 :changed 4)))
+  (check (handler-case (progn (multiple-value-call #'+ (values :bad)) nil) (type-error () t)))
   (check= (multiple-value-call #'+ (values most-positive-fixnum 1) (values 1/2))
           (+ most-positive-fixnum 3/2))
   (check= (multiple-value-call #'list (values (floor 9 2)) (values) (values 1 2)) '(4 1 2))
@@ -952,6 +958,12 @@
   (check= (handler-case (error "boom ~A" 42)
             (simple-error (e) (simple-condition-format-arguments e)))
           '(42))
+  (labels ((nested (depth)
+             (handler-case (if (zerop depth) (error "first") (nested (1- depth)))
+               (error (c)
+                 (if (= depth 2) (simple-condition-format-arguments c)
+                     (error "next ~D" depth))))))
+    (check= (nested 2) '(1)))
   (check= (handler-bind ((warning #'muffle-warning)) (warn "hidden ~D" 42)) nil))
 
 ;;; ----------------------------------------------------------------------------
@@ -1086,6 +1098,8 @@
           7))
 
 (deftest literal-compound-typep
+  (check (typep (make-array 6 :fill-pointer 2) '(vector t 6)))
+  (check= (multiple-value-list (subtypep '(integer 0 9) '(or string (integer -1 10)))) '(t t))
   (flet ((matches (object) (typep object '(or (integer (0) 10) (vector t) (member b c))))
          (custom (object) (typep object '(or %test-redefinable-type null))))
     (check (matches 10))
