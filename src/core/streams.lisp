@@ -145,8 +145,8 @@
 (defun %resolve-in-stream (s)
   (declare (optimize (speed 3) (safety 0)))
   (cond
-    ((null s) *standard-input*)
-    ((eq s t) *terminal-io*)
+    ((null s) (%resolve-in-stream *standard-input*))
+    ((eq s t) (%resolve-in-stream *terminal-io*))
     ((%otherp-wt s 23)
      (let ((k (%obj-ref s 0)))
        (cond
@@ -160,8 +160,8 @@
 
 (defun %resolve-out-stream (s)
   (cond
-    ((null s) *standard-output*)
-    ((eq s t) *terminal-io*)
+    ((null s) (%resolve-out-stream *standard-output*))
+    ((eq s t) (%resolve-out-stream *terminal-io*))
     ((%otherp-wt s 23)
      (let ((k (%stream-kind s)))
        (cond
@@ -215,14 +215,26 @@
 (defun stream-element-type (stream)
   (unless (streamp stream) (error "Not a stream: ~S" stream))
   (if (%otherp-wt stream 23)
-      (if (eq (%stream-kind stream) :synonym)
-          (stream-element-type (symbol-value (%stream-extra stream)))
-          (%stream-elem-type stream))
+      (case (%stream-kind stream)
+        (:synonym (stream-element-type (symbol-value (%stream-extra stream))))
+        (:concatenated
+         (when (%stream-extra stream)
+           (stream-element-type (first (%stream-extra stream)))))
+        (:broadcast
+         (let ((last (last (%stream-extra stream))))
+           (if last (stream-element-type (car last)) t)))
+        ((:echo :two-way)
+         (let ((in (stream-element-type (car (%stream-extra stream))))
+               (out (stream-element-type (cdr (%stream-extra stream)))))
+           (if (equal in out) in `(or ,in ,out))))
+        (otherwise (%stream-elem-type stream)))
       (%gray-call :stream-element-type stream)))
 
 (defun stream-external-format (stream)
-  (declare (ignore stream))
-  :utf-8)
+  (if (and (%otherp-wt stream 23) (eq (%stream-kind stream) :broadcast))
+      (let ((last (last (%stream-extra stream))))
+        (if last (stream-external-format (car last)) :default))
+      :utf-8))
 
 ;;; ============================================================================
 ;;; String Streams
@@ -240,14 +252,17 @@
     (%alloc-stream :string-in :input 'character nil s start e nil nil)))
 
 (defun make-string-output-stream (&key (element-type 'character))
-  (let* ((et (if (or (eq element-type 'base-char) (eq element-type 'standard-char))
-                 'base-char 'character))
+  (let* ((et (cond ((null element-type) nil)
+                   ((member element-type '(standard-char base-char)) 'base-char)
+                   (t 'character)))
          (buf (make-array 64 :element-type et :fill-pointer 0 :adjustable t)))
     (%alloc-stream :string-out :output et nil buf 0 0 nil nil)))
 
 (defun get-output-stream-string (stream)
   (unless (and (%otherp-wt stream 23) (eq (%stream-kind stream) :string-out))
     (error "GET-OUTPUT-STREAM-STRING: expected string output stream, got ~S" stream))
+  (when (null (%stream-elem-type stream))
+    (return-from get-output-stream-string (make-array 0 :element-type nil)))
   (let* ((buf (%stream-buf stream))
          (len (fill-pointer buf))
          (all-base t))
@@ -273,7 +288,7 @@
            ,@decls
            (unwind-protect
                 (multiple-value-prog1 (progn ,@forms)
-                  (setf ,index (%stream-pos ,var)))
+                  (setf ,index (file-position ,var)))
              (close ,var)))
         `(let ((,var (make-string-input-stream ,string ,start ,end)))
            ,@decls
@@ -301,7 +316,8 @@
 
 (defun %fd-flush (s)
   (when (and (eq (%stream-kind s) :fd)
-             (or (eq (%stream-dir s) :output) (eq (%stream-dir s) :io)))
+             (or (eq (%stream-dir s) :output)
+                 (and (eq (%stream-dir s) :io) (zerop (%stream-end s)))))
     (let ((pos (%stream-pos s)))
       (when (> pos 0)
         (let ((fd (%stream-fd s))
@@ -318,6 +334,7 @@
           (%set-stream-pos s 0))))))
 
 (defun %fd-refill (s)
+  (when (eq (%stream-dir s) :io) (%fd-flush s))
   (let* ((fd (%stream-fd s))
          (buf (%stream-buf s))
          (n (%rt-call 39 fd buf 0 +stream-buf-size+)))
@@ -326,7 +343,18 @@
         (progn (%set-stream-end s n) t)
         (progn (%set-stream-end s 0) nil))))
 
+(defun %fd-prepare-write (s)
+  (when (and (eq (%stream-dir s) :io) (plusp (%stream-end s)))
+    (let ((offset (- (%stream-pos s) (%stream-end s)
+                     (if (%stream-unread s) (file-string-length s (%stream-unread s)) 0))))
+      (when (and (minusp offset) (minusp (%rt-call 41 (%stream-fd s) offset 1)))
+        (error "Cannot reposition ~S for output." s)))
+    (%set-stream-pos s 0)
+    (%set-stream-end s 0)
+    (%set-stream-unread s nil)))
+
 (defun %fd-write-byte (s b)
+  (%fd-prepare-write s)
   (let ((pos (%stream-pos s))
         (buf (%stream-buf s)))
     (%raw-u8-set buf pos (logand b #xFF))
@@ -468,6 +496,7 @@
           (if (null if-does-not-exist)
               (return-from open nil)
               (error 'file-error :pathname orig-pn)))
+        (when (logtest flags 16) (%rt-call 41 fd 0 2))
         (%make-fd-stream fd direction :element-type element-type :pathname orig-pn)))))
 
 (defun close (stream &key abort)
@@ -520,6 +549,7 @@
          (%fd-write-char-utf8 s code)
          (%set-stream-col s (if (= code 10) 0 (+ (%stream-col s) 1))))
         ((eq k :string-out)
+         (when (null (%stream-elem-type s)) (%type-error char nil))
          (vector-push-extend char (%stream-buf s))
          (%set-stream-col s (if (= code 10) 0 (+ (%stream-col s) 1))))
         ((eq k :broadcast)
@@ -543,6 +573,8 @@
              (%fd-write-char-utf8 s c)
              (%set-stream-col s (if (= c 10) 0 (+ (%stream-col s) 1))))))
         ((eq k :string-out)
+         (when (and (< start e) (null (%stream-elem-type s)))
+           (%type-error (char string start) nil))
          (let ((buf (%stream-buf s)))
            (do ((i start (+ i 1)))
                ((>= i e))
@@ -570,10 +602,21 @@
         (%gray-call :terpri s)))
   nil)
 
+(defun %output-column (s)
+  (cond ((not (%otherp-wt s 23)) (%gray-call :line-column s))
+        ((eq (%stream-kind s) :broadcast)
+         (let ((last (last (%stream-extra s))))
+           (when last (%output-column (%resolve-out-stream (car last))))))
+        (t (%stream-col s))))
+
 (defun fresh-line (&optional output-stream)
   (let ((s (%resolve-out-stream output-stream)))
     (unless (%otherp-wt s 23)
       (return-from fresh-line (%gray-call :fresh-line s)))
+    (when (eq (%stream-kind s) :broadcast)
+      (let ((result nil))
+        (dolist (sub (%stream-extra s)) (setq result (fresh-line sub)))
+        (return-from fresh-line result)))
     (if (> (%stream-col s) 0)
         (progn (write-char #\Newline s) t)
         nil)))
@@ -616,7 +659,7 @@
     (let ((ch (%gray-call :read-char s)))
       (return-from %read-char-raw (if (eq ch :eof) nil ch))))
   (let ((u (%obj-ref s 8)))
-    (when u
+    (when (and u (not (eq (%stream-kind s) :echo)))
       (%obj-set s 8 nil)
       (return-from %read-char-raw u)))
   (let ((k (%obj-ref s 0)))
@@ -658,7 +701,9 @@
               (go lp)))))
       ((eq k :echo)
        (let ((ch (%read-char-raw (%resolve-in-stream (car (%obj-ref s 11))))))
-         (when ch (write-char ch (cdr (%obj-ref s 11))))
+         (if (%stream-unread s)
+             (%set-stream-unread s nil)
+             (when ch (write-char ch (cdr (%obj-ref s 11)))))
          ch))
       (t (error "READ-CHAR: unsupported stream ~S" s)))))
 
@@ -692,41 +737,50 @@
     (unless (%otherp-wt s 23)
       (%gray-call :unread-char s character)
       (return-from unread-char nil))
-    (%set-stream-unread s character)
+    (unless (characterp character) (%type-error character 'character))
+    (case (%stream-kind s)
+      (:concatenated
+       (let ((streams (concatenated-stream-streams s)))
+         (unless streams (error 'stream-error :stream s))
+         (unread-char character (first streams))))
+      (:echo
+       (unread-char character (echo-stream-input-stream s))
+       (%set-stream-unread s character))
+      (otherwise
+       (when (and (eq (%stream-kind s) :string-in)
+                  (or (zerop (%stream-pos s))
+                      (char/= character (char (%stream-buf s) (1- (%stream-pos s))))))
+         (error 'stream-error :stream s))
+       (when (%stream-unread s) (error 'stream-error :stream s))
+       (%set-stream-unread s character)))
     nil))
+
+(defun %peek-char-raw (s)
+  (cond ((not (%otherp-wt s 23))
+         (let ((ch (%gray-call :peek-char s))) (unless (eq ch :eof) ch)))
+        ((eq (%stream-kind s) :echo)
+         (%peek-char-raw (%resolve-in-stream (echo-stream-input-stream s))))
+        ((eq (%stream-kind s) :concatenated)
+         (do ((subs (%stream-extra s) (cdr subs))) ((null subs))
+           (let ((ch (%peek-char-raw (%resolve-in-stream (car subs)))))
+             (when ch (return ch))
+             (%set-stream-extra s (cdr subs)))))
+        (t
+         (let ((ch (%read-char-raw s)))
+           (when ch (unread-char ch s))
+           ch))))
 
 (defun peek-char (&optional peek-type input-stream (eof-error-p t) eof-value recursive-p)
   (declare (ignore recursive-p))
+  (unless (or (null peek-type) (eq peek-type t) (characterp peek-type))
+    (%type-error peek-type '(or boolean character)))
   (let ((s (%resolve-in-stream input-stream)))
-    (when (and (null peek-type) (not (%otherp-wt s 23)))
-      (let ((ch (%gray-call :peek-char s)))
-        (return-from peek-char
-          (if (eq ch :eof)
-              (if eof-error-p (error 'end-of-file :stream s) eof-value)
-              ch))))
-    (tagbody
-     lp
-       (let ((ch (%read-char-raw s)))
-         (when (null ch)
-           (if eof-error-p
-               (error 'end-of-file :stream s)
-               (return-from peek-char eof-value)))
-         (cond
-           ((null peek-type)
-            (unread-char ch s)
-            (return-from peek-char ch))
-           ((eq peek-type t)
-            (if (or (char= ch #\Space) (char= ch #\Tab) (char= ch #\Newline)
-                    (char= ch #\Return) (char= ch #\Page))
-                (go lp)
-                (progn (unread-char ch s)
-                       (return-from peek-char ch))))
-           ((characterp peek-type)
-            (if (char= ch peek-type)
-                (progn (unread-char ch s)
-                       (return-from peek-char ch))
-                (go lp)))
-           (t (error "PEEK-CHAR: invalid peek-type ~S" peek-type)))))))
+    (do ((ch (%peek-char-raw s) (%peek-char-raw s)))
+        ((null ch) (if eof-error-p (error 'end-of-file :stream s) eof-value))
+      (unless (cond ((eq peek-type t) (eq (%char-syntax ch *readtable*) :whitespace))
+                    (peek-type (char/= ch peek-type)))
+        (return ch))
+      (%read-char-raw s))))
 
 (defun read-line (&optional input-stream (eof-error-p t) eof-value recursive-p)
   (declare (ignore recursive-p))
@@ -743,7 +797,8 @@
         (if eof-error-p
             (error 'end-of-file :stream s)
             (return-from read-line (values eof-value t))))
-      (let ((buf (make-array 64 :element-type 'character :fill-pointer 0 :adjustable t))
+      (let ((buf (make-array 64 :element-type 'character :initial-element #\Space
+                             :fill-pointer 0 :adjustable t))
             (missing-nl nil)
             (all-base t))
         (tagbody
@@ -858,7 +913,8 @@
       (cond
         ((and (stringp sequence) (eq (stream-element-type s) 'character))
          (write-string sequence s :start start :end e))
-        ((and (eq (%stream-kind s) :fd) u8-buf)
+        ((and (eq (%stream-kind s) :fd) u8-buf (< start e))
+         (%fd-prepare-write s)
          (%fd-flush s)
          (let ((fd (%stream-fd s))
                (off start))
@@ -899,9 +955,16 @@
       (return-from file-position
         (if pos-p (%gray-call :file-position s pos-spec) (%gray-call :file-position s :query))))
     (cond
+      ((eq (%stream-kind s) :broadcast)
+       (let ((last (last (%stream-extra s))))
+         (cond ((null last) (if pos-p nil 0))
+               (pos-p (file-position (car last) pos-spec))
+               (t (file-position (car last))))))
+      ((eq (%stream-kind s) :string-out)
+       (unless pos-p (fill-pointer (%stream-buf s))))
       ((eq (%stream-kind s) :string-in)
        (if (not pos-p)
-           (%stream-pos s)
+           (- (%stream-pos s) (if (%stream-unread s) 1 0))
            (let ((np (cond ((eq pos-spec :start) 0)
                            ((eq pos-spec :end) (%stream-end s))
                            (t pos-spec))))
@@ -915,7 +978,7 @@
              (if (< cur 0)
                  nil
                  (- cur (- (%stream-end s) (%stream-pos s))
-                    (if (%stream-unread s) 1 0))))
+                    (if (%stream-unread s) (file-string-length s (%stream-unread s)) 0))))
            (let ((res (cond
                         ((eq pos-spec :start) (%rt-call 41 (%stream-fd s) 0 0))
                         ((eq pos-spec :end)   (%rt-call 41 (%stream-fd s) 0 2))
@@ -927,7 +990,9 @@
       (t nil))))
 
 (defun file-string-length (stream obj)
-  (declare (ignore stream))
+  (when (and (%otherp-wt stream 23) (eq (%stream-kind stream) :broadcast))
+    (let ((last (last (%stream-extra stream))))
+      (return-from file-string-length (if last (file-string-length (car last) obj) 1))))
   (if (characterp obj)
       (let ((c (char-code obj)))
         (cond ((< c #x80) 1) ((< c #x800) 2) ((< c #x10000) 3) (t 4)))
