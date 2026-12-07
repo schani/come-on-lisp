@@ -10,7 +10,7 @@
   (declare (optimize (speed 3) (safety 0)))
   (case op
     ((:call :call-sym :call-self :call-local :call-c :call-c-f64
-      :fsin :fcos :fatan2
+      :fsin :fcos :fatan2 :fexp :flog :fpow
       :apply-vec :tail-apply-vec :mv-call :mv-save-all :mv-restore-all
       :div-generic :sqrt-generic :float-df-generic :rem-generic
       :alloc-sized-sv :alloc-vec :rest-list :key-lookup :values :upcase-ascii-blocks

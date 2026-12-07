@@ -72,7 +72,7 @@
       :iadd :isub :imul :ineg :iand :ior :ixor :inot :ishl :ishl-imm :ishr :ishr-imm
       :iash :imod :icmp :icmp-bool :matrix-storage :integer-low-word :box-s64 :box-u64
       :simple-vector-limit :row-major-storage :word-ash :iushr-imm :f32-add :f32-sub :f32-mul :fmul-rounded
-      :fadd :fsub :fmul :fdiv :fmadd :fmsub :fneg :fabs :fsqrt :fsin :fcos :fatan2 :fcmp :fcmp-bool
+      :fadd :fsub :fmul :fdiv :fmadd :fmsub :fneg :fabs :fsqrt :fsin :fcos :fatan2 :fexp :flog :fpow :fcmp :fcmp-bool
       :eq :eq-imm :nullp :fixnump :consp :listp :symbolp :funcp :instancep :otherp
       :subtag-eq :tag-of :widetag-of :hdr-data :box-char :unbox-char
       :sym-name :inst-layout :struct-layout :vlen :global-roots
@@ -971,7 +971,7 @@
                       :aref-bit :fx-mul :fx-div :fx-rem :fx-and :fx-ior :fx-xor :fx-not :fx-ash
                       :gc-count :obj-bits)
                      (setf new-ty :fixnum))
-                    ((:fadd :fsub :fmul :fdiv :fmadd :fmsub :fneg :fabs :fsqrt :fsin :fcos :fatan2
+                    ((:fadd :fsub :fmul :fdiv :fmadd :fmsub :fneg :fabs :fsqrt :fsin :fcos :fatan2 :fexp :flog :fpow
                       :unbox-f64 :box-f64 :i64->f64 :aref-f64 :float-df-generic
                       :df-add :df-sub :df-mul :df-div :df-sqrt :df-abs :df-neg)
                      (setf new-ty :double-float)))
@@ -997,6 +997,55 @@
                     (aref (ir-func-consts fn) (ir-insn-aux def))
                     (and (ir-val-const-p v) (ir-val-const-val v)))))
     (and (integerp value) value)))
+
+(defun double-absolute-bound (v &optional (depth 0))
+  (let* ((def (ir-val-def v)) (args (and def (ir-insn-args def))))
+    (cond
+      ((and (ir-val-const-p v) (typep (ir-val-const-val v) 'double-float)
+            (<= -1d18 (ir-val-const-val v) 1d18))
+       (abs (ir-val-const-val v)))
+      ((and def (eq (ir-insn-op def) :call-sym) (eq (ir-insn-aux def) 'cl:float)
+            (= (length args) 3) (eq (ir-val-type v) :double-float)
+            (eq (ir-val-type (second args)) :fixnum)
+            (ir-val-lo (second args)) (ir-val-hi (second args)))
+       (max (abs (ir-val-lo (second args))) (abs (ir-val-hi (second args)))))
+      ((and def (< depth 4) (eq (ir-insn-op def) :div-generic)
+            (ir-val-const-p (second args))
+            (typep (ir-val-const-val (second args)) 'double-float)
+            (<= 1d0 (abs (ir-val-const-val (second args)))))
+       (let ((bound (double-absolute-bound (first args) (1+ depth))))
+         (and bound (/ bound (abs (ir-val-const-val (second args))))))))))
+
+(defun ir-specialize-bounded-math (fn)
+  (let ((changed nil))
+    (loop for bb across (ir-func-blocks fn) do
+      (loop for insn across (ir-block-insns bb) when (eq (ir-insn-op insn) :call-sym) do
+        (let* ((args (cdr (ir-insn-args insn))) (v (first args))
+               (op
+                 (case (ir-insn-aux insn)
+                   (cl:exp
+                    (when (and (= (length args) 1) (eq (ir-val-type v) :double-float))
+                      (let ((bound (double-absolute-bound v)))
+                        (when (and bound (<= bound 700)) :fexp))))
+                   (cl:log
+                    (when (and (= (length args) 1) (ir-val-def v)
+                               (eq (ir-insn-op (ir-val-def v)) :bounded-math)
+                               (eq (ir-insn-aux (ir-val-def v)) :fexp))
+                      :flog))
+                   (cl:expt
+                    (when (and (= (length args) 2) (ir-val-const-p v)
+                               (typep (ir-val-const-val v) 'double-float)
+                               (<= 0.5d0 (ir-val-const-val v) 2d0)
+                               (eq (ir-val-type (second args)) :double-float))
+                      ;; |log(b)| <= 2 |b-1| on [1/2,2].
+                      (let ((bound (double-absolute-bound (second args))))
+                        (when (and bound (< (* bound (abs (- (ir-val-const-val v) 1d0))) 340d0))
+                          :fpow)))))))
+          (when op
+            (setf (ir-insn-op insn) :bounded-math (ir-insn-aux insn) op
+                  (ir-insn-args insn) args (ir-val-type (ir-insn-dst insn)) :double-float
+                  changed t)))))
+    changed))
 
 (defun ir-specialize-truncate-pair (fn)
   (let ((changed nil))
@@ -1080,7 +1129,7 @@
                       ((:add-generic :sub-generic :mul-generic :div-generic
                         :cmp-generic :sqrt-generic :word-binary :word-shift :word-mask
                         :logand-generic :logior-generic :logxor-generic :ash-generic
-                        :df-add :df-sub :df-mul :df-div :df-sqrt :df-abs :df-neg
+                        :bounded-math :df-add :df-sub :df-mul :df-div :df-sqrt :df-abs :df-neg
                         :fixnum->dfloat :dfloat->fixnum
                         :fx-mul :fx-div :fx-rem :fx-and :fx-ior :fx-xor :fx-not :fx-ash
                         :length-generic :aref-generic :aset-generic :aref-f64 :aset-f64)
@@ -1185,6 +1234,10 @@
                               (push-i (if (eq (ir-val-type (first args)) :u64) :iushr-imm :ishr-imm)
                                       dst (list raw) (min 63 (- aux))))
                              (t (push-i :ishl-imm dst (list raw) aux)))))
+                    (:bounded-math
+                     (let ((raw (ir-new-val fn :rep :f64 :type :double-float)))
+                       (push-i aux raw (mapcar #'ensure-f64 args) nil)
+                       (push-i :box-f64 dst (list raw) nil)))
                     (:word-mask
                      (let ((raw (ensure-word (first args))))
                        (unless (= aux #xffffffffffffffff)
@@ -2254,7 +2307,7 @@
                        (when local-cp
                          (case op
                            ((:call :call-sym :call-self :call-local :call-c :call-c-f64
-                             :fsin :fcos :fatan2
+                             :fsin :fcos :fatan2 :fexp :flog :fpow
                              :apply-vec :tail-apply-vec :mv-call :mv-save-all :mv-restore-all
                              :div-generic :sqrt-generic :float-df-generic :rem-generic
                              :alloc-sized-sv :alloc-small-string :alloc-vec :alloc-instance :alloc-symbol :alloc-ratio
@@ -2581,6 +2634,7 @@
   (ir-save-values-on-edges fn)
   (ir-propagate-types fn)
   (when (ir-specialize-truncate-pair fn) (ir-propagate-types fn))
+  (when (ir-specialize-bounded-math fn) (ir-propagate-types fn))
   (ir-lower-masked-arithmetic fn)
   (ir-specialize-ops fn)
   (ir-unbox-phis fn)
