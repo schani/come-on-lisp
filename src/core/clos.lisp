@@ -35,12 +35,30 @@
 (defvar *clos-generic-functions* (make-hash-table :test 'equal))
 (defvar *clos-gf-by-fn* (make-hash-table :test 'eq))
 (defvar *clos-funcallable-instances* (make-hash-table :test 'eq)) ; closure -> (list backing-inst fn-cell)
-(defvar *clos-eql-specializers* (make-hash-table :test 'eql))
+
+(defun %make-specializer-tables ()
+  (cons (make-hash-table :test 'eq) (make-hash-table :test 'eql)))
+
+(defun %specializer-table (tables value)
+  (if (or (numberp value) (characterp value)) (cdr tables) (car tables)))
+
+(defvar *clos-eql-specializers* (%make-specializer-tables))
 (defvar *clos-inline-methods* (make-hash-table :test 'eq))
 (defvar *clos-combination-specs* (make-hash-table :test 'eq))
 (defvar *clos-dependents* (make-hash-table :test 'eq))
 (defvar *clos-method-combinations* (make-hash-table :test 'eq))
 (defvar *clos-direct-methods* (make-hash-table :test 'eq)) ; specializer -> list of methods
+(defvar *clos-constructor-plans* (make-hash-table :test 'eq))
+(defvar *clos-dispatch-protocols* nil)
+(defvar *clos-computing-effective-methods* nil)
+(defvar *clos-standard-init-methods* nil)
+(defvar *clos-standard-make-methods* nil)
+(defvar *clos-constructor-generation* 0)
+
+(defun %invalidate-constructors ()
+  (incf *clos-constructor-generation*)
+  (clrhash *clos-constructor-plans*))
+
 (defvar *%clos-unbound-slot* (make-symbol "%UNBOUND-SLOT"))
 (defvar *%clos-custom-svuc-p* nil)
 (defvar *%clos-next-methods* nil)
@@ -105,6 +123,7 @@
 
 (defun (setf find-class) (new-val name &optional errorp env)
   (declare (ignore errorp env))
+  (%invalidate-constructors)
   (if new-val
       (setf (gethash name *clos-classes*) new-val)
       (remhash name *clos-classes*))
@@ -180,11 +199,11 @@
        (eq (svref x 0) :%clos-eql-spec)))
 
 (defun col-mop::intern-eql-specializer (object)
-  (or (gethash object *clos-eql-specializers*)
+  (or (gethash object (%specializer-table *clos-eql-specializers* object))
       (let ((sp (%alloc-vec 8 2 8)))
         (%svset sp 0 :%clos-eql-spec)
         (%svset sp 1 object)
-        (setf (gethash object *clos-eql-specializers*) sp)
+        (setf (gethash object (%specializer-table *clos-eql-specializers* object)) sp)
         sp)))
 
 (defun col-mop::eql-specializer-object (sp)
@@ -401,6 +420,11 @@
 
 (defun class-of (obj)
   (cond
+    ((fixnump obj) *class-fixnum*)
+    ((null obj) *class-null*)
+    ((consp obj) *class-cons*)
+    ((symbolp obj) *class-symbol*)
+    ((characterp obj) *class-character*)
     ((%instancep obj)
      (let ((layout (%inst-layout obj)))
        (if (%clos-class-p layout)
@@ -408,48 +432,47 @@
            (if (simple-vector-p layout)
                (or (gethash (svref layout 0) *clos-classes*) *class-structure-object*)
                *class-structure-object*))))
-    ((%clos-class-p obj) (%cls-metaclass obj))
-    ((%slot-def-p obj)
-     (if (eq (svref obj 1) :direct)
-         *class-standard-direct-slot-definition*
-         *class-standard-effective-slot-definition*))
-    ((%eql-spec-p obj) *class-eql-specializer*)
     ((functionp obj)
      (let ((fi (gethash obj *clos-funcallable-instances*)))
        (if fi
            (%inst-layout (car fi))
            (let ((gf (gethash obj *clos-gf-by-fn*)))
              (if gf (or (svref gf 12) *class-standard-generic-function*) *class-function*)))))
-    ((fixnump obj) *class-fixnum*)
-    ((null obj) *class-null*)
-    ((consp obj) *class-cons*)
-    ((symbolp obj) *class-symbol*)
-    ((characterp obj) *class-character*)
-    ((single-float-p obj) *class-single-float*)
-    ((double-float-p obj) *class-double-float*)
-    ((bignump obj) *class-bignum*)
-    ((ratiop obj) *class-ratio*)
-    ((complexp obj) *class-complex*)
-    ((stringp obj) *class-string*)
-    ((bit-vector-p obj) *class-bit-vector*)
-    ((vectorp obj) *class-vector*)
-    ((arrayp obj) *class-array*)
-    ((hash-table-p obj) *class-hash-table*)
-    ((packagep obj) *class-package*)
-    ((%otherp-wt obj 23)
-     (case (%obj-ref obj 0)
-       (:fd *class-file-stream*)
-       ((:string-in :string-out) *class-string-stream*)
-       (:synonym *class-synonym-stream*)
-       (:broadcast *class-broadcast-stream*)
-       (:concatenated *class-concatenated-stream*)
-       (:echo *class-echo-stream*)
-       (:two-way *class-two-way-stream*)
-       (otherwise *class-stream*)))
-    ((pathnamep obj)
-     (if (stringp (%obj-ref obj 0)) *class-logical-pathname* *class-pathname*))
-    ((readtablep obj) *class-readtable*)
-    ((random-state-p obj) *class-random-state*)
+    ((%sfloatp obj) *class-single-float*)
+    ((%otherp obj)
+     (case (%widetag-of obj)
+       (4 *class-double-float*)
+       (5 *class-bignum*)
+       (6 *class-ratio*)
+       (7 *class-complex*)
+       (8 (cond ((%clos-class-p obj) (%cls-metaclass obj))
+                ((%slot-def-p obj) (if (eq (%svref obj 1) :direct)
+                                       *class-standard-direct-slot-definition*
+                                       *class-standard-effective-slot-definition*))
+                ((%eql-spec-p obj) *class-eql-specializer*)
+                (t *class-vector*)))
+       ((9 10) *class-string*)
+       (11 *class-bit-vector*)
+       ((12 13 14 15 16 17 18 19) *class-vector*)
+       (20 (cond ((stringp obj) *class-string*)
+                 ((bit-vector-p obj) *class-bit-vector*)
+                 ((vectorp obj) *class-vector*)
+                 (t *class-array*)))
+       (21 *class-hash-table*)
+       (22 *class-package*)
+       (23 (case (%obj-ref obj 0)
+             (:fd *class-file-stream*)
+             ((:string-in :string-out) *class-string-stream*)
+             (:synonym *class-synonym-stream*)
+             (:broadcast *class-broadcast-stream*)
+             (:concatenated *class-concatenated-stream*)
+             (:echo *class-echo-stream*)
+             (:two-way *class-two-way-stream*)
+             (otherwise *class-stream*)))
+       (24 *class-readtable*)
+       (25 (if (stringp (%obj-ref obj 0)) *class-logical-pathname* *class-pathname*))
+       (26 *class-random-state*)
+       (otherwise *class-t*)))
     (t *class-t*)))
 
 (defun %ensure-finalized (cls)
@@ -491,14 +514,37 @@
         (setf (gethash name *clos-classes*) c)
         c)))
 
+(defun %standard-discriminator-p (d)
+  (eq (svref d 4) (car (second (gethash (svref d 8) *clos-funcallable-instances*)))))
+
+(defun %custom-dispatch-p (gf)
+  (or (not (eq (svref gf 12) *class-standard-generic-function*))
+      (some (lambda (protocol)
+              (let ((d (car protocol)) (standard (cdr protocol)))
+                (or (not (%standard-discriminator-p d))
+                    (not (member standard (svref d 2)))
+                    (some (lambda (m)
+                            (and (not (eq m standard))
+                                 (%spec-matches-p (car (%inst-ref m 3)) (svref gf 8) (svref gf 12))))
+                          (svref d 2)))))
+            *clos-dispatch-protocols*)))
+
+(defun %clear-gf-cache (gf)
+  (%svset gf 7 (%custom-dispatch-p gf))
+  (%svset gf 9 (%alloc-vec 8 16 8))
+  (clrhash (svref gf 5))
+  (let ((tables (svref gf 6)))
+    (when tables
+      (dotimes (i (length tables))
+        (when (svref tables i)
+          (flet ((clear (object entry) (declare (ignore object)) (setf (cdr entry) nil)))
+            (maphash #'clear (car (svref tables i)))
+            (maphash #'clear (cdr (svref tables i)))))))))
+
 (defun %invalidate-all-gf-caches ()
-  (maphash (lambda (k gf)
-             (declare (ignore k))
-             (%svset gf 3 nil)
-             (%svset gf 4 nil)
-             (%svset gf 9 (%alloc-vec 8 64 8))
-             (clrhash (svref gf 5)))
-           *clos-generic-functions*))
+  (%invalidate-constructors)
+  (maphash (lambda (fn gf) (declare (ignore fn)) (%clear-gf-cache gf))
+           *clos-gf-by-fn*))
 
 (defun %can-finalize-p (cls)
   (and (not (eq (%cls-kind cls) :forward-referenced-class))
@@ -582,7 +628,9 @@
   (let ((cpl (if *%clos-protocol-ready*
                  (col-mop::compute-class-precedence-list cls)
                  (%compute-cpl cls (%cls-supers cls)))))
-    (%svset cls 3 cpl)
+    (let ((old (%cls-cpl cls)))
+      (%svset cls 3 cpl)
+      (when (and old (not (equal old cpl))) (%invalidate-all-gf-caches)))
     (let ((merged-def-inits (if *%clos-protocol-ready*
                                 (col-mop::compute-default-initargs cls)
                                 (%default-class-initargs cls)))
@@ -1053,6 +1101,10 @@
 (defun (setf col-mop::funcallable-standard-instance-access) (new-val inst location)
   (setf (col-mop::standard-instance-access inst location) new-val))
 
+(defmacro %current-instance-layout-p (object class slots)
+  `(and (%instancep ,object) (eq (%inst-layout ,object) ,class)
+        (eq (%inst-ref ,object 1) ,slots) (eq (%svref ,class 5) ,slots)))
+
 (defun %raw-slot-value (inst slot-name)
   (cond
     ;; Class object with custom metaclass slots
@@ -1200,6 +1252,20 @@
                         (progn (slot-missing lay inst slot-name 'slot-makunbound) inst))))))
              (error "SLOT-MAKUNBOUND: ~S is not a CLOS instance" inst)))))))
 
+(defun %cached-slot-value (inst name site)
+  (unless *%clos-custom-svuc-p*
+    (let ((entry (car site)))
+      (when (and entry (%current-instance-layout-p inst (%svref entry 0) (%svref entry 1)))
+        (let ((value (%svref (%inst-ref inst 0) (%svref entry 2))))
+          (return-from %cached-slot-value
+            (if (eq value *%clos-unbound-slot*) (values (slot-unbound (%svref entry 0) inst name)) value))))
+      (when (%instancep inst)
+        (let ((cls (%inst-layout inst)))
+          (when (%clos-class-p cls)
+            (let ((idx (gethash name (%cls-slot-map cls))))
+              (when idx (setf (car site) (vector cls (%cls-eslots cls) idx)))))))))
+  (slot-value inst name))
+
 (defun slot-value (inst slot-name)
   (if *%clos-custom-svuc-p*
       (let* ((cls (class-of inst))
@@ -1255,8 +1321,8 @@
 (defun %allocate-method (class slots)
   ;; Slots 0 and 1 have the standard instance layout. The remaining
   ;; slots hold qualifiers, specializers, dispatch function, lambda list,
-  ;; generic function, accessor slot definition, and AMOP method function.
-  (let ((method (%alloc-instance class 9)))
+  ;; generic function, accessor slot definition, AMOP function, and fast entry.
+  (let ((method (%alloc-instance class 10)))
     (%inst-set method 0 (or slots #()))
     (%inst-set method 1 (%cls-eslots class))
     method))
@@ -1289,8 +1355,16 @@
                                   (declare (ignore args))
                                   (error "Funcallable instance ~S has no function set" cls))
                                 nil))
-                 (closure (lambda (&rest args)
-                            (let ((*%clos-next-methods* nil)) (apply (car fn-cell) args)))))
+                 (closure
+                   (lambda (&optional (a nil ap) (b nil bp) &rest more)
+                     (flet ((invoke ()
+                              (cond (more (apply (car fn-cell) a b more))
+                                    (bp (funcall (car fn-cell) a b))
+                                    (ap (funcall (car fn-cell) a))
+                                    (t (funcall (car fn-cell))))))
+                       (if *%clos-next-methods*
+                           (let ((*%clos-next-methods* nil)) (invoke))
+                           (invoke))))))
             (setf (gethash closure *clos-funcallable-instances*) (list inst fn-cell))
             closure)
           inst))))
@@ -1300,6 +1374,17 @@
     (unless entry
       (error "SET-FUNCALLABLE-INSTANCE-FUNCTION: ~S is not a funcallable-standard-object" fso))
     (rplaca (second entry) fn)
+    (when *clos-standard-init-methods*
+      (let ((d (gethash fso *clos-gf-by-fn*)))
+        (when d
+          (let ((name (svref d 0)))
+            (when (assoc d *clos-dispatch-protocols*) (%invalidate-all-gf-caches))
+            (when (member name '(make-instance allocate-instance initialize-instance shared-initialize))
+              (%invalidate-constructors))
+            (when (member name '(col-mop::slot-value-using-class (setf col-mop::slot-value-using-class)
+                                 col-mop::slot-boundp-using-class col-mop::slot-makunbound-using-class)
+                          :test #'equal)
+              (setq *%clos-custom-svuc-p* t))))))
     fso))
 
 (defun %default-shared-initialize (inst slot-names initargs)
@@ -1373,17 +1458,139 @@
               (setq allowed (union keys allowed)))))
         (%check-keyword-arguments args allowed (%cls-name class))))))
 
+(defun %standard-init-methods-p (protocol args classes)
+  (let* ((gf (car protocol)) (d (%gf-desc-of gf)))
+    (and (not (svref d 7))
+         (eq (car (svref d 13)) 'standard)
+         (%standard-discriminator-p d)
+         (let ((methods (%compute-applicable-methods-internal d args classes)))
+           (and methods (every (lambda (m) (member m (cdr protocol))) methods))))))
+
+(defun %standard-init-protocol-p (class)
+  ;; No existing object is EQL to the fresh instance returned by the
+  ;; standard allocator. NIL stands in for that instance in the class walk.
+  (destructuring-bind (allocate initialize shared) *clos-standard-init-methods*
+    (and (%standard-init-methods-p allocate (list class) (list (%cls-metaclass class)))
+         (%standard-init-methods-p initialize '(nil) (list class))
+         (%standard-init-methods-p shared '(nil t) (list class (class-of t))))))
+
+(defun %compute-constructor-plan (cls initargs)
+  ;; An unsupplied slot's initfunction can run Lisp and change the layout.
+  (when (and (eq (%cls-kind cls) :standard-class) (eq (%cls-metaclass cls) *class-standard-class*)
+             (not (%clos-subclassp cls *class-method*))
+             (not (%clos-subclassp cls *class-class*))
+             (not (%clos-subclassp cls *class-generic-function*))
+             (%standard-init-protocol-p cls))
+    (let* ((slots (%cls-eslots cls)) (n (length slots))
+           (seen nil) (keys nil) (writes nil))
+      (do ((p initargs (cddr p))) ((null p))
+        (unless (and (cdr p) (symbolp (car p))) (return-from %compute-constructor-plan nil))
+        (let ((indices nil) (known nil))
+          (dotimes (i n)
+            (let ((sd (svref slots i)))
+              (unless (%slot-def-p sd) (return-from %compute-constructor-plan nil))
+              (when (member (car p) (svref sd 3))
+                (setq known t)
+                (unless (member i seen)
+                  (push i seen)
+                  (push i indices)))))
+          (unless known (return-from %compute-constructor-plan nil))
+          (push (car p) keys)
+          (push indices writes)))
+      (dotimes (i n)
+        (let ((sd (svref slots i)))
+          (unless (and (%slot-def-p sd) (eql (svref sd 10) i)
+                       (or (member i seen) (null (svref sd 5))))
+            (return-from %compute-constructor-plan nil))))
+      (list slots (nreverse keys) (nreverse writes)))))
+
+(defun %constructor-key-match-p (keys args)
+  (do ((k keys (cdr k)) (p args (cddr p)))
+      ((null k) (null p))
+    (unless (and (cdr p) (eq (car k) (car p))) (return nil))))
+
+(defun %try-standard-constructor (cls initargs)
+  (let ((plan (gethash cls *clos-constructor-plans*)))
+    (unless (and plan (eq (car plan) (%cls-eslots cls))
+                 (%constructor-key-match-p (second plan) initargs))
+      (setq plan (%compute-constructor-plan cls initargs))
+      (unless plan
+        (setq plan (list (%cls-eslots cls) (loop for k in initargs by #'cddr collect k) :generic)))
+      (setf (gethash cls *clos-constructor-plans*) plan))
+    (when (eq (third plan) :generic) (return-from %try-standard-constructor nil))
+    (let* ((layout (car plan)) (n (length layout))
+           (slots (%alloc-vec 8 n 8))
+           (inst (%alloc-instance cls 2)))
+      (dotimes (i n) (%svset slots i *%clos-unbound-slot*))
+      (do ((ops (third plan) (cdr ops)) (p initargs (cddr p))) ((null ops))
+        (dolist (i (car ops)) (%svset slots i (cadr p))))
+      (%inst-set inst 0 slots)
+      (%inst-set inst 1 layout)
+      (%svset cls 18 t)
+      inst)))
+
+(defun %literal-constructor (site name keys)
+  ;; Each supplied key writes one distinct instance slot.
+  (let ((entry (car site)))
+    (unless (and entry (eql (%svref entry 0) *clos-constructor-generation*)
+                 (eq (%svref entry 2) (%cls-eslots (%svref entry 1))))
+      (let ((class (find-class name nil)))
+        (unless (and class (%cls-finalized-p class)) (return-from %literal-constructor nil))
+        (let* ((slots (%cls-eslots class))
+               (plan (and (null (%cls-def-inits class))
+                          (%standard-init-methods-p *clos-standard-make-methods*
+                                                    (list name) (list (class-of name)))
+                          (%standard-init-methods-p *clos-standard-make-methods*
+                                                    (list class) (list (%cls-metaclass class)))
+                          (%compute-constructor-plan class
+                            (loop for k in keys append (list k nil)))))
+               (indices (when (and plan (every (lambda (ops) (and ops (null (cdr ops)))) (third plan)))
+                          (coerce (mapcar #'car (third plan)) 'simple-vector))))
+          (setq entry (vector *clos-constructor-generation* class slots indices))
+          (setf (car site) entry))))
+    (when (and (not *%clos-custom-svuc-p*) (%svref entry 3)) entry)))
+
+(defun %expand-literal-constructor (form env)
+  (declare (ignore env))
+  (let ((class (second form)) (plist (cddr form)))
+    (if (and (eq (car form) 'make-instance) (consp class) (eq (car class) 'quote)
+             (symbolp (second class)) (evenp (length plist))
+             (loop for p on plist by #'cddr always (keywordp (car p))))
+        (let ((vars (loop for p on plist by #'cddr collect (gensym "VALUE")))
+              (keys (loop for p on plist by #'cddr collect (car p)))
+              (plan (gensym "PLAN")) (slots (gensym "SLOTS"))
+              (inst (gensym "INSTANCE")) (cls (gensym "CLASS")))
+          `(let* (,@(loop for v in vars for p on plist by #'cddr collect (list v (second p)))
+                   (,plan (%literal-constructor (load-time-value (list nil)) ,class ',keys)))
+             (if ,plan
+                 (let* ((,cls (%svref ,plan 1)) (,slots (%alloc-vec 8 (%hdr-data (%svref ,plan 2)) 8))
+                        (,inst (%alloc-instance ,cls 2)))
+                   (unless (= (%hdr-data ,slots) ,(length keys))
+                     (dotimes (i (%hdr-data ,slots)) (%svset ,slots i *%clos-unbound-slot*)))
+                   ,@(loop for v in vars for i from 0
+                           collect `(%svset ,slots (%svref (%svref ,plan 3) ,i) ,v))
+                   (%inst-set ,inst 0 ,slots)
+                   (%inst-set ,inst 1 (%svref ,plan 2))
+                   (%svset ,cls 18 t)
+                   ,inst)
+                 (locally (declare (notinline make-instance))
+                   (make-instance ,class ,@(loop for k in keys for v in vars append (list k v)))))))
+        form)))
+
 (defun %default-make-instance (class &rest initargs)
   (when (and (%clos-class-p class) (eq (%cls-kind class) :built-in-class))
     (error "Cannot instantiate built-in class ~S" (%cls-name class)))
   (let* ((cls (if (symbolp class) (find-class class) class))
          (full-initargs (%merge-default-initargs cls initargs))
-         (inst (apply #'allocate-instance cls full-initargs)))
-    (%check-initargs cls full-initargs
+         (fast (and *clos-standard-init-methods* (not *%clos-custom-svuc-p*)
+                    (%try-standard-constructor cls full-initargs))))
+    (when fast (return-from %default-make-instance fast))
+    (let ((inst (apply #'allocate-instance cls full-initargs)))
+      (%check-initargs cls full-initargs
                      (list (list #'allocate-instance cls) (list #'initialize-instance inst)
                            (list #'shared-initialize inst t)))
-    (apply #'initialize-instance inst full-initargs)
-    inst))
+      (apply #'initialize-instance inst full-initargs)
+      inst)))
 
 (defun %default-change-class (inst new-class &rest initargs)
   "Mutate INST's class IN PLACE and copy matching slots!"
@@ -1395,11 +1602,11 @@
     (let* ((old-svec (%ensure-instance-up-to-date real inst))
            (old-copy-svec (%alloc-vec 8 (length old-svec) 8))
            (old-method-p (%clos-subclassp old-cls *class-method*))
-           (old-copy (%alloc-instance old-cls (if old-method-p 9 2))))
+           (old-copy (%alloc-instance old-cls (if old-method-p 10 2))))
       (when (and (%clos-subclassp new-cls *class-method*) (not old-method-p))
         (error "Cannot change ~S into a method" inst))
       (when old-method-p
-        (loop for i from 2 below 9 do (%inst-set old-copy i (%inst-ref real i))))
+        (loop for i from 2 below 10 do (%inst-set old-copy i (%inst-ref real i))))
       (dotimes (i (length old-svec))
         (%svset old-copy-svec i (svref old-svec i)))
       (%inst-set old-copy 0 old-copy-svec)
@@ -1452,6 +1659,7 @@
 ;;; ============================================================================
 
 (defun %register-short-method-combination (name operator identity-with-one-arg)
+  (when (gethash name *clos-method-combinations*) (%invalidate-all-gf-caches))
   (setf (gethash name *clos-method-combinations*)
         (list :short name operator identity-with-one-arg))
   name)
@@ -1561,6 +1769,7 @@
         (multiple-value-bind (decls doc forms) (%split-decls body t)
           (declare (ignore doc))
           `(progn
+             (when (gethash ',name *clos-method-combinations*) (%invalidate-all-gf-caches))
              (setf (gethash ',name *clos-method-combinations*)
                    (list :long ',name
                          (lambda (,gf ,methods ,options)
@@ -1630,11 +1839,11 @@
 ;;;     0: name
 ;;;     1: nreq (number of required args)
 ;;;     2: methods (list of method vectors)
-;;;     3: cache-cls0 (fast 1-entry cache: class of arg 0)
-;;;     4: cache-emf0 (fast 1-entry cache: effective method fn)
+;;;     3: single specialized argument position, or NIL
+;;;     4: last standard discriminating function
 ;;;     5: cache-ht   (hash-table: class-key -> effective method fn)
-;;;     6: has-eql-p  (t if any method uses an eql specializer)
-;;;     7: has-multi-p (t if any method specializes arg index >= 1)
+;;;     6: per-position EQL specializer tables, or NIL
+;;;     7: use the customizable applicability and effective-method protocols
 ;;;     8: gf-closure (the callable function object)
 ;;;     9: class-id-cache-vec (simple-vector indexed by class-id)
 ;;;     10: fixed-arity-p
@@ -1678,6 +1887,16 @@
           (*%clos-current-args* args)
           (*%clos-current-gf* gf))
       (apply (if (%clos-method-p next-fn) (%inst-ref next-fn 4) next-fn) args))))
+
+(defun %call-method-next (method next args new-args)
+  (let ((gf (if method (%inst-ref method 6) *%clos-current-gf*)))
+    (cond ((null next) (apply #'no-next-method gf method (or new-args args)))
+          ((functionp next)
+           (unless (equal (compute-applicable-methods gf args)
+                          (compute-applicable-methods gf new-args))
+             (error "CALL-NEXT-METHOD arguments change the applicable methods for ~S" gf))
+           (apply next new-args))
+          (t (%invoke-next-method next args gf new-args)))))
 
 (defun %spec-matches-p (spec arg arg-cls)
   (cond
@@ -1763,6 +1982,32 @@
             `(call-method ,(car order) (,@(cdr order) (make-method ,core))))
           core))))
 
+(defun %fast-method-chain (methods next arity)
+  (dolist (method (reverse methods) next)
+    (let ((fn (%inst-ref method 9)) (m method) (tail next))
+      (setq next (if (= arity 1)
+                     (lambda (a) (funcall fn m tail a))
+                     (lambda (a b) (funcall fn m tail a b)))))))
+
+(defmacro %with-auxiliary-methods (params primary before after)
+  `(lambda ,params
+     (dolist (fn ,before) (funcall fn ,@params))
+     (if ,after
+         (multiple-value-prog1 (funcall ,primary ,@params)
+           (dolist (fn ,after) (funcall fn ,@params)))
+         (funcall ,primary ,@params))))
+
+(defun %fast-effective-method (arity arounds befores primaries afters)
+  (let ((fn (%fast-method-chain primaries nil arity)))
+    (when (or befores afters)
+      (let ((primary fn)
+            (before (mapcar (lambda (m) (%fast-method-chain (list m) nil arity)) befores))
+            (after (mapcar (lambda (m) (%fast-method-chain (list m) nil arity)) (reverse afters))))
+        (setq fn (if (= arity 1)
+                     (%with-auxiliary-methods (a) primary before after)
+                     (%with-auxiliary-methods (a b) primary before after)))))
+    (%fast-method-chain arounds fn arity)))
+
 (defun %effective-method-function (gf-desc applicable)
   (let ((gf-fn (svref gf-desc 8)))
     (when (null applicable)
@@ -1776,13 +2021,12 @@
       ;; Standard method combination (:around, :before, primary, :after)
       (let ((arounds nil) (befores nil) (primaries nil) (afters nil))
         (dolist (m applicable)
-          (let ((q (%inst-ref m 2))
-                (fn (%inst-ref m 4)))
+          (let ((q (%inst-ref m 2)))
             (cond
               ((null q) (push m primaries))
               ((equal q '(:around)) (push m arounds))
-              ((equal q '(:before)) (push fn befores))
-              ((equal q '(:after)) (push fn afters))
+              ((equal q '(:before)) (push m befores))
+              ((equal q '(:after)) (push m afters))
               (t (invalid-method-error m "Invalid standard method qualifiers ~S" q)))))
         (setq arounds (nreverse arounds)
               befores (nreverse befores)
@@ -1790,6 +2034,12 @@
               afters (nreverse afters))
         (when (null primaries)
           (error "No primary method for generic function ~S" (svref gf-desc 0)))
+        (when (and (svref gf-desc 10) (member (svref gf-desc 1) '(1 2))
+                   (every (lambda (m) (functionp (%inst-ref m 9))) applicable))
+          (return-from %effective-method-function
+            (%fast-effective-method (svref gf-desc 1) arounds befores primaries afters)))
+        (setq befores (mapcar (lambda (m) (%inst-ref m 4)) befores)
+              afters (mapcar (lambda (m) (%inst-ref m 4)) afters))
         ;; Fast path: single primary method, no before/after/around!
         (when (and (null arounds) (null befores) (null afters) (null (cdr primaries)))
           (return-from %effective-method-function (%inst-ref (car primaries) 4)))
@@ -1859,54 +2109,132 @@
                 (%check-keyword-arguments (nthcdr (+ required optional) args) allowed (svref desc 0))
                 (apply fn args)))))))
 
-(defun %compute-effective-method (desc args classes)
-  (if (eq (svref desc 12) *class-standard-generic-function*)
-      (let ((methods (%compute-applicable-methods-internal desc args classes)))
-        (%checked-effective-method desc methods (%effective-method-function desc methods)))
-      (let ((gf (svref desc 8)))
-        (multiple-value-bind (methods definitive)
-            (col-mop::compute-applicable-methods-using-classes gf classes)
-          (unless definitive (setq methods (compute-applicable-methods gf args)))
-          (%checked-effective-method
-           desc methods
-           (%compile-effective-method-form
-            (col-mop::compute-effective-method gf (col-mop::generic-function-method-combination gf) methods)
-            gf))))))
+(defun %accessor-effective-method (method classes)
+  (let ((role (%inst-ref method 9)))
+    (when (member role '(:reader :writer))
+      (let* ((reader (eq role :reader))
+             (class (if reader (first classes) (second classes)))
+             (slots (%cls-eslots class))
+             (name (col-mop::slot-definition-name (%inst-ref method 7)))
+             (index (gethash name (%cls-slot-map class))))
+        (when index
+          (if reader
+              (lambda (object)
+                (if (and (not *%clos-custom-svuc-p*) (%current-instance-layout-p object class slots))
+                    (let ((v (%svref (%inst-ref object 0) index)))
+                      (if (eq v *%clos-unbound-slot*) (values (slot-unbound class object name)) v))
+                    (slot-value object name)))
+              (lambda (v object)
+                (if (and (not *%clos-custom-svuc-p*) (%current-instance-layout-p object class slots))
+                    (%svset (%inst-ref object 0) index v)
+                    (setf (slot-value object name) v)))))))))
 
-(defun %gf-cache-set (gf-desc cid emf)
-  (declare (type fixnum cid))
-  (let* ((cvec (svref gf-desc 9))
-         (len (%hdr-data cvec)))
-    (declare (type fixnum len))
-    (when (>= cid len)
-      (let* ((new-len (max (+ cid 16) (* len 2)))
-             (nv (%alloc-vec 8 new-len 8)))
-        (dotimes (i len) (%svset nv i (svref cvec i)))
-        (%svset gf-desc 9 nv)
-        (setq cvec nv)))
-    (%svset cvec cid emf)))
+(defun %standard-effective-method (desc args classes)
+  (let ((methods (%compute-applicable-methods-internal desc args classes)))
+    (%checked-effective-method
+     desc methods
+     (or (and methods (null (cdr methods)) (eq (car (svref desc 13)) 'standard)
+              (%accessor-effective-method (car methods) classes))
+         (%effective-method-function desc methods)))))
 
-(defun %gf-dispatch-slow (gf-desc args)
-  (let* ((nreq (svref gf-desc 1))
-         (arg-classes nil))
-    (let ((p args))
-      (dotimes (i nreq)
-        (push (class-of (car p)) arg-classes)
-        (setq p (cdr p))))
-    (setq arg-classes (nreverse arg-classes))
-    (let ((emf (%compute-effective-method gf-desc args arg-classes)))
-      (unless (svref gf-desc 6)
-        (cond
-          ((and (>= nreq 1) (not (svref gf-desc 7)))
-           (let ((c0 (car arg-classes)))
-             (%svset gf-desc 3 c0)
-             (%svset gf-desc 4 emf)
-             (%gf-cache-set gf-desc (%cls-id c0) emf)
-             (setf (gethash c0 (svref gf-desc 5)) emf)))
-          ((= nreq 2)
-           (let ((key (+ (* (%cls-id (first arg-classes)) 65536)
-                         (%cls-id (second arg-classes)))))
-             (setf (gethash key (svref gf-desc 5)) emf)))))
+(defun %mop-effective-method (desc args classes)
+  (let ((gf (svref desc 8)))
+    (multiple-value-bind (methods definitive)
+        (col-mop::compute-applicable-methods-using-classes gf classes)
+      (unless definitive (setq methods (compute-applicable-methods gf args)))
+      (values
+       (%checked-effective-method
+        desc methods
+        (%compile-effective-method-form
+         (col-mop::compute-effective-method gf (col-mop::generic-function-method-combination gf) methods)
+         gf))
+       definitive))))
+
+(defun %cache-vector-set (vector index value)
+  (declare (type fixnum index))
+  (let ((len (length vector)))
+    (when (>= index len)
+      (let ((new (%alloc-vec 8 (max (+ index 1) (* 2 len)) 8)))
+        (dotimes (i len) (%svset new i (svref vector i)))
+        (setq vector new)))
+    (%svset vector index value)
+    vector))
+
+(defmacro %cache-vector-ref (vector index)
+  `(when (< (the fixnum ,index) (the fixnum (%hdr-data ,vector))) (%svref ,vector ,index)))
+
+(defmacro %dispatch-class (arg)
+  `(if (%instancep ,arg)
+       (let ((layout (%inst-layout ,arg)))
+         (if (and (simple-vector-p layout) (= (%hdr-data layout) 19)
+                  (eq (%svref layout 0) :%clos-class)) layout (class-of ,arg)))
+       (class-of ,arg)))
+
+(defun %gf-unary-emf (gf arg)
+  (let* ((position (%svref gf 3))
+         (tables (%svref gf 6))
+         (entry (when tables (gethash arg (%specializer-table (%svref tables position) arg))))
+         (class (%dispatch-class arg))
+         (id (%svref class 9))
+         (cache (%svref gf 9)))
+    (if entry
+        (when (eq class (second entry)) (third entry))
+        (%cache-vector-ref cache id))))
+
+(defun %gf-binary-emf (gf a b)
+  (let* ((cache (%svref gf 9))
+         (i (%svref (%dispatch-class a) 9))
+         (row (%cache-vector-ref cache i)))
+    (when row
+      (let ((j (%svref (%dispatch-class b) 9))
+            (last (car row)))
+        (if (eql j (car last))
+            (cdr last)
+            (gethash j (cdr row)))))))
+
+(defun %gf-dispatch-slow (gf args)
+  (let* ((nreq (svref gf 1))
+         (classes (loop for arg in args repeat nreq collect (class-of arg)))
+         (cache (svref gf 9))
+         (pos (and (<= nreq 2) (svref gf 3)))
+         (tables (svref gf 6)))
+    ;; A custom discriminating protocol may depend on any argument value.
+    (when (svref gf 7)
+      (let* ((key (mapcar #'%cls-id classes)) (table (svref gf 5)) (hit (gethash key table)))
+        (when hit (return-from %gf-dispatch-slow (apply hit args)))
+        ;; Ground recursive protocol calls while computing their own effective method.
+        (when (member gf *clos-computing-effective-methods*)
+          (return-from %gf-dispatch-slow (apply (%standard-effective-method gf args classes) args)))
+        (multiple-value-bind (emf definitive)
+            (let ((*clos-computing-effective-methods* (cons gf *clos-computing-effective-methods*)))
+              (%mop-effective-method gf args classes))
+          (when (and definitive (eq cache (svref gf 9))) (setf (gethash key table) emf))
+          (return-from %gf-dispatch-slow (apply emf args)))))
+    (let* ((binary (and (= nreq 2) (null tables) (null pos)))
+           (key (unless (or pos binary)
+                  (loop for class in classes for arg in args for i from 0
+                        for table = (and tables (svref tables i))
+                        collect (%cls-id class)
+                        when table collect (car (gethash arg (%specializer-table table arg))))))
+           (emf (or (and (not pos) (not binary) (gethash key (svref gf 5)))
+                    (%standard-effective-method gf args classes))))
+      (unless (eq cache (svref gf 9)) (return-from %gf-dispatch-slow (apply emf args)))
+      (cond (pos
+             (let* ((class (nth pos classes))
+                    (entry (and tables (let ((arg (nth pos args)))
+                                         (gethash arg (%specializer-table (svref tables pos) arg))))))
+               (if entry
+                   (setf (cdr entry) (list class emf))
+                   (%svset gf 9 (%cache-vector-set (svref gf 9) (%cls-id class) emf)))))
+            (binary
+             (let* ((cache (svref gf 9))
+                    (id (%cls-id (first classes)))
+                    (j (%cls-id (second classes)))
+                    (row (or (%cache-vector-ref cache id) (cons nil (make-hash-table :test 'eql)))))
+               (setf (gethash j (cdr row)) emf)
+               (setf (car row) (cons j emf))
+               (%svset gf 9 (%cache-vector-set cache id row))))
+            (t (setf (gethash key (svref gf 5)) emf)))
       (apply emf args))))
 
 (defun %install-gf-function (name fn)
@@ -1916,114 +2244,34 @@
         (%sym-set-fn name fn)))
   fn)
 
+(defmacro %gf-trampoline-body (gf required rest)
+  (let* ((a (first required)) (b (second required))
+         (args (if rest `(list* ,@required ,rest) `(list ,@required))))
+    `(let ((emf (unless (%svref ,gf 7)
+                  ,(if b
+                       `(cond ((%svref ,gf 3)
+                               (%gf-unary-emf ,gf (if (zerop (%svref ,gf 3)) ,a ,b)))
+                              ((null (%svref ,gf 6)) (%gf-binary-emf ,gf ,a ,b)))
+                       `(%gf-unary-emf ,gf ,a)))))
+       (if emf
+           ,(if rest `(apply emf ,@required ,rest) `(funcall emf ,@required))
+           (%gf-dispatch-slow ,gf ,args)))))
+
 (defun %make-gf-trampoline (gf nreq fixed-arity-p)
-  (cond
-    ((and (= nreq 1) fixed-arity-p)
-     (lambda (a0)
-       (locally
-           (declare (optimize (speed 3) (safety 0)))
-         (if (and (null (svref gf 6)) (null (svref gf 7)) (%instancep a0))
-             (let ((lay (%inst-layout a0)))
-               (if (and (simple-vector-p lay) (eq (svref lay 0) :%clos-class))
-                   (let ((cid (svref lay 9))
-                         (cvec (svref gf 9)))
-                     (declare (type fixnum cid))
-                     (if (< cid (%hdr-data cvec))
-                         (let ((emf (svref cvec cid)))
-                           (if emf
-                               (funcall emf a0)
-                               (%gf-dispatch-slow gf (list a0))))
-                         (%gf-dispatch-slow gf (list a0))))
-                   (%gf-dispatch-slow gf (list a0))))
-             (if (and (null (svref gf 6)) (null (svref gf 7)))
-                 (let* ((c0 (class-of a0))
-                        (cid (svref c0 9))
-                        (cvec (svref gf 9)))
-                   (declare (type fixnum cid))
-                   (if (< cid (%hdr-data cvec))
-                       (let ((emf (svref cvec cid)))
-                         (if emf
-                             (funcall emf a0)
-                             (%gf-dispatch-slow gf (list a0))))
-                       (%gf-dispatch-slow gf (list a0))))
-                 (%gf-dispatch-slow gf (list a0)))))))
-    ((= nreq 1)
-     (lambda (a0 &rest more)
-       (locally
-           (declare (optimize (speed 3) (safety 0)))
-         (if (and (null (svref gf 6)) (null (svref gf 7)))
-             (let* ((c0 (if (%instancep a0)
-                            (let ((lay (%inst-layout a0)))
-                              (if (and (simple-vector-p lay) (eq (svref lay 0) :%clos-class))
-                                  lay
-                                  (class-of a0)))
-                            (class-of a0)))
-                    (cid (svref c0 9))
-                    (cvec (svref gf 9)))
-               (declare (type fixnum cid))
-               (let ((emf (if (< cid (%hdr-data cvec)) (svref cvec cid) nil)))
-                 (if emf
-                     (if more (apply emf a0 more) (funcall emf a0))
-                     (%gf-dispatch-slow gf (cons a0 more)))))
-             (%gf-dispatch-slow gf (cons a0 more))))))
-    ((and (= nreq 2) fixed-arity-p)
-     (lambda (a0 a1)
-       (locally
-           (declare (optimize (speed 3) (safety 0)))
-         (if (null (svref gf 6))
-             (if (null (svref gf 7))
-                 (let* ((c0 (if (%instancep a0)
-                                (let ((lay (%inst-layout a0)))
-                                  (if (and (simple-vector-p lay) (eq (svref lay 0) :%clos-class))
-                                      lay
-                                      (class-of a0)))
-                                (class-of a0)))
-                        (cid (svref c0 9))
-                        (cvec (svref gf 9)))
-                   (declare (type fixnum cid))
-                   (let ((emf (if (< cid (%hdr-data cvec)) (svref cvec cid) nil)))
-                     (if emf
-                         (funcall emf a0 a1)
-                         (%gf-dispatch-slow gf (list a0 a1)))))
-                 (let* ((key (+ (* (%cls-id (class-of a0)) 65536)
-                                (%cls-id (class-of a1))))
-                        (emf (gethash key (svref gf 5))))
-                   (if emf
-                       (funcall emf a0 a1)
-                       (%gf-dispatch-slow gf (list a0 a1)))))
-             (%gf-dispatch-slow gf (list a0 a1))))))
-    ((= nreq 2)
-     (lambda (a0 a1 &rest more)
-       (locally
-           (declare (optimize (speed 3) (safety 0)))
-         (if (null (svref gf 6))
-             (if (null (svref gf 7))
-                 (let* ((c0 (class-of a0))
-                        (cid (svref c0 9))
-                        (cvec (svref gf 9)))
-                   (declare (type fixnum cid))
-                   (let ((emf (if (< cid (%hdr-data cvec)) (svref cvec cid) nil)))
-                     (if emf
-                         (if more (apply emf a0 a1 more) (funcall emf a0 a1))
-                         (%gf-dispatch-slow gf (cons a0 (cons a1 more))))))
-                 (let* ((key (+ (* (%cls-id (class-of a0)) 65536)
-                                (%cls-id (class-of a1))))
-                        (emf (gethash key (svref gf 5))))
-                   (if emf
-                       (if more (apply emf a0 a1 more) (funcall emf a0 a1))
-                       (%gf-dispatch-slow gf (cons a0 (cons a1 more))))))
-             (%gf-dispatch-slow gf (cons a0 (cons a1 more)))))))
-    (t
+  (%svset gf 4
+   (case nreq
+    (1 (if fixed-arity-p
+           (lambda (a) (%gf-trampoline-body gf (a) nil))
+           (lambda (a &rest more) (%gf-trampoline-body gf (a) more))))
+    (2 (if fixed-arity-p
+           (lambda (a b) (%gf-trampoline-body gf (a b) nil))
+           (lambda (a b &rest more) (%gf-trampoline-body gf (a b) more))))
+    (otherwise
      (lambda (&rest args)
-       (when (< (length args) nreq)
-         (error 'simple-program-error
-                :format-control "Too few arguments to generic function ~S: expected at least ~D, got ~D"
-                :format-arguments (list (svref gf 0) nreq (length args))))
-       (when (and fixed-arity-p (> (length args) nreq))
-         (error 'simple-program-error
-                :format-control "Too many arguments to generic function ~S: expected ~D, got ~D"
-                :format-arguments (list (svref gf 0) nreq (length args))))
-       (%gf-dispatch-slow gf args)))))
+       (when (or (< (length args) nreq) (and fixed-arity-p (> (length args) nreq)))
+         (error 'simple-program-error :format-control "Invalid argument count for generic function ~S"
+                :format-arguments (list (svref gf 0))))
+       (%gf-dispatch-slow gf args))))))
 
 (defvar *%clos-strict-gf* nil)
 
@@ -2057,11 +2305,10 @@
       (%svset gf 0 name)
       (%svset gf 1 nreq)
       (%svset gf 2 nil)
-      (%svset gf 3 nil)
-      (%svset gf 4 nil)
-      (%svset gf 5 (make-hash-table :test 'eql))
+      (%svset gf 3 (and (plusp nreq) 0))
+      (%svset gf 5 (make-hash-table :test 'equal))
       (%svset gf 6 nil)
-      (%svset gf 7 nil)
+      (%svset gf 7 (not (eq gfc *class-standard-generic-function*)))
       (%svset gf 9 (%alloc-vec 8 64 8))
       (%svset gf 10 fixed-arity-p)
       (%svset gf 11 lambda-list)
@@ -2097,18 +2344,21 @@
     (t (error "DEFMETHOD: invalid specializer ~S" spec))))
 
 (defun %gf-recompute-flags (gf)
-  (%svset gf 6 nil)
-  (%svset gf 7 nil)
-  (dolist (m (svref gf 2))
-    (let ((idx 0))
-      (dolist (sp (%inst-ref m 3))
-        (when (%eql-spec-p sp) (%svset gf 6 t))
-        (when (and (> idx 0) (not (eq sp *class-t*))) (%svset gf 7 t))
-        (setq idx (+ idx 1)))))
-  (%svset gf 3 nil)
-  (%svset gf 4 nil)
-  (%svset gf 9 (%alloc-vec 8 64 8))
-  (clrhash (svref gf 5)))
+  ;; A single specialized position needs just one class-indexed vector.
+  ;; EQL entries keep the object's class too, since CHANGE-CLASS preserves EQ.
+  (let ((positions nil) (tables nil) (serial 0) (nreq (svref gf 1)))
+    (dolist (m (svref gf 2))
+      (loop for sp in (%inst-ref m 3) for i from 0 do
+        (unless (eq sp *class-t*) (pushnew i positions))
+        (when (%eql-spec-p sp)
+          (unless tables (setq tables (make-array nreq :initial-element nil)))
+          (unless (svref tables i) (%svset tables i (%make-specializer-tables)))
+          (setf (gethash (svref sp 1) (%specializer-table (svref tables i) (svref sp 1))) (list (incf serial))))))
+    (%svset gf 3 (when (and (plusp nreq) (null (cdr positions))) (or (car positions) 0)))
+    (%svset gf 6 tables)
+    (if (assoc gf *clos-dispatch-protocols*)
+        (%invalidate-all-gf-caches)
+        (%clear-gf-cache gf))))
 
 (defun %parse-ll-shape (ll)
   "Return (values nreq nopt has-rest has-key key-names has-aok) for congruence checks."
@@ -2166,7 +2416,7 @@
       (when (eq arg '&key) (return (nreverse result))))))
 
 (defun %add-method (name qualifiers raw-specs fn &optional (fixed-arity-p t) lambda-list
-                                                       role slot doc processed-p extra-initargs)
+                                                       role slot doc processed-p extra-initargs fast-entry)
   (let* ((nreq (length raw-specs))
          (ll (if *%clos-protocol-ready* (col-mop::extract-lambda-list lambda-list) lambda-list))
          (gf (or (gethash name *clos-generic-functions*)
@@ -2186,19 +2436,16 @@
                                   (when doc (list :documentation doc))
                                   (when role (list :slot-definition slot))
                                   extra-initargs))))
-    ;; Track custom slot-value-using-class methods!
-    (when (member name '(col-mop::slot-value-using-class
-                         (setf col-mop::slot-value-using-class)
-                         col-mop::slot-boundp-using-class
-                         col-mop::slot-makunbound-using-class)
-                  :test #'equal)
-      (setq *%clos-custom-svuc-p* t))
     (if *%clos-protocol-ready*
         (let* ((class (case role
                         (:reader (apply #'col-mop::reader-method-class (car (last specs)) slot initargs))
                         (:writer (apply #'col-mop::writer-method-class (car (last specs)) slot initargs))
                         (otherwise (col-mop::generic-function-method-class function))))
                (method (apply #'make-instance class initargs)))
+          (when (and (eq processed (%inst-ref method 8))
+                     (member class (list *class-standard-method* *class-standard-reader-method*
+                                         *class-standard-writer-method*)))
+            (%inst-set method 9 (or role fast-entry)))
           (add-method function method)
           method)
         (let ((method (%allocate-method *class-standard-method* nil)))
@@ -2208,6 +2455,7 @@
           (%inst-set method 5 ll)
           (%inst-set method 6 function)
           (%inst-set method 8 processed)
+          (%inst-set method 9 fast-entry)
           (%svset gf 2 (cons method (svref gf 2)))
           (dolist (sp specs) (pushnew method (gethash sp *clos-direct-methods*)))
           (%gf-recompute-flags gf)
@@ -2406,23 +2654,28 @@
                  (nreverse method-forms))
        (fdefinition ',name))))
 
-(defmacro %define-method-function (name qualifiers specs raw-lambda fixed-p sll doc &environment env)
+(defmacro %define-method-function (name qualifiers specs raw-lambda fixed-p sll doc
+                                  &optional entry entry-form &environment env)
   (let* ((cold-p (let ((pkg (find-package "COL-COMP")))
                    (and pkg
                         (let ((sym (find-symbol "*COLD-COMPILING*" pkg)))
                           (and sym (boundp sym) (symbol-value sym))))))
          (gf (and (not cold-p)
                   (boundp '*%clos-protocol-ready*) *%clos-protocol-ready*
-                  (gethash (second name) *clos-generic-functions*))))
-    (if gf
-        (multiple-value-bind (form initargs)
-            (col-mop::make-method-lambda (svref gf 8)
-                                         (col-mop::class-prototype
-                                          (col-mop::generic-function-method-class (svref gf 8)))
-                                         raw-lambda env)
-          `(%add-method ,name ,qualifiers ,specs ,form ,fixed-p ,sll nil nil ,doc t
-                        (list ,@initargs)))
-        `(%add-method ,name ,qualifiers ,specs ,raw-lambda ,fixed-p ,sll nil nil ,doc))))
+                  (gethash (second name) *clos-generic-functions*)))
+         (method-lambda (if (and gf entry) (subst entry-form entry raw-lambda) raw-lambda)))
+    (multiple-value-bind (form initargs)
+        (when gf
+          (col-mop::make-method-lambda (svref gf 8)
+                                       (col-mop::class-prototype
+                                        (col-mop::generic-function-method-class (svref gf 8)))
+                                       method-lambda env))
+      (let ((standard (or (null gf)
+                          (equal form `(lambda (args next) (%standard-method-function ,method-lambda args next))))))
+        `(let (,@(when (and standard entry) `((,entry ,entry-form))))
+           (%add-method ,name ,qualifiers ,specs ,(if standard raw-lambda form)
+                        ,fixed-p ,sll nil nil ,doc ,(not standard) (list ,@initargs)
+                        ,(when standard entry)))))))
 
 (defmacro defmethod (name &rest rest)
   (let ((qualifiers nil)
@@ -2487,19 +2740,34 @@
                                                (block ,bname ,@forms))
                                              ,meth-args))))
                                 ,fixed-p ',sll ,doc))
-                `(%define-method-function ',name ',qualifiers (list ,@(nreverse spec-exprs))
+                (if fixed-p
+                    (let ((entry (gensym "METHOD-ENTRY")) (method (gensym "METHOD"))
+                          (args (mapcar (lambda (v) (declare (ignore v)) (gensym "ARG")) rev-ll)))
+                      `(%define-method-function ',name ',qualifiers (list ,@(nreverse spec-exprs))
+                         (lambda ,rev-ll
+                           (funcall ,entry *%clos-current-method* *%clos-next-methods* ,@rev-ll))
+                         t ',sll ,doc ,entry
+                         (lambda (,method ,cnm-next ,@args)
+                           (let ,(mapcar #'list rev-ll args)
+                             ,@decls
+                             (flet ((next-method-p () (not (null ,cnm-next)))
+                                    (call-next-method (&rest new-args)
+                                      (if (and (functionp ,cnm-next) (null new-args))
+                                          (funcall ,cnm-next ,@args)
+                                          (%call-method-next ,method ,cnm-next (list ,@args) new-args))))
+                               (block ,bname ,@forms))))))
+                    `(%define-method-function ',name ',qualifiers (list ,@(nreverse spec-exprs))
                               (lambda ,rev-ll
                                 ,@decls
                                 (let ((,cnm-next *%clos-next-methods*)
                                       (,cnm-args *%clos-current-args*)
                                       (,cnm-gf *%clos-current-gf*))
                                   (setq *%clos-next-methods* nil)
-                                  (flet ((next-method-p ()
-                                           (not (null ,cnm-next)))
+                                  (flet ((next-method-p () (not (null ,cnm-next)))
                                          (call-next-method (&rest %cnm-new-args)
                                            (%invoke-next-method ,cnm-next ,cnm-args ,cnm-gf %cnm-new-args)))
                                     (block ,bname ,@forms))))
-                              ,fixed-p ',sll ,doc))))))))
+                              ,fixed-p ',sll ,doc)))))))))
 
 ;;; ============================================================================
 ;;; Standard CLOS Generic Functions
@@ -2688,6 +2956,7 @@
   (%inst-set method 5 lambda-list)
   (%inst-set method 7 slot-definition)
   (%inst-set method 8 function)
+  (%inst-set method 9 nil)
   (when documentation (setf (gethash method *clos-documentation*) documentation))
   (%inst-set method 4 (lambda (&rest arguments)
                      (let ((*%clos-current-gf* (%inst-ref method 6))
@@ -2822,9 +3091,10 @@
 (defgeneric col-mop::compute-discriminating-function (gf))
 (defmethod col-mop::compute-discriminating-function ((gf generic-function))
   (let ((d (%gf-desc-of gf)))
-    (%make-gf-trampoline d (svref d 1) (svref d 10))))
+    (or (svref d 4) (%make-gf-trampoline d (svref d 1) (svref d 10)))))
 
 (defun %update-discriminator (gf)
+  (%svset (%gf-desc-of gf) 4 nil)
   (col-mop::set-funcallable-instance-function gf (col-mop::compute-discriminating-function gf)))
 
 (defmethod shared-initialize :after ((gf generic-function) slot-names &rest args
@@ -3178,13 +3448,14 @@
 (defmethod col-mop::compute-effective-method ((gf generic-function) mc methods)
   (%effective-method-form gf (gethash mc *clos-combination-specs*) methods))
 
+(defmacro %standard-method-function (function args next)
+  `(let ((*%clos-current-args* ,args) (*%clos-next-methods* ,next))
+     (apply ,function ,args)))
+
 (defgeneric col-mop::make-method-lambda (gf method lambda-expr env))
 (defmethod col-mop::make-method-lambda ((gf generic-function) (method standard-method) lambda-expr env)
   (declare (ignore gf method env))
-  (values `(lambda (args next)
-             (let ((*%clos-current-args* args) (*%clos-next-methods* next))
-               (apply ,lambda-expr args)))
-          nil))
+  (values `(lambda (args next) (%standard-method-function ,lambda-expr args next)) nil))
 
 ;;; ============================================================================
 ;;; Export All AMOP Symbols from COL-MOP
@@ -3250,4 +3521,28 @@
                  col-mop::reader-method-class col-mop::writer-method-class))
     (export sym mop-pkg)))
 
+(setq *clos-standard-init-methods*
+      (list (list #'allocate-instance (find-method #'allocate-instance nil (list *class-class*)))
+            (cons #'initialize-instance (copy-list (svref (%gf-desc-of #'initialize-instance) 2)))
+            (list #'shared-initialize
+                  (find-method #'shared-initialize nil (list *class-standard-object* *class-t*))
+                  (find-method #'shared-initialize nil (list *class-t* *class-t*)))))
+(setq *clos-dispatch-protocols*
+      (mapcar (lambda (gf)
+                (let ((d (%gf-desc-of gf))) (cons d (first (svref d 2)))))
+              (list #'col-mop::compute-applicable-methods-using-classes #'compute-applicable-methods
+                    #'col-mop::compute-effective-method #'col-mop::generic-function-method-combination)))
+(setq *clos-standard-make-methods*
+      (list #'make-instance
+            (find-method #'make-instance nil (list *class-class*))
+            (find-method #'make-instance nil (list *class-symbol*))))
 (setq *%clos-protocol-ready* t)
+(setf (compiler-macro-function 'make-instance) #'%expand-literal-constructor)
+
+(setf (compiler-macro-function 'slot-value)
+      (lambda (form env)
+        (declare (ignore env))
+        (if (and (eq (car form) 'slot-value) (= (length form) 3)
+                 (consp (third form)) (eq (car (third form)) 'quote) (symbolp (second (third form))))
+            `(%cached-slot-value ,(second form) ,(third form) (load-time-value (list nil)))
+            form)))
