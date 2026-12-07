@@ -383,20 +383,10 @@
 
 (defun - (number &rest more)
   (if (null more)
-      (%sub2 0 number)
+      (if (%fixnump number) (- 0 (the fixnum number)) (%sub2 0 number))
       (let ((acc number))
         (dolist (n more acc)
           (setq acc (%sub2 acc n))))))
-
-(defun %minus-compiler-macro (form env)
-  (declare (ignore env))
-  (if (and (cdr form) (null (cddr form)))
-      (let ((n (gensym)))
-        `(let ((,n ,(second form)))
-           (if (%fixnump ,n) (- 0 (the fixnum ,n)) (%sub2 0 ,n))))
-      form))
-
-(setf (compiler-macro-function '-) #'%minus-compiler-macro)
 
 (defun * (&rest numbers)
   (let ((acc (if numbers (car numbers) 1)))
@@ -552,17 +542,6 @@
   (let ((best n))
     (dolist (x more best)
       (when (< x best) (setq best x)))))
-
-(defun %min-max-compiler-macro (form env)
-  (declare (ignore env))
-  (if (= (length form) 3)
-      (let ((a (gensym)) (b (gensym)))
-        `(let ((,a ,(second form)) (,b ,(third form)))
-           (if (,(if (eq (car form) 'max) '> '<) ,b ,a) ,b ,a)))
-      form))
-
-(setf (compiler-macro-function 'min) #'%min-max-compiler-macro)
-(setf (compiler-macro-function 'max) #'%min-max-compiler-macro)
 
 (defun gcd (&rest integers)
   (let ((acc 0))
@@ -1646,7 +1625,10 @@
 (defun %logcount-compiler-macro (form env)
   (let ((arg (second form)))
     (if (and (null (cddr form)) (consp arg) (eq (car arg) 'logand)
-             (= (length arg) 3) (not (assoc 'logand (caddr env))))
+             (= (length arg) 3)
+             (not (typep (second arg) '(integer 0 #x3fffffffffffffff)))
+             (not (typep (third arg) '(integer 0 #x3fffffffffffffff)))
+             (not (assoc 'logand (caddr env))))
         (let* ((left (second arg))
                (shifted (and (consp left) (eq (car left) 'ash) (= (length left) 3)
                              (not (assoc 'ash (caddr env)))))
