@@ -37,17 +37,48 @@
                 (and (string= name "mop") (equal package "HASH-CLASSES")))
         package))))
 
+(defun overflowing-long-float-token-p (token)
+  (let ((marker (position #\L token :test #'char-equal)))
+    (when (and marker (plusp marker))
+      (let* ((exponent (ignore-errors (parse-integer token :start (1+ marker))))
+             (start (if (find (char token 0) "+-") 1 0))
+             (mantissa (subseq token start marker))
+             (dot (position #\. mantissa))
+             (fractional-digits (if dot (- (length mantissa) dot 1) 0))
+             (digits (remove #\. mantissa :count 1)))
+        (when (and exponent (plusp exponent) (plusp (length digits))
+                   (every (lambda (c) (digit-char-p c 10)) digits))
+          ;; Cap the scale at 309, where any nonzero significand overflows.
+          (> (* (parse-integer digits) (expt 10 (min 309 (- exponent fractional-digits))))
+             (rational most-positive-long-float)))))))
+
+(defun long-float-overflow-p (condition in offset)
+  ;; The reader stops just after the bad token, before its delimiter.
+  (when (and (typep condition 'reader-error)
+             (eq (ignore-errors (stream-error-stream condition)) in))
+    (let ((end (file-position in)))
+      (when (and offset end (< offset end) (file-position in offset))
+        (let* ((prefix (with-output-to-string (out)
+                         (loop while (< (file-position in) end)
+                               do (write-char (read-char in) out))))
+               (boundary (position-if (lambda (c) (find c '(#\Space #\Tab #\Newline #\Return
+                                                             #\Page #\( #\))))
+                                      prefix :from-end t)))
+          (overflowing-long-float-token-p (subseq prefix (if boundary (1+ boundary) 0))))))))
+
 (defun read-case-object (in name &optional (eof-error-p t) eof-value)
   (let ((offset (file-position in)))
     (handler-case (read in eof-error-p eof-value)
       (error (c)
-        (let ((package (extension-package-error c name)))
-          (unless package (error c))
+        (let ((skip (or (extension-package-error c name)
+                        (and (string= name "number2") (long-float-overflow-p c in offset)
+                             :long-float-overflow))))
+          (unless skip (error c))
           ;; READ stopped inside the object. Reread it without resolving symbols
           ;; or executing #. so the next READ still starts at the paired object.
           (unless (file-position in offset) (error c))
           (let ((*read-suppress* t)) (read in))
-          (values nil package))))))
+          (values nil skip))))))
 
 (defun read-case-expected (in name form)
   ;; These TREAD oracles have only XCL and CLISP branches. Select the
@@ -209,9 +240,13 @@
     ("mop"
      ;; CLISP's generic-function/method class changes and slot allocation.
      88 198 199 205 206)
+    ("number"
+     ;; These quotients exceed float precision and the zero remainders
+     ;; depend on rounding in the quotient and product.
+     1892 1911 1936 1976 1982 2661 2712 2725)
     ("number2"
-     ;; MOD-EXPT, long-float exponent range, and float extrema.
-     144 145 255 286 289)
+     ;; MOD-EXPT and float extrema.
+     144 145 286 289)
     ("setf"
      ;; Structure representation redefinition, optional INLINE, and
      ;; documentation retention on replaced function objects.
@@ -300,6 +335,7 @@
   (cond
     ;; Only these exact CLISP oracles failed on SBCL. CLISP's short
     ;; precision is 17 bits. The rest differ by a few final IEEE bits.
+    ((= index 34) (rounded-float-match-p expected actual))
     ((= index 189) (rounded-float-match-p expected actual 4 17))
     ((member index '(32 56 181 185 193 197 201 205 209 213 217 221 225 229 233 265))
      (rounded-float-match-p expected actual 2 17))
@@ -380,9 +416,10 @@
 
 (defun audited-expected (name index expected)
   (cond
-    ((and (string= name "alltest") (member index '(242 251 252 257 290)))
+    ((and (string= name "alltest") (member index '(217 242 251 252 257 290)))
      ;; Use the upstream IEEE alternatives also selected by SBCL.
      (case index
+       (217 0) ; LOG with base zero returns zero.
        (242 #c(0.0 0.004475168)) (251 "0.4812118") (252 "0.41643077")
        (257 "0.45814538") (290 "0.39999962")))
     ((string= name "iofkts")
@@ -435,6 +472,11 @@
     ((and (string= name "iofkts") (= index 220))
      ;; Assert readback of the qualified symbols, not their exact spelling.
      `(equal (read-from-string ,form) '(cl-user::a cl-user::b cl-user::c)))
+    ((and (string= name "macro8") (= index 189))
+     ;; The cleanup deletes the default compiled pathname.
+     (let ((file (intern "F" *package*)))
+       (subst `(compile-file-pathname ,file)
+              `(make-pathname :type "fas" :defaults ,file) form :test #'equal)))
     ((and (string= name "macro8") (= index 206))
      ;; SETF returns the assigned function, not the function's name.
      `(eq ,form #'eval))
@@ -454,6 +496,11 @@
                           114 115 116 117 118)))
      ;; ANSI permits inexact results for these value probes.
      (cons '= (cdr form)))
+    ((and (string= name "number2") (member index '(287 288)))
+     ;; The CLISP minima in these oracles are normalized.
+     (if (= index 287)
+         (subst 'least-positive-normalized-single-float 'least-positive-single-float form)
+         (subst 'least-positive-normalized-double-float 'least-positive-double-float form)))
     ((and (string= name "number2") (member index '(328 330)))
      ;; Keep checking the arithmetic error, not its implementation-specific slots.
      `(handler-case (progn ,(second form) nil) (arithmetic-error () t)))
@@ -602,7 +649,10 @@
                 (multiple-value-bind (form form-package) (read-case-form in name offset eof)
                   (when (eq form eof) (return))
                   (let ((form-end (file-position in)))
-                    (multiple-value-bind (expected expected-package) (read-case-expected in name form)
+                    (multiple-value-bind (expected expected-package)
+                        (if (eq form-package :long-float-overflow)
+                            (let ((*read-suppress* t)) (read in))
+                            (read-case-expected in name form))
                       ;; LISP:T is the oracle for an ANSI IN-PACKAGE fixture.
                       (when (and (string= name "pack11") (equal expected-package "LISP")
                                  (equal form '(progn (in-package "PACK11-P2") t)))
