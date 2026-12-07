@@ -53,7 +53,10 @@
                  ((eq block-name :raw) raw-body)
                  ((or block-name name) (wrap-defun-body (or block-name name) raw-body))
                  (t raw-body))))
-    (let ((*jit-runtime-mode* t)
+    (let ((definition-env *macrolet-definition-env*)
+          (*macrolet-definition-env* nil)
+          (*analysis-active* nil)
+          (*jit-runtime-mode* t)
           (*compile-macros* *jit-macros*)
           (*compile-specials* *jit-specials*)
           (*compile-constants* *jit-constants*)
@@ -63,7 +66,9 @@
           (*compile-struct-setters* *jit-struct-setters*)
           (*compile-struct-constructors* *jit-struct-constructors*)
           (*compile-key-fast-fns* *jit-key-fast-fns*))
-      (let ((unit (compile-lambda-to-unit name ll body)))
+      (let ((unit (if definition-env
+                      (compile-lambda-to-unit name ll body definition-env)
+                      (compile-lambda-to-unit name ll body))))
         (jit-materialize-func unit)))))
 
 #+col

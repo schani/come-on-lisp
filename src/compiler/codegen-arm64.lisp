@@ -2163,7 +2163,7 @@ must materialize (x0=val, x6=1) before branching."
                  (asm-bind-label buf slow-lbl)
                  (emit-cold-stub-call ctx insn
                                       (lambda () (emit-setup-call-args ctx (list a b)))
-                                      2 'col::%aref1 rd)
+                                      2 'cl:aref rd)
                  (emit-b buf done-lbl))
                (cg-ctx-cold-stubs ctx))))
       (:aset-generic

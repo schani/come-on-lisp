@@ -154,21 +154,17 @@
                        (setf (gethash obj ht) n)
                        n)))))))
         (let* ((eq-ht (or (and cmap (cdr cmap))
-                          (let ((ht (make-hash-table :test 'equal)))
+                          (let ((ht (make-hash-table :test 'eql)))
                             (if cmap
                                 (setf (cdr cmap) ht)
                                 (setf (ir-func-const-map fn) (cons nil ht)))
                             ht)))
-               (key (cond
-                      ((or (typep obj 'fixnum) (stringp obj)) obj)
-                      ((numberp obj) (list :num (type-of obj) obj))
-                      (t (list :obj obj))))
-               (existing (gethash key eq-ht)))
+               (existing (gethash obj eq-ht)))
           (if existing
               existing
               (progn
                 (vector-push-extend obj consts)
-                (setf (gethash key eq-ht) n)
+                (setf (gethash obj eq-ht) n)
                 n))))))
 
 (defun ir-terminator-op-p (op)

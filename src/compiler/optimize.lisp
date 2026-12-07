@@ -691,9 +691,6 @@
                           (setf new-ty :double-float))
                          ((and (eq t1 :double-float) (eq t0 :fixnum))
                           (setf new-ty :double-float))
-                         ((and (eq t0 :fixnum) (eq t1 :fixnum)
-                               (or (>= (ir-func-speed fn) 3) (= (ir-func-safety fn) 0)))
-                          (setf new-ty :fixnum))
                          ((and (type-subtypep t0 :integer) (type-subtypep t1 :integer))
                           (when (not (eq old-ty :fixnum))
                             (setf new-ty :integer))))))
@@ -704,9 +701,6 @@
                                   (member t0 '(:double-float :fixnum))
                                   (member t1 '(:double-float :fixnum)))
                          (setf new-ty :double-float))))
-                    (:sqrt-generic
-                     (when (eq (ir-val-type (first args)) :double-float)
-                       (setf new-ty :double-float)))
                     (:logand-generic
                      (let ((a0 (first args)) (a1 (second args)))
                        (cond
@@ -746,8 +740,7 @@
                                  (not (eq old-ty :fixnum)))
                             (setf new-ty :integer))))))
                     (:ash-generic
-                     (let ((a0 (first args)) (a1 (second args))
-                           (fast-fx (or (>= (ir-func-speed fn) 3) (= (ir-func-safety fn) 0))))
+                     (let ((a0 (first args)) (a1 (second args)))
                        (cond
                          ((and (ir-val-const-p a1) (integerp (ir-val-const-val a1)))
                           (let ((sh (ir-val-const-val a1))
@@ -757,12 +750,10 @@
                                     new-hi (ash (ir-val-hi a0) sh)))
                             (cond
                               ((and (eq t0 :fixnum)
-                                    (or (<= -62 sh 0) (and fast-fx (<= 0 sh 62))))
+                                    (<= -62 sh 0))
                                (setf new-ty :fixnum))
                               ((and (type-subtypep t0 :integer) (not (eq old-ty :fixnum)))
                                (setf new-ty :integer)))))
-                         ((and fast-fx (eq (ir-val-type a0) :fixnum) (eq (ir-val-type a1) :fixnum))
-                          (setf new-ty :fixnum))
                          ((and (type-subtypep (ir-val-type a0) :integer)
                                (type-subtypep (ir-val-type a1) :integer)
                                (not (eq old-ty :fixnum)))
@@ -784,8 +775,7 @@
                      (setf new-ty :fixnum new-lo 0 new-hi max-vlen))
                     (:call-sym
                      (let ((sym (ir-insn-aux insn))
-                           (cargs (cdr args))
-                           (fast-fx (or (>= (ir-func-speed fn) 3) (= (ir-func-safety fn) 0))))
+                           (cargs (cdr args)))
                        (when (and (symbolp sym) (not (eq sym (ir-func-name fn))))
                          (cond
                            ((and (eq sym 'cl:length) (= (length cargs) 1)
@@ -808,12 +798,10 @@
                                            new-hi (ash (ir-val-hi a0) sh)))
                                    (cond
                                      ((and (eq t0 :fixnum)
-                                           (or (<= -62 sh 0) (and fast-fx (<= 0 sh 62))))
+                                           (<= -62 sh 0))
                                       (setf new-ty :fixnum))
                                      ((and (type-subtypep t0 :integer) (not (eq old-ty :fixnum)))
                                       (setf new-ty :integer)))))
-                                ((and fast-fx (eq (ir-val-type a0) :fixnum) (eq (ir-val-type a1) :fixnum))
-                                 (setf new-ty :fixnum))
                                 ((and (type-subtypep (ir-val-type a0) :integer)
                                       (type-subtypep (ir-val-type a1) :integer)
                                       (not (eq old-ty :fixnum)))
@@ -905,7 +893,11 @@
 (defun ir-specialize-ops (fn)
   "Lower generic arithmetic/array ops into unboxed i64/f64 ops whenever types allow!"
   (declare (optimize (speed 3) (safety 0)))
-  (let ((fast-fixnum (or (>= (ir-func-speed fn) 3) (= (ir-func-safety fn) 0))))
+  (flet ((unbox-shift-p (value count result)
+           (and (eq (ir-val-type value) :fixnum)
+                (eq (ir-val-type count) :fixnum)
+                (or (eq (ir-val-type result) :fixnum)
+                    (and (ir-val-const-p count) (<= (ir-val-const-val count) 0))))))
     (loop for bb across (ir-func-blocks fn) do
       (let* ((old (ir-block-insns bb))
              (needs-rewrite nil))
@@ -913,7 +905,7 @@
           (when (or (ir-insn-dead-p insn)
                     (case (ir-insn-op insn)
                       ((:add-generic :sub-generic :mul-generic :div-generic
-                        :sqrt-generic :cmp-generic
+                        :cmp-generic
                         :logand-generic :logior-generic :logxor-generic :ash-generic
                         :df-add :df-sub :df-mul :df-div :df-sqrt :df-abs :df-neg
                         :fixnum->dfloat :dfloat->fixnum
@@ -1000,7 +992,7 @@
                          ;; Known fixnum arithmetic -> unboxed i64!
                          ((and (not (eq op :div-generic))
                                (eq ta :fixnum) (eq tb :fixnum)
-                               (or fast-fixnum (eq td :fixnum)))
+                               (eq td :fixnum))
                           (let* ((ia (ensure-i64 a))
                                  (ib (ensure-i64 b))
                                  (iop (ecase op
@@ -1011,17 +1003,6 @@
                             (push-i iop ires (list ia ib) nil)
                             (push-i :box-fixnum dst (list ires) nil)))
                          (t (vector-push-extend insn new)))))
-
-                    (:sqrt-generic
-                     (let ((a (first args)))
-                       (if (member (ir-val-type a) '(:double-float :fixnum))
-                           (if (or (eq (ir-val-type a) :double-float) (eq (ir-val-type dst) :double-float))
-                               (let* ((fa (ensure-f64 a))
-                                      (fres (ir-new-val fn :rep :f64 :type :double-float)))
-                                 (push-i :fsqrt fres (list fa) nil)
-                                 (push-i :box-f64 dst (list fres) nil))
-                               (vector-push-extend insn new))
-                           (vector-push-extend insn new))))
 
                     (:cmp-generic
                      (let* ((a (first args)) (b (second args))
@@ -1059,9 +1040,7 @@
                                (integerp (ir-val-const-val b))
                                (<= -62 (ir-val-const-val b) 62))
                           (let ((sh (ir-val-const-val b)))
-                            (if (and (eq (ir-val-type a) :fixnum)
-                                     (or (<= -62 sh 0)
-                                         (and (<= 1 sh 62) (or fast-fixnum (eq (ir-val-type dst) :fixnum)))))
+                            (if (unbox-shift-p a b dst)
                                 (let ((ia (ensure-i64 a)))
                                   (cond
                                     ((= sh 0) (push-i :box-fixnum dst (list ia) nil))
@@ -1076,9 +1055,7 @@
                                 (if (= sh 0)
                                     (push-i :copy dst (list a) nil)
                                     (push-i :ash-imm-generic dst (list a) sh)))))
-                         ((and (eq (ir-val-type a) :fixnum)
-                               (eq (ir-val-type b) :fixnum)
-                               (or fast-fixnum (eq (ir-val-type dst) :fixnum)))
+                         ((unbox-shift-p a b dst)
                           (let* ((ia (ensure-i64 a))
                                  (ib (ensure-i64 b))
                                  (ires (ir-new-val fn :rep :i64 :type :fixnum)))
@@ -1191,9 +1168,7 @@
                                   (integerp (ir-val-const-val (second cargs)))
                                   (<= -62 (ir-val-const-val (second cargs)) 62))
                              (let ((sh (ir-val-const-val (second cargs))))
-                               (if (and (eq (ir-val-type (first cargs)) :fixnum)
-                                        (or (<= -62 sh 0)
-                                            (and (<= 1 sh 62) (or fast-fixnum (eq (ir-val-type dst) :fixnum)))))
+                               (if (unbox-shift-p (first cargs) (second cargs) dst)
                                    (let ((ia (ensure-i64 (first cargs))))
                                      (cond
                                        ((= sh 0) (push-i :box-fixnum dst (list ia) nil))
@@ -1208,9 +1183,7 @@
                                    (if (= sh 0)
                                        (vector-push-extend insn new)
                                        (push-i :ash-imm-generic dst (list (first cargs)) sh)))))
-                            ((and (eq (ir-val-type (first cargs)) :fixnum)
-                                  (eq (ir-val-type (second cargs)) :fixnum)
-                                  (or fast-fixnum (eq (ir-val-type dst) :fixnum)))
+                            ((unbox-shift-p (first cargs) (second cargs) dst)
                              (let* ((ia (ensure-i64 (first cargs)))
                                     (ib (ensure-i64 (second cargs)))
                                     (ires (ir-new-val fn :rep :i64 :type :fixnum)))

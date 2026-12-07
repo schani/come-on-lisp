@@ -118,7 +118,8 @@
             (if (or (eql dims 1)
                     (and (consp dims) (= (length dims) 1)))
                 (cond
-                  ((or (eq et '*) (eq et t)) :simple-vector)
+                  ((eq et t) :simple-vector)
+                  ((eq et '*) :vector)
                   ((equal (parse-cl-type et) :double-float) :vec-f64)
                   ((equal (parse-cl-type et) :single-float) :vec-f32)
                   ((or (eq et 'fixnum)
@@ -185,7 +186,8 @@
     ((symbolp obj) :symbol)
     ((consp obj) :cons)
     ((typep obj 'simple-base-string) :simple-bstring)
-    ((stringp obj) :simple-string)
+    ((typep obj 'simple-string) :simple-string)
+    ((stringp obj) :string)
     ((simple-vector-p obj) :simple-vector)
     (t :top)))
 
