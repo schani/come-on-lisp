@@ -359,7 +359,7 @@
     (return-from col::%make-sv-init (make-array n :initial-element init)))
   (unless (and (<= 0 (the fixnum n)) (< (the fixnum n) array-dimension-limit))
     (%type-error n `(integer 0 (,array-dimension-limit))))
-  (%rt-call 111 n init))
+  (%rt-call 113 n init))
 
 (defun col::%make-u8-init (n init)
   (declare (optimize (speed 3) (safety 0)))
