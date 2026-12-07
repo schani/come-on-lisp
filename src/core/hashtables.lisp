@@ -19,30 +19,33 @@
        (setq i (+ i 1))
        (go lp))))
 
-(defun %hash-bstring-ci (s)
-  (declare (optimize (speed 3) (safety 0)))
-  (let ((n (%hdr-data s))
-        (h 2166136261)
-        (i 0))
-    (declare (type fixnum n h i))
-    (tagbody
-     lp
-       (when (>= i n) (return-from %hash-bstring-ci (%fixnum-logand h #x1FFFFFFFFFFFFFFF)))
-       (let ((b (%raw-u8-ref s i)))
-         (declare (type fixnum b))
-         (when (and (>= b 97) (<= b 122)) (setq b (- b 32)))
-         (setq h (%fixnum-mul (%fixnum-logxor h b) 16777619)))
-       (setq i (+ i 1))
-       (go lp))))
+(defmacro %hash-string-codes (ref fold-case)
+  `(let ((h 2166136261)
+          (i 0))
+     (declare (type fixnum h i))
+     (tagbody
+      lp
+        (when (>= i n) (go done))
+        (let ((code (,ref s i)))
+          (declare (type fixnum code))
+          (setq h (%fixnum-mul (%fixnum-logxor h ,(if fold-case '(%case-code-up code) 'code)) 16777619)))
+        (setq i (+ i 1))
+        (go lp)
+      done)
+     (%fixnum-logand h #x1FFFFFFFFFFFFFFF)))
 
 (defun %hash-string (s ci-p)
-  (if (simple-base-string-p s)
-      (if ci-p (%hash-bstring-ci s) (%hash-bstring s))
-      (let ((n (length s))
-            (h 2166136261))
-        (dotimes (i n (logand h #x1FFFFFFFFFFFFFFF))
-          (let ((c (if ci-p (%char-code-up (char s i)) (%unbox-char (char s i)))))
-            (setq h (logand (* (logxor h c) 16777619) #x1FFFFFFFFFFFFFFF)))))))
+  (declare (optimize (speed 3) (safety 0)))
+  (let ((wt (%widetag-of s))
+        (n (length s)))
+    (declare (type fixnum wt n))
+    (cond
+      ((= wt 9) (if ci-p (%hash-string-codes %raw-u8-ref t) (%hash-bstring s)))
+      ((= wt 10)
+       (if ci-p (%hash-string-codes %raw-u32-ref t) (%hash-string-codes %raw-u32-ref nil)))
+      (t
+       (macrolet ((get-code (s i) `(%unbox-char (char ,s ,i))))
+         (if ci-p (%hash-string-codes get-code t) (%hash-string-codes get-code nil)))))))
 
 (defun %mix-hash (h)
   (declare (optimize (speed 3) (safety 0))
@@ -95,11 +98,18 @@
     ((single-float-p obj) (%mix-hash (truncate (* (%to-double obj) 1000000.0d0))))
     ((bignump obj)
      (let* ((hd (%hdr-data obj))
-            (nlimbs (logand hd #x7FFFFFFFFFFFF))
-            (n32 (* nlimbs 2))
-            (h (if (= (logand hd #x8000000000000) 0) 2166136261 2166136263)))
-       (dotimes (i n32 (%mix-hash h))
-         (setq h (logand (+ (* h 16777619) (%raw-u32-ref obj i)) #x1FFFFFFFFFFFFFFF)))))
+            (n32 (%fixnum-ash (%fixnum-logand hd #x7FFFFFFFFFFFF) 1))
+            (h (if (= (the fixnum (%fixnum-logand hd #x8000000000000)) 0) 2166136261 2166136263))
+            (i 0))
+       (declare (type fixnum n32 h i))
+       (tagbody
+        lp
+          (when (>= i n32)
+            (return-from %sxhash-depth (%mix-hash (%fixnum-logand h #x1FFFFFFFFFFFFFFF))))
+          (setq h (+ (the fixnum (%fixnum-mul h 16777619))
+                     (the fixnum (%raw-u32-ref obj i))))
+          (setq i (+ i 1))
+          (go lp))))
     ((ratiop obj) (logxor (%sxhash-depth (%obj-ref obj 0) 1) (%sxhash-depth (%obj-ref obj 1) 1)))
     ((complexp obj) (logxor (%sxhash-depth (%obj-ref obj 0) 1) (%sxhash-depth (%obj-ref obj 1) 1)))
     ((bit-vector-p obj)
@@ -125,6 +135,17 @@
 (defun sxhash (obj)
   (%sxhash-depth obj 6))
 
+(defun %hash-character-vector (v)
+  ;; EQUALP can match a string against a vector of characters.
+  (declare (optimize (speed 3) (safety 0)))
+  (let ((n (length v))
+        (h 2166136261))
+    (declare (type fixnum n h))
+    (dotimes (i n (%fixnum-logand h #x1FFFFFFFFFFFFFFF))
+      (let ((c (aref v i)))
+        (unless (characterp c) (return nil))
+        (setq h (%fixnum-mul (%fixnum-logxor h (%case-code-up (%unbox-char c))) 16777619))))))
+
 (defun %equalp-hash (obj depth)
   (cond
     ((characterp obj) (%mix-hash (+ (%char-code-up obj) 1000003)))
@@ -133,7 +154,6 @@
          (logxor (%equalp-hash (realpart obj) 1) (%equalp-hash (imagpart obj) 1))
          (%mix-hash (logand most-positive-fixnum
                             (truncate (if (floatp obj) (rational obj) obj))))))
-    ((stringp obj) (%hash-string obj t))
     ((consp obj)
      (if (<= depth 0)
          31
@@ -141,12 +161,15 @@
                     (%equalp-hash (cdr obj) (- depth 1)))
                  #x1FFFFFFFFFFFFFFF)))
     ((vectorp obj)
-     (if (<= depth 0)
-         13
-         (let ((n (min (length obj) 8)) (h 13))
-           (dotimes (i n h)
-             (setq h (logand (+ (* h 31) (%equalp-hash (aref obj i) (- depth 1)))
-                             #x1FFFFFFFFFFFFFFF))))))
+     (cond
+       ((<= depth 0) 13)
+       ((stringp obj) (%hash-string obj t))
+       ((%hash-character-vector obj))
+       (t
+        (let ((n (min (length obj) 8)) (h 13))
+          (dotimes (i n h)
+            (setq h (logand (+ (* h 31) (%equalp-hash (aref obj i) (- depth 1)))
+                            #x1FFFFFFFFFFFFFFF)))))))
     (t (%sxhash-depth obj depth))))
 
 ;;; ============================================================================
@@ -255,6 +278,7 @@
     ((eq test 'eq) (eq a b))
     ((eq test 'eql) (eql a b))
     ((eq test 'equal) (equal a b))
+    ((and (stringp a) (stringp b)) (or (eq a b) (string-equal a b)))
     (t (equalp a b))))
 
 (defun %ht-rehash (ht new-cap)
