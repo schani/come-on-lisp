@@ -1151,6 +1151,8 @@
     (check (handler-case (progn (setf (svref (make-string 1) 0) 1) nil) (type-error () t)))))
 
 (deftest sequence-fast-paths
+  (let ((shared (list 3 4)))
+    (check= (merge 'list (cons 1 shared) (cons 2 shared) #'<) '(1 2 3 3 4 4)))
   (let ((alist (list nil (cons 2 nil) (cons 3 4))))
     (check (eq (second alist) (rassoc nil alist)))
     (check (null (rassoc 5 alist)))

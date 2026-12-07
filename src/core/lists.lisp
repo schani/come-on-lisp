@@ -261,17 +261,19 @@
             (go lp2)))))))
 
 (defun %list-spine-length (list)
+  "Return the number of conses, the terminal atom, and the final cons."
   (declare (optimize (speed 3) (safety 0)))
   (let ((fast list) (slow list) (len 0))
     (declare (type fixnum len))
+    (unless (consp fast) (return-from %list-spine-length (values 0 fast nil)))
     (tagbody
      scan
-       (unless (consp fast) (return-from %list-spine-length (values len fast)))
-       (setq fast (cdr fast) len (+ len 1))
-       (unless (consp fast) (return-from %list-spine-length (values len fast)))
-       (setq fast (cdr fast) slow (cdr slow) len (+ len 1))
-       (when (eq fast slow) (%type-error list 'list))
-       (go scan))))
+       (let ((mid (cdr fast)))
+         (unless (consp mid) (return-from %list-spine-length (values (+ len 1) mid fast)))
+         (setq fast (cdr mid) slow (cdr slow) len (+ len 2))
+         (unless (consp fast) (return-from %list-spine-length (values len fast mid)))
+         (when (eq fast slow) (%type-error list 'list))
+         (go scan)))))
 
 (defun butlast (list &optional (n 1))
   (unless (listp list) (%type-error list 'list))
