@@ -869,6 +869,7 @@
 (deftest decode-gregorian-calendar
   (check= (multiple-value-list (decode-universal-time 0 1))
           '(0 0 23 31 12 1899 6 nil 1))
+  (check= (encode-universal-time 0 0 23 31 12 1899 1) 0)
   (check= (multiple-value-list (decode-universal-time (* 1000000000000 146097 86400) 0))
           '(0 0 0 1 1 400000000001900 0 nil 0))
   (dolist (date '((28 2 1900) (29 2 2000) (1 3 2100) (29 2 2400)))
