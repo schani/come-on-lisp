@@ -32,20 +32,32 @@
 
 (defvar *package-local-nicknames* (make-hash-table :test 'eq))
 
-(defun %find-package-global (name)
+(defvar *global-package-hit* nil)
+
+(defun %find-package-global (name &optional site)
   (if (packagep name)
       name
-      (let ((s (string name)))
+      (let ((s (string name)) (hit *global-package-hit*))
+        (when (and hit (eq (car hit) *all-packages*)
+                   (string= s (caadr hit)))
+          (when site (rplaca site (cadr hit)))
+          (return-from %find-package-global (cddr hit)))
         (dolist (p *all-packages* nil)
-          (when (or (string= s (%obj-ref p 0))
-                    (member s (%obj-ref p 1) :test #'string=))
-            (return p))))))
+          (let ((key (if (string= s (%obj-ref p 0))
+                         (%obj-ref p 0)
+                         (car (member s (%obj-ref p 1) :test #'string=)))))
+            (when key
+              (let ((hit (list* *all-packages* (list key) p)))
+                (setq *global-package-hit* hit)
+                (when site (rplaca site (cadr hit))))
+              (return p)))))))
 
 (defun find-package (name)
   (if (packagep name)
       name
       (let ((s (string name)))
-        (when (and (boundp '*package*) (packagep *package*))
+        (when (and (plusp (hash-table-count *package-local-nicknames*))
+                   (boundp '*package*) (packagep *package*))
           (let ((plns (gethash *package* *package-local-nicknames*)))
             (when plns
               (let ((entry (assoc s plns :test #'string=)))
@@ -116,6 +128,7 @@
   (let ((p (%pkg-designator pkg))
         (name (if (packagep new-name) (package-name new-name) (string new-name)))
         (nicknames (mapcar #'string new-nicknames)))
+    (setq *global-package-hit* nil)
     (%obj-set p 0 name)
     (%obj-set p 1 nicknames)
     p))
@@ -137,6 +150,7 @@
        (dolist (u (%obj-ref p 4))
          (%obj-set u 5 (remove p (%obj-ref u 5) :test #'eq)))
        (%obj-set p 4 nil)
+       (setq *global-package-hit* nil)
        (setq *all-packages* (remove p *all-packages* :test #'eq))
        (%obj-set p 0 nil)
        (%obj-set p 1 nil)
@@ -190,7 +204,10 @@
 
 (defun find-symbol (string &optional (package *package*))
   (let ((p (%pkg-designator package)))
-    (%find-accessible-symbol (string string) p)))
+    (let ((s (string string)))
+      (if (%otherp-wt s 9)
+          (%find-symbol-range s 0 (%hdr-data s) p)
+          (%find-accessible-symbol s p)))))
 
 (defun intern (string &optional (package *package*))
   (let* ((p (%pkg-designator package))
@@ -251,6 +268,24 @@
       (multiple-value-bind (sym found) (%gethash-bstring-range buf start end (%obj-ref up 3) hash)
         (when found (return-from %find-symbol-range (values sym :inherited))))))
   (values nil nil))
+
+(defun %literal-package (name site)
+  (if (zerop (the fixnum (%obj-ref *package-local-nicknames* 1)))
+      (let ((hit *global-package-hit*))
+        (if (and hit (eq (car site) (cadr hit)) (eq (car hit) *all-packages*))
+            (cddr hit)
+            (let ((p (%find-package-global name site)))
+              (or p (error 'package-error :package name)))))
+      (%pkg-designator name)))
+
+(setf (compiler-macro-function 'find-symbol)
+      (lambda (form env)
+        (declare (ignore env))
+        (if (and (= (length form) 3) (simple-base-string-p (second form))
+                 (stringp (third form)))
+            `(%find-symbol-range ,(second form) 0 ,(length (second form))
+                                 (%literal-package ,(third form) (load-time-value (list nil))))
+            form)))
 
 (defun %intern-bstring-range (buf start end pkg)
   (declare (optimize (speed 3) (safety 0))
