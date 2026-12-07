@@ -655,6 +655,60 @@
   (check= (t-eql-dispatch :special) :hit-special)
   (check= (t-eql-dispatch :other) :default))
 
+(defclass t-cache-point () ((x :accessor t-cache-x :initarg :x)
+                            (y :accessor t-cache-y :initarg :y)))
+(defclass t-cache-empty () ())
+(defun t-cache-point (x y) (make-instance 't-cache-point :x x :y y))
+(defgeneric t-cache-kind (obj))
+(defmethod t-cache-kind ((obj t-cache-point)) :point)
+(defmethod t-cache-kind ((obj t-cache-empty)) :empty)
+(defvar *t-cache-object* nil)
+
+(deftest clos-cache-invalidation
+  (let ((p (t-cache-point 3 5)))
+    (check= (t-cache-x p) 3)
+    (let ((m (eval '(defmethod initialize-instance :after ((p t-cache-point) &key)
+                      (incf (t-cache-x p))))))
+      (unwind-protect (check= (t-cache-x (t-cache-point 3 5)) 4)
+        (remove-method #'initialize-instance m)))
+    (check= (t-cache-x (t-cache-point 3 5)) 3)
+    (eval '(defclass t-cache-point () ((y :initarg :y :accessor t-cache-y)
+                                       (x :initarg :x :accessor t-cache-x)
+                                       (z :initform 7))))
+    (check= (list (t-cache-x p) (t-cache-y p) (slot-value p 'z)) '(3 5 7))
+    (setf (t-cache-y p) 9)
+    (check= (slot-value p 'y) 9)
+    (let* ((*t-cache-object* p)
+           (m (eval '(defmethod t-cache-kind ((obj (eql *t-cache-object*)))
+                       (list :same (call-next-method))))))
+      (unwind-protect
+          (progn
+            (check= (t-cache-kind p) '(:same :point))
+            (change-class p 't-cache-empty)
+            (check= (t-cache-kind p) '(:same :empty))
+            (check= (t-cache-kind (make-instance 't-cache-empty)) :empty))
+        (remove-method #'t-cache-kind m)))))
+
+#+col
+(deftest clos-value-dependent-applicability
+  (let* ((gf #'t-eql-dispatch)
+         (classes (eval '(defmethod col-mop:compute-applicable-methods-using-classes
+                             ((gf (eql #'t-eql-dispatch)) classes)
+                           (declare (ignore classes))
+                           (values nil nil))))
+         (values-method
+           (eval '(defmethod compute-applicable-methods ((gf (eql #'t-eql-dispatch)) args)
+                    (if (eq (car args) :alias)
+                        (call-next-method gf '(:special))
+                        (call-next-method))))))
+    (unwind-protect
+        (progn (check= (funcall gf :other) :default)
+               (check= (funcall gf :alias) :hit-special)
+               (check= (funcall gf :other) :default))
+      (remove-method #'compute-applicable-methods values-method)
+      (remove-method #'col-mop:compute-applicable-methods-using-classes classes))
+    (check= (funcall gf :alias) :default)))
+
 ;;; ----------------------------------------------------------------------------
 ;;; 13. Conditions & Restarts
 ;;; ----------------------------------------------------------------------------
