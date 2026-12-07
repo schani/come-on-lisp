@@ -32,7 +32,7 @@
       :cmp-generic :br-cmp-generic
       :ash-imm-generic :ash-generic
       :logand-generic :logior-generic :logxor-generic
-      :aref-generic :aset-generic :length-generic
+      :aref-generic :aset-generic :checked-char :length-generic
       :vector-push-extend)
      t)
     (otherwise nil)))
@@ -144,6 +144,7 @@
   (start 0 :type fixnum)
   (end 0 :type fixnum)
   (crosses-call-p nil)
+  (live-at-landing-p nil)
   (reg-class :tagged)) ; :tagged | :i64 | :fp
 
 (defun compute-live-intervals (fn)
@@ -165,6 +166,7 @@
            (val-gid     (make-array nvals :element-type '(signed-byte 64) :initial-element 0))
            (global-vids (make-array nvals :element-type '(signed-byte 64) :initial-element 0))
            (nglobal 0)
+           (landing-blocks nil)
            (upward-uses nil)
            (extra-defs nil)
            (phi-out-uses nil)
@@ -212,6 +214,8 @@
                 (setf (ir-insn-id insn) pos)
                 (let ((op (ir-insn-op insn))
                       (dst (ir-insn-dst insn)))
+                  (when (and (eq op :unwind-push) (second (ir-insn-aux insn)))
+                    (push (second (ir-insn-aux insn)) landing-blocks))
                   (when (insn-clobbers-caller-saved-p op (ir-insn-args insn))
                     (push pos call-positions)
                     (setf (ir-func-has-calls-p fn) t))
@@ -406,10 +410,11 @@
                        (when (< s (live-interval-start iv)) (setf (live-interval-start iv) s))
                        (when (> e (live-interval-end iv))   (setf (live-interval-end iv) e)))))
             (dotimes (bidx nblocks)
-              (let ((bb (aref blocks bidx))
-                    (bs (aref bb-start bidx))
-                    (be (aref bb-end bidx))
-                    (boff (* bidx nw)))
+              (let* ((bb (aref blocks bidx))
+                     (bs (aref bb-start bidx))
+                     (be (aref bb-end bidx))
+                     (boff (* bidx nw))
+                     (landing-p (member bb landing-blocks :test #'eq)))
                 (declare (type fixnum bs be boff))
                 ;; Scan live-out and live-in global bitsets
                 (when (> nw 0)
@@ -436,6 +441,8 @@
                                         (declare (type fixnum vid mask))
                                         (let ((in-p (/= (logand in-w mask) 0))
                                               (out-p (/= (logand out-w mask) 0)))
+                                          (when (and landing-p in-p)
+                                            (setf (live-interval-live-at-landing-p (get-iv vid)) t))
                                           (cond
                                             ((and in-p out-p) (extend-id vid bs be))
                                             (out-p
@@ -1381,6 +1388,21 @@
     (setf (ir-func-has-calls-p fn) t))
   (multiple-value-bind (intervals backedge-coalesce val-uses)
       (compute-live-intervals fn)
+    (dolist (iv intervals)
+      (when (live-interval-live-at-landing-p iv)
+        (let* ((v (live-interval-val iv))
+               (def (ir-val-def v)))
+          ;; Ordinary intervals omit the protected code on a nonlocal exit.
+          ;; A private slot keeps the saved input live until control returns.
+          (setf (ir-val-loc v)
+                (cond ((rematerializable-def-p def) (list :remat def))
+                      ((eq (live-interval-reg-class iv) :tagged)
+                       (prog1 (list :spill-tagged (ir-func-n-tagged-spills fn))
+                         (incf (ir-func-n-tagged-spills fn))))
+                      (t
+                       (prog1 (list :spill-unboxed (ir-func-n-unboxed-spills fn))
+                         (incf (ir-func-n-unboxed-spills fn)))))))))
+    (setf intervals (delete-if #'live-interval-live-at-landing-p intervals))
     (let ((phi-hints (build-phi-hint-table fn)))
       (allocate-gp-intervals fn intervals backedge-coalesce val-uses phi-hints)
       (allocate-fp-intervals fn intervals backedge-coalesce phi-hints))

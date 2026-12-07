@@ -154,7 +154,7 @@
                        (setf (gethash obj ht) n)
                        n)))))))
         (let* ((eq-ht (or (and cmap (cdr cmap))
-                          (let ((ht (make-hash-table :test 'eql)))
+                          (let ((ht (make-hash-table :test 'eq)))
                             (if cmap
                                 (setf (cdr cmap) ht)
                                 (setf (ir-func-const-map fn) (cons nil ht)))
@@ -201,6 +201,14 @@
     (setf (aref vec 0) insn)
     (setf (ir-insn-block insn) bb)
     insn))
+
+(defun block-ends-with-br-to-p (pbb target-bb)
+  (let* ((pinsns (ir-block-insns pbb))
+         (plen (length pinsns)))
+    (and (> plen 0)
+         (let ((term (aref pinsns (1- plen))))
+           (and (eq (ir-insn-op term) :br)
+                (eq (ir-insn-aux term) target-bb))))))
 
 (defun ir-insert-before-term (bb insn)
   "Insert INSN right before BB's terminator (or at end if unterminated)."

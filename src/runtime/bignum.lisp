@@ -8,6 +8,7 @@
 (defsysconst +fixnum-max+ #x3FFFFFFFFFFFFFFF)  ;  2^62 - 1
 (defsysconst +fixnum-min+ #xC000000000000000)  ; -2^62 (signed int64)
 (defsysconst +fixnum-abs-min+ #x4000000000000000) ; 2^62 (unsigned)
+(defsysconst +ash-result-bit-limit+ #x1000000)
 (defsysconst +f64-2pow64+ #x43F0000000000000)  ; IEEE-754 double 2.0^64
 
 ;;; ============================================================================
@@ -1026,7 +1027,12 @@
 ;;; Bitwise Shift (ASH) & Two's-Complement Logical Ops
 ;;; ============================================================================
 
+;; NIL reports a left shift whose magnitude exceeds the allocation limit.
 (defsysfun rt-bignum-ash (th av shift-fix)
+  (when (= av 0) (return 0))
+  (when (/= (logand shift-fix 1) 0)
+    ;; ASH handles negative bignum counts before calling the runtime.
+    (return (u64 th +th-nil+)))
   (let ((shift (asr shift-fix 1)))
     (when (= shift 0) (return av))
     ;; Zero-copy bump-alloc fast path for left-shifting a bignum by 1..63 bits!
@@ -1036,7 +1042,7 @@
           (when (= (logand (lsr ha 4) #xFF) +wt-bignum+)
             (let ((na (lsr (logand ha (lognot +bignum-sign-bit+)) 12))
                   (nega (if (/= (logand ha +bignum-sign-bit+) 0) 1 0)))
-              (when (u> na 0)
+              (when (and (u> na 0) (u< na (lsr +ash-result-bit-limit+ 6)))
                 (let ((max-n (+ na 1)))
                   (let ((sz (logand (+ 8 (shl max-n 3) 15) +untag-mask+))
                         (res (u64 th +th-alloc-ptr+)))
@@ -1061,6 +1067,10 @@
               (nega (u64 ma 16)))
           (when (or (= na 0) (= shift 0))
             (return av))
+          (when (> shift 0)
+            (let ((bits (- (shl na 6) (clz (u64 a (shl (- na 1) 3))))))
+              (when (> shift (- +ash-result-bit-limit+ bits))
+                (return (u64 th +th-nil+)))))
           (if (> shift 0)
               (let ((wshift (lsr shift 6))
                     (bshift (logand shift 63)))

@@ -1574,7 +1574,20 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                         v (emit-const-literal fn err 'integer))
                             :aux 'cl-user::%type-error :rep :tagged :type :top)
                    (setf bb ok)))))
-           (values t (ir-emit fn bb :call-c :args vs :aux rt-idx :rep :tagged :type :top) bb))))
+           (let ((res (ir-emit fn bb :call-c :args vs :aux rt-idx :rep :tagged :type :top)))
+             (when (= rt-idx +rt-bignum-ash+)
+               (let ((ok (ir-new-block fn :shift-ok))
+                     (err (ir-new-block fn :shift-overflow)))
+                 (ir-emit fn bb :cond-br :args (list res) :aux (cons ok err) :has-dst nil)
+                 (let* ((tail (ir-emit fn err :cons :args (list (second vs) (emit-const-literal fn err nil))))
+                        (operands (ir-emit fn err :cons :args (list (first vs) tail))))
+                   (ir-emit fn err :call-sym :aux 'error
+                            :args (append (mapcar (lambda (x) (emit-const-literal fn err x))
+                                                  '(error arithmetic-error :operation ash :operands))
+                                          (list operands)))
+                   (ir-emit fn err :br :aux ok :has-dst nil))
+                 (setf bb ok)))
+             (values t res bb)))))
       (:%rt-call-f64
        ;; (%rt-call-f64 const-rt-idx d0 [d1])
        (let ((rt-idx (first args)))
@@ -1691,7 +1704,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
        (when (and (= n 2) (member op-sym '(cl:schar cl:char))
                   (not (eq (ir-func-name fn) op-sym)))
          (multiple-value-bind (vs bb) (compile-args-list args env)
-           (values t (ir-emit fn bb :aref-generic :args vs :rep :tagged :type :character) bb))))
+           (let ((op (if (plusp (comp-env-safety env)) :checked-char :aref-generic)))
+             (values t (ir-emit fn bb op :args vs :aux op-sym :rep :tagged :type :character) bb)))))
       ((:null :not)
        (when (= n 1)
          (multiple-value-bind (vs bb) (compile-args-list args env)
@@ -3808,7 +3822,12 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                 (compile-form val-form (env-with-bb env cur-bb) nil)
                               (setf last-val (emit-var-write (env-with-bb env next-bb) var v)
                                     cur-bb next-bb)))))
-                    (values last-val cur-bb))))
+                    ;; SETQ returns only the primary value of its last assignment.
+                    (values (if (ir-val-const-p last-val)
+                                last-val
+                                (ir-emit fn cur-bb :copy :args (list last-val)
+                                         :type (ir-val-type last-val)))
+                            cur-bb))))
 
              (:function
               (let ((fspec (first args)))

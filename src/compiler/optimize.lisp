@@ -2102,11 +2102,35 @@
 ;;; Master Optimization Pipeline Driver
 ;;; ============================================================================
 
+(defun ir-save-values-on-edges (fn)
+  ;; Save before parallel phi moves and representation changes can clobber
+  ;; the secondary-value registers. Merge the saved vectors at the join.
+  (loop for bb across (ir-func-blocks fn) do
+    (let* ((save (find-if (lambda (insn) (not (eq (ir-insn-op insn) :phi)))
+                          (ir-block-insns bb)))
+           (phi (and save (eq (ir-insn-op save) :mv-save-all)
+                     (ir-val-def (first (ir-insn-args save))))))
+      (when (and phi (eq (ir-insn-op phi) :phi) (eq (ir-insn-block phi) bb)
+                 (every (lambda (pair) (block-ends-with-br-to-p (car pair) bb))
+                        (ir-insn-aux phi)))
+        (let ((inputs nil))
+          (dolist (pair (ir-insn-aux phi))
+            (let* ((pred (car pair))
+                   (vec (ir-new-val fn :type :simple-vector))
+                   (insn (%make-ir-insn :mv-save-all vec (list (cdr pair)) nil pred)))
+              (setf (ir-val-def vec) insn)
+              (ir-insert-before-term pred insn)
+              (push (cons pred vec) inputs)))
+          (setf (ir-insn-op save) :phi
+                (ir-insn-args save) nil
+                (ir-insn-aux save) (nreverse inputs)))))))
+
 (defun optimize-ir-func (fn)
   "Run the full SSA optimization pipeline on FN and all nested sub-funcs."
   (ir-mem2reg fn)
   (ir-self-tailcall-to-loop fn)
   (ir-dce fn)
+  (ir-save-values-on-edges fn)
   (ir-propagate-types fn)
   (ir-specialize-ops fn)
   (ir-unbox-phis fn)
