@@ -25,7 +25,7 @@
 ;;; Readtable Object Layout (WT_READTABLE = 24, 4 Lisp slots)
 ;;;   0: case      (:upcase :downcase :preserve :invert)
 ;;;   1: syntax    (128-element simple-vector of syntax type keywords)
-;;;   2: macros    (128-element simple-vector of reader macro functions or nil)
+;;;   2: macros    (ASCII reader macro functions followed by ASCII dispatch tables)
 ;;;   3: dispatch  (hash-table: char -> 128-element simple-vector of dispatch fns)
 ;;; ============================================================================
 
@@ -48,7 +48,7 @@
 (defun %alloc-empty-readtable ()
   (let ((rt (%alloc-vec 24 4 8))
         (syn (%alloc-vec 8 128 8))
-        (mac (%alloc-vec 8 128 8))
+        (mac (make-array 256 :initial-element nil))
         (disp (make-hash-table :test 'eql)))
     (dotimes (i 128)
       (%svset syn i :constituent)
@@ -83,11 +83,14 @@
       (dotimes (i 128)
         (%svset dsyn i (svref ssyn i))
         (%svset dmac i (svref smac i)))
+      (when (= (%hdr-data dmac) 256) (fill dmac nil :start 128))
       (clrhash ddisp)
       (maphash (lambda (k v)
                  (let ((nv (%alloc-vec 8 128 8)))
                    (dotimes (i 128) (%svset nv i (svref v i)))
-                   (setf (gethash k ddisp) nv)))
+                   (setf (gethash k ddisp) nv)
+                   (when (and (= (%hdr-data dmac) 256) (< (char-code k) 128))
+                     (%svset dmac (+ 128 (char-code k)) nv))))
                (%rt-dispatch src))
       dst)))
 
@@ -117,6 +120,9 @@
   (let ((tbl (%alloc-vec 8 128 8)))
     (dotimes (i 128) (%svset tbl i nil))
     (setf (gethash char (%rt-dispatch rt)) tbl)
+    (let ((mac (%rt-macros rt)))
+      (when (and (= (%hdr-data mac) 256) (< (char-code char) 128))
+        (%svset mac (+ 128 (char-code char)) tbl)))
     (set-macro-character char #'%dispatch-macro-reader non-terminating-p rt))
   t)
 
@@ -148,7 +154,9 @@
       (let ((dispatch (gethash from-char (%rt-dispatch src))))
         (if dispatch
             (setf (gethash to-char (%rt-dispatch to-rt)) (copy-seq dispatch))
-            (remhash to-char (%rt-dispatch to-rt))))))
+            (remhash to-char (%rt-dispatch to-rt)))
+        (when (= (%hdr-data (%rt-macros to-rt)) 256)
+          (%svset (%rt-macros to-rt) (+ 128 tc) (gethash to-char (%rt-dispatch to-rt)))))))
   t)
 
 ;;; ============================================================================
@@ -349,12 +357,18 @@
 (defun %decimal-to-float (sig p10 order negative doublep)
   (declare (optimize (speed 3) (safety 0)) (fixnum p10 order))
   ;; With exact operands one hardware operation rounds once at the destination.
-  (when (and doublep (fixnump sig) (<= (the fixnum sig) 9007199254740992)
+  (when (and (fixnump sig) (<= (the fixnum sig) 9007199254740992)
              (<= -22 p10) (<= p10 22))
     (let* ((n (%dfloat-from-fixnum sig))
            (power (%raw-f64-ref *%small-float-powers* (if (< p10 0) (- p10) p10)))
            (result (if (< p10 0) (%raw-dfloat-div n power) (%raw-dfloat-mul n power))))
-      (return-from %decimal-to-float (if negative (%dfloat-neg result) result))))
+      (when doublep
+        (return-from %decimal-to-float (if negative (%dfloat-neg result) result)))
+      ;; This exponent range stays normal in binary32. Only a binary64
+      ;; midpoint can introduce double rounding when converting to binary32.
+      (unless (= (%fixnum-logand (%dfloat-bits result) #x1fffffff) #x10000000)
+        (return-from %decimal-to-float
+          (%dfloat-to-sfloat (if negative (%dfloat-neg result) result))))))
   (let* ((sign (if negative -1 1))
          (value (cond ((or (eq sig 0) (< order (if doublep -324 -46)))
                        (%float-from-bits 0 sign doublep))
@@ -564,11 +578,13 @@
       (return-from %read-upcase-token-buf nil))
     (tagbody
      next
-       (unless (and (> code 32) (< code 127) (/= code 58) (< len cap))
+       (unless (and (> code 32) (< code 127) (or (/= code 58) (= len 0)) (< len cap))
          (return-from %read-upcase-token-buf nil))
        (%raw-u8-set buf len (if (and (>= code 97) (<= code 122)) (- code 32) code))
        (incf len)
-       (when (= pos end) (go done))
+       (when (= pos end)
+         (when (eq (%obj-ref stream 0) :fd) (return-from %read-upcase-token-buf nil))
+         (go done))
        (setq code (%raw-u8-ref source pos))
        (unless (< code 128) (return-from %read-upcase-token-buf nil))
        (let ((syntax (%svref syn-vec code)))
@@ -734,10 +750,12 @@
                          (setq *%read-token-buf* (%alloc-vec 9 256 1)))))
     (when (and (eq case-mode :upcase)
                (%otherp stream) (= (%widetag-of stream) 23)
-               (eq (%obj-ref stream 0) :string-in) (not (%obj-ref stream 8))
-               (= (%widetag-of (%obj-ref stream 5)) 9))
+               (not (%obj-ref stream 8))
+               (or (eq (%obj-ref stream 0) :fd)
+                   (and (eq (%obj-ref stream 0) :string-in)
+                        (= (%widetag-of (%obj-ref stream 5)) 9))))
       (let ((len (%read-upcase-token-buf stream initial-buf first-code syn-vec)))
-        (when len (return-from %read-token-buf (values initial-buf len nil nil)))))
+        (when len (return-from %read-token-buf (values initial-buf len nil (when (= first-code 58) (list 0)))))))
     (%read-token-buf-slow stream initial-buf first-code syn-vec case-mode)))
 
 (defun %read-token (stream first-ch)
@@ -1097,6 +1115,29 @@
           (let ((list (%read-list-contents char s nil)))
             (if *%read-placeholders-used* (%patch-read-placeholders list *%read-labels*) list))))))
 
+(defun %read-buffered-decimal (s source first syntax)
+  (declare (optimize (speed 3) (safety 0)) (fixnum first))
+  (let* ((start (the fixnum (%svref s 6)))
+         (end (the fixnum (%svref s 7)))
+         (value (- first 48)))
+    (declare (fixnum value))
+    (let ((pos start))
+      (declare (fixnum pos))
+      (tagbody
+       next
+         (when (= pos end) (return-from %read-buffered-decimal nil))
+         (let ((c (the fixnum (%raw-u8-ref source pos))))
+           (unless (< c 128) (return-from %read-buffered-decimal nil))
+           (let ((syn (%svref syntax c)))
+             (when (or (eq syn :whitespace) (eq syn :terminating))
+               (%svset s 6 pos)
+               (return-from %read-buffered-decimal value))
+             (unless (and (eq syn :constituent) (>= c 48) (<= c 57) (< (- pos start) 17))
+               (return-from %read-buffered-decimal nil))
+             (setq value (+ (%fixnum-mul value 10) (- c 48)))))
+         (incf pos)
+         (go next)))))
+
 (defun %read-list-contents (char input-stream allow-dot)
   (locally
       (declare (optimize (speed 3) (safety 0)))
@@ -1182,6 +1223,12 @@
                        (push (car vals) items))))))
               (go lp))
              (t
+              (when (and (>= code 48) (<= code 57) sbuf (eq syn :constituent)
+                         (eq *read-base* 10) (null (%svref s 8)))
+                (let ((value (%read-buffered-decimal s sbuf code syn-vec)))
+                  (when value
+                    (unless *read-suppress* (push value items))
+                    (go lp))))
               (multiple-value-bind (buf len esc cols) (%read-token-buf s code syn-vec case-mode)
                 (if (and (not *read-suppress*) (not esc) (= len 1) (= (%widetag-of buf) 9) (= (%raw-u8-ref buf 0) 46))
                     (let ((cdr-val (progn
@@ -1303,6 +1350,18 @@
          (spos (if (or fast-fd fast-str) (%obj-ref stream 6) 0))
          (send (if (or fast-fd fast-str) (%obj-ref stream 7) 0)))
     (declare (type fixnum cap len spos send))
+    (when (and (or fast-fd fast-str) (null (%obj-ref stream 8)))
+      (do ((i spos (+ i 1))) ((>= i send))
+        (declare (fixnum i))
+        (let ((b (the fixnum (%raw-u8-ref sbuf i))))
+          (when (and fast-fd (>= b 128)) (return))
+          (when (= b delimiter)
+            (let* ((size (- i spos))
+                   (result (%alloc-vec 9 size 1)))
+              (%rt-call 63 result 0 sbuf spos size)
+              (%obj-set stream 6 (+ i 1))
+              (return-from %read-string result)))
+          (when (and (< b 128) (eq (svref syntax b) :single-escape)) (return)))))
     (flet ((emit-c (c)
              (declare (type fixnum c))
              (when (and (not wide-p) (>= c 256))
@@ -1383,20 +1442,26 @@
 
 (defun %dispatch-macro-reader (stream disp-char)
   (let* ((rt (%current-readtable))
-         (tbl (gethash disp-char (%rt-dispatch rt)))
+         (mac (%rt-macros rt))
+         (tbl (if (and (= (%hdr-data mac) 256) (< (char-code disp-char) 128))
+                  (%svref mac (+ 128 (char-code disp-char)))
+                  (gethash disp-char (%rt-dispatch rt))))
          (arg nil)
          (ch nil))
     ;; Optional numeric infix argument
     (tagbody
      lp
-       (setq ch (%read-char-raw stream))
+       (setq ch (%read-char-fast stream (%read-char-raw stream)))
        (when (null ch) (error 'end-of-file :stream stream))
-       (let ((d (digit-char-p ch 10)))
+       (let* ((code (char-code ch))
+              (d (if (< code 128) (and (<= 48 code 57) (- code 48)) (digit-char-p ch 10))))
          (when d
            (setq arg (+ (* (or arg 0) 10) d))
            (go lp))))
-    (let* ((uc (char-upcase ch))
-           (fn (and tbl (< (char-code uc) 128) (svref tbl (char-code uc)))))
+    (let* ((code (char-code ch))
+           (uc (if (< code 128) (if (<= 97 code 122) (- code 32) code)
+                   (char-code (char-upcase ch))))
+           (fn (and tbl (< uc 128) (%svref tbl uc))))
       (unless fn
         (if *read-suppress*
             (return-from %dispatch-macro-reader nil)
@@ -1433,6 +1498,21 @@
 
 (defun %read-sharp-backslash (stream sub arg)
   (declare (ignore sub arg))
+  (when (and (%otherp stream) (= (%widetag-of stream) 23)
+             (not (%obj-ref stream 8))
+             (or (eq (%obj-ref stream 0) :fd)
+                 (and (eq (%obj-ref stream 0) :string-in)
+                      (= (%widetag-of (%obj-ref stream 5)) 9))))
+    (let* ((pos (the fixnum (%obj-ref stream 6)))
+           (next (1+ pos))
+           (buf (%obj-ref stream 5)))
+      (when (< next (the fixnum (%obj-ref stream 7)))
+        (let ((code (the fixnum (%raw-u8-ref buf pos)))
+              (after (the fixnum (%raw-u8-ref buf next))))
+          (when (and (< code 128) (< after 128)
+                     (not (eq (%svref (%rt-syntax (%current-readtable)) after) :constituent)))
+            (%obj-set stream 6 next)
+            (return-from %read-sharp-backslash (unless *read-suppress* (%box-char code))))))))
   (let ((c1 (%read-char-raw stream)))
     (when (null c1) (error 'end-of-file :stream stream))
     (let ((rt (%current-readtable))
