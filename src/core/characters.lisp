@@ -4,6 +4,14 @@
 
 (defconstant char-code-limit #x110000)
 
+(defun character (designator)
+  (when (characterp designator) (return-from character designator))
+  (let ((name (cond ((stringp designator) designator)
+                    ((symbolp designator) (symbol-name designator)))))
+    (if (and name (= (length name) 1))
+        (char name 0)
+        (%type-error designator '(or character (string 1) symbol)))))
+
 (defun char-code (c)
   (unless (characterp c) (%type-error c 'character))
   (%unbox-char c))
@@ -18,24 +26,24 @@
       nil))
 
 (defun upper-case-p (c)
-  (let ((n (%unbox-char c)))
+  (let ((n (char-code c)))
     (and (>= n 65) (<= n 90))))
 
 (defun lower-case-p (c)
-  (let ((n (%unbox-char c)))
+  (let ((n (char-code c)))
     (and (>= n 97) (<= n 122))))
 
 (defun both-case-p (c)
   (or (upper-case-p c) (lower-case-p c)))
 
 (defun char-upcase (c)
-  (let ((n (%unbox-char c)))
+  (let ((n (char-code c)))
     (if (and (>= n 97) (<= n 122))
         (%box-char (- n 32))
         c)))
 
 (defun char-downcase (c)
-  (let ((n (%unbox-char c)))
+  (let ((n (char-code c)))
     (if (and (>= n 65) (<= n 90))
         (%box-char (+ n 32))
         c)))
@@ -44,7 +52,8 @@
   (both-case-p c))
 
 (defun digit-char-p (c &optional (radix 10))
-  (let* ((n (%unbox-char c))
+  (%check-digit-radix radix)
+  (let* ((n (char-code c))
          (w (cond
               ((and (>= n 48) (<= n 57)) (- n 48))
               ((and (>= n 65) (<= n 90)) (+ (- n 65) 10))
@@ -52,8 +61,15 @@
               (t -1))))
     (if (and (>= w 0) (< w radix)) w nil)))
 
+(defun %check-digit-radix (radix)
+  (unless (and (integerp radix) (<= 2 radix 36))
+    (%type-error radix '(integer 2 36))))
+
 (defun digit-char (weight &optional (radix 10))
-  (when (and (integerp weight) (>= weight 0) (< weight radix))
+  (unless (and (integerp weight) (>= weight 0))
+    (%type-error weight '(integer 0)))
+  (%check-digit-radix radix)
+  (when (< weight radix)
     (if (< weight 10)
         (%box-char (+ 48 weight))
         (%box-char (+ 65 (- weight 10))))))
@@ -62,12 +78,12 @@
   (or (alpha-char-p c) (not (null (digit-char-p c 10)))))
 
 (defun graphic-char-p (c)
-  (let ((n (%unbox-char c)))
+  (let ((n (char-code c)))
     (or (and (>= n 32) (< n 127))
         (>= n 160))))
 
 (defun standard-char-p (c)
-  (let ((n (%unbox-char c)))
+  (let ((n (char-code c)))
     (or (= n 10) (and (>= n 32) (< n 127)))))
 
 (defun %char-code-up (c)
@@ -75,12 +91,19 @@
     (if (and (>= n 97) (<= n 122)) (- n 32) n)))
 
 ;;; Variadic character comparisons
+(defun %check-char-arguments (first more)
+  (unless (characterp first) (%type-error first 'character))
+  (dolist (c more)
+    (unless (characterp c) (%type-error c 'character))))
+
 (defun char= (c &rest more)
+  (%check-char-arguments c more)
   (let ((n (%unbox-char c)))
     (dolist (x more t)
       (unless (= n (%unbox-char x)) (return nil)))))
 
 (defun char/= (c &rest more)
+  (%check-char-arguments c more)
   (if (null more)
       t
       (let ((all (cons c more)))
@@ -91,6 +114,7 @@
               (when (= n (%unbox-char q)) (return-from char/= nil))))))))
 
 (defun char< (c &rest more)
+  (%check-char-arguments c more)
   (let ((prev (%unbox-char c)))
     (dolist (x more t)
       (let ((cur (%unbox-char x)))
@@ -98,6 +122,7 @@
         (setq prev cur)))))
 
 (defun char<= (c &rest more)
+  (%check-char-arguments c more)
   (let ((prev (%unbox-char c)))
     (dolist (x more t)
       (let ((cur (%unbox-char x)))
@@ -105,6 +130,7 @@
         (setq prev cur)))))
 
 (defun char> (c &rest more)
+  (%check-char-arguments c more)
   (let ((prev (%unbox-char c)))
     (dolist (x more t)
       (let ((cur (%unbox-char x)))
@@ -112,6 +138,7 @@
         (setq prev cur)))))
 
 (defun char>= (c &rest more)
+  (%check-char-arguments c more)
   (let ((prev (%unbox-char c)))
     (dolist (x more t)
       (let ((cur (%unbox-char x)))
@@ -119,11 +146,13 @@
         (setq prev cur)))))
 
 (defun char-equal (c &rest more)
+  (%check-char-arguments c more)
   (let ((n (%char-code-up c)))
     (dolist (x more t)
       (unless (= n (%char-code-up x)) (return nil)))))
 
 (defun char-not-equal (c &rest more)
+  (%check-char-arguments c more)
   (let ((all (cons c more)))
     (do ((p all (cdr p)))
         ((null p) t)
@@ -132,6 +161,7 @@
           (when (= n (%char-code-up q)) (return-from char-not-equal nil)))))))
 
 (defun char-lessp (c &rest more)
+  (%check-char-arguments c more)
   (let ((prev (%char-code-up c)))
     (dolist (x more t)
       (let ((cur (%char-code-up x)))
@@ -139,6 +169,7 @@
         (setq prev cur)))))
 
 (defun char-not-greaterp (c &rest more)
+  (%check-char-arguments c more)
   (let ((prev (%char-code-up c)))
     (dolist (x more t)
       (let ((cur (%char-code-up x)))
@@ -146,6 +177,7 @@
         (setq prev cur)))))
 
 (defun char-greaterp (c &rest more)
+  (%check-char-arguments c more)
   (let ((prev (%char-code-up c)))
     (dolist (x more t)
       (let ((cur (%char-code-up x)))
@@ -153,6 +185,7 @@
         (setq prev cur)))))
 
 (defun char-not-lessp (c &rest more)
+  (%check-char-arguments c more)
   (let ((prev (%char-code-up c)))
     (dolist (x more t)
       (let ((cur (%char-code-up x)))
@@ -160,17 +193,26 @@
         (setq prev cur)))))
 
 (defun char-name (c)
-  (case (%unbox-char c)
-    (0 "Null")
-    (8 "Backspace")
-    (9 "Tab")
-    (10 "Newline")
-    (12 "Page")
-    (13 "Return")
-    (27 "Escape")
-    (32 "Space")
-    (127 "Rubout")
-    (otherwise nil)))
+  (let ((code (char-code c)))
+    (case code
+      (0 "Null")
+      (8 "Backspace")
+      (9 "Tab")
+      (10 "Newline")
+      (12 "Page")
+      (13 "Return")
+      (27 "Escape")
+      (32 "Space")
+      (127 "Rubout")
+      (otherwise
+       (when (or (< code 32) (<= 128 code 159))
+         (format nil "U+~4,'0X" code))))))
+
+(defun %name-char-code (name start)
+  (multiple-value-bind (code end)
+      (parse-integer name :start start :radix 16 :junk-allowed t)
+    (when (and code (= end (length name)) (<= 0 code) (< code char-code-limit))
+      (%box-char code))))
 
 (defun name-char (name)
   (let ((s (string name)))
@@ -239,13 +281,9 @@
       ((and (>= (length s) 3)
             (or (char= (char s 0) #\U) (char= (char s 0) #\u))
             (char= (char s 1) #\+))
-       (let ((cp (ignore-errors (parse-integer s :start 2 :radix 16))))
-         (when (and cp (>= cp 0) (< cp char-code-limit))
-           (%box-char cp))))
+       (%name-char-code s 2))
       ((and (>= (length s) 2)
             (or (char= (char s 0) #\U) (char= (char s 0) #\u))
             (digit-char-p (char s 1) 16))
-       (let ((cp (ignore-errors (parse-integer s :start 1 :radix 16))))
-         (when (and cp (>= cp 0) (< cp char-code-limit))
-           (%box-char cp))))
+       (%name-char-code s 1))
       (t nil))))
