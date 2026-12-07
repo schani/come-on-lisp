@@ -494,26 +494,56 @@
       (decf i 1))
     -2))
 
-(defsysfun rt-copy-ascii-wide (th dst-vec dst-off src-vec src-off count-fix)
-  (let ((dst (+ (logand dst-vec +untag-mask+) 8 (shl dst-off 1)))
-        (src (+ (logand src-vec +untag-mask+) 8 (asr src-off 1)))
-        (count (asr count-fix 1))
-        (i 0))
-    (while (u<= (+ i 4) count)
-      (let ((word (u32 src i)))
-        (when (/= (logand word #x80808080) 0) (break))
-        (let ((off (shl i 2)))
-          (set-u32 dst off (logand word #xff))
-          (set-u32 dst (+ off 4) (logand (lsr word 8) #xff))
-          (set-u32 dst (+ off 8) (logand (lsr word 16) #xff))
-          (set-u32 dst (+ off 12) (lsr word 24)))
-        (incf i 4)))
-    (while (u< i count)
-      (let ((byte (u8 src i)))
-        (when (u>= byte 128) (return (shl i 1)))
-        (set-u32 dst (shl i 2) byte)
-        (incf i 1)))
-    (shl i 1)))
+(defsysasm rt-copy-ascii-wide (buf ctx)
+  (declare (ignore ctx))
+  (let ((vector-loop (asm-make-label buf))
+        (tail (asm-make-label buf))
+        (byte-loop (asm-make-label buf))
+        (done (asm-make-label buf)))
+    ;; x1/x3 hold the payload pointers. x2 counts unconsumed bytes.
+    (emit-and-imm buf 1 1 #xfffffffffffffff0)
+    (emit-add-imm buf 1 1 8)
+    (emit-add-shifted buf 1 1 2 0 1)
+    (emit-and-imm buf 3 3 #xfffffffffffffff0)
+    (emit-add-imm buf 3 3 8)
+    (emit-asr-imm buf 4 4 1)
+    (emit-add-reg buf 3 3 4)
+    (emit-asr-imm buf 2 5 1)
+    (emit-cmp-imm buf 2 16)
+    (emit-b-cond buf +cc-lo+ tail)
+    (asm-bind-label buf vector-loop)
+    (asm-emit32 buf #x3dc00060) ; ldr q0, [x3]
+    (asm-emit32 buf #x6e30a801) ; umaxv b1, v0.16b
+    (asm-emit32 buf #x0e013c29) ; umov w9, v1.b[0]
+    (emit-cmp-imm buf 9 128)
+    (emit-b-cond buf +cc-hs+ tail)
+    (asm-emit32 buf #x2f08a401) ; uxtl v1.8h, v0.8b
+    (asm-emit32 buf #x6f08a402) ; uxtl2 v2.8h, v0.16b
+    (asm-emit32 buf #x2f10a423) ; uxtl v3.4s, v1.4h
+    (asm-emit32 buf #x6f10a424) ; uxtl2 v4.4s, v1.8h
+    (asm-emit32 buf #x2f10a445) ; uxtl v5.4s, v2.4h
+    (asm-emit32 buf #x6f10a446) ; uxtl2 v6.4s, v2.8h
+    (asm-emit32 buf #xad001023) ; stp q3, q4, [x1]
+    (asm-emit32 buf #xad011825) ; stp q5, q6, [x1, #32]
+    (emit-add-imm buf 1 1 64)
+    (emit-add-imm buf 3 3 16)
+    (emit-sub-imm buf 2 2 16)
+    (emit-cmp-imm buf 2 16)
+    (emit-b-cond buf +cc-hs+ vector-loop)
+    (asm-bind-label buf tail)
+    (emit-cbz buf 2 done)
+    (asm-bind-label buf byte-loop)
+    (emit-ldrb-imm buf 9 3 0)
+    (emit-cmp-imm buf 9 128)
+    (emit-b-cond buf +cc-hs+ done)
+    (emit-str-w-imm buf 9 1 0)
+    (emit-add-imm buf 1 1 4)
+    (emit-add-imm buf 3 3 1)
+    (emit-subs-imm buf 2 2 1)
+    (emit-b-cond buf +cc-ne+ byte-loop)
+    (asm-bind-label buf done)
+    (emit-sub-shifted buf 0 5 2 0 1)
+    (emit-ret buf)))
 
 (defsysfun rt-memcpy-raw (th dst-vec dst-off src-vec src-off nbytes)
   (let ((d (+ (logand dst-vec +untag-mask+) 8 (asr dst-off 1)))
