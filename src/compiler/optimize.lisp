@@ -70,7 +70,7 @@
       :cons :alloc-sized-sv :alloc-small-string :box-fixnum :unbox-fixnum :box-f64 :unbox-f64 :box-f32 :unbox-f32
       :i64->f64 :f64->i64 :f32->f64 :f64->f32
       :iadd :isub :imul :ineg :iand :ior :ixor :inot :ishl :ishl-imm :ishr :ishr-imm
-      :iash :imod :icmp :icmp-bool :matrix-storage :integer-low-word :box-s64 :box-u64
+      :iash :imod :icmp :icmp-bool :matrix-storage :matrix-columns :integer-low-word :box-s64 :box-u64
       :simple-vector-limit :row-major-storage :word-ash :iushr-imm :f32-add :f32-sub :f32-mul :fmul-rounded
       :fadd :fsub :fmul :fdiv :fmadd :fmsub :fneg :fabs :fsqrt :fsin :fcos :fcmp :fcmp-bool
       :eq :eq-imm :nullp :fixnump :consp :listp :symbolp :funcp :instancep :otherp
@@ -897,7 +897,7 @@
                                   ((and (type-subtypep t0 :integer) (type-subtypep t1 :integer)
                                         (not (eq old-ty :fixnum)))
                                    (setf new-ty :integer))))))
-                           ((and (eq sym 'cl:lognot) (= (length cargs) 1)
+                           ((and (member sym '(cl:lognot cl:logcount)) (= (length cargs) 1)
                                  (eq (ir-val-type (first cargs)) :fixnum))
                             (setf new-ty :fixnum))
                            ((and (eq sym 'cl:abs) (= (length cargs) 1)
@@ -958,7 +958,7 @@
                      (= (length (ir-insn-args call)) 3)
                      (eq (ir-insn-op rem) :mv-ref) (eql (ir-insn-aux rem) 1)
                      (< (+ i 2) (length insns))
-                     (not (member (ir-insn-op (aref insns (+ i 2))) '(:mv-ref :mv-save-all :br))))
+                     (not (member (ir-insn-op (aref insns (+ i 2))) '(:mv-ref :mv-save-all :mv-count :br))))
             (let* ((args (cdr (ir-insn-args call))) (a (first args)) (b (second args)))
               (when (and (eq (ir-val-type a) :fixnum) (eq (ir-val-type b) :fixnum)
                          (ir-val-const-p b) (not (member (ir-val-const-val b) '(-1 0))))
@@ -1416,6 +1416,11 @@
                                            (cl:logior :logior-generic)
                                            (cl:logxor :logxor-generic))))
                                 (push-i gop dst cargs nil))))
+                         ((and (eq sym 'cl:logcount) (= (length cargs) 1)
+                               (eq (ir-val-type (first cargs)) :fixnum))
+                          (let ((raw (ir-new-val fn :rep :i64 :type :fixnum)))
+                            (push-i :ilogcount raw (list (ensure-i64 (first cargs))) nil)
+                            (push-i :box-fixnum dst (list raw) nil)))
                          ((and (eq sym 'cl:lognot) (not (eq sym (ir-func-name fn)))
                                (= (length cargs) 1)
                                (eq (ir-val-type (first cargs)) :fixnum))
@@ -1467,6 +1472,10 @@
                      (let* ((arr (first args)) (idx (second args))
                             (at (ir-val-type arr)))
                        (case at
+                         (:vec-f32
+                          (let ((fv (ir-new-val fn :rep :f32 :type :single-float)))
+                            (push-i :aref-f32-raw fv (list arr (ensure-i64 idx)) nil)
+                            (push-i :box-f32 dst (list fv) nil)))
                          (:vec-f64
                           (let* ((ii (ensure-i64 idx))
                                  (fv (ir-new-val fn :rep :f64 :type :double-float)))
@@ -1488,6 +1497,12 @@
                                  (iv (ir-new-val fn :rep :i64 :type :fixnum)))
                             (push-i :aref-i32-raw iv (list arr ii) nil)
                             (push-i :box-fixnum dst (list iv) nil)))
+                         (:vec-u31-header
+                          (let ((data (ir-new-val fn :type :vec-u32))
+                                (iv (ir-new-val fn :rep :i64 :type :fixnum)))
+                            (push-i :matrix-storage data (list arr) nil)
+                            (push-i :aref-u32-raw iv (list data (ensure-i64 idx)) nil)
+                            (push-i :box-fixnum dst (list iv) nil)))
                          (:vec-u32
                           (let* ((ii (ensure-i64 idx))
                                  (iv (ir-new-val fn :rep :i64 :type :fixnum)))
@@ -1505,6 +1520,10 @@
                      (let* ((arr (first args)) (idx (second args)) (val (third args))
                             (at (ir-val-type arr)))
                        (case at
+                         (:vec-f32
+                          (if (eq (ir-val-type val) :single-float)
+                              (push-i :aset-f32-raw nil (list arr (ensure-i64 idx) (ensure-f32 val)) nil)
+                              (vector-push-extend insn new)))
                          (:vec-f64
                           (let ((ii (ensure-i64 idx)) (fv (ensure-f64 val)))
                             (push-i :aset-f64-raw nil (list arr ii fv) nil)))
@@ -1946,7 +1965,7 @@
        t)
       ((eq op :const-i64)
        (not (and (integerp aux) (<= 0 aux 4095))))
-      ((and (eq bb hdr) (member op '(:matrix-storage :unbox-f64 :vlen :hdr-data)))
+      ((and (eq bb hdr) (member op '(:matrix-storage :matrix-columns :unbox-f64 :vlen :hdr-data)))
        t)
       (t nil))))
 
@@ -2349,7 +2368,7 @@
                      (nop (ir-insn-op nxt))
                      (single-val-p
                        (cond
-                         ((member nop '(:mv-ref :mv-save-all :ret :throw)) nil)
+                         ((member nop '(:mv-ref :mv-save-all :mv-count :ret :throw)) nil)
                          ((eq nop :br)
                           (let* ((tgt (ir-insn-aux nxt))
                                  (tins (and (ir-block-p tgt) (ir-block-insns tgt)))
@@ -2358,7 +2377,7 @@
                                         (loop for ti across tins
                                               unless (eq (ir-insn-op ti) :phi)
                                               return (ir-insn-op ti)))))
-                            (not (member first-non-phi '(:mv-ref :mv-save-all :ret :throw)))))
+                            (not (member first-non-phi '(:mv-ref :mv-save-all :mv-count :ret :throw)))))
                          (t t))))
                 (when single-val-p
                   (setf (ir-insn-aux insn) q-sym))))))))))

@@ -532,6 +532,17 @@
     (dolist (x more best)
       (when (< x best) (setq best x)))))
 
+(defun %min-max-compiler-macro (form env)
+  (declare (ignore env))
+  (if (= (length form) 3)
+      (let ((a (gensym)) (b (gensym)))
+        `(let ((,a ,(second form)) (,b ,(third form)))
+           (if (,(if (eq (car form) 'max) '> '<) ,b ,a) ,b ,a)))
+      form))
+
+(setf (compiler-macro-function 'min) #'%min-max-compiler-macro)
+(setf (compiler-macro-function 'max) #'%min-max-compiler-macro)
+
 (defun gcd (&rest integers)
   (let ((acc 0))
     (dolist (n integers acc)
@@ -647,9 +658,17 @@
 
 (defun %floor-compiler-macro (form env)
   (declare (ignore env))
-  (if (%unit-floor-form-p form)
-      (%unit-floor-expansion (cadr form) nil)
-      form))
+  (cond ((%unit-floor-form-p form) (%unit-floor-expansion (cadr form) nil))
+        ((and (= (length form) 3) (typep (third form) '(integer 2 #x3fffffffffffffff)))
+         (let ((x (gensym)) (q (gensym)) (r (gensym)) (d (third form)))
+           `(let ((,x ,(second form)))
+              (if (%fixnump ,x)
+                  (let* ((,q (%fixnum-div ,x ,d)) (,r (%fixnum-rem ,x ,d)))
+                    (if (< ,r 0)
+                        (values (1- ,q) (+ ,r ,d))
+                        (values ,q ,r)))
+                  (locally (declare (notinline floor)) (floor ,x ,d))))))
+        (t form)))
 
 (setf (compiler-macro-function 'floor) #'%floor-compiler-macro)
 
@@ -1533,6 +1552,26 @@
          (shifted-mask (ash mask pos)))
     (logior (logand integer (lognot shifted-mask))
             (ash (logand newbyte mask) pos))))
+
+(defun %byte-field-compiler-macro (form env)
+  (let* ((deposit (eq (car form) 'dpb))
+         (spec (if deposit (third form) (second form))))
+    (if (and (= (length form) (if deposit 4 3))
+             (consp spec) (eq (car spec) 'byte) (= (length spec) 3)
+             (typep (second spec) '(integer 0 64))
+             (typep (third spec) '(integer 0 63))
+             (not (assoc 'byte (caddr env))))
+        (let* ((pos (third spec)) (mask (1- (ash 1 (second spec)))))
+          (if deposit
+              (let ((new (gensym)) (old (gensym)))
+                `(let ((,new ,(second form)) (,old ,(fourth form)))
+                   (logior (logand ,old ,(lognot (ash mask pos)))
+                           (ash (logand ,new ,mask) ,pos))))
+              `(logand (ash ,(third form) ,(- pos)) ,mask)))
+        form)))
+
+(setf (compiler-macro-function 'ldb) #'%byte-field-compiler-macro)
+(setf (compiler-macro-function 'dpb) #'%byte-field-compiler-macro)
 
 (defun deposit-field (newbyte bytespec integer)
   (let* ((sz (car bytespec))

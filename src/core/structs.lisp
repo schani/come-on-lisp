@@ -315,7 +315,15 @@
         (when predicate
           (cond
             ((null struct-type)
-             (push `(defun ,predicate (x) (%struct-typep x ',name)) forms))
+             (push `(defun ,predicate (x)
+                      (and (%instancep x)
+                           (let ((layout (%inst-layout x))
+                                 (cache (load-time-value (list nil))))
+                             (or (and layout (eq layout (car cache)))
+                                 (when (%struct-typep x ',name)
+                                   (rplaca cache layout)
+                                   t)))))
+                   forms))
             ((and (eq struct-type 'list) named)
              (push `(defun ,predicate (x)
                       (do ((p x (cdr p)) (i 0 (1+ i)))

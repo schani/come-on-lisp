@@ -782,7 +782,7 @@ must materialize (x0=val, x6=1) before branching."
                 (unless (ir-insn-dead-p in)
                   (let ((op (ir-insn-op in)))
                     (cond
-                      ((or (eq op :ret) (eq op :mv-save-all))
+                      ((member op '(:ret :mv-save-all :mv-count))
                        (when (ir-insn-args in)
                          (collect-from (first (ir-insn-args in)) bb (1- i) nil)))
                       ((eq op :throw)
@@ -1342,10 +1342,10 @@ must materialize (x0=val, x6=1) before branching."
                                       2 'cl-user::%check-string-index)
                  (emit-b buf done))
                (cg-ctx-cold-stubs ctx))))
-      (:matrix-storage
+      ((:matrix-storage :matrix-columns)
        (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
              (rd (dst-gp-reg dst +reg-tmp0+)))
-         (emit-ldur buf rd ra (- 8 +tag-other+))
+         (emit-ldur buf rd ra (- (if (eq op :matrix-columns) 56 8) +tag-other+))
          (store-gp-dst ctx dst rd)))
       (:iushr-imm
        (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
@@ -1511,6 +1511,16 @@ must materialize (x0=val, x6=1) before branching."
        (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
              (rd (dst-gp-reg dst +reg-tmp0+)))
          (emit-neg buf rd ra)
+         (store-gp-dst ctx dst rd)))
+      (:ilogcount
+       (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
+             (rd (dst-gp-reg dst +reg-tmp0+)))
+         (emit-asr-imm buf +reg-tmp1+ ra 63)
+         (emit-eor-reg buf rd ra +reg-tmp1+)
+         (emit-fmov-x-to-d buf 30 rd)
+         (asm-emit32 buf #x0e205bde) ; cnt v30.8b, v30.8b
+         (asm-emit32 buf #x0e31bbde) ; addv b30, v30.8b
+         (emit-fmov-d-to-x buf rd 30)
          (store-gp-dst ctx dst rd)))
       (:inot
        (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
@@ -2251,6 +2261,19 @@ must materialize (x0=val, x6=1) before branching."
          (if (eq (ir-val-rep v) :f64)
              (emit-str-d-reg buf (val-fp-reg ctx v +fp-tmp0+) ra offset)
              (emit-str-reg buf (val-gp-reg ctx v +reg-tmp0+) ra offset))))
+      (:aref-f32-raw
+       (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
+             (rb (val-gp-reg ctx (second args) +reg-tmp1+))
+             (dd (dst-fp-reg dst +fp-tmp0+)))
+         (emit-add-shifted buf +reg-tmp0+ ra rb 0 2)
+         (emit-ldur-s buf dd +reg-tmp0+ -3)
+         (store-fp-dst ctx dst dd)))
+      (:aset-f32-raw
+       (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
+             (rb (val-gp-reg ctx (second args) +reg-tmp1+))
+             (dc (val-fp-reg ctx (third args) +fp-tmp0+)))
+         (emit-add-shifted buf +reg-tmp0+ ra rb 0 2)
+         (emit-stur-s buf dc +reg-tmp0+ -3)))
       (:aref-f64-raw
        (let* ((idx-v (second args))
               (ra (val-gp-reg ctx (first args) +reg-tmp0+))
@@ -2911,6 +2934,24 @@ must materialize (x0=val, x6=1) before branching."
          (emit-cmp-reg buf x y)
          (emit-ldr-imm buf y +reg-thread+ +th-t+)
          (emit-csel buf rd y +reg-nil+ +cc-eq+)
+         (store-gp-dst ctx dst rd)))
+      (:count-bit-blocks
+       (let ((rd (dst-gp-reg dst +reg-tmp0+))
+             (loop-label (asm-make-label buf))
+             (done (asm-make-label buf)))
+         (emit-sub-imm buf 14 (val-gp-reg ctx (first args) 14) 3)
+         (emit-asr-imm buf 15 (val-gp-reg ctx (second args) 15) 1)
+         (emit-mov-imm buf rd 0)
+         (emit-cbz buf 15 done)
+         (asm-bind-label buf loop-label)
+         (asm-emit32 buf #x3cc105de) ; ldr q30, [x14], #16
+         (asm-emit32 buf #x4e205bde) ; cnt v30.16b, v30.16b
+         (asm-emit32 buf #x4e31bbde) ; addv b30, v30.16b
+         (emit-fmov-d-to-x buf +reg-tmp1+ 30)
+         (emit-add-shifted buf rd rd +reg-tmp1+ 0 1)
+         (emit-subs-imm buf 15 15 1)
+         (emit-b-cond buf +cc-ne+ loop-label)
+         (asm-bind-label buf done)
          (store-gp-dst ctx dst rd)))
       (:upcase-ascii-blocks
        (let* ((src 14) (out 15)
@@ -3831,6 +3872,13 @@ must materialize (x0=val, x6=1) before branching."
          (asm-bind-label buf nil-lbl)
          (emit-mov-reg buf rd +reg-nil+)
          (asm-bind-label buf done-lbl)
+         (store-gp-dst ctx dst rd)))
+
+      (:mv-count
+       (let ((rd (dst-gp-reg dst +reg-tmp0+)))
+         (if (mv-live-from-prev-p ctx (first args) insn)
+             (emit-lsl-imm buf rd +reg-nargs+ 1)
+             (emit-mov-imm buf rd 2))
          (store-gp-dst ctx dst rd)))
 
       (:mv-save-all

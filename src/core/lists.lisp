@@ -261,10 +261,14 @@
     (declare (type fixnum len))
     (tagbody
      scan
-       (unless (consp fast) (return-from %list-spine-length (values len fast)))
-       (setq fast (cdr fast) len (+ len 1))
-       (unless (consp fast) (return-from %list-spine-length (values len fast)))
-       (setq fast (cdr fast) slow (cdr slow) len (+ len 1))
+       (macrolet ((scan-four ()
+                    `(progn
+                       ,@(loop for offset below 4 append
+                               `((unless (consp fast)
+                                   (return-from %list-spine-length (values (+ len ,offset) fast)))
+                                 (setq fast (cdr fast)))))))
+         (scan-four))
+       (setq slow (cdr slow) len (+ len 4))
        (when (eq fast slow) (%type-error list 'list))
        (go scan))))
 
