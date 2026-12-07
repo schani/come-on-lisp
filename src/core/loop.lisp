@@ -752,7 +752,7 @@
                          (next)
                          (let ((cnt (gensym "LREP-")))
                            (add-binding cnt (next))
-                           (add-body-test `(when (<= ,cnt 0) (go %loop-end)))
+                           (push `(when (<= ,cnt 0) (go %loop-end)) pre-tests)
                            (push `(setq ,cnt (- ,cnt 1)) step-forms)))
 
                         ((%loop-kw-p kw "INITIALLY")

@@ -375,8 +375,10 @@
          (declare (type fixnum wx wy))
          (when (= wx wy)
            (cond
-             ;; Double-float: bit-identical (distinguishes -0.0d0 and +0.0d0!)
-             ((= wx +wt-double-float+) (= (%raw-u64-ref x 0) (%raw-u64-ref y 0)))
+             ;; Double-float: all 64 IEEE bits (two u32 halves, preserving sign bit & -0.0d0 vs +0.0d0!)
+             ((= wx +wt-double-float+)
+              (and (= (%raw-u32-ref x 0) (%raw-u32-ref y 0))
+                   (= (%raw-u32-ref x 1) (%raw-u32-ref y 1))))
              ;; Bignum: rt_bignum_cmp == 0
              ((= wx +wt-bignum+) (= (%rt-call 6 x y) 0))
              ;; Ratio: equal num and den

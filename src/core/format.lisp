@@ -87,7 +87,10 @@
         (when (and (null d) w (> (+ (length sign) (length mantissa)) w))
           (setq d (max 0 (- w (length sign) (position #\. mantissa) 1))))
         (when d
-          (setq mantissa (%decimal-string (round (* value (expt 10 d))) d)))
+          (setq mantissa
+                (if (>= d places)
+                    (%decimal-string (* coefficient (expt 10 (- d places))) d)
+                    (%decimal-string (round (* value (expt 10 d))) d))))
         (%fmt-fit-float sign mantissa "" w padchar overflowchar)))))
 
 (defun %fmt-exp-float (x w d e k overflowchar padchar expchar at-p)

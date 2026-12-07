@@ -224,7 +224,7 @@
 (defstruct (comp-env
              (:constructor make-comp-env)
              (:constructor %make-comp-env
-                 (vars fns macros blocks tagbodies specials types
+                 (vars fns macros blocks tagbodies specials types notinline
                   speed safety debug bind-depth unwind-depth uwp-depth
                   cur-fn cur-bb)))
   (vars nil)        ; list of var-binding
@@ -234,6 +234,7 @@
   (tagbodies nil)   ; list of tagbody-binding
   (specials nil)    ; list of symbols declared special in scope
   (types nil)       ; alist (sym . compiler-type)
+  (notinline nil)   ; list of function names declared notinline in scope
   (speed 2)
   (safety 1)
   (debug 1)
@@ -250,6 +251,7 @@
                           (tagbodies (comp-env-tagbodies env))
                           (specials (comp-env-specials env))
                           (types (comp-env-types env))
+                          (notinline (comp-env-notinline env))
                           (speed (comp-env-speed env))
                           (safety (comp-env-safety env))
                           (debug (comp-env-debug env))
@@ -259,7 +261,7 @@
                           (cur-fn (comp-env-cur-fn env))
                           (cur-bb (comp-env-cur-bb env)))
   (declare (optimize (speed 3) (safety 0)))
-  (%make-comp-env vars fns macros blocks tagbodies specials types
+  (%make-comp-env vars fns macros blocks tagbodies specials types notinline
                   speed safety debug bind-depth unwind-depth uwp-depth
                   cur-fn cur-bb))
 
@@ -274,6 +276,7 @@
                       (comp-env-tagbodies env)
                       (comp-env-specials env)
                       (comp-env-types env)
+                      (comp-env-notinline env)
                       (comp-env-speed env)
                       (comp-env-safety env)
                       (comp-env-debug env)
@@ -292,6 +295,7 @@
                   (comp-env-tagbodies env)
                   (comp-env-specials env)
                   (comp-env-types env)
+                  (comp-env-notinline env)
                   (comp-env-speed env)
                   (comp-env-safety env)
                   (comp-env-debug env)
@@ -397,6 +401,7 @@
     (return-from apply-declarations (if (comp-env-specials env) (copy-env env :specials nil) env)))
   (let ((specials nil)
         (types (comp-env-types env))
+        (notinline (comp-env-notinline env))
         (speed (comp-env-speed env))
         (safety (comp-env-safety env))
         (debug (comp-env-debug env)))
@@ -423,9 +428,15 @@
                    (:speed (setf speed v))
                    (:safety (setf safety v))
                    (:debug (setf debug v))))))
-            ((:ignore :ignorable :inline :notinline :dynamic-extent :ftype)
+            (:notinline
+             (dolist (fn-name (cdr d))
+               (pushnew fn-name notinline :test #'equal)))
+            (:inline
+             (dolist (fn-name (cdr d))
+               (setf notinline (remove fn-name notinline :test #'equal))))
+            ((:ignore :ignorable :dynamic-extent :ftype)
              nil)))))
-    (let ((new-env (copy-env env :specials specials :types types
+    (let ((new-env (copy-env env :specials specials :types types :notinline notinline
                              :speed speed :safety safety :debug debug)))
       (if defer-specials new-env (hide-special-lexicals new-env)))))
 
@@ -713,6 +724,45 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
               (t (values form nil))))
           (values form nil))))
 
+(defvar *compiler-macro-depth* 0)
+(defvar *compiler-macro-cache* nil)
+
+(defun env-notinline-p (env fn-name)
+  (declare (optimize (speed 3) (safety 0)))
+  (and env
+       (comp-env-notinline env)
+       (member fn-name (comp-env-notinline env) :test #'equal)
+       t))
+
+(defun try-compiler-macroexpand (form env)
+  "Expand a global compiler macro for FORM if applicable and not NOTINLINE."
+  (declare (optimize (speed 3) (safety 0)))
+  (when (and *jit-runtime-mode*
+             (< (the fixnum *compiler-macro-depth*) 32)
+             (consp form)
+             (symbolp (car form)))
+    (let ((op (car form)))
+      (unless (or (and env (comp-env-fns env) (env-find-fn env op))
+                  (env-notinline-p env op))
+        (let ((cmf (cl:compiler-macro-function op)))
+          (when cmf
+            (let* ((cell *compiler-macro-cache*)
+                   (ht (and cell (car cell))))
+              (when ht
+                (multiple-value-bind (cached hit) (gethash form ht)
+                  (when hit
+                    (return-from try-compiler-macroexpand
+                      (if (eq cached form) (values form nil) (values cached t))))))
+              (let ((expanded (funcall cmf form (comp-env->macro-env env))))
+                (when cell
+                  (unless ht
+                    (setf ht (make-hash-table :test 'eq)
+                          (car cell) ht))
+                  (setf (gethash form ht) expanded))
+                (unless (eq expanded form)
+                  (return-from try-compiler-macroexpand (values expanded t))))))))))
+  (values form nil))
+
 ;;; ============================================================================
 ;;; Lambda List Parser
 ;;; ============================================================================
@@ -963,12 +1013,19 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                           (:locally
                            (multiple-value-bind (decls doc body)
                                (split-declarations-and-body (cdr exp))
-                             (declare (ignore decls doc))
-                             (dolist (f body) (walk f bound depth udepth active-blocks wenv))))
+                             (declare (ignore doc))
+                             (let ((nw (if decls
+                                           (apply-declarations (or wenv (make-comp-env)) decls)
+                                           wenv)))
+                               (dolist (f body) (walk f bound depth udepth active-blocks nw)))))
                           (:eval-when
                            (dolist (f (cddr exp)) (walk f bound depth udepth active-blocks wenv)))
                           (t
-                           (dolist (a (cdr exp)) (walk a bound depth udepth active-blocks wenv))))))))))
+                           (multiple-value-bind (cm-exp cm-p) (try-compiler-macroexpand exp wenv)
+                             (if cm-p
+                                 (let ((*compiler-macro-depth* (+ (the fixnum *compiler-macro-depth*) 1)))
+                                   (walk cm-exp bound depth udepth active-blocks wenv))
+                                 (dolist (a (cdr exp)) (walk a bound depth udepth active-blocks wenv))))))))))))
              (walk-lambda (ll body outer-bound depth active-blocks wenv)
                (declare (type fixnum depth))
                (let* ((pll (parse-ordinary-lambda-list ll))
@@ -1880,9 +1937,21 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
        (cond
          ((= n 1)
           (multiple-value-bind (vs bb) (compile-args-list args env)
-            (let ((z (emit-const-literal fn bb 0)))
-              (values t (ir-emit fn bb :sub-generic :args (list z (first vs))
-                                 :rep :tagged :type :number) bb))))
+            (let* ((x (first vs))
+                   (ty (ir-val-type x)))
+              (cond
+                ((eq ty :double-float)
+                 (values t (ir-emit fn bb :df-neg :args (list x)
+                                    :rep :tagged :type :double-float) bb))
+                ((eq ty :fixnum)
+                 (let ((z (emit-const-literal fn bb 0)))
+                   (values t (ir-emit fn bb :sub-generic :args (list z x)
+                                      :rep :tagged :type :number) bb)))
+                (t
+                 (let* ((sym-v (emit-const-literal fn bb 'cl:-))
+                        (call-op (if tail-p :tail-call-sym :call-sym)))
+                   (values t (ir-emit fn bb call-op :args (list sym-v x)
+                                      :aux 'cl:- :rep :tagged :type :number) bb)))))))
          ((>= n 2)
           (multiple-value-bind (vs bb) (compile-args-list args env)
             (let ((acc (first vs)))
@@ -2286,7 +2355,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                          ((equal q '(unsigned-byte 32)) (setf et-kind :u32))
                          ((or (equal q '(signed-byte 64)) (eq q 'fixnum)) (setf et-kind :i64))
                          ((eq q 'double-float) (setf et-kind :f64))
-                         ((member q '(base-char character)) (setf et-kind :bchar))
+                         ((member q '(base-char standard-char)) (setf et-kind :bchar))
+                         ((eq q 'character) (setf et-kind :char))
                          (t (setf ok nil)))))
                     (t (setf ok nil))))
                  ((and (eq k :initial-element) (not has-ie))
@@ -2323,8 +2393,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                          :aux helper :rep :tagged :type :vector)
                               bb)))))
                ((and adj-val (not has-ie))
-                (let ((wt (ecase et-kind (:t 8) (:bchar 9) (:f64 12) (:i64 14) (:u32 17) (:u8 19)))
-                      (esz (ecase et-kind (:t 8) (:bchar 1) (:f64 8) (:i64 8) (:u32 4) (:u8 1))))
+                (let ((wt (ecase et-kind (:t 8) (:bchar 9) (:char 10) (:f64 12) (:i64 14) (:u32 17) (:u8 19)))
+                      (esz (ecase et-kind (:t 8) (:bchar 1) (:char 4) (:f64 8) (:i64 8) (:u32 4) (:u8 1))))
                   (multiple-value-bind (vs bb)
                       (compile-args-list (list (first args) (if has-fp fp-form nil)) env)
                     (let* ((sym-v (emit-const-literal fn bb 'col::%make-adj-vec))
@@ -2592,6 +2662,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                             :tagbodies (comp-env-tagbodies outer-env)
                             :specials (comp-env-specials outer-env)
                             :types (comp-env-types outer-env)
+                            :notinline (comp-env-notinline outer-env)
                             :speed (comp-env-speed outer-env)
                             :safety (comp-env-safety outer-env)
                             :debug (comp-env-debug outer-env)
@@ -2612,7 +2683,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                   (*escaping-tags* *escaping-tags*)
                   (*macroexpand-cache* (if run-analysis
                                            (cons nil nil)
-                                           *macroexpand-cache*)))
+                                           *macroexpand-cache*))
+                  (*compiler-macro-cache* (if run-analysis
+                                              (cons nil nil)
+                                              *compiler-macro-cache*)))
               (when run-analysis
                 (let ((init-bound (copy-list req)))
                   (dolist (o opt)
@@ -3617,6 +3691,45 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
             (ir-emit lf end-bb :ret :args (list res-val) :has-dst nil))))
       lf)))
 
+(defun check-direct-lambda-call-args (lam ll call-args)
+  "Emit a compile-time warning when a direct ((lambda ...) args...) call has invalid arity or unknown keyword arguments."
+  (when *jit-runtime-mode*
+    (let* ((pll (parse-ordinary-lambda-list ll))
+           (nargs (length call-args))
+           (nreq (length (parsed-ll-req pll)))
+           (nopt (length (parsed-ll-opt pll)))
+           (nfix (+ nreq nopt)))
+      (cond
+        ((< nargs nreq)
+         (cl:warn "Too few arguments (~D, expected at least ~D) in call to ~S" nargs nreq lam))
+        ((and (null (parsed-ll-rest pll)) (not (parsed-ll-key-p pll)) (> nargs nfix))
+         (cl:warn "Too many arguments (~D, expected at most ~D) in call to ~S" nargs nfix lam))
+        ((and (parsed-ll-key-p pll) (not (parsed-ll-allow-other-keys-p pll)) (> nargs nfix))
+         (let ((kargs (nthcdr nfix call-args)))
+           (if (oddp (length kargs))
+               (cl:warn "Odd number of keyword arguments in call to ~S" lam)
+               (let ((allow-other nil)
+                     (allowed-keys (mapcar #'first (parsed-ll-key pll))))
+                 (loop for (kf vf) on kargs by #'cddr do
+                   (let ((kw (cond ((keywordp kf) kf)
+                                   ((and (consp kf) (eq (car kf) 'quote) (consp (cdr kf))
+                                         (null (cddr kf)) (symbolp (second kf)))
+                                    (second kf)))))
+                     (when (eq kw :allow-other-keys)
+                       (unless (or (null vf)
+                                   (and (consp vf) (eq (car vf) 'quote) (null (second vf))))
+                         (setf allow-other t)))))
+                 (unless allow-other
+                   (loop for (kf) on kargs by #'cddr do
+                     (let ((kw (cond ((keywordp kf) kf)
+                                     ((and (consp kf) (eq (car kf) 'quote) (consp (cdr kf))
+                                           (null (cddr kf)) (symbolp (second kf)))
+                                      (second kf)))))
+                       (when (and kw
+                                  (not (eq kw :allow-other-keys))
+                                  (not (member kw allowed-keys :test #'eq)))
+                         (cl:warn "Unknown keyword argument ~S in call to ~S" kw lam)))))))))))))
+
 (defun compile-form (form env tail-p)
   "Compile FORM in ENV; returns (values result-ir-val next-bb)."
   (declare (optimize (speed 3) (safety 0)))
@@ -3644,6 +3757,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
          (let* ((lam (car exp))
                 (ll (second lam))
                 (body (cddr lam)))
+           (check-direct-lambda-call-args lam ll (cdr exp))
            ;; Direct inline LET for simple fixed-arity ((lambda (x y) body) a b)
            (if (and (every #'symbolp ll)
                     (notany (lambda (s) (member (sym-kw s) '(:&optional :&rest :&body :&key :&aux))) ll)
@@ -4398,57 +4512,61 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                            (values (ir-emit fn cur-bb call-op :args (cons fn-val arg-vals)
                                             :rep :tagged :type :top)
                                    cur-bb)))))
-                  ;; 2. Builtin / Compiler Intrinsic (before self-recursion so (defun eq (x y) (eq x y)) compiles inline!)
+                  ;; 2. Compiler macro expansion, Builtins/Intrinsics, Self-recursion, Global call
                   (t
-                   (multiple-value-bind (handled res-v next-bb)
-                       (if (and (eq op (ir-func-name fn))
-                                (member (sym-kw op) '(:+ :- :* :/ := :< :> :<= :>= :sqrt :aref)))
-                           (values nil nil nil)
-                           (try-compile-builtin op args env tail-p))
-                     (cond
-                       (handled
-                        (values res-v next-bb))
-                       ;; 2b. Inline known defstruct slot accessors!
-                       ((and (= (length args) 1)
-                             (not (eq op (ir-func-name fn)))
-                             (gethash op *compile-struct-accessors*))
-                        (let ((entry (gethash op *compile-struct-accessors*)))
-                          (multiple-value-bind (arg-vals cur-bb) (compile-args-list args env)
-                            (let ((idx-v (emit-const-literal fn cur-bb (car entry))))
-                              (values (ir-emit fn cur-bb :inst-ref
-                                               :args (list (first arg-vals) idx-v)
-                                               :rep :tagged :type (cdr entry))
-                                      cur-bb)))))
-                       ;; 3. Direct self-recursion! (Matches SBCL direct BL speed!)
-                       ((and (eq op (ir-func-name fn))
-                             (not (ir-func-has-varargs-p fn))
-                             (= (length args) (ir-func-min-args fn)))
-                        (multiple-value-bind (arg-vals cur-bb) (compile-args-list args env)
-                          (let ((call-op (if tail-p :tail-call-self :call-self)))
-                            (values (ir-emit fn cur-bb call-op :args arg-vals :aux fn
-                                             :rep :tagged :type :top)
-                                    cur-bb))))
-                       ;; 4. Inline known defstruct constructors, else standard global symbol call
-                       (t
-                        (let ((ctor-info (and (not (eq op (ir-func-name fn)))
-                                              (gethash op *compile-struct-constructors*))))
-                          (multiple-value-bind (ch cv cbb)
-                              (if ctor-info
-                                  (try-inline-struct-constructor ctor-info args env)
-                                  (values nil nil nil))
-                            (if ch
-                                (values cv cbb)
-                                (let ((kf-info (and (not (eq op (ir-func-name fn)))
-                                                    (gethash op *compile-key-fast-fns*))))
-                                  (multiple-value-bind (kh kv kbb)
-                                      (if kf-info
-                                          (try-compile-key-fast-call kf-info args env tail-p)
-                                          (values nil nil nil))
-                                    (if kh
-                                        (values kv kbb)
-                                        (multiple-value-bind (arg-vals cur-bb) (compile-args-list args env)
-                                          (let* ((sym-v (emit-const-literal fn cur-bb op))
-                                                 (call-op (if tail-p :tail-call-sym :call-sym)))
-                                            (values (ir-emit fn cur-bb call-op :args (cons sym-v arg-vals)
-                                                             :aux op :rep :tagged :type :top)
-                                                    cur-bb)))))))))))))))))))))))
+                   (multiple-value-bind (cm-exp cm-p) (try-compiler-macroexpand exp env)
+                     (if cm-p
+                         (let ((*compiler-macro-depth* (+ (the fixnum *compiler-macro-depth*) 1)))
+                           (compile-form cm-exp env tail-p))
+                         (multiple-value-bind (handled res-v next-bb)
+                             (if (and (eq op (ir-func-name fn))
+                                      (member (sym-kw op) '(:+ :- :* :/ := :< :> :<= :>= :sqrt :aref)))
+                                 (values nil nil nil)
+                                 (try-compile-builtin op args env tail-p))
+                           (cond
+                             (handled
+                              (values res-v next-bb))
+                             ;; 2b. Inline known defstruct slot accessors!
+                             ((and (= (length args) 1)
+                                   (not (eq op (ir-func-name fn)))
+                                   (gethash op *compile-struct-accessors*))
+                              (let ((entry (gethash op *compile-struct-accessors*)))
+                                (multiple-value-bind (arg-vals cur-bb) (compile-args-list args env)
+                                  (let ((idx-v (emit-const-literal fn cur-bb (car entry))))
+                                    (values (ir-emit fn cur-bb :inst-ref
+                                                     :args (list (first arg-vals) idx-v)
+                                                     :rep :tagged :type (cdr entry))
+                                            cur-bb)))))
+                             ;; 3. Direct self-recursion! (Matches SBCL direct BL speed!)
+                             ((and (eq op (ir-func-name fn))
+                                   (not (ir-func-has-varargs-p fn))
+                                   (= (length args) (ir-func-min-args fn)))
+                              (multiple-value-bind (arg-vals cur-bb) (compile-args-list args env)
+                                (let ((call-op (if tail-p :tail-call-self :call-self)))
+                                  (values (ir-emit fn cur-bb call-op :args arg-vals :aux fn
+                                                   :rep :tagged :type :top)
+                                          cur-bb))))
+                             ;; 4. Inline known defstruct constructors, else standard global symbol call
+                             (t
+                              (let ((ctor-info (and (not (eq op (ir-func-name fn)))
+                                                    (gethash op *compile-struct-constructors*))))
+                                (multiple-value-bind (ch cv cbb)
+                                    (if ctor-info
+                                        (try-inline-struct-constructor ctor-info args env)
+                                        (values nil nil nil))
+                                  (if ch
+                                      (values cv cbb)
+                                      (let ((kf-info (and (not (eq op (ir-func-name fn)))
+                                                          (gethash op *compile-key-fast-fns*))))
+                                        (multiple-value-bind (kh kv kbb)
+                                            (if kf-info
+                                                (try-compile-key-fast-call kf-info args env tail-p)
+                                                (values nil nil nil))
+                                          (if kh
+                                              (values kv kbb)
+                                              (multiple-value-bind (arg-vals cur-bb) (compile-args-list args env)
+                                                (let* ((sym-v (emit-const-literal fn cur-bb op))
+                                                       (call-op (if tail-p :tail-call-sym :call-sym)))
+                                                  (values (ir-emit fn cur-bb call-op :args (cons sym-v arg-vals)
+                                                                   :aux op :rep :tagged :type :top)
+                                                          cur-bb)))))))))))))))))))))))))
