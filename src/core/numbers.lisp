@@ -1377,6 +1377,12 @@
       (t (%type-error state '(or (member nil t) random-state))))
     rs))
 
+(defun %restore-random-state (a b)
+  (let ((state (make-random-state)))
+    (%obj-set state 0 a)
+    (%obj-set state 1 b)
+    state))
+
 (setq *random-state* (make-random-state nil))
 
 (defun %random-next-u60 (rs)

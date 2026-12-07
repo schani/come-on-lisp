@@ -26,9 +26,9 @@
             (member (car typespec) '(member eql or and short-float single-float long-float double-float))
             (fboundp 'subtypep))
        (dolist (candidate '(nil bit base-char character single-float double-float
-                            (unsigned-byte 8) (signed-byte 8)
-                            (unsigned-byte 32) (signed-byte 32)
-                            (unsigned-byte 64) (signed-byte 64))
+                            (unsigned-byte 7) (unsigned-byte 8) (signed-byte 8)
+                            (unsigned-byte 31) (unsigned-byte 32) (signed-byte 32)
+                            (unsigned-byte 63) (unsigned-byte 64) (signed-byte 64))
                           t)
          (when (subtypep typespec candidate) (return candidate))))
       ((and (consp typespec) (eq (car typespec) 'unsigned-byte))
@@ -36,8 +36,11 @@
          (cond
            ((not (integerp bits)) 't)
            ((<= bits 1) 'bit)
+           ((<= bits 7) '(unsigned-byte 7))
            ((<= bits 8) '(unsigned-byte 8))
+           ((<= bits 31) '(unsigned-byte 31))
            ((<= bits 32) '(unsigned-byte 32))
+           ((<= bits 63) '(unsigned-byte 63))
            ((<= bits 64) '(unsigned-byte 64))
            (t 't))))
       ((and (consp typespec) (eq (car typespec) 'signed-byte))
@@ -53,8 +56,11 @@
          (cond
            ((not (integerp n)) 't)
            ((<= n 2) 'bit)
+           ((<= n 128) '(unsigned-byte 7))
            ((<= n 256) '(unsigned-byte 8))
+           ((<= n 2147483648) '(unsigned-byte 31))
            ((<= n 4294967296) '(unsigned-byte 32))
+           ((<= n 9223372036854775808) '(unsigned-byte 63))
            ((<= n 18446744073709551616) '(unsigned-byte 64))
            (t 't))))
       ((and (consp typespec) (eq (car typespec) 'integer))
@@ -66,8 +72,11 @@
            ((not (and (integerp lo) (integerp hi))) 't)
            ((> lo hi) nil)
            ((and (>= lo 0) (<= hi 1)) 'bit)
+           ((and (>= lo 0) (<= hi 127)) '(unsigned-byte 7))
            ((and (>= lo 0) (<= hi 255)) '(unsigned-byte 8))
+           ((and (>= lo 0) (<= hi 2147483647)) '(unsigned-byte 31))
            ((and (>= lo 0) (<= hi 4294967295)) '(unsigned-byte 32))
+           ((and (>= lo 0) (<= hi 9223372036854775807)) '(unsigned-byte 63))
            ((and (>= lo 0) (<= hi 18446744073709551615)) '(unsigned-byte 64))
            ((and (>= lo -128) (<= hi 127)) '(signed-byte 8))
            ((and (>= lo -2147483648) (<= hi 2147483647)) '(signed-byte 32))
@@ -86,11 +95,11 @@
       ((eq u 'double-float) (values 12 8))  ; WT_VEC_F64
       ((eq u 'single-float) (values 13 4))  ; WT_VEC_F32
       ((equal u '(signed-byte 64))   (values 14 8)) ; WT_VEC_I64
-      ((equal u '(unsigned-byte 64)) (values 15 8)) ; WT_VEC_U64
+      ((member u '((unsigned-byte 63) (unsigned-byte 64)) :test #'equal) (values 15 8)) ; WT_VEC_U64
       ((equal u '(signed-byte 32))   (values 16 4)) ; WT_VEC_I32
-      ((equal u '(unsigned-byte 32)) (values 17 4)) ; WT_VEC_U32
+      ((member u '((unsigned-byte 31) (unsigned-byte 32)) :test #'equal) (values 17 4)) ; WT_VEC_U32
       ((equal u '(signed-byte 8))    (values 18 1)) ; WT_VEC_I8
-      ((equal u '(unsigned-byte 8))  (values 19 1)) ; WT_VEC_U8
+      ((member u '((unsigned-byte 7) (unsigned-byte 8)) :test #'equal)  (values 19 1)) ; WT_VEC_U8
       (t (values 8 8)))))
 
 (defun %wt-to-element-type (wt)
@@ -459,44 +468,46 @@
             (dolist (d dims)
               (%obj-set hdr (+ 5 k) d)
               (setq k (+ k 1))))
-          (return-from make-array hdr))))
-    (multiple-value-bind (wt esz) (%element-type-to-wt element-type)
-      (let ((simple-p (and (= rank 1)
-                           (not adjustable)
-                           (not fill-pointer)
-                           (not displaced-to))))
-        (if simple-p
-            (let ((v (%alloc-vec wt total esz)))
-              (cond
-                (ic-p (%fill-initial-contents v dims initial-contents))
-                (ie-p (%fill-simple-vec v wt total initial-element)))
-              v)
-            ;; Allocate WT_ARRAY_HEADER
-            (let* ((hdr (%alloc-vec 20 rank 8))
-                   (data (if displaced-to
-                             (%resolve-array-data displaced-to 0 nil)
-                             (%alloc-vec wt total esz)))
-                   (fp (cond
-                         ((eq fill-pointer t) (car dims))
-                         ((integerp fill-pointer) fill-pointer)
-                         (t nil)))
-                   (flags (logior (if adjustable 1 0)
-                                  (if fill-pointer 2 0)
-                                  (if displaced-to 4 0))))
-              (%obj-set hdr 0 data)
-              (%obj-set hdr 1 fp)
-              (%obj-set hdr 2 (if displaced-to displaced-index-offset 0))
-              (%obj-set hdr 3 displaced-to)
-              (%obj-set hdr 4 flags)
-              (let ((k 0))
-                (dolist (d dims)
-                  (%obj-set hdr (+ 5 k) d)
-                  (setq k (+ k 1))))
-              (unless displaced-to
+          (return-from make-array hdr)))
+      (multiple-value-bind (wt esz) (%element-type-to-wt element-type)
+        (let* ((narrow-width (and (consp uet) (eq (car uet) 'unsigned-byte)
+                                  (member (cadr uet) '(7 31 63)) (cadr uet)))
+               (simple-p (and (not narrow-width) (= rank 1)
+                             (not adjustable)
+                             (not fill-pointer)
+                             (not displaced-to))))
+          (if simple-p
+              (let ((v (%alloc-vec wt total esz)))
                 (cond
-                  (ic-p (%fill-initial-contents hdr dims initial-contents))
-                  (ie-p (%fill-simple-vec data wt total initial-element))))
-              hdr))))))
+                  (ic-p (%fill-initial-contents v dims initial-contents))
+                  (ie-p (%fill-simple-vec v wt total initial-element)))
+                v)
+              ;; Allocate WT_ARRAY_HEADER
+              (let* ((hdr (%alloc-vec 20 rank 8))
+                     (data (if displaced-to
+                               (%resolve-array-data displaced-to 0 nil)
+                               (%alloc-vec wt total esz)))
+                     (fp (cond
+                           ((eq fill-pointer t) (car dims))
+                           ((integerp fill-pointer) fill-pointer)
+                           (t nil)))
+                     (flags (logior (ash (or narrow-width 0) 3) (if adjustable 1 0)
+                                    (if fill-pointer 2 0)
+                                    (if displaced-to 4 0))))
+                (%obj-set hdr 0 data)
+                (%obj-set hdr 1 fp)
+                (%obj-set hdr 2 (if displaced-to displaced-index-offset 0))
+                (%obj-set hdr 3 displaced-to)
+                (%obj-set hdr 4 flags)
+                (let ((k 0))
+                  (dolist (d dims)
+                    (%obj-set hdr (+ 5 k) d)
+                    (setq k (+ k 1))))
+                (unless displaced-to
+                  (cond
+                    (ic-p (%fill-initial-contents hdr dims initial-contents))
+                    (ie-p (%fill-simple-vec data wt total initial-element))))
+                hdr)))))))
 
 (defun vector (&rest objects)
   (let* ((n (length objects))
@@ -647,7 +658,9 @@
   (unless (arrayp array) (%type-error array 'array))
   (if (= (%widetag-of array) 20)
       (let ((d (%obj-ref array 0)))
-        (if (null d) nil (%wt-to-element-type (%widetag-of d))))
+        (let ((width (ash (%obj-ref array 4) -3)))
+          (cond ((plusp width) (list 'unsigned-byte width))
+                (d (%wt-to-element-type (%widetag-of d))))))
       (%wt-to-element-type (%widetag-of array))))
 
 (defun adjustable-array-p (array)

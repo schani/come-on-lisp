@@ -311,7 +311,7 @@
   (and (%otherp x)
        (let ((w (%widetag-of x)))
          (or (and (>= w 8) (<= w 19))
-             (and (= w 20) (= (%obj-ref x 4) 0)))))) ; flags == 0 -> simple multi-dim
+             (and (= w 20) (zerop (logand (%obj-ref x 4) 7)))))))
 
 (defun hash-table-p (x) (%otherp-wt x 21))
 (defun packagep (x) (%otherp-wt x 22))

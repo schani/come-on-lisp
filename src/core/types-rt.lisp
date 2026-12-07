@@ -313,6 +313,7 @@
 
 (defconstant +upgraded-array-element-types+
   '(t bit base-char character single-float double-float
+    (unsigned-byte 7) (unsigned-byte 31) (unsigned-byte 63)
     (unsigned-byte 8) (unsigned-byte 32) (unsigned-byte 64)
     (signed-byte 8) (signed-byte 32) (signed-byte 64)))
 
@@ -1243,6 +1244,13 @@
              (dolist (p pos-concrete)
                (when (%clos-subclassp (cadr p) (cadr n))
                  (return-from %conj-empty-p (values t t))))))
+         ;; Unrelated standard classes can acquire a common subclass.
+         (when (and (cdr pos-concrete)
+                    (not (some (lambda (p)
+                                 (every (lambda (q) (%clos-subclassp (cadr p) (cadr q)))
+                                        pos-concrete))
+                               pos-concrete)))
+           (return-from %conj-empty-p (values nil nil)))
          (if has-unknown (values nil nil) (values nil t)))
         (otherwise
          ;; Atomic built-ins (hash-table, package, readtable, random-state, restart)
@@ -1293,6 +1301,13 @@
   (declare (ignore env))
   (when (or (eq t1 '*) (eq t2 '*))
     (error "* is not a standalone type specifier"))
+  (when (and (consp t1) (eq (car t1) 'complex) (cdr t1) (not (eq (cadr t1) '*))
+             (consp t2) (eq (car t2) 'complex) (cdr t2) (not (eq (cadr t2) '*)))
+    (let ((a (cadr t1)) (b (cadr t2)))
+      (return-from subtypep
+        (if (equal (upgraded-complex-part-type a) (upgraded-complex-part-type b))
+            (values t t)
+            (subtypep a b)))))
   (let ((c1 (%canon-type t1))
         (c2 (%canon-type t2)))
     (cond

@@ -162,8 +162,8 @@
           (return-from %symbol-needs-escape-p t))))
     nil))
 
-(defun %write-sym-name (name stream escape-p)
-  (if (and escape-p (%symbol-needs-escape-p name))
+(defun %write-sym-name (name stream escape-p &optional literal)
+  (if (or literal (and escape-p (%symbol-needs-escape-p name)))
       (progn
         (write-char #\| stream)
         (dotimes (i (length name))
@@ -233,24 +233,26 @@
 (defun %write-symbol (sym stream)
   (let ((name (symbol-name sym))
         (pkg (symbol-package sym))
+        (literal (and *print-readably* (not (eq (readtable-case *readtable*) :upcase))))
         (esc (or *print-escape* *print-readably*)))
     (when esc
       (cond
         ((or (null pkg) (null (package-name pkg)))
-         (when *print-gensym* (write-string "#:" stream)))
+         (when (or *print-gensym* *print-readably*) (write-string "#:" stream)))
         ((eq pkg *keyword-package*)
          (write-char #\: stream))
         (t
          ;; Check if accessible in *package*
          (multiple-value-bind (found status)
              (if *package* (find-symbol name *package*) (values nil nil))
-           (unless (and status (eq found sym))
+           (if (and status (eq found sym))
+               (setq literal nil)
              (let ((pname (package-name pkg)))
-               (%write-sym-name pname stream t)
+               (%write-sym-name pname stream t literal)
                (multiple-value-bind (f2 s2) (find-symbol name pkg)
                  (declare (ignore f2))
                  (write-string (if (eq s2 :external) ":" "::") stream))))))))
-    (%write-sym-name name stream esc)))
+    (%write-sym-name name stream esc literal)))
 
 ;;; ============================================================================
 ;;; Recursive Object Printer
@@ -369,6 +371,14 @@
         (funcall printer stream obj)
         (return-from %write-object-inner obj))))
   (cond
+    ((random-state-p obj)
+     (if *print-readably*
+         (progn
+           (write-string "#." stream)
+           (let ((*print-length* nil) (*print-level* nil) (*print-radix* t))
+             (%write-object (list '%restore-random-state (%obj-ref obj 0) (%obj-ref obj 1))
+                            stream level)))
+         (write-string "#<RANDOM-STATE>" stream)))
     ((symbolp obj)
      (%write-symbol obj stream))
     ((integerp obj)
