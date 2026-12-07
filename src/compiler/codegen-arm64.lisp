@@ -1376,6 +1376,19 @@ must materialize (x0=val, x6=1) before branching."
              (emit-str-d-imm buf da ptr 8)
              (emit-add-imm buf rd ptr +tag-other+)))
          (store-gp-dst ctx dst rd)))
+      (:dyadic-denominator
+       ;; gcd(n,2^k) is the lowest set bit of n OR 2^k.
+       (let ((a (val-gp-reg ctx (first args) +reg-tmp0+))
+             (rd (dst-gp-reg dst +reg-tmp0+)))
+         (emit-asr-imm buf +reg-tmp0+ a 1)
+         (emit-orr-imm buf +reg-tmp0+ +reg-tmp0+ aux)
+         (emit-sub-reg buf +reg-tmp1+ 31 +reg-tmp0+)
+         (emit-and-reg buf rd +reg-tmp1+ +reg-tmp0+)
+         (emit-clz buf rd rd)
+         (emit-sub-imm buf rd rd (- 63 (integer-length aux)))
+         (emit-mov-imm buf +reg-tmp1+ 1)
+         (emit-lsl-reg buf rd +reg-tmp1+ rd)
+         (store-gp-dst ctx dst rd)))
       (:fixnum-length
        (let ((a (val-gp-reg ctx (first args) +reg-tmp0+))
              (rd (dst-gp-reg dst +reg-tmp0+)))

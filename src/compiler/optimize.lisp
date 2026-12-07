@@ -68,7 +68,7 @@
     ((:const-nil :const-t :const-tagged :const-i64 :const-f64 :const-f32
       :const-pool :arg :opt-arg :nargs :rest-list :rest-length :arg-dyn-idx :env-ref :make-closure :phi :copy :mv-ref
       :cons :alloc-complex :alloc-sized-sv :alloc-small-string :box-fixnum :unbox-fixnum :box-f64 :unbox-f64 :box-f32 :unbox-f32
-      :fixnum-length :i64->f64 :i64->f32 :f64->i64 :f32->f64 :f64->f32
+      :dyadic-denominator :fixnum-length :i64->f64 :i64->f32 :f64->i64 :f32->f64 :f64->f32
       :umulh :imsub :iadd :isub :imul :ineg :iand :ior :ixor :inot :ishl :ishl-imm :ishr :ishr-imm
       :iash :imod :icmp :icmp-bool :matrix-storage :integer-low-word :box-s64 :box-u64
       :simple-vector-limit :row-major-storage :word-ash :iushr-imm :f32-add :f32-sub :f32-mul :fmul-rounded
@@ -1019,6 +1019,20 @@
        (let ((bound (double-absolute-bound (first args) (1+ depth))))
          (and bound (/ bound (abs (ir-val-const-val (second args))))))))))
 
+(defun exact-dyadic-division (v)
+  (let* ((div (ir-val-def v)) (args (and div (ir-insn-args div)))
+         (convert (and args (ir-val-def (first args)))))
+    (when (and div (eq (ir-insn-op div) :div-generic) convert
+               (eq (ir-insn-op convert) :call-sym) (eq (ir-insn-aux convert) 'cl:float)
+               (eq (ir-val-type (first args)) :double-float)
+               (ir-val-const-p (second args)))
+      (let ((d (ir-val-const-val (second args))) (n (second (ir-insn-args convert))))
+        (when (and (typep d 'double-float) (<= 1d0 d (ash 1 61))
+                   (= d (truncate d)) (= (logcount (truncate d)) 1)
+                   (eq (ir-val-type n) :fixnum) (ir-val-lo n) (ir-val-hi n)
+                   (<= (- (ash 1 53)) (ir-val-lo n) (ir-val-hi n) (ash 1 53)))
+          (values n (truncate d)))))))
+
 (defun ir-specialize-number-projections (fn)
   (let ((counts nil) (changed nil))
     (loop for bb across (ir-func-blocks fn) do
@@ -1048,8 +1062,13 @@
                     (dolist (p (ir-insn-aux insn)) (incf (aref counts (ir-val-id (cdr p)))))))))
             (when (= (aref counts (ir-val-id value)) 1)
               (if (eq op :denominator)
-                  (setf (ir-insn-aux def) 'cl-user::%double-rational-denominator
-                        (ir-val-type value) :integer)
+                  (multiple-value-bind (n d) (exact-dyadic-division (second (ir-insn-args def)))
+                    (if n
+                        (setf (ir-insn-op def) :dyadic-denominator (ir-insn-args def) (list n)
+                              (ir-insn-aux def) d (ir-val-type value) :fixnum
+                              (ir-val-lo value) 1 (ir-val-hi value) d)
+                        (setf (ir-insn-aux def) 'cl-user::%double-rational-denominator
+                              (ir-val-type value) :integer)))
                   (setf (ir-insn-op def) :imaginary-sqrt (ir-val-type value) :double-float))
               (setf (ir-insn-op use) :copy (ir-insn-args use) (list value)
                     (ir-insn-aux use) nil (ir-val-type (ir-insn-dst use)) (ir-val-type value)
