@@ -1686,6 +1686,13 @@ must materialize (x0=val, x6=1) before branching."
          (emit-ldr-imm buf +reg-tmp1+ +reg-thread+ +th-call-c-tramp+)
          (emit-blr buf +reg-tmp1+)
          (store-fp-dst ctx dst 0)))
+      (:fextremum
+       (let ((a (val-fp-reg ctx (first args) +fp-tmp0+))
+             (b (val-fp-reg ctx (second args) +fp-tmp1+))
+             (rd (dst-fp-reg dst +fp-tmp0+)))
+         (emit-fcmp-d buf b a)
+         (emit-fcsel-d buf rd b a (if (eq aux 'cl:min) +cc-mi+ +cc-gt+))
+         (store-fp-dst ctx dst rd)))
       (:fcmp-bool
        (let ((da (val-fp-reg ctx (first args) +fp-tmp0+))
              (db (val-fp-reg ctx (second args) +fp-tmp1+))
