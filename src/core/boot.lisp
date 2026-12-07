@@ -502,17 +502,17 @@
        v))
     (t (%type-error sym 'symbol))))
 
-(defun (setf symbol-value) (val sym)
+(defun set (sym val)
   (cond
     ((not (symbolp sym)) (%type-error sym 'symbol))
-    ((or (null sym) (eq sym t) (keywordp sym))
+    ((constantp sym)
      (error 'simple-program-error
             :format-control "Cannot set value of constant symbol ~S"
             :format-arguments (list sym)))
     (t (%sym-set-val sym val))))
 
-(defun set (sym val)
-  (setf (symbol-value sym) val))
+(defun (setf symbol-value) (val sym)
+  (set sym val))
 
 (defun boundp (sym)
   (cond
@@ -523,7 +523,7 @@
 (defun makunbound (sym)
   (cond
     ((not (symbolp sym)) (%type-error sym 'symbol))
-    ((or (null sym) (eq sym t) (keywordp sym))
+    ((constantp sym)
      (error 'simple-program-error
             :format-control "Cannot makunbound constant symbol ~S"
             :format-arguments (list sym)))

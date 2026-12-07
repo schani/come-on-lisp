@@ -29,16 +29,19 @@
 
 (defconstant +%digit-chars+ "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 
+(defun %write-radix-prefix (base stream)
+  (case base
+    (2 (write-string "#b" stream))
+    (8 (write-string "#o" stream))
+    (16 (write-string "#x" stream))
+    (otherwise
+     (write-char #\# stream)
+     (%write-integer base stream 10 nil)
+     (write-char #\r stream))))
+
 (defun %write-integer (n stream base radix)
-  (when radix
-    (cond
-      ((= base 2)  (write-string "#b" stream))
-      ((= base 8)  (write-string "#o" stream))
-      ((= base 16) (write-string "#x" stream))
-      ((/= base 10)
-       (write-char #\# stream)
-       (%write-integer base stream 10 nil)
-       (write-char #\r stream))))
+  (when (and radix (/= base 10))
+    (%write-radix-prefix base stream))
   (when (< n 0)
     (write-char #\- stream)
     (setq n (- n)))
@@ -155,7 +158,7 @@
 
 (defun %symbol-needs-escape-p (name)
   (let* ((len (length name))
-         (rt (or *readtable* *%standard-readtable*))
+         (rt (if (readtablep *readtable*) *readtable* *%standard-readtable*))
          (rt-case (if rt (readtable-case rt) :upcase)))
     (when (= len 0) (return-from %symbol-needs-escape-p t))
     ;; All dots (".", "..", "...") need escaping!
@@ -164,9 +167,9 @@
         (unless (char= (char name i) #\.) (setq all-dots nil) (return)))
       (when all-dots (return-from %symbol-needs-escape-p t)))
     ;; Would it read as a number?
-    (multiple-value-bind (num ok) (%try-parse-number name)
-      (declare (ignore num))
-      (when ok (return-from %symbol-needs-escape-p t)))
+    (let ((*read-base* *print-base*))
+      (when (nth-value 1 (%try-parse-number name))
+        (return-from %symbol-needs-escape-p t)))
     (dotimes (i len)
       (let ((c (char name i)))
         (when (or (and (eq rt-case :upcase) (lower-case-p c))
@@ -189,7 +192,7 @@
               (write-char #\\ stream))
             (write-char c stream)))
         (write-char #\| stream))
-      (let* ((rt (or *readtable* *%standard-readtable*))
+      (let* ((rt (if (readtablep *readtable*) *readtable* *%standard-readtable*))
              (rt-case (if rt (readtable-case rt) :upcase))
              (pcase *print-case*)
              (len (length name)))
@@ -273,7 +276,7 @@
 ;;; Recursive Object Printer
 ;;; ============================================================================
 
-(defvar *print-pprint-dispatch* nil)
+(defvar *print-pprint-dispatch* (make-hash-table :test 'equal))
 (defvar *%print-circle-table* nil) ; hash-table when inside *print-circle* pass
 (defvar *%print-circle-next* 0)
 
@@ -379,6 +382,7 @@
     ((integerp obj)
      (%write-integer obj stream *print-base* *print-radix*))
     ((ratiop obj)
+     (when *print-radix* (%write-radix-prefix *print-base* stream))
      (%write-integer (numerator obj) stream *print-base* nil)
      (write-char #\/ stream)
      (%write-integer (denominator obj) stream *print-base* nil))
@@ -455,19 +459,21 @@
                    (%write-object-inner (aref obj i) stream (+ level 1))))
                (write-char #\) stream)))))
     ((arrayp obj)
-     (if (not *print-array*)
-         (write-string "#<ARRAY>" stream)
-         (let* ((dims (array-dimensions obj))
-                (rank (length dims))
-                (strides nil)
-                (st 1))
-           (dolist (d (reverse dims))
-             (push st strides)
-             (setq st (* st d)))
-           (write-char #\# stream)
-           (%write-integer rank stream 10 nil)
-           (write-char #\A stream)
-           (%write-array-contents obj dims 0 strides stream level))))
+     (cond
+       ((not *print-array*) (write-string "#<ARRAY>" stream))
+       ((and *print-level* (>= level *print-level*)) (write-char #\# stream))
+       (t
+        (let* ((dims (array-dimensions obj))
+               (rank (length dims))
+               (strides nil)
+               (st 1))
+          (dolist (d (reverse dims))
+            (push st strides)
+            (setq st (* st d)))
+          (write-char #\# stream)
+          (%write-integer rank stream 10 nil)
+          (write-char #\A stream)
+          (%write-array-contents obj dims 0 strides stream level)))))
     ((functionp obj)
      (write-string "#<FUNCTION " stream)
      (let ((nm (%obj-ref obj 2)))

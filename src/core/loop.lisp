@@ -123,6 +123,8 @@
         (pre-tests nil)     ; list of forms (run at top of each iteration before body)
         (body-forms nil)    ; list of body forms
         (step-forms nil)    ; list of forms (run at end of each iteration)
+        (driver-bindings nil)
+        (driver-assignments nil)
         (finally nil)       ; list of forms
         (default-acc nil)   ; (kind var tail-var-or-nil)
         (named-accs nil)    ; alist of (var . (kind var tail-var-or-nil))
@@ -386,6 +388,12 @@
 
                      (t (error "LOOP: unexpected clause keyword ~S" kw)))))
 
+               (assign-driver (var expr)
+                 (let ((temp (gensym "LDRIVER-")))
+                   (add-binding temp nil)
+                   (push `(setq ,temp ,expr) pre-tests)
+                   (push (%loop-dvar-assign var temp) driver-assignments)))
+
                (parse-for-clause ()
                  "Parse a single FOR/AS variable driver (supports AND parallel stepping)."
                  (let ((var (next)))
@@ -401,9 +409,9 @@
                           (add-binding cell list-expr)
                           (dolist (v (%loop-dvar-vars var))
                             (register-user-var v)
-                            (add-binding v nil))
+                            (push (list v nil) driver-bindings))
                           (push `(when (null ,cell) (go %loop-end)) pre-tests)
-                          (push (%loop-dvar-assign var `(car ,cell)) pre-tests)
+                          (assign-driver var `(car ,cell))
                           (push (if (and has-by
                                          (not (equal step-fn '#'cdr))
                                          (not (equal step-fn ''cdr)))
@@ -420,9 +428,9 @@
                           (add-binding cell list-expr)
                           (dolist (v (%loop-dvar-vars var))
                             (register-user-var v)
-                            (add-binding v nil))
-                          (push `(when (null ,cell) (go %loop-end)) pre-tests)
-                          (push (%loop-dvar-assign var cell) pre-tests)
+                            (push (list v nil) driver-bindings))
+                          (push `(unless (consp ,cell) (go %loop-end)) pre-tests)
+                          (assign-driver var cell)
                           (push (if (and has-by
                                          (not (equal step-fn '#'cdr))
                                          (not (equal step-fn ''cdr)))
@@ -456,9 +464,9 @@
                           (push `(type fixnum ,vi ,vl) loop-decls)
                           (dolist (v (%loop-dvar-vars var))
                             (register-user-var v)
-                            (add-binding v nil))
+                            (push (list v nil) driver-bindings))
                           (push `(when (>= ,vi ,vl) (go %loop-end)) pre-tests)
-                          (push (%loop-dvar-assign var `(if ,vsv (svref ,vsv ,vi) (aref ,vv ,vi))) pre-tests)
+                          (assign-driver var `(if ,vsv (svref ,vsv ,vi) (aref ,vv ,vi)))
                           (push `(setq ,vi (+ ,vi 1)) step-forms)))
 
                        ;; FOR v = init [THEN step]
@@ -469,16 +477,14 @@
                                (first-flag (when has-then (gensym "LFIRST-"))))
                           (dolist (v (%loop-dvar-vars var))
                             (register-user-var v)
-                            (add-binding v nil))
-                          (if has-then
-                              (progn
-                                (add-binding first-flag t)
-                                (push `(if ,first-flag
-                                           (progn (setq ,first-flag nil)
-                                                  ,(%loop-dvar-assign var init-expr))
-                                           ,(%loop-dvar-assign var step-expr))
-                                      pre-tests))
-                              (push (%loop-dvar-assign var init-expr) pre-tests))))
+                            (push (list v nil) driver-bindings))
+                          (when has-then (add-binding first-flag t))
+                          (assign-driver var
+                                         (if has-then
+                                             `(if ,first-flag
+                                                  (progn (setq ,first-flag nil) ,init-expr)
+                                                  ,step-expr)
+                                             init-expr))))
 
                        ;; FOR v BEING {THE|EACH} {HASH-KEYS|HASH-VALUES|SYMBOLS...} [OF/IN obj] [USING ...]
                        ((%loop-kw-p prep "BEING")
@@ -505,20 +511,18 @@
                                                  (nreverse %ps)))
                                  (dolist (v (%loop-dvar-vars var))
                                    (register-user-var v)
-                                   (add-binding v nil))
+                                   (push (list v nil) driver-bindings))
                                  (when using-var
                                    (dolist (v (%loop-dvar-vars using-var))
                                      (register-user-var v)
-                                     (add-binding v nil)))
+                                     (push (list v nil) driver-bindings)))
                                  (push `(when (null ,pairs-v) (go %loop-end)) pre-tests)
-                                 (push (%loop-dvar-assign var (if is-key `(caar ,pairs-v) `(cdar ,pairs-v)))
-                                       pre-tests)
+                                 (assign-driver var (if is-key `(caar ,pairs-v) `(cdar ,pairs-v)))
                                  (when using-var
-                                   (push (%loop-dvar-assign using-var
-                                                            (if (%loop-kw-in using-kind '("HASH-KEY" "HASH-KEYS"))
-                                                                `(caar ,pairs-v)
-                                                                `(cdar ,pairs-v)))
-                                         pre-tests))
+                                   (assign-driver using-var
+                                                  (if (%loop-kw-in using-kind '("HASH-KEY" "HASH-KEYS"))
+                                                      `(caar ,pairs-v)
+                                                      `(cdar ,pairs-v))))
                                  (push `(setq ,pairs-v (cdr ,pairs-v)) step-forms)))
                               ((%loop-kw-in what '("SYMBOL" "SYMBOLS" "PRESENT-SYMBOL" "PRESENT-SYMBOLS"
                                                    "EXTERNAL-SYMBOL" "EXTERNAL-SYMBOLS"))
@@ -561,9 +565,9 @@
                                                     %ss))))
                                  (dolist (v (%loop-dvar-vars var))
                                    (register-user-var v)
-                                   (add-binding v nil))
+                                   (push (list v nil) driver-bindings))
                                  (push `(when (null ,syms-v) (go %loop-end)) pre-tests)
-                                 (push (%loop-dvar-assign var `(car ,syms-v)) pre-tests)
+                                 (assign-driver var `(car ,syms-v))
                                  (push `(setq ,syms-v (cdr ,syms-v)) step-forms)))
                               (t (error "LOOP: unsupported BEING ~S" what))))))
 
@@ -621,7 +625,7 @@
                             (add-binding cnt-var (if start-var start-var 0))
                             (when (and var (symbolp var))
                               (register-user-var var)
-                              (add-binding var (if start-var start-var 0)))
+                              (push (list var (or start-var 0)) driver-bindings))
                             (when lim-var
                               (let ((cmp (cond
                                            ((and (eq dir :down) (eq end-kind :to)) `(< ,cnt-var ,lim-var))
@@ -631,7 +635,7 @@
                                            ((eq end-kind :above)  `(<= ,cnt-var ,lim-var)))))
                                 (push `(when ,cmp (go %loop-end)) pre-tests)))
                             (when (and var (symbolp var))
-                              (push `(setq ,var ,cnt-var) pre-tests))
+                              (assign-driver var cnt-var))
                             (push (if (eq dir :down)
                                       `(setq ,cnt-var (- ,cnt-var ,sv))
                                       `(setq ,cnt-var (+ ,cnt-var ,sv)))
@@ -718,7 +722,11 @@
                             (when (%loop-kw-p (peek) "AND")
                               (next)
                               (parse-for-clause)
-                              (go flp))))
+                              (go flp)))
+                         (setq bindings (nconc driver-bindings bindings)
+                               pre-tests (nconc driver-assignments pre-tests)
+                               driver-bindings nil
+                               driver-assignments nil))
 
                         ((%loop-kw-p kw "REPEAT")
                          (next)

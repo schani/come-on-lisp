@@ -246,49 +246,45 @@
             (setq lag (cdr lag))
             (go lp2)))))))
 
+(defun %list-spine-length (list)
+  (declare (optimize (speed 3) (safety 0)))
+  (let ((fast list) (slow list) (len 0))
+    (declare (type fixnum len))
+    (tagbody
+     scan
+       (unless (consp fast) (return-from %list-spine-length (values len fast)))
+       (setq fast (cdr fast) len (+ len 1))
+       (unless (consp fast) (return-from %list-spine-length (values len fast)))
+       (setq fast (cdr fast) slow (cdr slow) len (+ len 1))
+       (when (eq fast slow) (%type-error list 'list))
+       (go scan))))
+
 (defun butlast (list &optional (n 1))
   (unless (listp list) (%type-error list 'list))
   (unless (and (integerp n) (>= n 0)) (%type-error n '(integer 0)))
-  (let ((len 0) (p list))
-    (tagbody
-     clp
-       (when (not (consp p)) (go cdn))
-       (setq len (+ len 1) p (cdr p))
-       (go clp)
-     cdn)
-    (let ((keep (- len n)))
-      (if (<= keep 0)
-          nil
-          (let* ((head (cons (car list) nil))
-                 (tail head)
-                 (cur (cdr list))
-                 (i 1))
-            (tagbody
-             lp
-               (when (or (>= i keep) (not (consp cur))) (return-from butlast head))
-               (let ((nc (cons (car cur) nil)))
-                 (rplacd tail nc)
-                 (setq tail nc)
-                 (setq cur (cdr cur))
-                 (setq i (+ i 1)))
-               (go lp)))))))
+  (let ((keep (- (%list-spine-length list) n)))
+    (cond
+      ((zerop n) (copy-list list))
+      ((<= keep 0) nil)
+      (t
+       (let ((head (cons nil nil))
+             (cur list))
+         (let ((tail head))
+           (dotimes (i keep (cdr head))
+             (let ((cell (cons (car cur) nil)))
+               (rplacd tail cell)
+               (setq tail cell cur (cdr cur))))))))))
 
 (defun nbutlast (list &optional (n 1))
   (unless (listp list) (%type-error list 'list))
   (unless (and (integerp n) (>= n 0)) (%type-error n '(integer 0)))
-  (let ((len 0) (p list))
-    (tagbody
-     clp
-       (when (not (consp p)) (go cdn))
-       (setq len (+ len 1) p (cdr p))
-       (go clp)
-     cdn)
-    (let ((keep (- len n)))
-      (if (<= keep 0)
-          nil
-          (progn
-            (rplacd (nthcdr (- keep 1) list) nil)
-            list)))))
+  (let ((keep (- (%list-spine-length list) n)))
+    (cond
+      ((zerop n) list)
+      ((<= keep 0) nil)
+      (t
+       (rplacd (nthcdr (- keep 1) list) nil)
+       list))))
 
 (defun ldiff (list object)
   (unless (listp list) (%type-error list 'list))
@@ -309,6 +305,8 @@
          (go lp)))))
 
 (defun tailp (object list)
+  (unless (listp list) (%type-error list 'list))
+  (%list-spine-length list)
   (let ((cur list))
     (tagbody
      lp
