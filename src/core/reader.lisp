@@ -17,6 +17,7 @@
 
 ;; Internal dynamic state for reader
 (defvar *%read-backquote-depth* 0)
+(defvar *%reader-stream* nil)
 (defvar *%read-labels* nil) ; hash-table or nil for #= / ##
 (defvar *%read-placeholders-used* nil) ; t if ## hit an unresolved #= placeholder
 
@@ -403,13 +404,15 @@
            (p10 (- exp-val frac-digits))
            (order (+ p10 sig-digits -1)))
       ;; Bound the powers of ten even for an arbitrarily large exponent.
-      (cond
-        ((or (zerop sig) (< order (if doublep -324 -46)))
-         (%float-from-bits 0 sign doublep))
-        ((> order (if doublep 308 38))
-         (%float-from-bits (if doublep #x7FF0000000000000 #x7F800000) sign doublep))
-        ((minusp p10) (%ratio-to-float sig (expt 10 (- p10)) sign doublep))
-        (t (%ratio-to-float (* sig (expt 10 p10)) 1 sign doublep))))))
+      (let ((value (cond ((or (zerop sig) (< order (if doublep -324 -46)))
+                          (%float-from-bits 0 sign doublep))
+                         ((> order (if doublep 308 38))
+                          (return-from %parse-float-token :invalid-number))
+                         ((minusp p10) (%ratio-to-float sig (expt 10 (- p10)) sign doublep))
+                         (t (%ratio-to-float (* sig (expt 10 p10)) 1 sign doublep)))))
+        (when (> (abs value) (if doublep most-positive-double-float most-positive-single-float))
+          (return-from %parse-float-token :invalid-number))
+        value))))
 
 (defun %parse-ratio-token (str len base)
   (declare (optimize (speed 3) (safety 0))
@@ -419,8 +422,9 @@
     (declare (type fixnum i))
     (when (= (%raw-u8-ref str i) 47)
       (let ((num (%parse-integer-token str 0 i base))
-            (den (%parse-integer-token str (+ i 1) len base)))
-        (return (when (and num den (> den 0)) (/ num den)))))))
+            (den (and (digit-char-p (char str (1+ i)) base)
+                      (%parse-integer-token str (1+ i) len base))))
+        (return (when (and num den) (if (zerop den) :invalid-number (/ num den))))))))
 
 (defun %try-parse-number-range (str len)
   "Try parsing STR[0..LEN) as an integer, ratio, or float in *read-base*. Returns (values num ok-p)."
@@ -744,6 +748,7 @@
                  (unless (= (%raw-u8-ref buf i) 46) (return nil))))
       (error 'reader-error))
     (multiple-value-bind (num ok) (%try-parse-number-range buf len)
+      (when (eq num :invalid-number) (error 'reader-error :stream *%reader-stream*))
       (when ok (return-from %interpret-token-buf num))))
   ;; Symbols with package markers (zero string allocation for existing symbols!)
   (if (null colon-pos)
@@ -962,8 +967,11 @@
 (defun read (&optional input-stream (eof-error-p t) eof-value recursive-p)
   (let ((s (%resolve-in-stream input-stream)))
     (if recursive-p
-        (%read-object s eof-error-p eof-value)
-        (let ((*%read-labels* nil)
+        (progn
+          (unless *%reader-stream* (error 'reader-error :stream s))
+          (%read-object s eof-error-p eof-value))
+        (let ((*%reader-stream* s)
+              (*%read-labels* nil)
               (*%read-placeholders-used* nil))
           (let ((obj (%read-object s eof-error-p eof-value)))
             (when (and *%read-placeholders-used* *%read-labels*)
@@ -975,8 +983,11 @@
 (defun read-preserving-whitespace (&optional input-stream (eof-error-p t) eof-value recursive-p)
   (let ((s (%resolve-in-stream input-stream)))
     (if recursive-p
-        (%read-object s eof-error-p eof-value)
-        (let ((*%read-labels* nil)
+        (progn
+          (unless *%reader-stream* (error 'reader-error :stream s))
+          (%read-object s eof-error-p eof-value))
+        (let ((*%reader-stream* s)
+              (*%read-labels* nil)
               (*%read-placeholders-used* nil))
           (let ((obj (%read-object s eof-error-p eof-value)))
             (when (and *%read-placeholders-used* *%read-labels*)
@@ -992,9 +1003,15 @@
     (values obj (- (%stream-pos s) (if (%stream-unread s) 1 0)))))
 
 (defun read-delimited-list (char &optional input-stream recursive-p)
-  (declare (ignore recursive-p))
   (unless (characterp char) (%type-error char 'character))
-  (%read-list-contents char input-stream nil))
+  (let ((s (%resolve-in-stream input-stream)))
+    (if recursive-p
+        (progn
+          (unless *%reader-stream* (error 'reader-error :stream s))
+          (%read-list-contents char s nil))
+        (let ((*%reader-stream* s) (*%read-labels* nil) (*%read-placeholders-used* nil))
+          (let ((list (%read-list-contents char s nil)))
+            (if *%read-placeholders-used* (%patch-read-placeholders list *%read-labels*) list))))))
 
 (defun %read-list-contents (char input-stream allow-dot)
   (locally
@@ -1303,7 +1320,7 @@
 
 (defun %read-invalid-dispatch (stream sub arg)
   (declare (ignore sub arg))
-  (unless *read-suppress* (error 'reader-error :stream stream)))
+  (error 'reader-error :stream stream))
 
 (defun %read-sharp-quote (stream sub arg)
   (declare (ignore sub arg))
@@ -1374,7 +1391,8 @@
         (or (and (not esc) (not cols) (simple-base-string-p str)
                  (let ((len (length str)))
                    (or (%parse-integer-token str 0 len base)
-                       (%parse-ratio-token str len base))))
+                       (let ((ratio (%parse-ratio-token str len base)))
+                         (unless (eq ratio :invalid-number) ratio)))))
             (error 'reader-error :stream stream))))))
 
 (defun %read-sharp-x (stream sub arg) (declare (ignore sub arg)) (%read-sharp-radix stream 16))

@@ -256,7 +256,10 @@
 ;;; Recursive Object Printer
 ;;; ============================================================================
 
-(defvar *print-pprint-dispatch* (make-hash-table :test 'equal))
+(defstruct (%pprint-dispatch-table (:copier nil))
+  (entries (make-hash-table :test 'equal)))
+
+(defvar *print-pprint-dispatch* (make-%pprint-dispatch-table))
 (defvar *%print-circle-table* nil) ; hash-table when inside *print-circle* pass
 (defvar *%print-circle-next* 0)
 
@@ -356,8 +359,8 @@
                  (and (symbolp obj) (null (symbol-package obj)))))
     (when (eq (%circle-check obj stream) :ref)
       (return-from %write-object-inner obj)))
-  (when (and *print-pretty* (hash-table-p *print-pprint-dispatch*)
-             (plusp (hash-table-count *print-pprint-dispatch*)))
+  (when (and *print-pretty* (%pprint-dispatch-table-p *print-pprint-dispatch*)
+             (plusp (hash-table-count (%pprint-dispatch-table-entries *print-pprint-dispatch*))))
     (multiple-value-bind (printer found) (pprint-dispatch obj)
       (when found
         (funcall printer stream obj)
@@ -552,30 +555,35 @@
        (write-char #\> ,str-v)
        nil)))
 
+(defun %pprint-table-entries (table)
+  (unless (%pprint-dispatch-table-p table) (%type-error table '%pprint-dispatch-table))
+  (%pprint-dispatch-table-entries table))
+
 (defun copy-pprint-dispatch (&optional (table *print-pprint-dispatch*))
-  (let ((nt (make-hash-table :test 'equal)))
-    (when (hash-table-p table)
-      (maphash (lambda (k v) (setf (gethash k nt) v)) table))
-    nt))
+  (let ((copy (make-%pprint-dispatch-table)))
+    (when table
+      (let ((entries (%pprint-dispatch-table-entries copy)))
+        (maphash (lambda (key value) (setf (gethash key entries) value))
+                 (%pprint-table-entries table))))
+    copy))
 
 (defun set-pprint-dispatch (type-specifier function &optional (priority 0) (table *print-pprint-dispatch*))
-  (unless (hash-table-p table)
-    (setq table (copy-pprint-dispatch nil))
-    (setq *print-pprint-dispatch* table))
-  (if function
-      (setf (gethash type-specifier table) (cons priority function))
-      (remhash type-specifier table))
+  (unless (realp priority) (%type-error priority 'real))
+  (let ((entries (%pprint-table-entries table)))
+    (if function
+        (setf (gethash type-specifier entries) (cons priority function))
+        (remhash type-specifier entries)))
   nil)
 
 (defun pprint-dispatch (object &optional (table *print-pprint-dispatch*))
   (let ((best-fn nil)
-        (best-pri -1000000))
-    (when (hash-table-p table)
+        (best-pri nil))
+    (when table
       (maphash (lambda (ts entry)
-                 (when (and (> (car entry) best-pri) (typep object ts))
+                 (when (and (or (null best-pri) (> (car entry) best-pri)) (typep object ts))
                    (setq best-pri (car entry)
                          best-fn (cdr entry))))
-               table))
+               (%pprint-table-entries table)))
     (if best-fn
         (values best-fn t)
         (values (lambda (s o) (write o :stream s)) nil))))
@@ -586,6 +594,8 @@
 (defvar *pprint-indent-column* 0)
 
 (defun pprint-newline (kind &optional stream)
+  (unless (member kind '(:mandatory :linear :fill :miser))
+    (%type-error kind '(member :mandatory :linear :fill :miser)))
   (let ((s (%resolve-out-stream stream)))
     (when (member kind '(:mandatory :linear))
       (terpri s)
@@ -595,6 +605,8 @@
   nil)
 
 (defun pprint-indent (relative-to n &optional stream)
+  (unless (member relative-to '(:block :current))
+    (%type-error relative-to '(member :block :current)))
   (let ((s (%resolve-out-stream stream)))
     (when (eq s *pprint-block-stream*)
       (setq *pprint-indent-column*
@@ -609,6 +621,8 @@
         (t 0)))
 
 (defun pprint-tab (kind colnum colinc &optional stream)
+  (unless (member kind '(:line :section :line-relative :section-relative))
+    (%type-error kind '(member :line :section :line-relative :section-relative)))
   (let ((s (%resolve-out-stream stream)))
     (when (eq s *pprint-block-stream*)
       (let ((col (- (or (%output-column s) 0)
@@ -617,7 +631,10 @@
           (write-char #\Space s)))))
   nil)
 
-(defmacro pprint-logical-block ((stream-symbol object &key prefix per-line-prefix suffix) &body body)
+(defmacro pprint-logical-block ((stream-symbol object &key (prefix nil prefix-p)
+                                                    (per-line-prefix nil per-line-p) suffix) &body body)
+  (when (and prefix-p per-line-p)
+    (error 'simple-program-error :format-control "Conflicting PPRINT-LOGICAL-BLOCK prefixes"))
   (let* ((obj-v (gensym "PP-OBJ-"))
          (cnt-v (gensym "PP-CNT-"))
          (seen-v (gensym "PP-SEEN-"))
@@ -651,19 +668,19 @@
                                              ((eq stream-symbol t) t)
                                              (t stream-symbol)))))
        (declare (ignorable ,obj-v ,cnt-v ,seen-v))
-       (block %pprint-logical-block
-         (macrolet ((pprint-exit-if-list-exhausted () ',exit-form)
-                    (pprint-pop () ',pop-form))
-           (if (not (listp ,obj-v))
-               (write ,obj-v :stream ,s-v)
-               (progn
-                 ,@(when pfx `((write-string ,pfx ,s-v)))
+       (macrolet ((pprint-exit-if-list-exhausted () ',exit-form)
+                  (pprint-pop () ',pop-form))
+         (if (not (listp ,obj-v))
+             (write ,obj-v :stream ,s-v)
+             (progn
+               ,@(when pfx `((write-string ,pfx ,s-v)))
+               (block %pprint-logical-block
                  (let* ((*pprint-block-stream* ,s-v)
                         (*pprint-block-column* (or (%output-column ,s-v) 0))
                         (*pprint-indent-column* *pprint-block-column*)
                         (*pprint-section-column* *pprint-block-column*))
-                   ,@body)
-                 ,@(when suffix `((write-string ,suffix ,s-v)))))))
+                   ,@body))
+               ,@(when suffix `((write-string ,suffix ,s-v))))))
        nil)))
 
 (defun pprint-fill (stream object &optional (colon-p t) at-sign-p)
