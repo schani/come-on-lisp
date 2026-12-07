@@ -992,11 +992,11 @@
   (count-if (complement (%coerce-fn pred)) seq :from-end from-end :start start :end end :key key))
 
 (defun count (item seq &key from-end test test-not (start 0) end key)
-  (when (and (null test-not) (null key) (simple-vector-p seq)
+  (when (and (null test-not) (null key) (or (listp seq) (simple-vector-p seq))
              (or (eq test #'string=) (eq test 'string=))
              (%otherp item)
              (let ((wt (%widetag-of item))) (or (= wt 9) (= wt 10))))
-    (let ((e (%checked-sequence-end start end (%hdr-data seq)))
+    (let ((e (%checked-sequence-end start end (length seq)))
           (wt (%widetag-of item))
           (result 0))
       (locally
