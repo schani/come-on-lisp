@@ -69,11 +69,18 @@
                          (eq (%svref lay 0) :%clos-class))))
       (let ((n (%hdr-data x)))
         (declare (type fixnum n))
-        (dotimes (i n t)
-          (declare (type fixnum i))
-          (let ((a (%inst-ref x i)) (b (%inst-ref y i)))
-            (unless (or (eq a b) (equalp a b))
-              (return nil))))))))
+        (macrolet ((slot-equalp (i)
+                     `(let ((a (%inst-ref x ,i)) (b (%inst-ref y ,i)))
+                        (or (eq a b) (equalp a b)))))
+          (case n
+            (0 t)
+            (1 (slot-equalp 0))
+            (2 (and (slot-equalp 0) (slot-equalp 1)))
+            (3 (and (slot-equalp 0) (slot-equalp 1) (slot-equalp 2)))
+            (t
+             (dotimes (i n t)
+               (declare (type fixnum i))
+               (unless (slot-equalp i) (return nil))))))))))
 
 (defun make-load-form-saving-slots (object &key (slot-names nil slot-names-p) environment)
   (declare (ignore environment))
@@ -324,7 +331,17 @@
         (when copier
           (cond
             ((null struct-type)
-             (push `(defun ,copier (x) (copy-structure x)) forms))
+             (push (if (<= nslots 8)
+                       `(defun ,copier (x)
+                          (declare (optimize (speed 3) (safety 1)))
+                          (locally (declare (optimize (safety 0)))
+                            (if (and (%instancep x) (= (the fixnum (%hdr-data x)) ,nslots))
+                                (let ((copy (%alloc-instance (%inst-layout x) ,nslots)))
+                                  ,@(loop for i below nslots collect `(%inst-set copy ,i (%inst-ref x ,i)))
+                                  copy)
+                                (copy-structure x))))
+                       `(defun ,copier (x) (copy-structure x)))
+                   forms))
             ((eq struct-type 'list)
              (push `(defun ,copier (x) (copy-list x)) forms))
             (t
