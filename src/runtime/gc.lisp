@@ -606,7 +606,9 @@
       (gset g-from-base dest)
       (gset g-from-end (+ dest size))
       (call gc-set-allocation th (+ dest live) (+ dest size))
-      (when (and request (u<= request target))
+      ;; After high survival, use the grown space directly until the next
+      ;; full collection instead of promoting another wave of survivors.
+      (when (and request (u<= request target) (u<= (shl live 1) old-size))
         (call gc-start-nursery th (+ dest live) target)))
     (call gc-record-pause th t0)))
 
