@@ -49,6 +49,50 @@
           (let ((*read-suppress* t)) (read in))
           (values nil package))))))
 
+(defun read-case-expected (in name form)
+  ;; These TREAD oracles have only XCL and CLISP branches. Select the
+  ;; CLISP literal without enabling CLISP code in the test itself.
+  (let ((*features*
+          (if (and (string= name "tread")
+                   (or (member form '((read-from-string "::111")
+                                      (read-from-string "abc::")
+                                      (read-from-string "::")
+                                      (read-from-string "#\\escape")
+                                      (prin1-to-string 1.23s20)
+                                      (prin1-to-string (make-synonym-stream '*read-base*)))
+                               :test #'equal)
+                       (and *print-pretty* (consp form) (eq (car form) 'write-to-string)
+                            (let ((data (second form)))
+                              (or (equal data (read-from-string "'(a b (nil) c)"))
+                                  (equal data (read-from-string "'(a b (nil c) d)")))))))
+              (cons :clisp *features*)
+              *features*)))
+    (read-case-object in name)))
+
+(defun read-case-form (in name offset eof)
+  (when (and (string= name "macro8") (member offset '(10754 10862 10974 11124)))
+    ;; Four CLISP-only forms have unguarded T oracles. Read each pair
+    ;; intact, but do not run the CLISP continuable-error probes.
+    (let ((*features* (cons :clisp *features*)))
+      (return-from read-case-form (values (read-case-object in name nil eof) :clisp))))
+  (let ((mop-symbols
+          (cond
+            ((and (string= name "iofkts") (= offset 17811))
+             '(col-mop:class-slots col-mop:slot-definition-name))
+            ((and (string= name "mop") (member offset '(16801 18865)))
+             '(col-mop:class-direct-superclasses)))))
+    (if mop-symbols
+        ;; Read these fixture definitions with the COL equivalents of the
+        ;; MOP names. Do not make unrelated CLOS extensions readable.
+        (let ((alias (make-package "CLOS" :use nil)))
+          (unwind-protect
+               (progn
+                 (import mop-symbols alias)
+                 (export mop-symbols alias)
+                 (read-case-object in name nil eof))
+            (delete-package alias)))
+        (read-case-object in name nil eof))))
+
 (defun form-calls-p (form predicate)
   (let ((seen (make-hash-table :test 'eq)))
     (labels ((walk (x)
@@ -126,6 +170,158 @@
                    (load (merge-pathnames "hash-classes.lisp" *run-test-truename*))
                    t)))))
 
+;; Case numbers refer to the COL branches of the upstream fixtures. These
+;; oracles disagreed with SBCL on replay, independent of COL's result.
+(defparameter *nonportable-oracles*
+  '(("alltest"
+     ;; Recognizing this union as a vector result type varies by operator.
+     419 427 431 439)
+    ("backquot"
+     ;; Exact quasiquote expansion and printing are implementation-dependent.
+     11 30 33 34)
+    ("characters"
+     ;; CLtL1 character bit constants.
+     213 214 215 216)
+    ("clos"
+     ;; CLISP's CLOS package, unresolved types, and Gray stream fixture.
+     1 443 444 453 454 460 461 471)
+    ("conditions"
+     ;; No prescribed class for compound condition types or exact diagnostics.
+     50 51 87 90 91)
+    ("eval20"
+     ;; CLtL1 EVAL-WHEN situations and compiler diagnostic text/counts.
+     9 10 43)
+    ("excepsit"
+     ;; Re-removing a method, proclaiming a symbol macro special, seeking
+     ;; beyond EOF, pathname syntax/validation, and CLISP's rational limits.
+     5 97 141 250 334 340 341 342 343 380 381 382 383)
+    ("iofkts"
+     ;; CLISP's #A syntax and modification of the standard pprint table.
+     221 224)
+    ("loop"
+     ;; Initialization scope, nonstandard syntax, and optional warnings.
+     1 2 3 4 5 6 7 8 9 80 131 166)
+    ("macro8"
+     ;; Optional compiler macros, invalid &WHOLE, and diagnostic counts.
+     60 83 166 202 203 204 205 214 216 219 220 222 226 228 229 230 232
+     ;; Optional #\Null, CLISP's modern packages, and discarded invalid AREF.
+     199 200 224)
+    ("mop"
+     ;; CLISP's generic-function/method class changes and slot allocation.
+     88 198 199 205 206)
+    ("number2"
+     ;; MOD-EXPT, long-float exponent range, and float extrema.
+     144 145 255 286 289)
+    ("setf"
+     ;; Structure representation redefinition, optional INLINE, and
+     ;; documentation retention on replaced function objects.
+     151 160 193 194)
+    ("streamslong"
+     ;; String-stream position encodings and repositioning support vary.
+     ;; External-format names, :BUFFERED, and changing element type are extensions.
+     10 12 13 14)
+    ("tread"
+     ;; Escape's constituent syntax and unreadable synonym-stream text.
+     158 159 185)
+    ("type"
+     ;; Defining CL:OTHERWISE as a type and violating a THE assertion.
+     ;; BYTE specifiers have no required representation or named type.
+     212 213 225 257 258 259)))
+
+(defun number-oracle-sections (in)
+  ;; The reader aliases S to F and L to D, losing the literal's width.
+  (let (short single long)
+    (loop for offset = (file-position in)
+          for line = (read-line in nil) while line
+          do (cond ((string= line ";; ==== S H O R T - F L O A T S ====")
+                    (setf short offset))
+                   ((string= line ";; ==== S I N G L E - F L O A T S ====")
+                    (setf single offset))
+                   ((string= line ";; ==== L O N G - F L O A T S ====")
+                    (setf long offset)
+                    (return))))
+    (file-position in 0)
+    (unless (and short single long) (error "Missing NUMBER float section"))
+    (list short single long)))
+
+(defun foreign-float-width-p (sections form-end form)
+  (when sections
+    (destructuring-bind (short single long) sections
+      ;; CLISP short and long have 17 and 64 significand bits here. Keep
+      ;; long-float case 3428 because its oracle also passed on SBCL.
+      (or (and (< short form-end single) (/= (float-digits 1s0) 17))
+          (and (> form-end long) (/= (float-digits 1l0) 64)
+               (not (equal form '(multiple-value-list
+                                  (floor -8.8368349664293751446L-11
+                                         1.7247862508910726963L-11)))))))))
+
+(defun audited-floor-match-p (index form expected actual)
+  ;; Only FLOOR cases whose exact CLISP oracle failed on SBCL. Check an
+  ;; exact quotient and bound cancellation error at the larger input's scale.
+  (when (and (member index '(1879 1880 1882 1886 1918 1919 1920 1942 1953 1954
+                             1955 1956 1987 1990 2012 2013 2014 2608 2609 2610
+                             2612 2616 2618 2619 2620 2621 2622 2623 2636 2637
+                             2638 2639 2640 2641 2642 2643 2644 2645 2646 2659
+                             2669 2681 2683 2690 2691 2692 2693 2694 2695 2702
+                             2703 2704 2705 2706 2707 2716 2717 2727 2734 2742
+                             2748 2753 2754 2755))
+             (consp form) (eq (car form) 'multiple-value-list)
+             (consp (second form)) (eq (caadr form) 'floor)
+             (consp actual) (consp (cdr actual)) (null (cddr actual))
+             (integerp (first actual)) (floatp (second actual)))
+    (destructuring-bind (op dividend divisor) (second form)
+      (declare (ignore op))
+      (multiple-value-bind (quotient remainder) (floor (rational dividend) (rational divisor))
+        (let ((got (second actual)))
+          (and (= (first actual) (first expected) quotient)
+               (typep got (type-of dividend))
+               (or (zerop got) (and (eq (minusp got) (minusp divisor))
+                                    (< (abs got) (abs divisor))))
+               (<= (abs (- (rational got) remainder))
+                   (expt 2 (max (nth-value 1 (integer-decode-float dividend))
+                                (nth-value 1 (integer-decode-float divisor)))))))))))
+
+(defun rounded-float-match-p (expected actual &optional (ulps 1) digits)
+  (and (numberp actual)
+       (flet ((near (want got)
+                (and (floatp want) (typep got (type-of want))
+                     (if (zerop want)
+                         (zerop got)
+                         (<= (abs (- (rational want) (rational got)))
+                             (* ulps (expt 2 (+ (nth-value 1 (integer-decode-float want))
+                                                (if digits (- (float-digits want) digits) 0)))))))))
+         (if (complexp expected)
+             (and (complexp actual)
+                  (near (realpart expected) (realpart actual))
+                  (near (imagpart expected) (imagpart actual)))
+             (near expected actual)))))
+
+(defun audited-transcendental-match-p (index expected actual)
+  (cond
+    ;; Only these exact CLISP oracles failed on SBCL. CLISP's short
+    ;; precision is 17 bits. The rest differ by a few final IEEE bits.
+    ((= index 189) (rounded-float-match-p expected actual 4 17))
+    ((member index '(32 56 181 185 193 197 201 205 209 213 217 221 225 229 233 265))
+     (rounded-float-match-p expected actual 2 17))
+    ((member index '(65 66 130 132 137 139 187 188 190 191 192 195 196 207 208
+                     210 211 215 216 218 220 224 235 236))
+     (rounded-float-match-p expected actual 4))
+    ((= index 72)
+     ;; CLISP rounds the imaginary component of TANH(20+2i) to zero.
+     (and (complexp actual) (= (realpart actual) 1.0)
+          (<= (abs (imagpart actual)) 1e-17)))))
+
+(defun forward-class-oracle-p (index form expected actual)
+  ;; SBCL permits naming and specializing forward references before finalization.
+  (case index
+    ((32 33 59 60) (eq actual t))
+    ((35 62) (eq actual (symbol-value (third form))))
+    ((37 64) (eq actual (second (third form))))
+    ((38 65) (and (symbolp actual)
+                  (string= actual (concatenate 'string (symbol-name expected) "CHANGED"))))
+    ((49 76) (typep actual 'method))
+    ((50 77) (eql actual 7))))
+
 (defun diagnostic (object)
   (handler-case
       (let ((*print-circle* t) (*print-pretty* nil) (*print-readably* nil)
@@ -150,7 +346,7 @@
       (typep actual expected)
       (or (eql expected actual) (equal expected actual) (equalp expected actual))))
 
-(defun case-matches-p (name form expected actual mode)
+(defun case-matches-p (name index form expected actual mode)
   (cond
     ((and (string= name "symbol10") (consp form) (symbolp (car form))
           (string= (car form) "TESTVAR") (consp expected) (= (length expected) 11))
@@ -160,10 +356,127 @@
           (listp actual))
      ;; UNION does not specify the order of the result.
      (and (= (length expected) (length actual)) (null (set-exclusive-or expected actual))))
-    (t (matches-p expected actual mode))))
+    (t (or (matches-p expected actual mode)
+           (cond
+             ((string= name "number")
+              (audited-floor-match-p index form expected actual))
+             ((string= name "number2")
+              (audited-transcendental-match-p index expected actual))
+             ((string= name "mop") (forward-class-oracle-p index form expected actual))
+             ((and (string= name "alltest") (= index 216) (stringp actual))
+              ;; Compare LOG's numeric result, not its printed decimal.
+              (rounded-float-match-p (read-from-string expected) (read-from-string actual)))
+             ((and (string= name "tread")
+                   (member index '(228 234 243 247 248 249 250 251 252 260 276 279))
+                   (stringp actual))
+              ;; Float suffixes and digit counts differ. Require a round trip.
+              (eql (second form) (read-from-string actual)))
+             ((and (string= name "streams") (= index 326))
+              ;; DESCRIBE's layout is unspecified.
+              (integerp actual)))))))
 
-(defun adapt-case-form (name form expected)
+(defun format-float-oracle-p (index)
+  (member index '(50 51 52 53 54 55 56 57 58 59 60 61 66 67 72 73)))
+
+(defun audited-expected (name index expected)
   (cond
+    ((and (string= name "alltest") (member index '(242 251 252 257 290)))
+     ;; Use the upstream IEEE alternatives also selected by SBCL.
+     (case index
+       (242 #c(0.0 0.004475168)) (251 "0.4812118") (252 "0.41643077")
+       (257 "0.45814538") (290 "0.39999962")))
+    ((string= name "iofkts")
+     ;; SBCL branches for PARSE-INTEGER's stop index and terminal character type.
+     (case index
+       (26 '(123 5)) (27 '(123 3)) (28 '(123 5)) (51 '(1 1))
+       (55 'character) (220 t)
+       (otherwise expected)))
+    ((and (string= name "eval20") (member index '(47 48)))
+     ;; Ignore compiler diagnostic counts, but still build the declaration fixture.
+     'unknown)
+    ((or (and (string= name "format") (format-float-oracle-p index))
+         (and (string= name "macro8") (= index 206))
+         (and (string= name "number2") (member index '(328 330))))
+     t)
+    ((and (string= name "loop") (= index 154))
+     ;; The REPEAT termination test precedes advancing the other driver.
+     (list (first expected) (second (first expected))))
+    ((and (string= name "streamslong") (= index 9))
+     ;; FILE-POSITION's setter returns a generalized boolean, not a position.
+     (list* 0 2 t (nthcdr 3 expected)))
+    ((string= name "type")
+     (case index
+       ;; Short and single are aliases. COERCE need not recognize these
+       ;; compound array result types.
+       ((14 24) t)
+       ((132 133) 'error)
+       (otherwise expected)))
+    ((and (string= name "excepsit") (<= 386 index 388))
+     ;; SBCL and COL diagnose a non-list final APPLY argument as a type error.
+     'type-error)
+    (t expected)))
+
+(defun adapt-case-form (name index form expected)
+  (cond
+    ((and (or (string= name "alltest") (string= name "array"))
+          (member index (if (string= name "array") '(54 55 56)
+                            '(11 333 334 339 340 341 342 343 344 345 346 353 357))))
+     ;; Upstream enumerates vendors' printed implementation constants.
+     (let* ((binding (caadr form)) (limit (second (second binding))))
+       `(eql ,limit (read-from-string (prin1-to-string ,limit)))))
+    ((and (string= name "clos") (member index '(78 79)))
+     ;; Test the concrete numeric classes, as upstream does for SBCL.
+     `(eq ,(second form) (find-class ',(if (= index 78) 'fixnum 'single-float))))
+    ((and (string= name "format") (format-float-oracle-p index))
+     ;; Minimums may include subnormals, and SHORT may alias SINGLE.
+     ;; Check ~E output against the implementation's own constant.
+     (let ((limit (if (eq (car form) 'format) (fourth form) (second form))))
+       `(rounded-float-match-p ,limit (read-from-string (format nil "~E" ,limit)))))
+    ((and (string= name "iofkts") (= index 220))
+     ;; Assert readback of the qualified symbols, not their exact spelling.
+     `(equal (read-from-string ,form) '(cl-user::a cl-user::b cl-user::c)))
+    ((and (string= name "macro8") (= index 206))
+     ;; SETF returns the assigned function, not the function's name.
+     `(eq ,form #'eval))
+    ((and (string= name "mop") (= index 106))
+     ;; Use COL's MOP names for the fixture's metaclass hooks.
+     (sublis (mapcar (lambda (symbol) (cons (intern (symbol-name symbol) *package*) symbol))
+                     '(col-mop:validate-superclass col-mop:finalize-inheritance
+                       col-mop:class-finalized-p))
+             form))
+    ((and (string= name "number2") (member index '(88 89)))
+     ;; Complex exponentiation can round even when the exact root is integral.
+     `(<= (abs (- ,(second form) ,(third form)))
+          (* 4 single-float-epsilon (abs ,(third form)))))
+    ((and (string= name "number2") (consp form) (eq (car form) 'eql)
+          (member index '(77 78 79 80 81 82 83 86 87 90 95 96 97 98 99 100
+                          101 102 103 104 105 106 107 108 109 110 111 112 113
+                          114 115 116 117 118)))
+     ;; ANSI permits inexact results for these value probes.
+     (cons '= (cdr form)))
+    ((and (string= name "number2") (member index '(328 330)))
+     ;; Keep checking the arithmetic error, not its implementation-specific slots.
+     `(handler-case (progn ,(second form) nil) (arithmetic-error () t)))
+    ((and (string= name "streams") (member index '(366 368 370 373)))
+     ;; Use ANSI streams for the direction checks that follow MAKE-STREAM.
+     (case index
+       (366 `(streamp (setf ,(second (second (fourth form))) (make-string-input-stream ""))))
+       ;; The invalid stream direction does not prescribe a condition type.
+       (368 (subst 'error 'stream-error form))
+       (otherwise (subst '(make-string-output-stream) (third (second form)) form :test #'equal))))
+    ((and (string= name "streamslong") (= index 3))
+     ;; Use the ANSI string element type before the FORMAT/string checks.
+     (subst 'character (intern "STRING-CHAR" *package*) form))
+    ((and (string= name "symbol10") (= index 150))
+     ;; The reader must reject the absent external symbol, but its
+     ;; condition need not inherit from PACKAGE-ERROR.
+     (subst 'error 'package-error form))
+    ((and (string= name "type") (member index '(96 97 103)))
+     ;; SUBTYPEP may return uncertainty where MEMBER and SATISFIES are involved.
+     `(multiple-value-bind (yes certain) ,form (or yes (not certain))))
+    ((and (string= name "type") (member index '(113 114)))
+     ;; ANSI CHARACTER replaces the CLtL1 STRING-CHAR type.
+     (subst 'character (intern "STRING-CHAR" *package*) form))
     ((and (member name '("alltest" "characters" "iofkts") :test #'string=)
           (consp form) (symbolp (car form)) (string= (car form) "STRING-CHAR-P")
           (eq expected t))
@@ -183,6 +496,10 @@
           (equal form '(progn (setq *readtable* t) (read-from-string "123"))))
      ;; Keep the invalid readtable local to the error probe.
      `(let ((*readtable* *readtable*)) ,form))
+    ((and (string= name "tread")
+          (equal form '(progn (setq *print-base* nil) (prin1-to-string *print-base*))))
+     ;; Keep the invalid printer setting out of the runner.
+     `(let ((*print-base* *print-base*)) ,form))
     ((and (string= name "symbol10") (consp form) (eq (car form) 'symbol-cleanup)
           (consp (second form)) (eq (caadr form) 'quote) (constantp (cadadr form)))
      ;; The upstream helper cannot undo DEFCONSTANT on COL. Unintern the fixture.
@@ -196,6 +513,9 @@
     (list (set-difference actual expected) (set-difference expected actual))))
 
 (defun prepare-file (name in)
+  (when (string= name "clos")
+    ;; Supply the fixture's unguarded calls to its vendor-specific helpers.
+    (import '(col-mop:subclassp col-mop:method-function) *package*))
   (when (string= name "conditions")
     ;; All upstream MY-CPL definitions are feature-gated, but its answer
     ;; and the dependent CHECK-SUPERCLASSES pair are not.
@@ -224,7 +544,7 @@
       (let* ((pass (and (not unknown)
                         (handler-case
                             (and (not (and condition (eq mode :conditions)))
-                                 (case-matches-p name form expected actual mode))
+                                 (case-matches-p name index form expected actual mode))
                           (error (c) (setf condition c) nil))))
              (result (cond (unknown :skip) (pass :pass) (t :fail))))
         (format journal "~S~%" result)
@@ -276,26 +596,31 @@
       (handler-case
           (with-open-file (in file)
             (prepare-file name in)
-            (loop
-              (setf offset (file-position in))
-              (multiple-value-bind (form form-package) (read-case-object in name nil eof)
-                (when (eq form eof) (return))
-                (multiple-value-bind (expected expected-package) (read-case-object in name)
-                  ;; LISP:T is the oracle for an ANSI IN-PACKAGE fixture.
-                  (when (and (string= name "pack11") (equal expected-package "LISP")
-                             (equal form '(progn (in-package "PACK11-P2") t)))
-                    (setf expected t expected-package nil))
-                  (incf index)
-                  (format journal "(:case ~D ~D)~%" index offset)
-                  (finish-output journal)
-                  (setf form (adapt-case-form name form expected))
-                  (cond ((or form-package expected-package (extension-form-p form name)
-                             (nonportable-case-p name form expected))
-                         (format journal ":skip~%")
-                         (finish-output journal))
-                        ((eq :fail (run-case name index offset form expected mode
-                                             journal report verbose failures))
-                         (incf failures)))))))
+            (let ((sections (when (string= name "number") (number-oracle-sections in))))
+              (loop
+                (setf offset (file-position in))
+                (multiple-value-bind (form form-package) (read-case-form in name offset eof)
+                  (when (eq form eof) (return))
+                  (let ((form-end (file-position in)))
+                    (multiple-value-bind (expected expected-package) (read-case-expected in name form)
+                      ;; LISP:T is the oracle for an ANSI IN-PACKAGE fixture.
+                      (when (and (string= name "pack11") (equal expected-package "LISP")
+                                 (equal form '(progn (in-package "PACK11-P2") t)))
+                        (setf expected t expected-package nil))
+                      (incf index)
+                      (format journal "(:case ~D ~D)~%" index offset)
+                      (finish-output journal)
+                      (setf form (adapt-case-form name index form expected)
+                            expected (audited-expected name index expected))
+                      (cond ((or form-package expected-package (extension-form-p form name)
+                                 (foreign-float-width-p sections form-end form)
+                                 (member index (cdr (assoc name *nonportable-oracles* :test #'string=)))
+                                 (nonportable-case-p name form expected))
+                             (format journal ":skip~%")
+                             (finish-output journal))
+                            ((eq :fail (run-case name index offset form expected mode
+                                                 journal report verbose failures))
+                             (incf failures)))))))))
         (error (c)
           (format report "~&~A stopped before case ~D @~D: ~A~%"
                   name (1+ index) offset c)
