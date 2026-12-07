@@ -128,6 +128,7 @@
 (defun (setf find-class) (new-val name &optional errorp env)
   (declare (ignore errorp env))
   (%invalidate-constructors)
+  (%invalidate-call-sites)
   (if new-val
       (setf (gethash name *clos-classes*) new-val)
       (remhash name *clos-classes*))
@@ -745,6 +746,7 @@
       (%svset c 3 (%compute-cpl c (list super)))
       (%svset c 13 t))
     (setf (gethash name *clos-classes*) c)
+    (%invalidate-call-sites)
     c))
 
 ;; Hook into structs.lisp and retroactively register all core structs!
@@ -1263,21 +1265,35 @@
                         (progn (slot-missing lay inst slot-name 'slot-makunbound) inst))))))
              (error "SLOT-MAKUNBOUND: ~S is not a CLOS instance" inst)))))))
 
-(defun %cached-slot-access (inst name site boundp)
-  (unless *%clos-custom-svuc-p*
-    (let ((entry (car site)))
-      (when (and entry (%current-instance-layout-p inst (%svref entry 0) (%svref entry 1)))
-        (let ((value (%svref (%inst-ref inst 0) (%svref entry 2))))
-          (return-from %cached-slot-access
-            (cond (boundp (not (eq value *%clos-unbound-slot*)))
-                  ((eq value *%clos-unbound-slot*) (values (slot-unbound (%svref entry 0) inst name)))
-                  (t value)))))
-      (when (%instancep inst)
-        (let ((cls (%inst-layout inst)))
-          (when (%clos-class-p cls)
-            (let ((idx (gethash name (%cls-slot-map cls))))
-              (when idx (setf (car site) (vector cls (%cls-eslots cls) idx)))))))))
-  (if boundp (slot-boundp inst name) (slot-value inst name)))
+(defun %refresh-slot-site (inst name site)
+  (when (%instancep inst)
+    (let ((cls (%inst-layout inst)))
+      (when (%clos-class-p cls)
+        (let ((idx (gethash name (%cls-slot-map cls))))
+          (when idx (setf (car site) (vector cls (%cls-eslots cls) idx))))))))
+
+(defmacro %cached-slot-access (instance name site operation &optional new-value)
+  (let ((obj (gensym)) (entry (gensym)) (cache (gensym)) (value (gensym)))
+    `(let* ((,obj ,instance) (,cache ,site)
+            ,@(when (eq operation :write) `((,value ,new-value)))
+            (,entry (car ,cache)))
+       (if (and (not *%clos-custom-svuc-p*) ,entry
+                (%current-instance-layout-p ,obj (%svref ,entry 0) (%svref ,entry 1)))
+           ,(let ((slots `(%inst-ref ,obj 0)) (index `(%svref ,entry 2)))
+              (ecase operation
+                (:write `(%svset ,slots ,index ,value))
+                (:boundp `(not (eq (%svref ,slots ,index) *%clos-unbound-slot*)))
+                (:read `(let ((,value (%svref ,slots ,index)))
+                          (if (eq ,value *%clos-unbound-slot*)
+                              (values (slot-unbound (%svref ,entry 0) ,obj ,name))
+                              ,value)))))
+           (progn
+             (unless *%clos-custom-svuc-p* (%refresh-slot-site ,obj ,name ,cache))
+             (locally (declare (notinline slot-value slot-boundp))
+               ,(ecase operation
+                  (:write `(funcall #'(setf slot-value) ,value ,obj ,name))
+                  (:boundp `(slot-boundp ,obj ,name))
+                  (:read `(slot-value ,obj ,name)))))))))
 
 (defun slot-value (inst slot-name)
   (if *%clos-custom-svuc-p*
@@ -1411,7 +1427,8 @@
     (let* ((eslots (%cls-eslots cls))
            (imap (%cls-initargs cls))
            (nslots (length eslots))
-           (filled (make-hash-table :test 'eq)))
+           (filled nil)
+           (table (when (> nslots 16) (make-hash-table :test 'eq))))
       ;; 1. Apply explicit initargs (first occurrence wins per ANSI CL)
       (let ((p initargs))
         (tagbody
@@ -1422,13 +1439,14 @@
              (dolist (pair imap)
                (when (eq (car pair) k)
                  (let ((sname (cdr pair)))
-                   (unless (gethash sname filled)
+                   (unless (if table (gethash sname table) (member sname filled))
                      (setf (slot-value inst sname) v)
-                     (setf (gethash sname filled) t))))))
+                     (if table (setf (gethash sname table) t) (push sname filled)))))))
            (setq p (cddr p))
            (go ilp)
          idn))
       ;; 2. Apply initforms for requested still-unbound slots
+      (when (null slot-names) (return-from %default-shared-initialize inst))
       (dotimes (i nslots)
         (let* ((esd (svref eslots i))
                (sname (col-mop::slot-definition-name esd)))
@@ -2038,7 +2056,21 @@
     (let ((spec (or (svref gf-desc 13) '(standard))))
       (unless (eq (car spec) 'standard)
         (return-from %effective-method-function
-          (%compile-effective-method-form (%effective-method-form gf-fn spec applicable) gf-fn)))
+          (let* ((form (%effective-method-form gf-fn spec applicable))
+                 (arity (svref gf-desc 1)))
+            (if (and (eq (car (gethash (car spec) *clos-method-combinations*)) :short)
+                     (svref gf-desc 10) (member arity '(1 2))
+                     (every (lambda (m) (and (equal (%inst-ref m 2) (list (car spec)))
+                                             (functionp (%inst-ref m 9)))) applicable))
+                (let ((params (loop repeat arity collect (gensym "ARG"))))
+                  (labels ((emit (call)
+                             (let* ((m (second call))
+                                    (fn (funcall (%inst-ref m 9) m nil)))
+                               `(funcall ',fn ,@params))))
+                    (eval `(lambda ,params
+                             ,(if (eq (car form) 'call-method) (emit form)
+                                  (cons (car form) (mapcar #'emit (cdr form))))))))
+                (%compile-effective-method-form form gf-fn)))))
       ;; Standard method combination (:around, :before, primary, :after)
       (let ((arounds nil) (befores nil) (primaries nil) (afters nil))
         (dolist (m applicable)
@@ -2307,12 +2339,13 @@
          (generation *clos-dispatch-generation*))
     (when (and gf (not (svref gf 7)) (%standard-discriminator-p gf)
                (svref gf 10) (= (length args) (svref gf 1))
-               (equal (svref gf 13) '(standard))
+               (or (equal (svref gf 13) '(standard))
+                   (and (null role) (eq (car (gethash (car (svref gf 13)) *clos-method-combinations*)) :short)))
                (loop for mode in modes for arg in args for i from 0 always
                  (case mode
                    (:builtin (null (svref gf 6)))
                    (:ignored (every (lambda (m) (eq (nth i (%inst-ref m 3)) *class-t*)) (svref gf 2)))
-                   (:layout (and (%instancep arg) (%clos-class-p (%inst-layout arg))
+                   (:layout (and (%instancep arg) (or (null role) (%clos-class-p (%inst-layout arg)))
                                  (or (null (svref gf 6)) (null (svref (svref gf 6) i)))))
                    (t t))))
       (let* ((classes (mapcar #'class-of args))
@@ -2325,11 +2358,15 @@
                              (or (gethash :builtin-table (svref gf 5))
                                  (setf (gethash :builtin-table (svref gf 5))
                                        (make-array 272 :initial-element nil))))
-                            (role (when (and slot (not *%clos-custom-svuc-p*)) (gethash slot (%cls-slot-map class))))
+                            (role (when (and slot (not *%clos-custom-svuc-p*))
+                                    (or (gethash slot (%cls-slot-map class))
+                                        (gethash slot (%cls-class-slots class)))))
                             ((and methods (every (lambda (m) (functionp (%inst-ref m 9))) methods))
                              (%effective-method-function gf methods)))))
         (when (and payload (eql generation *clos-dispatch-generation*))
-          (let ((entry (vector generation fn (first classes) (second classes) payload
+          (let ((entry (vector generation fn
+                               (when (eq (first modes) :layout) (%inst-layout (first args)))
+                               (when (eq (second modes) :layout) (%inst-layout (second args))) payload
                                (and role (%cls-eslots class)))))
             (setf (cdr site) (car site) (car site) entry)))))
     (apply fn args)))
@@ -2377,9 +2414,13 @@
                       (%call-site-miss ,site ,fn ',modes ',role (list ,@args))
                       (funcall ,fn ,@args)))
            (hit (case role
-                  (:reader `(let ((,value (%svref (%inst-ref ,object 0) (%svref ,entry 4))))
+                  (:reader `(let* ((location (%svref ,entry 4))
+                                  (,value (if (consp location) (car location)
+                                              (%svref (%inst-ref ,object 0) location))))
                               (if (eq ,value *%clos-unbound-slot*) (funcall ,fn ,@args) ,value)))
-                  (:writer `(%svset (%inst-ref ,object 0) (%svref ,entry 4) ,(first args)))
+                  (:writer `(let ((location (%svref ,entry 4)))
+                              (if (consp location) (progn (rplaca location ,(first args)) ,(first args))
+                                  (%svset (%inst-ref ,object 0) location ,(first args)))))
                   (t (if (eq (first modes) :builtin)
                          `(let* ((,table (%svref ,entry 4))
                                  (,value (%svref ,table (%builtin-dispatch-index ,object))))
@@ -2432,7 +2473,20 @@
   (%svset gf 4
    (case nreq
     (1 (if fixed-arity-p
-           (lambda (a) (%gf-trampoline-body gf (a) nil))
+           (let ((cache (vector nil nil nil)))
+             (lambda (a)
+               (let ((entry cache))
+                 (if (and (%instancep a) (eq (%inst-layout a) (%svref entry 0))
+                          (eq (%svref entry 1) *clos-dispatch-generation*))
+                   (funcall (%svref entry 2) a)
+                   (let ((emf (unless (%svref gf 7) (%gf-unary-emf gf a))))
+                     (if emf
+                         (progn
+                           (when (and (%instancep a) (null (%svref gf 6))
+                                      (not (eq (%svref entry 1) *clos-dispatch-generation*)))
+                             (setq cache (vector (%inst-layout a) *clos-dispatch-generation* emf)))
+                           (funcall emf a))
+                         (%gf-dispatch-slow gf (list a))))))))
            (lambda (a &rest more) (%gf-trampoline-body gf (a) more))))
     (2 (if fixed-arity-p
            (lambda (a b) (%gf-trampoline-body gf (a b) nil))
@@ -3730,5 +3784,13 @@
         (if (and (member (car form) '(slot-value slot-boundp)) (= (length form) 3)
                  (consp (third form)) (eq (car (third form)) 'quote) (symbolp (second (third form))))
             `(%cached-slot-access ,(second form) ,(third form) (load-time-value (list nil))
-                                  ,(eq (car form) 'slot-boundp))
+                                  ,(if (eq (car form) 'slot-boundp) :boundp :read))
             form))))
+
+(define-setf-expander slot-value (instance name)
+  (let ((obj (gensym)) (key (gensym)) (value (gensym)))
+    (values (list obj key) (list instance name) (list value)
+            (if (and (consp name) (eq (car name) 'quote) (symbolp (second name)))
+                `(%cached-slot-access ,obj ,key (load-time-value (list nil)) :write ,value)
+                `(funcall #'(setf slot-value) ,value ,obj ,key))
+            `(slot-value ,obj ,key))))
