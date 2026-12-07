@@ -950,7 +950,7 @@
                            ((and (eq sym 'cl:lognot) (= (length cargs) 1)
                                  (eq (ir-val-type (first cargs)) :fixnum))
                             (setf new-ty :fixnum))
-                           ((and (eq sym 'cl:abs) (= (length cargs) 1)
+                           ((and (member sym '(cl:- cl:abs)) (= (length cargs) 1)
                                  (eq (ir-val-type (first cargs)) :double-float))
                             (setf new-ty :double-float))
                            ((and (member sym '(cl:rem cl:mod)) (= (length cargs) 2))
@@ -1009,12 +1009,52 @@
             (eq (ir-val-type (second args)) :fixnum)
             (ir-val-lo (second args)) (ir-val-hi (second args)))
        (max (abs (ir-val-lo (second args))) (abs (ir-val-hi (second args)))))
+      ((and def (< depth 4) (eq (ir-insn-op def) :call-sym)
+            (eq (ir-insn-aux def) 'cl:-) (= (length args) 2))
+       (double-absolute-bound (second args) (1+ depth)))
       ((and def (< depth 4) (eq (ir-insn-op def) :div-generic)
             (ir-val-const-p (second args))
             (typep (ir-val-const-val (second args)) 'double-float)
             (<= 1d0 (abs (ir-val-const-val (second args)))))
        (let ((bound (double-absolute-bound (first args) (1+ depth))))
          (and bound (/ bound (abs (ir-val-const-val (second args))))))))))
+
+(defun ir-specialize-number-projections (fn)
+  (let ((counts nil) (changed nil))
+    (loop for bb across (ir-func-blocks fn) do
+      (loop for use across (ir-block-insns bb)
+            when (and (eq (ir-insn-op use) :call-sym)
+                      (member (ir-insn-aux use) '(cl:denominator cl:imagpart))
+                      (= (length (ir-insn-args use)) 2)) do
+        (let* ((value (second (ir-insn-args use))) (def (ir-val-def value))
+               (op (when (and def (eq bb (ir-insn-block def)))
+                     (cond ((and (eq (ir-insn-aux use) 'cl:denominator)
+                                 (eq (ir-insn-op def) :call-sym) (eq (ir-insn-aux def) 'cl:rational)
+                                 (= (length (ir-insn-args def)) 2)
+                                 (eq (ir-val-type (second (ir-insn-args def))) :double-float))
+                            :denominator)
+                           ((and (eq (ir-insn-aux use) 'cl:imagpart)
+                                 (eq (ir-insn-op def) :sqrt-generic)
+                                 (eq (ir-val-type (first (ir-insn-args def))) :double-float)
+                                 (double-absolute-bound (first (ir-insn-args def))))
+                            :imaginary-sqrt)))))
+          (when op
+            (unless counts
+              (setf counts (make-array (ir-func-next-val-id fn) :initial-element 0))
+              (loop for block across (ir-func-blocks fn) do
+                (loop for insn across (ir-block-insns block) do
+                  (dolist (v (ir-insn-args insn)) (incf (aref counts (ir-val-id v))))
+                  (when (eq (ir-insn-op insn) :phi)
+                    (dolist (p (ir-insn-aux insn)) (incf (aref counts (ir-val-id (cdr p)))))))))
+            (when (= (aref counts (ir-val-id value)) 1)
+              (if (eq op :denominator)
+                  (setf (ir-insn-aux def) 'cl-user::%double-rational-denominator
+                        (ir-val-type value) :integer)
+                  (setf (ir-insn-op def) :imaginary-sqrt (ir-val-type value) :double-float))
+              (setf (ir-insn-op use) :copy (ir-insn-args use) (list value)
+                    (ir-insn-aux use) nil (ir-val-type (ir-insn-dst use)) (ir-val-type value)
+                    changed t))))))
+    changed))
 
 (defun ir-specialize-bounded-math (fn)
   (let ((changed nil))
@@ -1129,7 +1169,7 @@
                       ((:add-generic :sub-generic :mul-generic :div-generic
                         :cmp-generic :sqrt-generic :word-binary :word-shift :word-mask
                         :logand-generic :logior-generic :logxor-generic :ash-generic
-                        :bounded-math :df-add :df-sub :df-mul :df-div :df-sqrt :df-abs :df-neg
+                        :imaginary-sqrt :bounded-math :df-add :df-sub :df-mul :df-div :df-sqrt :df-abs :df-neg
                         :fixnum->dfloat :dfloat->fixnum
                         :fx-mul :fx-div :fx-rem :fx-and :fx-ior :fx-xor :fx-not :fx-ash
                         :length-generic :aref-generic :aset-generic :aref-f64 :aset-f64)
@@ -1139,7 +1179,7 @@
                                     (equal (ir-insn-aux def) '(setf sbit)))))
                       (:call-sym
                        (case (ir-insn-aux insn)
-                         ((cl:integer-length cl:coerce cl:min cl:max cl:signum cl:sbit cl:eql cl:length cl:float cl:sin cl:cos cl:atan cl:ash
+                         ((cl:- cl:integer-length cl:coerce cl:min cl:max cl:signum cl:sbit cl:eql cl:length cl:float cl:sin cl:cos cl:atan cl:ash
                            cl:logand cl:logior cl:logxor cl:lognot cl:abs cl:rem cl:mod)
                           t)
                          (otherwise nil)))
@@ -1234,6 +1274,10 @@
                               (push-i (if (eq (ir-val-type (first args)) :u64) :iushr-imm :ishr-imm)
                                       dst (list raw) (min 63 (- aux))))
                              (t (push-i :ishl-imm dst (list raw) aux)))))
+                    (:imaginary-sqrt
+                     (let ((raw (ir-new-val fn :rep :f64 :type :double-float)))
+                       (push-i :fsqrt-imag raw (list (ensure-f64 (first args))) nil)
+                       (push-i :box-f64 dst (list raw) nil)))
                     (:bounded-math
                      (let ((raw (ir-new-val fn :rep :f64 :type :double-float)))
                        (push-i aux raw (mapcar #'ensure-f64 args) nil)
@@ -1562,12 +1606,12 @@
                                  (ires (ir-new-val fn :rep :i64 :type :fixnum)))
                             (push-i :inot ires (list ia) nil)
                             (push-i :box-fixnum dst (list ires) nil)))
-                         ((and (eq sym 'cl:abs) (not (eq sym (ir-func-name fn)))
+                         ((and (member sym '(cl:- cl:abs)) (not (eq sym (ir-func-name fn)))
                                (= (length cargs) 1)
                                (eq (ir-val-type (first cargs)) :double-float))
                           (let* ((fa (ensure-f64 (first cargs)))
                                  (fres (ir-new-val fn :rep :f64 :type :double-float)))
-                            (push-i :fabs fres (list fa) nil)
+                            (push-i (if (eq sym 'cl:-) :fneg :fabs) fres (list fa) nil)
                             (push-i :box-f64 dst (list fres) nil)))
                          ((and (member sym '(cl:mod cl:rem)) (= (length cargs) 2)
                                (eq (ir-val-type (first cargs)) :fixnum)
@@ -2650,6 +2694,7 @@
   (ir-save-values-on-edges fn)
   (ir-propagate-types fn)
   (when (ir-specialize-truncate-pair fn) (ir-propagate-types fn))
+  (when (ir-specialize-number-projections fn) (ir-propagate-types fn))
   (when (ir-specialize-bounded-math fn) (ir-propagate-types fn))
   (ir-lower-masked-arithmetic fn)
   (ir-specialize-ops fn)

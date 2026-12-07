@@ -1706,6 +1706,16 @@ must materialize (x0=val, x6=1) before branching."
          (emit-ldr-imm buf +reg-tmp1+ +reg-thread+ +th-call-c-tramp+)
          (emit-blr buf +reg-tmp1+)
          (store-fp-dst ctx dst 0)))
+      (:fsqrt-imag
+       (let ((a (val-fp-reg ctx (first args) +fp-tmp0+))
+             (rd (dst-fp-reg dst +fp-tmp0+)))
+         (emit-fcmp-d-zero buf a)
+         (emit-fabs-d buf +fp-tmp1+ a)
+         (emit-fsqrt-d buf +fp-tmp1+ +fp-tmp1+)
+         (emit-fcsel-d buf rd +fp-tmp1+ a +cc-mi+)
+         (emit-fmov-x-to-d buf +fp-tmp1+ 31)
+         (emit-fcsel-d buf rd +fp-tmp1+ rd +cc-gt+)
+         (store-fp-dst ctx dst rd)))
       (:fextremum
        (let ((a (val-fp-reg ctx (first args) +fp-tmp0+))
              (b (val-fp-reg ctx (second args) +fp-tmp1+))

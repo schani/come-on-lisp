@@ -993,6 +993,19 @@
                   (+ exp d)
                   (float sign f))))))
 
+(defun %double-rational-denominator (x)
+  (let* ((bits (%dfloat-bits x))
+         (e (%fixnum-logand (%fixnum-ash (%raw-u32-ref x 1) -20) 2047))
+         (frac (%fixnum-logand bits #xfffffffffffff)))
+    (when (= e 2047)
+      (error 'arithmetic-error :operation 'integer-decode-float :operands (list x)))
+    (when (or (>= e 1075) (and (= e 0) (= frac 0)))
+      (return-from %double-rational-denominator 1))
+    (let* ((sig (if (= e 0) frac (%fixnum-logior (ash 1 52) frac)))
+           (zeros (1- (integer-length (%fixnum-logand sig (- sig)))))
+           (shift (- (if (= e 0) 1074 (- 1075 e)) zeros)))
+      (if (> shift 0) (ash 1 shift) 1))))
+
 (defun rational (x)
   (cond
     ((rationalp x) x)
