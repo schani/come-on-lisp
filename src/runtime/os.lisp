@@ -857,8 +857,136 @@
 ;;; Runtime Function Table Initialization & _main Entry Point
 ;;; ============================================================================
 
+(defsysconst +rt-mixed-string-equal+ 260)
+(defsysconst +rt-base-string-case+ 261)
+
+;; Compare four zero-extended bytes with four wide codes at a time.
+(defsysasm rt-mixed-string-equal (buf ctx)
+  (declare (ignore ctx))
+  (let ((blocks (asm-make-label buf)) (last (asm-make-label buf))
+        (long (asm-make-label buf)) (tail (asm-make-label buf)) (byte (asm-make-label buf))
+        (done (asm-make-label buf)) (miss (asm-make-label buf)))
+    (labels ((compare-four (advance)
+               (asm-emit32 buf (if advance #xbc404420 #xbd400020)) ; ldr s0, [x1] [, #4]
+               (asm-emit32 buf (if advance #x3cc10441 #x3dc00041)) ; ldr q1, [x2] [, #16]
+               (asm-emit32 buf #x2f08a400) ; uxtl v0.8h, v0.8b
+               (asm-emit32 buf #x2f10a400) ; uxtl v0.4s, v0.4h
+               (asm-emit32 buf #x6e211c00) ; eor v0.16b, v0.16b, v1.16b
+               (asm-emit32 buf #x4ea01c42))) ; orr v2.16b, v2.16b, v0.16b
+      (emit-sub-imm buf 1 1 (- +tag-other+ 8))
+      (emit-sub-imm buf 2 2 (- +tag-other+ 8))
+      (emit-asr-imm buf 3 3 1)
+      (emit-cmp-imm buf 3 4)
+      (emit-b-cond buf +cc-lo+ tail)
+      (asm-emit32 buf #x4f000402) ; movi v2.4s, #0
+      (emit-sub-imm buf 3 3 4)
+      (emit-cbz buf 3 last)
+      (emit-cmp-imm buf 3 12)
+      (emit-b-cond buf +cc-ls+ blocks)
+      (asm-bind-label buf long)
+      (compare-four t)
+      (asm-emit32 buf #x6eb0a840) ; umaxv s0, v2.4s
+      (asm-emit32 buf #x1e260004) ; fmov w4, s0
+      (emit-cbnz buf 4 miss)
+      (emit-sub-imm buf 3 3 4)
+      (emit-cmp-imm buf 3 12)
+      (emit-b-cond buf +cc-hi+ long)
+      (asm-bind-label buf blocks)
+      (compare-four t)
+      (emit-sub-imm buf 3 3 4)
+      (emit-cmp-imm buf 3 0)
+      (emit-b-cond buf +cc-gt+ blocks)
+      ;; The last block can overlap the previous one.
+      (emit-add-reg buf 1 1 3)
+      (emit-add-shifted buf 2 2 3 0 2)
+      (asm-bind-label buf last)
+      (compare-four nil)
+      (asm-emit32 buf #x6eb0a842) ; umaxv s2, v2.4s
+      (asm-emit32 buf #x1e260044) ; fmov w4, s2
+      (emit-cbnz buf 4 miss)
+      (emit-b buf done))
+    (asm-bind-label buf tail)
+    (emit-cbz buf 3 done)
+    (asm-bind-label buf byte)
+    (asm-emit32 buf #x38401424) ; ldrb w4, [x1], #1
+    (asm-emit32 buf #xb8404445) ; ldr w5, [x2], #4
+    (emit-cmp-reg buf 4 5)
+    (emit-b-cond buf +cc-ne+ miss)
+    (emit-sub-imm buf 3 3 1)
+    (emit-cbnz buf 3 byte)
+    (asm-bind-label buf done)
+    (emit-ldr-imm buf 0 0 +th-t+)
+    (emit-ret buf)
+    (asm-bind-label buf miss)
+    (emit-ldr-imm buf 0 0 +th-nil+)
+    (emit-ret buf)))
+
+;; Map ASCII bytes in place and report whether the range was entirely ASCII.
+(defsysasm rt-base-string-case (buf ctx)
+  (declare (ignore ctx))
+  (let ((block (asm-make-label buf)) (half (asm-make-label buf))
+        (tail (asm-make-label buf)) (byte (asm-make-label buf))
+        (done (asm-make-label buf)))
+    (labels ((map-block ()
+               (asm-emit32 buf #x4ea01c84) ; orr v4.16b, v4.16b, v0.16b
+               (asm-emit32 buf #x6e238405) ; sub v5.16b, v0.16b, v3.16b
+               (asm-emit32 buf #x6e253425) ; cmhi v5.16b, v1.16b, v5.16b
+               (asm-emit32 buf #x4e221ca5) ; and v5.16b, v5.16b, v2.16b
+               (asm-emit32 buf #x6e251c00))) ; eor v0.16b, v0.16b, v5.16b
+      (emit-sub-imm buf 1 1 (- +tag-other+ 8))
+      (emit-add-shifted buf 1 1 2 2 1)
+      (emit-sub-reg buf 3 3 2)
+      (emit-asr-imm buf 3 3 1)
+      (emit-asr-imm buf 6 4 1)
+      (emit-mov-imm buf 7 0)
+      (asm-emit32 buf #x4f00e741) ; movi v1.16b, #26
+      (asm-emit32 buf #x4f01e402) ; movi v2.16b, #32
+      (asm-emit32 buf #x4e010cc3) ; dup v3.16b, w6
+      (asm-emit32 buf #x4f00e404) ; movi v4.16b, #0
+      (asm-bind-label buf block)
+      (emit-cmp-imm buf 3 16)
+      (emit-b-cond buf +cc-lo+ half)
+      (asm-emit32 buf #x3dc00020) ; ldr q0, [x1]
+      (map-block)
+      (asm-emit32 buf #x3d800020) ; str q0, [x1]
+      (emit-add-imm buf 1 1 16)
+      (emit-sub-imm buf 3 3 16)
+      (emit-b buf block)
+      (asm-bind-label buf half)
+      (emit-cmp-imm buf 3 8)
+      (emit-b-cond buf +cc-lo+ tail)
+      (asm-emit32 buf #xfc408420) ; ldr d0, [x1], #8
+      (map-block)
+      (asm-emit32 buf #xfc1f8020) ; stur d0, [x1, #-8]
+      (emit-sub-imm buf 3 3 8)
+      (asm-bind-label buf tail)
+      (emit-cbz buf 3 done)
+      (asm-bind-label buf byte)
+      (emit-ldrb-imm buf 4 1 0)
+      (emit-orr-reg buf 7 7 4)
+      (emit-sub-reg buf 5 4 6)
+      (emit-cmp-imm buf 5 26)
+      (emit-cset buf 5 +cc-lo+)
+      (emit-lsl-imm buf 5 5 5)
+      (emit-eor-reg buf 4 4 5)
+      (emit-strb-imm buf 4 1 0)
+      (emit-add-imm buf 1 1 1)
+      (emit-sub-imm buf 3 3 1)
+      (emit-cbnz buf 3 byte)
+      (asm-bind-label buf done)
+      (asm-emit32 buf #x6e30a884) ; umaxv b4, v4.16b
+      (asm-emit32 buf #x1e260085) ; fmov w5, s4
+      (emit-orr-reg buf 7 7 5)
+      (emit-cmp-imm buf 7 128)
+      (emit-ldr-imm buf 4 0 +th-t+)
+      (emit-ldr-imm buf 5 0 +th-nil+)
+      (emit-csel buf 0 4 5 +cc-lo+)
+      (emit-ret buf))))
+
 (defsysfun init-rt-table ()
   (let ((rt (addr g-rt-table)))
+    (set-u64 rt (* 8 +rt-mixed-string-equal+) (func-addr rt-mixed-string-equal))
+    (set-u64 rt (* 8 +rt-base-string-case+) (func-addr rt-base-string-case))
     (set-u64 rt (* 8 +rt-gc-collect+)         (func-addr rt-gc-collect))
     (set-u64 rt (* 8 +rt-alloc-vec+)          (func-addr rt-alloc-vec))
     (set-u64 rt (* 8 +rt-bignum-add+)         (func-addr col-bignum-add))

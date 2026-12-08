@@ -1434,10 +1434,15 @@
                                      (incf ,index)
                                      ,(case directive
                                         (#\S `(prin1 ,value ,out))
-                                        (#\A `(if (and (simple-base-string-p ,value)
-                                                      (not *print-pretty*) (not *%print-circle-table*))
-                                                 (%fmt-write-base ,value ,out)
-                                                 (princ ,value ,out)))
+                                        (#\A
+                                         `(cond
+                                            ((and (%fixnump ,value) (not *print-pretty*)
+                                                  (not *print-radix*) (eq *print-base* 10))
+                                             (%fmt-write-fixnum ,value ,out))
+                                            ((and (simple-base-string-p ,value)
+                                                  (not *print-pretty*) (not *%print-circle-table*))
+                                             (%fmt-write-base ,value ,out))
+                                            (t (princ ,value ,out))))
                                         (#\{
                                          (setq iteration t)
                                          (let ((v (gensym)) (j (gensym)) (m (gensym)) (done (gensym)))

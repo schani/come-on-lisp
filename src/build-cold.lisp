@@ -9,6 +9,7 @@
   '("src/core/boot.lisp"
     "src/core/control.lisp"
     "src/core/lists.lisp"
+    "src/core/unicode-data.lisp"
     "src/core/characters.lisp"
     "src/core/numbers.lisp"
     "src/core/arrays.lisp"
