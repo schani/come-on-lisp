@@ -764,9 +764,10 @@
   (loop for bb across (ir-func-blocks fn) do
     (loop for insn across (ir-block-insns bb) do
       (let ((dst (ir-insn-dst insn)))
-        (when (and dst (ir-val-const-p dst) (integerp (ir-val-const-val dst)))
-          (let ((c (ir-val-const-val dst)))
-            (setf (ir-val-lo dst) c (ir-val-hi dst) c))))))
+        (when (and dst (or (ir-val-const-p dst) (eq (ir-insn-op insn) :const-pool)))
+          (let ((c (word-literal fn dst)))
+            (when c
+              (setf (ir-val-lo dst) c (ir-val-hi dst) c)))))))
   (let ((changed t)
         (iter 0)
         (max-vlen (ash 1 48)))
@@ -903,6 +904,9 @@
                           (when (not (eq old-ty :fixnum))
                             (setf new-ty :integer))))))
                     (:sqrt-generic
+                     (when (and (type-subtypep (ir-val-type (first args)) :integer)
+                                (ir-val-lo (first args)) (>= (ir-val-lo (first args)) 0))
+                       (setf new-ty :single-float))
                      (when (and (eq (ir-val-type (first args)) :double-float)
                                 (nonnegative-double-p (first args)))
                        (setf new-ty :double-float)))
@@ -995,9 +999,10 @@
                            (cargs (cdr args)))
                        (when (and (symbolp sym) (not (eq sym (ir-func-name fn))))
                          (cond
-                           ((and (eq sym 'cl:integer-length) (= (length cargs) 1)
-                                 (eq (ir-val-type (first cargs)) :fixnum))
-                            (setf new-ty :fixnum new-lo 0 new-hi 62))
+                           ((and (member sym '(cl:integer-length cl:logcount)) (= (length cargs) 1))
+                            ;; A bignum header holds at most 51 bits of limb count.
+                            (setf new-ty :fixnum new-lo 0
+                                  new-hi (if (eq (ir-val-type (first cargs)) :fixnum) 62 (ash 1 57))))
                            ((float-coercion-p fn sym cargs 'single-float)
                             (setf new-ty :single-float))
                            ((float-coercion-p fn sym cargs 'double-float)
@@ -1443,10 +1448,22 @@
               ((:add-generic :sub-generic)
                (let ((a (word-literal fn (first args))) (b (word-literal fn (second args))))
                  (when (and a b) (if (eq op :add-generic) (+ a b) (- a b)))))
+              (:ash-generic
+               (let ((a (word-literal fn (first args))) (b (word-literal fn (second args))))
+                 (when (and a b (<= -4096 b 4096)) (ash a b))))
               (:call-sym
-               (when (and *jit-runtime-mode* (eq (ir-insn-aux insn) 'cl-user::%sxhash-depth))
+               (when (second args)
                  (let ((n (word-literal fn (second args))))
-                   (when n (sxhash n)))))
+                   (when n
+                     (case (ir-insn-aux insn)
+                       (cl-user::%sxhash-depth (when *jit-runtime-mode* (sxhash n)))
+                       (cl:expt
+                        (when (= (length args) 3)
+                          (let ((e (word-literal fn (third args))))
+                            (when (and e (>= e 0) (< (* e (max 1 (integer-length (abs n)))) 4096))
+                              (expt n e)))))
+                       (cl:logcount (when (= (length args) 2) (logcount n)))
+                       (cl:integer-length (when (= (length args) 2) (integer-length n))))))))
               (:call-c
                (when (and *jit-runtime-mode* (eql (ir-insn-aux insn) 132))
                  (let ((n (word-literal fn (first args))))
@@ -1467,7 +1484,13 @@
   ;; Only discard high bits along single-use integer expressions. A right
   ;; shift needs the original high bits, so its input is always a leaf.
   (let ((counts nil))
-    (labels ((count-uses ()
+    (labels ((unsigned-word-p (v)
+               (or (eq (ir-val-type v) :u64)
+                   (and (type-subtypep (ir-val-type v) :integer)
+                        (ir-val-lo v) (ir-val-hi v)
+                        (<= 0 (ir-val-lo v) (ir-val-hi v) #xffffffffffffffff))
+                   (typep (word-literal fn v) '(unsigned-byte 64))))
+             (count-uses ()
                (setf counts (make-array (ir-func-next-val-id fn) :initial-element 0))
                (loop for bb across (ir-func-blocks fn) do
                  (loop for insn across (ir-block-insns bb) do
@@ -1514,7 +1537,35 @@
                           (setf (ir-insn-op def) :word-binary (ir-insn-aux def) op)))))))
       (loop for bb across (ir-func-blocks fn) do
         (loop for insn across (ir-block-insns bb)
-              when (eq (ir-insn-op insn) :logand-generic) do
+              for op = (ir-insn-op insn)
+              for args = (ir-insn-args insn)
+              for index from 0
+              for previous = (and (> index 0) (aref (ir-block-insns bb) (1- index)))
+              do (cond
+                   ((and (eq op :add-generic) previous
+                         (eq (ir-insn-op previous) :call-sym)
+                         (eq (ir-insn-aux previous) 'cl:rational)
+                         (= (length (ir-insn-args previous)) 2)
+                         (eq (ir-insn-dst previous) (second args))
+                         (eq (ir-val-type (second (ir-insn-args previous))) :double-float))
+                    (unless counts (count-uses))
+                    (when (= (aref counts (ir-val-id (second args))) 1)
+                      (let ((f (second (ir-insn-args previous)))
+                            (helper 'cl-user::%add-rational-double))
+                        (setf (ir-insn-op previous) :const-pool
+                              (ir-insn-aux previous) (ir-add-const fn helper)
+                              (ir-insn-args previous) nil
+                              (ir-val-type (ir-insn-dst previous)) :symbol
+                              (ir-insn-op insn) :call-sym (ir-insn-aux insn) helper
+                              (ir-insn-args insn) (list (ir-insn-dst previous) (first args) f)))))
+                   ((and (member op '(:logior-generic :logxor-generic))
+                         (not (eq (ir-val-type (ir-insn-dst insn)) :fixnum))
+                         (every #'unsigned-word-p args))
+                    (setf (ir-val-type (ir-insn-dst insn)) :u64 (ir-insn-aux insn) :unsigned-word))
+                   ((and (eq op :ash-generic) (eq (ir-val-type (first args)) :u64)
+                         (typep (word-literal fn (second args)) '(integer * 0)))
+                    (setf (ir-val-type (ir-insn-dst insn)) :u64)))
+              when (eq op :logand-generic) do
                 (let* ((args (ir-insn-args insn)) (a (first args)) (b (second args))
                        (ma (word-literal fn a)) (mb (word-literal fn b))
                        (mask (if (and ma (<= 0 ma #xffffffffffffffff)) ma mb))
@@ -1907,6 +1958,15 @@
                                               (:mul-generic :f32-mul))
                                     raw (list (ensure-f32 a) (ensure-f32 b)) nil)
                             (push-i :box-f32 dst (list raw) nil)))
+                         ;; A pair of fixnums can always be added or subtracted in
+                         ;; a signed word. Keep literal offsets in the immediate path.
+                         ((and (member op '(:add-generic :sub-generic)) (not (eq td :fixnum))
+                               (eq ta :fixnum) (eq tb :fixnum)
+                               (not (ir-val-const-p a)) (not (ir-val-const-p b)))
+                          (let ((raw (ir-new-val fn :rep :i64 :type :s64)))
+                            (push-i (if (eq op :add-generic) :iadd :isub)
+                                    raw (list (ensure-i64 a) (ensure-i64 b)) nil)
+                            (push-i :box-s64 dst (list raw) nil)))
                          ;; Known fixnum arithmetic -> unboxed i64!
                          ((and (not (eq op :div-generic))
                                (eq ta :fixnum) (eq tb :fixnum)
@@ -1946,7 +2006,12 @@
 
                     ((:logand-generic :logior-generic :logxor-generic)
                      (let ((a (first args)) (b (second args)))
-                       (if (and (eq (ir-val-type a) :fixnum)
+                       (cond
+                         ((and (eq aux :unsigned-word) (member op '(:logior-generic :logxor-generic)))
+                          (let ((raw (ir-new-val fn :rep :i64 :type :integer)))
+                            (push-i (if (eq op :logior-generic) :ior :ixor) raw (mapcar #'ensure-word args) nil)
+                            (push-i :box-u64 dst (list raw) nil)))
+                         ((and (eq (ir-val-type a) :fixnum)
                                 (eq (ir-val-type b) :fixnum))
                            (let* ((ia (ensure-i64 a))
                                   (ib (ensure-i64 b))
@@ -1956,12 +2021,21 @@
                                          (:logxor-generic :ixor)))
                                   (ires (ir-new-val fn :rep :i64 :type :fixnum)))
                              (push-i iop ires (list ia ib) nil)
-                             (push-i :box-fixnum dst (list ires) nil))
-                           (vector-push-extend insn new))))
+                             (push-i :box-fixnum dst (list ires) nil)))
+                         (t (vector-push-extend insn new)))))
 
                     (:ash-generic
                      (let ((a (first args)) (b (second args)))
                        (cond
+                         ((and (eq (ir-val-type a) :u64)
+                               (typep (word-literal fn b) '(integer * 0)))
+                          (let ((shift (- (word-literal fn b)))
+                                (raw (ir-new-val fn :rep :i64 :type :integer)))
+                            (if (>= shift 64)
+                                (push-i :const-tagged dst nil 0)
+                                (progn
+                                  (push-i :iushr-imm raw (list (ensure-word a)) shift)
+                                  (push-i :box-u64 dst (list raw) nil)))))
                          ((and (ir-val-const-p b)
                                (integerp (ir-val-const-val b))
                                (<= -62 (ir-val-const-val b) 62))
@@ -2742,8 +2816,11 @@
                  (when (and offset inner (not (ir-insn-dead-p inner))
                             (member (ir-insn-op inner) '(:add-generic :sub-generic))
                             (= (aref use-counts (ir-val-id (first args))) 1))
-                   (let* ((base (first (ir-insn-args inner)))
-                          (prior (word-literal fn (second (ir-insn-args inner))))
+                   (let* ((terms (ir-insn-args inner))
+                          (swap (and (eq (ir-insn-op inner) :add-generic)
+                                     (null (word-literal fn (second terms)))))
+                          (base (if swap (second terms) (first terms)))
+                          (prior (word-literal fn (if swap (first terms) (second terms))))
                           (sum (and prior (+ (if (eq (ir-insn-op inner) :sub-generic) (- prior) prior)
                                              (if (eq op :sub-generic) (- offset) offset)))))
                      (when (and sum (type-subtypep (ir-val-type base) :integer)
@@ -3126,6 +3203,7 @@
                  (case op
                    (:simple-vector-limit (pack1 25 (canon-id (car args))))
                    (:check-list (pack1 24 (canon-id (car args))))
+                   (:integer-low-word (pack1 26 (canon-id (car args))))
                    (:unbox-fixnum (pack1 1 (canon-id (car args))))
                    (:unbox-f64    (pack1 2 (canon-id (car args))))
                    (:i64->f64     (pack1 3 (canon-id (car args))))
@@ -3626,13 +3704,13 @@
   (ir-dce fn)
   (ir-save-values-on-edges fn)
   (ir-split-double-complex fn)
+  (ir-fold-exact-literals fn)
   (ir-propagate-types fn)
   (when (ir-refine-matrix-arithmetic fn) (ir-propagate-types fn))
   (when (ir-specialize-truncate-pair fn) (ir-propagate-types fn))
   (when (ir-project-integer-products fn) (ir-propagate-types fn))
   (when (ir-specialize-number-projections fn) (ir-propagate-types fn))
   (when (ir-specialize-bounded-math fn) (ir-propagate-types fn))
-  (ir-fold-exact-literals fn)
   (ir-lower-masked-arithmetic fn)
   (ir-split-complex-phis fn)
   (ir-expand-complex-doubles fn)

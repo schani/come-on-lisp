@@ -1,0 +1,35 @@
+;;;; Runtime-input variants of the constant bit-count and cancelling overflow loops.
+(in-package #:cl-user)
+
+(defun bench-bignum-counts (inputs)
+  (declare (simple-vector inputs))
+  (let ((sum 0))
+    (dotimes (i 1000000 sum)
+      (let ((n (svref inputs (logand i 255))))
+        (incf sum (+ (logcount n) (integer-length n)))))))
+
+(declaim (notinline bench-overflow-add))
+(defun bench-overflow-add (offset i)
+  (declare (fixnum offset i))
+  (+ offset i))
+
+(defun bench-returned-bignums (offset)
+  (declare (fixnum offset))
+  (let ((sum 0))
+    (dotimes (i 5000000 sum)
+      (setq sum (logand (+ sum (- (bench-overflow-add offset i) offset)) #xffffff)))))
+
+(flet ((measure (name fn)
+         (let ((expected (funcall fn)) (best nil))
+           (dotimes (i 3)
+             (let* ((start (get-internal-real-time))
+                    (value (funcall fn))
+                    (ticks (- (get-internal-real-time) start)))
+               (assert (= value expected))
+               (when (or (null best) (< ticks best)) (setq best ticks))))
+           (format t "~&RESULT ~A ~,3F ~D~%" name
+                   (/ (* best 1000d0) internal-time-units-per-second) expected))))
+  (let ((inputs (coerce (loop for i below 256 collect (logxor (1- (ash 1 200)) (ash i i)))
+                        'simple-vector)))
+    (measure "dynamic-bignum-counts" (lambda () (bench-bignum-counts inputs))))
+  (measure "returned-bignum-overflow" (lambda () (bench-returned-bignums most-positive-fixnum))))

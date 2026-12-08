@@ -37,8 +37,8 @@
      t)
     (otherwise nil)))
 
-(defun integer-offset-p (args)
-  (and (type-subtypep (ir-val-type (first args)) :integer)
+(defun integer-offset-p (op args)
+  (and (or (eq op :sub-generic) (type-subtypep (ir-val-type (first args)) :integer))
        (eq (ir-val-type (second args)) :fixnum)))
 
 (defun insn-inline-alloc-p (op args)
@@ -52,7 +52,7 @@
       :alloc-wide-string-for-overwrite
       :rest-list :call-c-f64 :alloc-small-array)
      t)
-    ((:add-generic :sub-generic) (integer-offset-p args))
+    ((:add-generic :sub-generic) (integer-offset-p op args))
     (otherwise nil)))
 
 (defun insn-skip-second-arg-p (op args)
