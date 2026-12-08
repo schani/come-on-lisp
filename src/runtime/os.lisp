@@ -1372,6 +1372,7 @@
     (set-u64 rt (* 8 +rt-ffi-vec-ptr+)        (func-addr rt-ffi-vec-ptr))
     (set-u64 rt (* 8 +rt-ffi-copy-to-sap+)    (func-addr rt-ffi-copy-to-sap))
     (set-u64 rt (* 8 col-abi::+rt-equalp-double-vectors+) (func-addr rt-equalp-double-vectors))
+    (set-u64 rt (* 8 230) (func-addr col-copy-instance))
     (set-u64 rt (* 8 col-abi::+rt-alloc-filled-sv+) (func-addr col-alloc-filled-sv))
     rt))
 

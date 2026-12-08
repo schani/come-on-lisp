@@ -941,6 +941,16 @@ must materialize (x0=val, x6=1) before branching."
          (when (and dst-reg (/= dst-reg +reg-tmp0+))
            (emit-mov-reg buf dst-reg +reg-tmp0+)))))))
 
+(defun emit-other-widetag-test (buf object tag)
+  (let ((done (asm-make-label buf)))
+    (emit-and-imm buf +reg-tmp0+ object +tag-mask+)
+    (emit-cmp-imm buf +reg-tmp0+ +tag-other+)
+    (emit-b-cond buf +cc-ne+ done)
+    (emit-ldur buf +reg-tmp0+ object (- +tag-other+))
+    (emit-and-imm buf +reg-tmp0+ +reg-tmp0+ #xfff)
+    (emit-cmp-imm buf +reg-tmp0+ (make-hdr tag 0))
+    (asm-bind-label buf done)))
+
 (defun emit-symbol-or-cons-test (buf ra kind)
   ;; NIL has the cons lowtag and is a symbol. Combine the tag and identity tests.
   (let ((cons-p (eq kind :cons)))
@@ -2437,6 +2447,12 @@ must materialize (x0=val, x6=1) before branching."
              (rd (dst-gp-reg dst +reg-tmp0+)))
          (emit-and-imm buf +reg-tmp0+ ra #xFF)
          (emit-cmp-imm buf +reg-tmp0+ aux)
+         (emit-ldr-imm buf +reg-tmp0+ +reg-thread+ +th-t+)
+         (emit-csel buf rd +reg-tmp0+ +reg-nil+ +cc-eq+)
+         (store-gp-dst ctx dst rd)))
+      (:other-widetag-p
+       (let ((object (val-gp-reg ctx (first args) 14)) (rd (dst-gp-reg dst +reg-tmp1+)))
+         (emit-other-widetag-test buf object aux)
          (emit-ldr-imm buf +reg-tmp0+ +reg-thread+ +th-t+)
          (emit-csel buf rd +reg-tmp0+ +reg-nil+ +cc-eq+)
          (store-gp-dst ctx dst rd)))
@@ -5087,6 +5103,9 @@ must materialize (x0=val, x6=1) before branching."
               (else-lbl (if no-phi (ir-block-asm-label else-bb) (asm-make-label buf))))
          (if (and no-phi (eq else-bb nxt))
              (ecase kind
+               (:widetag
+                (emit-other-widetag-test buf ra (fourth aux))
+                (emit-b-cond buf +cc-eq+ then-lbl))
                (:fixnum
                 (if big-fn
                     (progn (emit-tst-imm buf ra 1) (emit-b-cond buf +cc-eq+ then-lbl))
@@ -5107,6 +5126,9 @@ must materialize (x0=val, x6=1) before branching."
                   (emit-b-cond buf +cc-eq+ then-lbl))))
              (progn
                (ecase kind
+                 (:widetag
+                  (emit-other-widetag-test buf ra (fourth aux))
+                  (emit-b-cond buf +cc-ne+ else-lbl))
                  (:fixnum
                   (if big-fn
                       (progn (emit-tst-imm buf ra 1) (emit-b-cond buf +cc-ne+ else-lbl))

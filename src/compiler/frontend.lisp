@@ -146,6 +146,21 @@
                                (when kok
                                  (setf (gethash fname *compile-struct-constructors*)
                                        (list :key sname nslots (nreverse entries))))))))
+                        ((member '&optional ll)
+                         (let ((parsed (parse-ordinary-lambda-list ll)))
+                           (when (and (not (parsed-ll-aux parsed)) (not (parsed-ll-rest parsed))
+                                      (not (parsed-ll-allow-other-keys-p parsed))
+                                      (every (lambda (p) (and (null (third p)) (const-initform-p (second p))))
+                                             (parsed-ll-opt parsed))
+                                      (every (lambda (p) (and (null (fourth p)) (const-initform-p (third p))))
+                                             (parsed-ll-key parsed))
+                                      (every (lambda (ex)
+                                               (or (member ex (parsed-ll-req parsed))
+                                                   (assoc ex (parsed-ll-opt parsed))
+                                                   (find ex (parsed-ll-key parsed) :key #'second)
+                                                   (const-initform-p ex))) slot-exprs))
+                             (setf (gethash fname *compile-struct-constructors*)
+                                   (list :boa-lambda sname nslots parsed slot-exprs)))))
                         ;; Case B: fixed-arity BOA constructor
                         ((and (listp ll)
                               (every (lambda (p)
@@ -1660,7 +1675,9 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
          (values t (ir-emit fn bb :tag-of :args vs :rep :tagged :type :fixnum) bb)))
       (:%fixnump
        (multiple-value-bind (vs bb) (compile-args-list args env)
-         (values t (ir-emit fn bb :fixnump :args vs :rep :tagged :type :symbol) bb)))
+         (values t (if (eq (ir-val-type (first vs)) :fixnum)
+                         (emit-const-literal fn bb t)
+                         (ir-emit fn bb :fixnump :args vs :rep :tagged :type :symbol)) bb)))
       (:%consp
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :consp :args vs :rep :tagged :type :symbol) bb)))
@@ -1678,14 +1695,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
          (values t (ir-emit fn bb :instancep :args vs :rep :tagged :type :symbol) bb)))
       ((:simple-vector-p :%otherp-wt)
        (when (or (and (= n 1) (eq op-sym 'cl:simple-vector-p))
-                 (and (= n 2) (eq op-sym 'cl-user::%otherp-wt) (integerp (second args))))
-         (let ((obj (gensym "OBJECT"))
-               (tag (if (= n 1) +wt-simple-vector+ (second args))))
-           (multiple-value-bind (v bb)
-               (compile-form `(let ((,obj ,(first args)))
-                                (and (cl-user::%otherp ,obj) (= (cl-user::%widetag-of ,obj) ,tag)))
-                             env tail-p)
-             (values t v bb)))))
+                 (and (= n 2) (eq op-sym 'cl-user::%otherp-wt) (typep (second args) '(integer 0 255))))
+         (multiple-value-bind (obj bb) (compile-form (first args) env nil)
+           (values t (ir-emit fn bb :other-widetag-p :args (list obj)
+                              :aux (if (= n 1) +wt-simple-vector+ (second args)) :type :symbol) bb))))
       (:%otherp
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :otherp :args vs :rep :tagged :type :symbol) bb)))
@@ -2100,6 +2113,17 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
         :caar :cadr :cdar :cddr :second
         :caaar :caadr :cadar :caddr :cdaar :cdadr :cddar :cdddr :third
         :cadddr :cddddr :fourth)
+       (when (and (= n 1) (member op-sym '(cl:first cl:car))
+                  (consp (first args)) (eq (car (first args)) 'cl:list)
+                  (standard-call-name '(function list) env))
+         (multiple-value-bind (vals bb) (compile-args-list (cdr (first args)) env)
+           (return-from try-compile-builtin
+             (let ((v (or (first vals) (emit-const-literal fn bb nil))))
+               (values t (if (and (ir-val-def v)
+                                  (member (ir-insn-op (ir-val-def v)) '(:const-pool :const-tagged :const-nil :const-t)))
+                             v
+                             (ir-emit fn bb :values :args (list v) :type (ir-val-type v)))
+                       bb)))))
        (when (= n 1)
          (multiple-value-bind (vs bb) (compile-args-list args env)
            (let ((ops (case kw
@@ -3100,6 +3124,24 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                   (= (length (first args)) 2) (symbolp (second (first args))) (second (first args)))
          (multiple-value-bind (vs bb) (compile-args-list args env)
            (values t (ir-emit fn bb :checked-sym-val :args vs :aux (second (first args))) bb))))
+      (:typep
+       (when (and *jit-runtime-mode* (eq op-sym 'cl:typep) (= n 2)
+                  (not (env-notinline-p env op-sym)) (symbolp (second args))
+                  (fboundp 'cl-user::%cached-named-typep))
+         (let* ((name (second args)) (binding (env-find-var env name))
+                (init (and binding (eq (var-binding-kind binding) :local)
+                           (eq (var-binding-owner-fn binding) fn) (var-binding-val binding)))
+                (def (and init (ir-val-def init)))
+                (literal (when (and def (eq (ir-insn-op def) :const-pool))
+                           (aref (ir-func-consts fn) (ir-insn-aux def)))))
+           (multiple-value-bind (value bb)
+               (compile-form
+                (if (and literal (symbolp literal) *analysis-active*
+                         (not (and *mutated-vars* (gethash name *mutated-vars*))))
+                    `(typep ,(first args) ',literal)
+                    `(cl-user::%cached-named-typep ,@args (load-time-value (list nil))))
+                env tail-p)
+             (values t value bb)))))
       (:funcall
        (when (and (eq op-sym 'cl:funcall) (not (env-notinline-p env op-sym)))
          (let ((lam (literal-lambda (first args))))
@@ -3745,6 +3787,33 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
          (sname (second ctor-info))
          (nslots (third ctor-info)))
     (ecase kind
+      (:boa-lambda
+       (let* ((ll (fourth ctor-info)) (rest args) (bindings nil) (params nil))
+         (flet ((bind (param form)
+                  (let ((var (gensym)))
+                    (push (list var form) bindings)
+                    (unless (assoc param params) (push (cons param var) params)))))
+           (dolist (p (parsed-ll-req ll))
+             (unless rest (return-from try-inline-struct-constructor nil))
+             (bind p (pop rest)))
+           (dolist (p (parsed-ll-opt ll))
+             (bind (first p) (if rest (pop rest) (second p))))
+           (when (oddp (length rest)) (return-from try-inline-struct-constructor nil))
+           (loop for (kw value) on rest by #'cddr for p = (assoc kw (parsed-ll-key ll))
+                 do (unless (and (keywordp kw) p) (return-from try-inline-struct-constructor nil))
+                    (bind (second p) value))
+           (dolist (p (parsed-ll-key ll))
+             (unless (assoc (second p) params) (bind (second p) (third p))))
+           (let ((obj (gensym)))
+             (multiple-value-bind (v bb)
+                 (compile-form
+                  `(let* (,@(nreverse bindings)
+                          (,obj (cl-user::%alloc-instance (cl-user::%get-struct-layout ',sname) ,nslots)))
+                     ,@(loop for ex in (fifth ctor-info) for i from 0
+                             collect `(cl-user::%inst-set ,obj ,i ,(or (cdr (assoc ex params)) ex)))
+                     ,obj)
+                  env nil)
+               (values t v bb))))))
       (:boa
        (let ((arity (fourth ctor-info))
              (specs (fifth ctor-info)))
