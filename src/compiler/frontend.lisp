@@ -2486,7 +2486,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
        (when (or (= n 2) (and (= n 3) (eq op-sym 'cl:aref)))
          (multiple-value-bind (vs bb) (compile-args-list args env)
            (values t (ir-emit fn bb (if (= n 2) :aref-generic :aref2-generic)
-                               :args vs :rep :tagged :type :top) bb))))
+                               :args vs :rep :tagged :type :top
+                               :aux (when (and (= n 2) (zerop (comp-env-safety env))) :unchecked)) bb))))
       (:%aset
        (when (= n 3)
          (multiple-value-bind (vs bb) (compile-args-list args env)
@@ -2902,23 +2903,9 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                   (eq (second args) :initial-contents)
                   (not (member (ir-func-name fn) '(cl:make-array col::%make-sv-contents))))
          (when (typep (first args) '(integer 0 16))
-           (let ((n (first args)) (source (gensym)) (cur (gensym)) (v (gensym)))
-             (multiple-value-bind (value end)
-                 (compile-form
-                  `(let ((,source ,(third args)))
-                     (if (listp ,source)
-                         (let ((,v (cl-user::%alloc-vec 8 ,n 8)) (,cur ,source))
-                           ,@(loop for i below n collect
-                               `(progn
-                                  (unless (consp ,cur)
-                                    (cl-user::%initial-vector-length-error ,n ,source))
-                                  (cl-user::%svset ,v ,i (car ,cur))
-                                  (setq ,cur (cdr ,cur))))
-                           (unless (null ,cur) (cl-user::%initial-vector-length-error ,n ,source))
-                           ,v)
-                         (col::%make-sv-contents ,n ,source)))
-                  env tail-p)
-               (return-from try-compile-builtin (values t value end)))))
+           (multiple-value-bind (vs bb) (compile-args-list (list (third args)) env)
+             (return-from try-compile-builtin
+               (values t (ir-emit fn bb :alloc-list-vector :args vs :aux (first args) :type :vector) bb))))
          (multiple-value-bind (vs bb)
              (compile-args-list (list (first args) (third args)) env)
            (let ((sym-v (emit-const-literal fn bb 'col::%make-sv-contents)))
