@@ -2540,6 +2540,118 @@
     (check= (gethash marker h) :marker)
     (check= (hash-table-count h) 1501)))
 
+(defstruct t-slot-parent x)
+(defstruct (t-slot-child (:include t-slot-parent)) y)
+(defclass t-slot-object () ((pad) (x :initarg :x)))
+(defun t-cached-x (obj) (slot-value obj 'x))
+(defun t-change-x (obj value) (setf (slot-value obj 'x) value))
+(deftest mixed-slot-layouts
+  (let ((objects (list (make-t-slot-parent :x 1) (make-t-slot-child :x 2)
+                       (make-instance 't-slot-object :x 3))))
+    (check= (mapcar #'t-cached-x objects) '(1 2 3))
+    (dolist (obj objects) (t-change-x obj 9))
+    (check= (mapcar #'t-cached-x objects) '(9 9 9))
+    (let ((obj (third objects)))
+      (check (eq obj (slot-makunbound obj 'x)))
+      (check (not (slot-boundp obj 'x)))
+      (check (handler-case (t-cached-x obj) (unbound-slot () t))))))
+
+(defclass t-default-around ()
+  ((x :initarg :x) (y :initarg :y :initform 10) (z :initform (list 3)))
+  (:default-initargs :x 12))
+(defvar *t-around-mode* nil)
+(defmethod initialize-instance :around ((obj t-default-around) &rest args)
+  (check (not (slot-boundp obj 'x)))
+  (setf (slot-value obj 'y) :prebound)
+  (case *t-around-mode*
+    (:skip nil)
+    (:replace (call-next-method obj :x 90))
+    (:repeat (call-next-method) (setf (car (slot-value obj 'z)) :once) (call-next-method))
+    (t (call-next-method)))
+  (check (member :x args))
+  :ignored)
+(defun t-new-around () (make-instance 't-default-around))
+(deftest around-constructor-next
+  (dotimes (i 3)
+    (dolist (mode '(nil :skip :replace :repeat))
+      (let* ((*t-around-mode* mode) (obj (t-new-around)))
+        (check= (slot-value obj 'y) :prebound)
+        (if (eq mode :skip)
+            (check (not (slot-boundp obj 'x)))
+            (progn (check= (slot-value obj 'x) (if (eq mode :replace) 90 12))
+                   (check= (slot-value obj 'z) (if (eq mode :repeat) '(:once) '(3)))))))))
+
+(defclass t-tuple-a () ())
+(defclass t-tuple-b (t-tuple-a) ())
+(defgeneric t-tuple (a b c))
+(defmethod t-tuple ((a t-tuple-a) (b t-tuple-a) (c t-tuple-a)) (values :a :second))
+(defmethod t-tuple ((a t-tuple-a) (b t-tuple-b) (c t-tuple-b)) :b)
+(defun t-tuple-call (a b c) (multiple-value-list (t-tuple a b c)))
+(deftest tuple-method-invalidation
+  (let ((a (make-instance 't-tuple-a)) (b (make-instance 't-tuple-b)))
+    (check= (t-tuple-call a a a) '(:a :second))
+    (check= (t-tuple-call a b a) '(:a :second))
+    (check= (t-tuple-call a b b) '(:b))
+    (let ((method (eval '(defmethod t-tuple :around ((a t-tuple-a) (b t-tuple-b) (c t-tuple-a))
+                          (values :around (call-next-method))))))
+      (unwind-protect (check= (t-tuple-call a b b) '(:around :b))
+        (remove-method #'t-tuple method)))
+    (check= (t-tuple-call a b b) '(:b))))
+
+(defgeneric t-next-replace (n))
+(defmethod t-next-replace ((n integer)) n)
+(defmethod t-next-replace :around ((n integer)) (call-next-method (1+ n)))
+(deftest next-replacement-applicability
+  (check= (t-next-replace 1) 2)
+  (let ((method (eval '(defmethod t-next-replace ((n (eql 2))) :two))))
+    (unwind-protect
+        (check (handler-case (progn (t-next-replace 1) nil) (error () t)))
+      (remove-method #'t-next-replace method)))
+  (check= (t-next-replace 1) 2))
+
+(defgeneric t-mixed-key (key))
+(defmethod t-mixed-key ((key (eql 3))) :three)
+(defmethod t-mixed-key ((key integer)) :integer)
+(defmethod t-mixed-key ((key string)) :string)
+(defmethod t-mixed-key (key) :other)
+(defun t-call-key (key) (t-mixed-key key))
+
+(deftest mixed-eql-site
+  (dotimes (i 3)
+    (check= (mapcar #'t-call-key '(3 4 3.0 "a" other)) '(:three :integer :other :string :other)))
+  (let* ((key (copy-seq "a"))
+         (method (eval `(defmethod t-mixed-key ((x (eql ',key))) :exact))))
+    (unwind-protect
+        (progn (check= (t-call-key key) :exact)
+               (check= (t-call-key (copy-seq key)) :string))
+      (remove-method #'t-mixed-key method)))
+  (check= (t-call-key "a") :string))
+
+(defun t-instance-class-name (obj) (class-name (class-of obj)))
+(deftest class-name-method-invalidation
+  (let* ((obj (make-instance 't-tuple-a)) (class (class-of obj)))
+    (check= (t-instance-class-name obj) 't-tuple-a)
+    (let ((method (eval `(defmethod class-name :around ((c (eql ',class)))
+                          (list :custom (call-next-method))))))
+      (unwind-protect
+          (check= (t-instance-class-name obj) '(:custom t-tuple-a))
+        (remove-method #'class-name method)))
+    (check= (t-instance-class-name obj) 't-tuple-a)))
+
+(defgeneric (setf t-slot-write) (value obj))
+(defmethod (setf t-slot-write) (value (obj t-slot-object)) (setf (slot-value obj 'x) value))
+(defun t-write-through-generic (obj value) (setf (t-slot-write obj) value))
+(deftest slot-writer-method-invalidation
+  (let ((obj (make-instance 't-slot-object)))
+    (t-write-through-generic obj 1)
+    (let ((m (eval '(defmethod (setf t-slot-write) :around (value (obj t-slot-object))
+                     (call-next-method (1+ value) obj)))))
+      (unwind-protect
+          (progn (t-write-through-generic obj 2) (check= (slot-value obj 'x) 3))
+        (remove-method #'(setf t-slot-write) m)))
+    (t-write-through-generic obj 7)
+    (check= (slot-value obj 'x) 7)))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
