@@ -27,7 +27,7 @@
 ;;; Integer, Float, Character, String & Symbol Printers
 ;;; ============================================================================
 
-(defconstant +%digit-chars+ "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+(defconstant +%digit-chars+ (coerce "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" 'simple-base-string))
 
 (defun %write-radix-prefix (base stream)
   (case base

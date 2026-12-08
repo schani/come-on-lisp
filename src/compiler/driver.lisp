@@ -508,9 +508,25 @@
       (finalize-cold-core state out-path :entry-form entry-form
                           :install-runtime-macros install-runtime-macros))))
 
+#+sbcl
+(defun cold-source-readtable ()
+  ;; COL reads base strings for narrow string tokens. Preserve the element type
+  ;; of constructed literals (including #. forms) in genesis.
+  (let ((table (copy-readtable))
+        (reader (get-macro-character #\")))
+    (set-macro-character #\"
+      (lambda (stream char)
+        (let ((s (funcall reader stream char)))
+          (if (and (stringp s) (every (lambda (c) (typep c 'base-char)) s))
+              (coerce s 'simple-base-string)
+              s)))
+      nil table)
+    table))
+
 (defun compile-files-to-core (files out-path &key (speed 2) (safety 1) (debug 1) entry-form install-runtime-macros)
   "Read and compile a list of Common Lisp source FILES into a standalone .core image!"
-  (let ((*jit-runtime-mode* nil)
+  (let (#+sbcl (*readtable* (cold-source-readtable))
+        (*jit-runtime-mode* nil)
         (*cold-compiling* t)
         (*compile-speed* speed)
         (*compile-safety* safety)

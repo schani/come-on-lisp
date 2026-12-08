@@ -4667,6 +4667,41 @@
       (check (not (boundp '*test-bind-b*))))))
 
 #+col
+(deftest genesis-compound-literals
+  (let* ((img (col-comp::make-genesis-image))
+         (cell (list :a)) (vec (vector cell cell))
+         (bits (make-array 4 :element-type 'bit :fill-pointer 1 :initial-element 1)))
+    (labels ((dump (x) (col-comp::genesis-dump-literal img x))
+             (word (ptr off)
+               (col-comp::genesis-read-u64-at (col-comp::genesis-image-heap img)
+                 (+ (- (logandc2 ptr 15) col-comp::+genesis-heap-base+) off))))
+      (setf (cdr cell) vec)
+      (let ((v (dump vec)))
+        (check= (word v 8) (word v 16))
+        (check= (word (word v 8) 8) v))
+      (let ((hdr (dump bits)))
+        (check= (word hdr 0) (col-abi:make-hdr col-abi:+wt-array-header+ 1))
+        (check= (word hdr 16) (col-abi:box-fixnum 1))
+        (check= (word hdr 48) (col-abi:box-fixnum 4))
+        (check= (word (word hdr 8) 8) 15))
+      (let ((a (dump (make-string 1 :element-type 'base-char :initial-element #\A)))
+            (b (dump (make-string 1 :element-type 'character :initial-element #\A))))
+        (check (/= a b))
+        (check= (word b 0) (col-abi:make-hdr col-abi:+wt-simple-string+ 1))))))
+
+#+col
+(deftest ieee-literal-bits
+  (dolist (bits '(#x8000000000000000 #x7ff0000000000000 #xfff8000000001234))
+    (let ((d (%alloc-vec 4 1 8)))
+      (%raw-u32-set d 0 (ldb (byte 32 0) bits))
+      (%raw-u32-set d 1 (ldb (byte 32 32) bits))
+      (check= (col-comp::double-to-ieee64 d) bits)))
+  (dolist (bits '(#x7f800000 #xffc01234))
+    (let ((v (make-array 1 :element-type 'single-float)))
+      (%raw-u32-set v 0 bits)
+      (check= (col-comp::single-to-ieee32 (%raw-f32-ref v 0)) bits))))
+
+#+col
 (deftest sys-halfword-load-width
   (dolist (entry '((0 #x79400020) (2 #x79400420) (-1 #x785ff020)))
     (let ((buf (col-asm:make-asm-buf)))

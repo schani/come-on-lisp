@@ -255,6 +255,8 @@
            (type fixnum start end))
   (let ((len (- end start)))
     (declare (type fixnum len))
+    (when (and (stringp str) (not (%otherp-wt str 9)))
+      (return-from %bstring-range= (string= str buf :start2 start :end2 end)))
     (when (and (%otherp str) (= (%widetag-of str) 9) (= (%hdr-data str) len))
       (let ((i 0))
         (declare (type fixnum i))
