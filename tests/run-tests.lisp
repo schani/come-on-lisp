@@ -49,6 +49,7 @@
   (check= (if nil 1) nil)
   (check= (cond (nil 1) ((= 2 2) 2) (t 3)) 2)
   (check= (cond ((+ 1 2))) 3)
+  (check= (multiple-value-list (cond (t))) '(t))
   (check= (case 'b (a 1) ((b c) 2) (otherwise 3)) 2)
   (check= (case 'z (a 1) (otherwise 99)) 99)
   (check= (ecase 2 (1 :one) (2 :two)) :two)
@@ -280,6 +281,13 @@
       (pushnew 5 p))
     (check= i 2)
     (check= (coerce a 'list) '((1) (3) (5 4)))))
+
+(deftest empty-name-case-keys
+  (let* ((other (make-symbol ""))
+         (fn (compile nil `(lambda (x)
+                             (case x (:|| 1) (,other 2)
+                               ((a b c d e f g h i j) 3) (t 4))))))
+    (check= (mapcar fn (list :|| other (make-symbol "") 'j)) '(1 2 4 3))))
 
 (deftest block-secondary-values
   (let ((receive (compile nil '(lambda (fn early)

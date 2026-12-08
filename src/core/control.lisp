@@ -320,11 +320,11 @@
       (let ((c (car clauses))
             (rest (cdr clauses)))
         (cond
-          ((eq (car c) t) `(progn ,@(cdr c)))
           ((null (cdr c))
            (let ((g (gensym "COND-")))
              `(let ((,g ,(car c)))
                 (if ,g ,g (cond ,@rest)))))
+          ((eq (car c) t) `(progn ,@(cdr c)))
           (t `(if ,(car c) (progn ,@(cdr c)) (cond ,@rest)))))))
 
 (defmacro prog1 (first-form &body body)
@@ -467,7 +467,7 @@
           (seen nil)
           (arms nil)
           (def-body nil)
-          (empty-tag nil)
+          (empty-keys nil)
           (buckets nil))
       ;; Analyze clauses for large all-symbol dispatch eligibility
       (dolist (clause clauses)
@@ -491,7 +491,7 @@
                              added t)
                        (let ((nm (symbol-name k)))
                          (if (= (length nm) 0)
-                             (setq empty-tag tag)
+                             (push (cons k tag) empty-keys)
                              (setq buckets (insert-bucket (char-code (char nm 0))
                                                           (cons k tag) buckets)))))))
                (when added
@@ -515,7 +515,7 @@
                          (if (> (length ,nm-var) 0)
                              (let ((,cc-var (char-code (schar ,nm-var 0))))
                                ,tree)
-                             ,(if empty-tag `(go ,empty-tag) `(go ,def-tag))))
+                             ,(build-eq-chain kv empty-keys def-tag)))
                        (go ,def-tag))
                    ,@(nreverse arm-forms)
                    ,def-tag (return-from ,exit-blk (progn ,@def-body))))))
