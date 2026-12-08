@@ -4590,6 +4590,64 @@
     (check= (quotient -7/3 1/2) -5)
     (check (handler-case (progn (quotient 17 0) nil) (division-by-zero () t)))))
 
+(deftest file-stream-io-errors
+  (check (handler-case
+             (with-open-file (s "." :element-type '(unsigned-byte 8))
+               (read-byte s nil nil) nil)
+           (error () t)))
+  (check (handler-case
+             (with-open-file (s "." :element-type '(unsigned-byte 8))
+               (read-sequence (make-array 8 :element-type '(unsigned-byte 8)) s) nil)
+           (error () t)))
+  #+col
+  (with-open-file (in "Makefile")
+    (let ((s (%make-fd-stream (%stream-fd in) :output)))
+      (write-string "pending" s)
+      (dotimes (i 2)
+        (check (handler-case (progn (finish-output s) nil)
+                 (stream-error (e) (eq (stream-error-stream e) s)))))
+      (check= (%stream-pos s) 7))))
+
+(deftest character-stream-io-checks
+  (check (handler-case (progn (funcall (symbol-function 'write-string) #()
+                                       (make-string-output-stream)) nil)
+           (type-error () t)))
+  (with-open-file (s "Makefile")
+    (check (handler-case (progn (write-string "x" s) nil) (error () t))))
+  (with-open-file (s "Makefile" :element-type '(unsigned-byte 8))
+    (read-byte s)
+    (check (handler-case (progn (read-char s) nil) (error () t)))))
+
+(deftest file-read-line-embedded-return
+  (let ((path "build/test-embedded-return.txt")
+        (line (format nil "a~Cb" #\Return)))
+    (unwind-protect
+        (progn
+          (with-open-file (s path :direction :output :if-exists :supersede)
+            (write-line line s))
+          (with-open-file (s path)
+            (check= (multiple-value-list (read-line s)) (list line nil))))
+      (delete-file path))))
+
+(deftest string-output-element-type
+  (let ((out (make-string-output-stream)))
+    (dolist (ch '(#\a #\λ #\b))
+      (write-char ch out)
+      (let ((s (get-output-stream-string out)))
+        (setf (char s 0) #\λ)
+        (check= (char s 0) #\λ))))
+  (let ((out (make-string-output-stream :element-type 'base-char)))
+    (write-char #\a out)
+    (check (typep (get-output-stream-string out) 'base-string))))
+
+(deftest sliced-stream-seek
+  (let ((s (make-string-input-stream "abc" 1 3)))
+    (read-char s)
+    (check (file-position s :start))
+    (check= (read-char s) #\b)
+    (check (funcall (symbol-function 'file-position) s :start))
+    (check= (read-char s) #\b)))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

@@ -4056,6 +4056,9 @@ must materialize (x0=val, x6=1) before branching."
          (emit-ldur-w buf code addr -3)
          (emit-b buf commit)
          (asm-bind-label buf file)
+         (emit-ldur buf addr stream 13) ; element type
+         (emit-cmp-reg buf addr (val-gp-reg ctx (fourth args) code))
+         (emit-b-cond buf +cc-ne+ miss)
          (emit-ldur buf addr stream 37) ; buffer
          (emit-add-shifted buf addr addr pos 2 1)
          (emit-ldurb buf code addr -3)
