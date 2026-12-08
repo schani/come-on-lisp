@@ -2255,6 +2255,23 @@ must materialize (x0=val, x6=1) before branching."
                   (emit-b buf done-lbl))
                 (cg-ctx-cold-stubs ctx))))
 
+       (:abs-generic
+        (let ((ra (val-gp-reg ctx (first args) 14))
+              (rd (dst-gp-reg dst +reg-tmp0+))
+              (slow (asm-make-label buf)) (done (asm-make-label buf)))
+          (emit-tst-imm buf ra 1)
+          (emit-b-cond buf +cc-ne+ slow)
+          (emit-negs buf +reg-tmp0+ ra)
+          (emit-b-cond buf +cc-vs+ slow)
+          (emit-csel buf rd +reg-tmp0+ ra +cc-gt+)
+          (asm-bind-label buf done)
+          (store-gp-dst ctx dst rd)
+          (push (lambda ()
+                  (asm-bind-label buf slow)
+                  (emit-cold-stub-call ctx insn (lambda () (emit-setup-call-args ctx args)) 1 'cl:abs rd)
+                  (emit-b buf done))
+                (cg-ctx-cold-stubs ctx))))
+
        ((:mod-generic :generic-minmax)
         (let* ((ra (val-gp-reg ctx (first args) 14))
                (rb (val-gp-reg ctx (second args) 15))

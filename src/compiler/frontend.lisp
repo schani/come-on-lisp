@@ -2326,16 +2326,6 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                   (bit (ir-emit fn bb :logand-generic :args (list (first vs) one) :type :fixnum))
                   (want (if (eq op-sym 'cl:oddp) one (emit-const-literal fn bb 0))))
              (values t (ir-emit fn bb :eq :args (list bit want) :type :symbol) bb)))))
-      (:abs
-       (when (and (= n 1) (eq op-sym 'cl:abs) (not (eq (ir-func-name fn) op-sym))
-                  (not (env-notinline-p env op-sym)))
-         (let ((v (gensym)))
-           (multiple-value-bind (r bb)
-               (compile-form `(let ((,v ,(first args)))
-                                (if (cl-user::%fixnump ,v)
-                                    (if (< (the fixnum ,v) 0) (- (the fixnum ,v)) ,v)
-                                    (locally (declare (notinline abs)) (abs ,v)))) env tail-p)
-             (values t r bb)))))
       (:zerop
        (when (= n 1)
          (multiple-value-bind (vs bb) (compile-args-list args env)

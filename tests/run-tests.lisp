@@ -2338,6 +2338,16 @@
             (macrolet ((twice (form) `(list ,form ,form)))
               (twice x))) '(:outside :outside)))
 
+(deftest abs-and-mixed-extrema
+  (let ((f (compile nil '(lambda (x y) (list (abs x) y)))))
+    (dolist (x (list most-negative-fixnum most-positive-fixnum -3/2 -0d0 #c(3d0 4d0)))
+      (check= (funcall f x :live) (list (funcall (symbol-function 'abs) x) :live)))
+    (check (handler-case (progn (funcall f :bad nil) nil) (type-error () t))))
+  (let ((f (compile nil '(lambda (x) (declare (type (integer 0 100) x))
+                          (let ((v (max 0.5d0 x))) (list v (+ 1d0 v)))))))
+    (check= (funcall f 0) '(0.5d0 1.5d0))
+    (check= (funcall f 7) '(7 8d0))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
