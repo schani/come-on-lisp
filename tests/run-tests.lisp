@@ -4631,6 +4631,20 @@
                                                   (list op 'x) (list op 'x 'x))))))
       (check (eq :invalid (handler-case (funcall fn :x) (type-error () :invalid)))))))
 
+(deftest float-integer-rounding
+  (let ((fn (compile nil '(lambda (x)
+                            (declare (double-float x))
+                            (list #+col (%dfloat-trunc-fixnum x) #-col (truncate x)
+                                  #+col (%dfloat-floor-fixnum x) #-col (floor x)
+                                  #+col (%dfloat-round-fixnum x) #-col (round x))))))
+    (check= (funcall fn -1.75d0) '(-1 -2 -2))))
+
+#+col
+(deftest large-compiler-edge-ids
+  (flet ((key (a b)
+           (col-comp::phi-edge-key (col-comp::%make-ir-block a nil) (col-comp::%make-ir-block b nil))))
+    (check (not (equal (key 0 #x1000002) (key 1 2))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

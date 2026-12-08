@@ -92,7 +92,7 @@
   (used-callee-tagged nil)
   (used-callee-unboxed nil)
   (used-callee-fp nil)
-  (phi-moves nil)             ; lazy (eql ht): (phi-edge-key pred succ) -> list of (dst-val . src-val)
+  (phi-moves nil)             ; lazy (equal ht): (phi-edge-key pred succ) -> list of (dst-val . src-val)
   (live-tagged-at-insn nil)   ; lazy (eq ht): insn -> bitmask of live tagged GP regs
   (cold-live-regs nil)        ; lazy (eq ht): cold-stub insn -> (tagged-gp unboxed-gp fp)
   (asm-entry-label nil)
@@ -100,7 +100,7 @@
 
 (defun phi-edge-key (pred succ)
   (declare (optimize (speed 3) (safety 0)))
-  (logior (ash (ir-block-id pred) 24) (ir-block-id succ)))
+  (cons (ir-block-id pred) (ir-block-id succ)))
 
 (defun make-ir-func (name &key (speed 2) (safety 1) (debug 1))
   (let* ((fn (%make-ir-func name))
