@@ -1735,11 +1735,20 @@
       (compiler-macro-function 'string-right-trim) #'%compile-trim
       (compiler-macro-function 'string-trim) #'%compile-trim)
 
+(defmacro %parse-small-integer-prefix (str radix)
+  (let ((packed (gensym)))
+    `(let ((,packed (%rt-call 218 ,str ,radix)))
+       (values (unless (eq (%fixnum-logand ,packed 16) 0)
+                 (%fixnum-ash ,packed -5))
+               (%fixnum-logand ,packed 15)))))
+
 (defun parse-integer (string &key (start 0) end (radix 10) junk-allowed)
   (when (and (%otherp-wt string 9)
              (%fixnump radix) (<= 2 (the fixnum radix) 36)
              (%fixnump start) (>= (the fixnum start) 0))
     (let ((e (or end (%hdr-data string))))
+      (when (and junk-allowed (eq start 0) (null end) (<= (the fixnum e) 11))
+        (return-from parse-integer (%parse-small-integer-prefix string radix)))
       (when (and (%fixnump e) (< (the fixnum start) (the fixnum e))
                  (<= (the fixnum e) (the fixnum (%hdr-data string))))
         (let ((result (%rt-call 124 string start e radix)))
