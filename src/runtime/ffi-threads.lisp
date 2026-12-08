@@ -41,15 +41,17 @@
 (defsysfun rt-os-setenv (th name-str val-str)
   (stack-buf nbuf 1024
     (stack-buf vbuf 4096
-      (let ((name (call extract-cstr name-str nbuf 1024)))
-        (when (= name 0) (return -2))
-        (if (= val-str (u64 th +th-nil+))
-            (let ((r (got-call "_unsetenv" name)))
-              (shl (asr (shl r 32) 32) 1))
-            (let ((val (call extract-cstr val-str vbuf 4096)))
-              (when (= val 0) (return -2))
-              (let ((r (got-call "_setenv" name val 1)))
-                (shl (asr (shl r 32) 32) 1))))))))
+      (stack-buf owners 16
+        (let* ((name (call extract-env-cstr name-str nbuf 1024 owners))
+               (r -1))
+          (when name
+            (if (= val-str (u64 th +th-nil+))
+                (setq r (got-call "_unsetenv" name))
+                (let ((val (call extract-env-cstr val-str vbuf 4096 (+ owners 8))))
+                  (when val (setq r (got-call "_setenv" name val 1)))
+                  (when (u64 owners 8) (got-call "_free" (u64 owners 8))))))
+          (when (u64 owners 0) (got-call "_free" (u64 owners 0)))
+          (shl (asr (shl r 32) 32) 1))))))
 
 (defsysfun rt-os-chdir (th path-str)
   (stack-buf tmp 4096
@@ -82,7 +84,7 @@
     (let ((r (got-call "_gethostname" buf 255)))
       (when (/= (asr (shl r 32) 32) 0)
         (return (call col-alloc-bstring-cstr th (cstr "localhost") 9)))
-      (call col-alloc-bstring-cstr th buf (got-call "_strlen" buf)))))
+      (call os-decode-utf8 th buf (got-call "_strlen" buf)))))
 
 (defsysfun rt-os-isatty (th fd-fix)
   (let ((r (got-call "_isatty" (asr fd-fix 1))))
@@ -239,7 +241,7 @@
         (let ((n (got-call "_readlink" path out 4095)))
           (when (< n 0) (return (u64 th +th-nil+)))
           (set-u8 out n 0)
-          (call col-alloc-bstring-cstr th out n))))))
+          (call os-decode-utf8 th out n))))))
 
 (defsysfun rt-os-errno (th)
   (let ((ep (got-call "___error")))
@@ -281,7 +283,7 @@
   (let ((s (got-call "_dlerror")))
     (if (= s 0)
         (u64 th +th-nil+)
-        (call col-alloc-bstring-cstr th s (got-call "_strlen" s)))))
+        (call os-decode-utf8 th s (got-call "_strlen" s)))))
 
 (defsysfun rt-ffi-malloc (th size-fix)
   (let ((sz (call col-unbox-u64 size-fix)))

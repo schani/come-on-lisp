@@ -2507,21 +2507,20 @@
                (check= (char target 0) #\-))))
       (when (probe-file tmp) (delete-file tmp)))))
 
-#+col
 (deftest buffered-utf8-malformed-fallback
   (let ((tmp "/tmp/col-test-utf8-malformed"))
     (unwind-protect
-         (progn
+         (dolist (octets '((#xc0 #xaf) (#xc2 65) (#xf0 #x9f)
+                           (#xed #xa0 #x80) (#xf4 #x90 #x80 #x80)
+                           (#xe0 #xa0 #x80 #xe0 #x80 #x80 65 66 67)))
            (with-open-file (out tmp :direction :output :if-exists :supersede
                                    :element-type '(unsigned-byte 8))
-             (dolist (b '(#xc2 65 66 #xe0 #xa0 67 68 69 70 #xf0 #x9f))
-               (write-byte b out)))
-           (with-open-file (in tmp)
-             (check= (read-char in) #\Â)
-             (check= (read-char in) #\B)
-             (let ((buf (make-string 10)))
-               (check= (read-sequence buf in) 5)
-               (check= (subseq buf 0 5) "àDEFð"))))
+             (dolist (b octets) (write-byte b out)))
+           (with-open-file (in tmp :external-format :utf-8)
+             (check (handler-case (progn (read-sequence (make-string 16) in) nil)
+                      (stream-error (e) (eq (stream-error-stream e) in)))))
+           (with-open-file (in tmp :external-format :utf-8)
+             (check (handler-case (progn (read-line in) nil) (stream-error () t)))))
       (when (probe-file tmp) (delete-file tmp)))))
 
 #+col
@@ -2564,6 +2563,33 @@
              (check (handler-case (progn (col:vector-sap bits) nil) (error () t))))
            (check (handler-case (progn (col::copy-array-to-sap dst b 5 4) nil) (error () t))))
       (col:foreign-free dst))))
+
+#+col
+(deftest posix-utf8-environment
+  (let* ((text (format nil "COL-Ö-~D" (col:getpid)))
+         (base (coerce text 'simple-base-string))
+         (wide (make-array (length text) :element-type 'character :initial-contents text))
+         (long (make-string 4097 :initial-element #\Ö)))
+    (unwind-protect
+         (progn
+           (check (col:setenv wide "Öλ"))
+           (check= (col:getenv base) "Öλ")
+           (check (col:setenv base long))
+           (check= (col:getenv wide) long))
+      (col:unsetenv base))))
+
+#+col
+(deftest posix-utf8-pathnames
+  (let* ((dir (format nil "/tmp/col-λ-~D/" (col:getpid)))
+         (path (concatenate 'string dir "Ö.txt")))
+    (unwind-protect
+         (progn
+           (ensure-directories-exist dir)
+           (with-open-file (out path :direction :output) (write-line "ok" out))
+           (check (member (truename path) (directory (concatenate 'string dir "*.txt")) :test #'equal))
+           (check (search "λ" (namestring (truename dir)))))
+      (when (probe-file path) (delete-file path))
+      (col:rmdir dir))))
 
 #+col
 (deftest blocking-pipe-write

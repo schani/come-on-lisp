@@ -726,7 +726,7 @@
         (pathname
          (if (and is-dir (> (length real) 0)
                   (not (char= (char real (- (length real) 1)) #\/)))
-             (%concat-bstrings real "/")
+             (%concatenate-two-strings real "/")
              real))))))
 
 (defun truename (pathspec)
@@ -782,13 +782,13 @@
       (let ((prefix (if (eq (car dir) :absolute) "/" "")))
         (dolist (comp (cdr dir))
           (when (stringp comp)
-            (setq prefix (%concat-bstrings prefix comp))
+            (setq prefix (%concatenate-two-strings prefix comp))
             (unless (%rt-call 43 prefix)
               (when (= (%rt-call 46 prefix #o755) 0)
                 (setq created t)
                 (when verbose
                   (format t "~&; Creating directory: ~A~%" prefix))))
-            (setq prefix (%concat-bstrings prefix "/"))))))
+            (setq prefix (%concatenate-two-strings prefix "/"))))))
     (values pathspec created)))
 
 (defun %readdir-entries (dir-str)
@@ -811,7 +811,7 @@
   (let* ((dir-str (if (= (length dir-ns) 0) "." dir-ns))
          (entries (%readdir-entries dir-str)))
     (dolist (ent entries acc)
-      (let* ((full (%concat-bstrings dir-ns ent))
+      (let* ((full (%concatenate-two-strings dir-ns ent))
              (st (%rt-call 43 full))
              (is-dir (and st (svref st 1))))
         (cond
@@ -848,10 +848,10 @@
      (let* ((dir-str (if (= (length prefix-str) 0) "." prefix-str))
             (entries (%readdir-entries dir-str)))
        (dolist (ent entries acc)
-         (let* ((full (%concat-bstrings prefix-str ent))
+         (let* ((full (%concatenate-two-strings prefix-str ent))
                 (st (%rt-call 43 full)))
            (when (and st (svref st 1))
-             (setq acc (%directory-walk (%concat-bstrings full "/")
+             (setq acc (%directory-walk (%concatenate-two-strings full "/")
                                         rem-dir want-name want-type acc)))))))
     ((or (eq (car rem-dir) :wild) (%wild-string-p (car rem-dir)))
      (let* ((pat (car rem-dir))
@@ -859,17 +859,17 @@
             (entries (%readdir-entries dir-str)))
        (dolist (ent entries acc)
          (when (values (%wild-comp-match ent pat))
-           (let* ((full (%concat-bstrings prefix-str ent))
+           (let* ((full (%concatenate-two-strings prefix-str ent))
                   (st (%rt-call 43 full)))
              (when (and st (svref st 1))
-               (setq acc (%directory-walk (%concat-bstrings full "/")
+               (setq acc (%directory-walk (%concatenate-two-strings full "/")
                                           (cdr rem-dir) want-name want-type acc))))))))
     (t
      (let ((comp (car rem-dir)))
        (let ((next-prefix
                (cond
-                 ((stringp comp) (%concat-bstrings prefix-str (%concat-bstrings comp "/")))
-                 ((or (eq comp :up) (eq comp :back)) (%concat-bstrings prefix-str "../"))
+                 ((stringp comp) (%concatenate-two-strings prefix-str (%concatenate-two-strings comp "/")))
+                 ((or (eq comp :up) (eq comp :back)) (%concatenate-two-strings prefix-str "../"))
                  (t prefix-str))))
          (%directory-walk next-prefix (cdr rem-dir) want-name want-type acc))))))
 
@@ -910,11 +910,11 @@
   (declare (ignore host))
   (let ((h (%rt-call 52 "HOME"))) ; RT_OS_GETENV
     (if h
-        (pathname (%concat-bstrings h "/"))
+        (pathname (%concatenate-two-strings h "/"))
         (pathname "/"))))
 
 (defun %getcwd-pathname ()
   (let ((cwd (%rt-call 47))) ; RT_OS_GETCWD
     (if cwd
-        (pathname (%concat-bstrings cwd "/"))
+        (pathname (%concatenate-two-strings cwd "/"))
         (pathname "/"))))

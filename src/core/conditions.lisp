@@ -170,6 +170,8 @@
 
 (define-condition stream-error (error)
   ((stream :initarg :stream :initform nil :reader stream-error-stream)))
+(define-condition col::stream-decoding-error (stream-error) ()
+  (:report (lambda (c s) (format s "Invalid UTF-8 on stream ~S." (stream-error-stream c)))))
 (define-condition end-of-file (stream-error) ()
   (:report (lambda (c s) (format s "End of file on stream ~S." (stream-error-stream c)))))
 (define-condition reader-error (parse-error stream-error) ())
