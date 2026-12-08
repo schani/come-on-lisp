@@ -2872,6 +2872,20 @@
           (check (typep s 'simple-base-string))
           (check (string= s (coerce src 'string))))))))
 
+(defstruct (t-late-printer (:print-function t-late-printer-print)) x)
+(defun t-late-printer-print (o s d)
+  (declare (ignore d))
+  (format s "#<LATE ~A>" (t-late-printer-x o)))
+
+(define-condition t-late-report (error) () (:report t-late-report-print))
+(defun t-late-report-print (c s)
+  (declare (ignore c))
+  (write-string "late report" s))
+
+(deftest print-functions-defined-later
+  (check (string= (prin1-to-string (make-t-late-printer :x 1)) "#<LATE 1>"))
+  (check (string= (princ-to-string (make-condition 't-late-report)) "late report")))
+
 #+col
 (defmacro check-base-char-error (datum form)
   (let ((condition (gensym)))

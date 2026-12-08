@@ -305,7 +305,9 @@
         ;; Register runtime layout for normal (instance) structs
         (unless struct-type
           (push `(%make-struct-layout ',name ',ancestors ',slot-names
-                                      ,(if print-fn `#',print-fn nil)
+                                      ,(cond ((null print-fn) nil)
+                                             ((symbolp print-fn) `',print-fn)
+                                             (t `#',print-fn))
                                       ',print-style
                                       ',kw-ctor
                                       (list ,@(mapcar (lambda (s default)

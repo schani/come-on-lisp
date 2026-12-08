@@ -79,7 +79,7 @@
            (let ((rfn (cond
                         ((stringp report-opt)
                          `(lambda (%c %s) (declare (ignore %c)) (write-string ,report-opt %s)))
-                        ((symbolp report-opt) `#',report-opt)
+                        ((symbolp report-opt) `',report-opt)
                         (t report-opt))))
              `((setf (gethash ',name *condition-reports*) ,rfn))))
        ',name)))
