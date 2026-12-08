@@ -615,6 +615,13 @@
   (asm-emit32 buf (logior #xD3400000 (ash (logand immr 63) 16) (ash (logand imms 63) 10)
                           (ash (logand rn 31) 5) (logand rd 31))))
 
+(defun emit-check-utf8-three (buf code tmp bad)
+  (emit-cmp-imm buf code #x800)
+  (emit-b-cond buf +cc-lo+ bad)
+  (emit-lsr-imm buf tmp code 11)
+  (emit-cmp-imm buf tmp #x1b)
+  (emit-b-cond buf +cc-eq+ bad))
+
 (defun emit-utf8-multibyte (buf code tmp aux bad two three four)
   ;; CODE holds four little-endian source bytes. Return the decoded code point
   ;; in CODE, branching by input width. Invalid prefixes leave the cursor alone.
@@ -635,6 +642,10 @@
     (emit-add-shifted buf tmp tmp aux 0 12)
     (emit-and-imm buf code code 7)
     (emit-add-shifted buf code tmp code 0 18)
+    (emit-lsr-imm buf tmp code 16)
+    (emit-cbz buf tmp bad)
+    (emit-cmp-imm buf tmp 16)
+    (emit-b-cond buf +cc-hi+ bad)
     (emit-b buf four)
     (asm-bind-label buf decode-three)
     (emit-eor-imm buf tmp code #x8080808080808080)
@@ -646,6 +657,7 @@
     (emit-add-shifted buf tmp tmp aux 0 6)
     (emit-and-imm buf code code 15)
     (emit-add-shifted buf code tmp code 0 12)
+    (emit-check-utf8-three buf code tmp bad)
     (emit-b buf three)
     (asm-bind-label buf decode-two)
     (emit-ubfm buf tmp code 14 15)
@@ -654,6 +666,8 @@
     (emit-ubfm buf tmp code 8 13)
     (emit-and-imm buf code code 31)
     (emit-add-shifted buf code tmp code 0 6)
+    (emit-cmp-imm buf code 128)
+    (emit-b-cond buf +cc-lo+ bad)
     (emit-b buf two)))
 
 (defun emit-sbfm (buf rd rn immr imms)

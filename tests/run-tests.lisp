@@ -4627,6 +4627,28 @@
     (check-equalp v #(nil :value))))
 
 #+col
+(deftest buffered-utf8-scalar-limits
+  (let ((path "/tmp/col-test-utf8-scalar-limits")
+        (octets '(#xc0 #xaf #xe0 #x9f #xbf #xed #xa0 #x80
+                  #xf0 #x8f #xbf #xbf #xf5 #x80 #x80 #x80
+                  #xf4 #x8f #xbf #xbf 65 66 67 68 69 70 71 72)))
+    (unwind-protect
+         (progn
+           (with-open-file (out path :element-type '(unsigned-byte 8)
+                                :direction :output :if-exists :supersede)
+             (dolist (b octets) (write-byte b out)))
+           (dolist (mode '(:char :sequence :line))
+             (with-open-file (in path)
+               (let ((s (ecase mode
+                          (:char (coerce (loop for c = (read-char in nil) while c collect c) 'string))
+                          (:sequence (let ((buf (make-string 32)))
+                                       (subseq buf 0 (read-sequence buf in))))
+                          (:line (read-line in)))))
+                 (check= (map 'list #'char-code s)
+                         '(192 224 237 240 245 #x10ffff 65 66 67 68 69 70 71 72))))))
+      (delete-file path))))
+
+#+col
 (deftest grouped-special-binding-guard
   (let ((pad (make-symbol "PADDING")) (lo 0) (hi 32769))
     (labels ((fits (n grouped)

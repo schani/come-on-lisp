@@ -965,6 +965,8 @@
     (emit-ubfm buf 9 8 8 13)
     (emit-and-imm buf 8 8 31)
     (emit-add-shifted buf 8 9 8 0 6)
+    (emit-cmp-imm buf 8 128)
+    (emit-b-cond buf +cc-lo+ done)
     (emit-tbnz buf 12 7 two-only)
     (asm-emit32 buf #x28813028) ; stp w8, w12, [x1], #8
     (emit-add-imm buf 3 3 3)
@@ -994,6 +996,8 @@
     (emit-ubfm buf 8 8 24 27)
     (emit-add-shifted buf 10 10 11 0 6)
     (emit-add-shifted buf 10 10 8 0 12)
+    (col-asm::emit-check-utf8-three buf 9 11 done)
+    (col-asm::emit-check-utf8-three buf 10 11 done)
     (asm-emit32 buf #x28812829) ; stp w9, w10, [x1], #8
     (emit-add-imm buf 3 3 6)
     (emit-b buf next)
