@@ -369,6 +369,16 @@
 (defun eql (x y)
   (%rt-call 348 x y))
 
+(defun %simple-bits-equal (a b n)
+  (declare (optimize (speed 3) (safety 0)) (fixnum n))
+  (let ((words (%fixnum-ash n -5)) (tail (%fixnum-logand n 31)))
+    (declare (fixnum words tail))
+    (dotimes (i words)
+      (unless (eq (%raw-u32-ref a i) (%raw-u32-ref b i)) (return-from %simple-bits-equal nil)))
+    (or (zerop tail)
+        (zerop (%fixnum-logand (%fixnum-logxor (%raw-u32-ref a words) (%raw-u32-ref b words))
+                               (1- (%fixnum-ash 1 tail)))))))
+
 (defun equal (x y)
   (declare (optimize (speed 3) (safety 1)))
   (tagbody
@@ -410,6 +420,8 @@
            (eql x y))
           ((and (stringp x) (stringp y))
            (string= x y))
+          ((and (= wx 11) (= wy 11))
+           (and (eq (%hdr-data x) (%hdr-data y)) (%simple-bits-equal x y (%hdr-data x))))
           ((and (bit-vector-p x) (bit-vector-p y))
            (let ((lx (length x))
                  (ly (length y)))
