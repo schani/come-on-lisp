@@ -2364,6 +2364,13 @@
     (check= (string-greaterp wide #\a) 1)
     (check (null (string-not-lessp "ab" wide)))))
 
+(deftest alist-scan-boundaries
+  (let* ((hit (cons 1 :target))
+         (alist (list* nil '(2 . 3) hit :invalid)))
+    (check (eq (rassoc :target alist) hit))
+    (check (handler-case (progn (rassoc :absent alist) nil) (type-error () t)))
+    (check (null (rassoc nil '(nil nil nil nil nil))))))
+
 (deftest equal-cons-hash-growth
   (let ((ht (make-hash-table :test 'equal)))
     (dolist (i (list most-negative-fixnum -1 0 most-positive-fixnum))
