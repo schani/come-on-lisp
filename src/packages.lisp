@@ -151,7 +151,7 @@
    #:emit-read-fpcr #:emit-write-fpcr #:emit-quiet-fp
    #:emit-fadd-d #:emit-fsub-d #:emit-fmul-d #:emit-fdiv-d
    #:emit-fmadd-d #:emit-fmsub-d #:emit-fneg-d #:emit-fabs-d #:emit-fsqrt-d
-   #:emit-fcmp-d #:emit-fcmp-d-zero #:emit-fcsel-d #:emit-fmov-d
+   #:emit-fcmp-d #:emit-fcmp-d-zero #:emit-fcsel-d #:emit-fmov-d #:emit-float-constant
    #:emit-fmov-x-to-d #:emit-fmov-d-to-x #:emit-fmov-w-to-s #:emit-fmov-s-to-w
    #:emit-scvtf-d #:emit-scvtf-s #:emit-ucvtf-d #:emit-fcvtms-d #:emit-fcvtzs-d #:emit-fcvtzu-d #:emit-fcvtns-d
    #:emit-fcvt-d-to-s #:emit-fcvt-s-to-d
