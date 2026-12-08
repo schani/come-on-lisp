@@ -7,8 +7,11 @@
 ;;; col-enter-lisp-asm(th=x0, fn=x1) -> col_val in x0
 ;;; ============================================================================
 
+(defun emit-pending-stack-error (buf ctx)
+  (emit-ldr-imm buf 17 27 col-abi::+th-stack-state+)
+  (emit-tbnz buf 17 0 (sys-get-fn-label ctx 'col-stack-exhausted)))
+
 (defsysasm col-enter-lisp-asm (buf ctx)
-  (declare (ignore ctx))
   ;; Save C callee-saved GP + FP registers (160 bytes)
   (emit-sub-imm buf 31 31 160)
   (emit-stp buf 19 20 31 0)
@@ -22,10 +25,12 @@
   (emit-stp-d buf 12 13 31 128)
   (emit-stp-d buf 14 15 31 144)
 
-  ;; Sentinel Lisp entry frame (32 bytes): [fp-8]=magic, [fp-16]=prev th->saved_fp
-  (emit-sub-imm buf 31 31 32)
-  (emit-stp buf 29 30 31 16)
-  (emit-add-imm buf 29 31 16)
+  ;; The sentinel links nested Lisp entries and records their native root depth.
+  (emit-sub-imm buf 31 31 48)
+  (emit-stp buf 29 30 31 32)
+  (emit-add-imm buf 29 31 32)
+  (emit-ldr-imm buf 17 0 +th-c-root-ptr+)
+  (emit-stur buf 17 29 -24)
   (emit-movz buf 16 0 0)
   (emit-movk buf 16 #xC01E 48)
   (emit-stur buf 16 29 -8)
@@ -46,6 +51,7 @@
   (emit-movz buf 23 0 0)
   (emit-mov-reg buf 24 26)
 
+  (emit-pending-stack-error buf ctx)
   ;; Call fn (x1) with 0 args
   (emit-mov-reg buf 7 1)
   (emit-movz buf 6 0 0)
@@ -60,7 +66,7 @@
   (emit-str-imm buf 17 27 +th-saved-fp+)
 
   ;; Pop sentinel entry frame & restore C callee-saved regs
-  (emit-add-imm buf 31 31 32)
+  (emit-add-imm buf 31 31 48)
   (emit-ldp buf 19 20 31 0)
   (emit-ldp buf 21 22 31 16)
   (emit-ldp buf 23 24 31 32)
@@ -113,6 +119,14 @@
   (emit-mov-sp buf 2 31)        ; reg_save[0..24]
   (emit-lsr-imm buf 3 17 32)    ; reg_mask
   (emit-bl buf (sys-get-fn-label ctx 'col-gc-alloc-slow))
+  ;; Discard the uninitialized allocation if a native stack fault interrupted GC.
+  (let ((ok (asm-make-label buf)))
+    (emit-ldr-imm buf 17 27 col-abi::+th-stack-state+)
+    (emit-tbz buf 17 0 ok)
+    (emit-mov-reg buf 28 0)
+    (emit-ldr-imm buf 25 27 +th-alloc-end+)
+    (emit-b buf (sys-get-fn-label ctx 'col-stack-exhausted))
+    (asm-bind-label buf ok))
   (emit-mov-reg buf 16 0)       ; return raw alloc ptr in x16
 
   ;; Reload updated alloc pointers
@@ -203,6 +217,7 @@
     (emit-bl buf (sys-get-fn-label ctx 'col-safepoint-slow))
     (emit-ldr-imm buf 28 27 +th-alloc-ptr+)
     (emit-ldr-imm buf 25 27 +th-alloc-end+)
+    (emit-pending-stack-error buf ctx)
     (emit-cmp-reg buf 0 26)
     (emit-b-cond buf +cc-eq+ resume)
     (emit-mov-reg buf 7 0)
@@ -253,7 +268,6 @@
 ;;; ============================================================================
 
 (defsysasm col-call-c-trampoline (buf ctx)
-  (declare (ignore ctx))
   (emit-sub-imm buf 31 31 64)
   (emit-stp buf 29 30 31 48)
   (emit-add-imm buf 29 31 48)
@@ -269,6 +283,7 @@
   (emit-blr buf 16)
 
   (emit-ldp buf 28 25 27 0)
+  (emit-pending-stack-error buf ctx)
   (emit-ldp buf 19 24 29 -24)
   (emit-ldp buf 21 20 29 -40)
   (emit-ldur buf 22 29 -48)
@@ -288,6 +303,8 @@
         (l-bind-skip (asm-make-label buf))
         (l-restore   (asm-make-label buf))
         (l-slow      (asm-make-label buf)))
+    (emit-ldr-imm buf 9 27 col-abi::+th-stack-state+)
+    (emit-cbnz buf 9 l-slow)
     ;; Fast path: scan unwind stack in registers (x16 = cur entry, x9 = unwind_base)
     ;; x0..x3 = mv0..3, x6 = nvals, x7 = tag, x8 = kind (all untouched on fast path!)
     (emit-ldr-imm buf 16 27 +th-unwind-ptr+)
@@ -334,6 +351,17 @@
 
     ;; Slow path: intervening unwind-protect or missing target
     (asm-bind-label buf l-slow)
+    ;; Keep native unwind bookkeeping and cleanup entry atomic with respect to
+    ;; stack exhaustion. Check before consuming any unwind entries.
+    (let ((ready (asm-make-label buf)))
+      (emit-ldr-imm buf 9 27 col-abi::+th-stack-state+)
+      (emit-tbnz buf 9 1 ready)
+      (emit-ldr-imm buf 9 27 col-abi::+th-stack-limit+)
+      (emit-add-imm buf 9 9 1 1)
+      (emit-mov-sp buf 10 31)
+      (emit-cmp-reg buf 10 9)
+      (emit-b-cond buf +cc-lo+ (sys-get-fn-label ctx 'col-stack-exhausted))
+      (asm-bind-label buf ready))
     (let ((l-found (asm-make-label buf)))
       (emit-sub-imm buf 31 31 64)
       (emit-stp buf 0 1 31 0)
@@ -437,6 +465,7 @@
     (emit-ldr-imm buf 5 9 40)
 
     (asm-bind-label buf l-call)
+    (emit-pending-stack-error buf ctx)
     (emit-ldur buf 16 7 3)
     (emit-blr buf 16)
 
@@ -459,6 +488,14 @@
     (emit-ldur buf 7 16 9)
     (emit-movz buf 6 0 0)
     (emit-b buf l-call)))
+
+(defsysasm col-stack-exhausted (buf ctx)
+  (emit-ldr-imm buf 16 27 col-abi::+th-stack-guard+)
+  ;; Enter below the guard. A nonlocal exit restores the original stack.
+  (emit-mov-sp buf 31 16)
+  (emit-stp buf 28 25 27 +th-alloc-ptr+)
+  (emit-mov-reg buf 0 27)
+  (emit-b buf (sys-get-fn-label ctx 'signal-stack-exhausted)))
 
 ;;; ============================================================================
 ;;; col-ffi-call-asm(fn=x0, gp=x1, fp=x2, stack=x3, nstack=x4, ret=x5)

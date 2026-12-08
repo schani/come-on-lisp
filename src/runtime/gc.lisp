@@ -39,6 +39,10 @@
 (defsysvar g-dirty-list 8)   ; indices of writable old pages, under the GIL
 (defsysvar g-dirty-count 8)
 (defsysvar g-prev-bus 16)
+(defsysvar g-prev-segv 16)
+(defsysconst +stack-reserve+ 524288)
+(defsysconst +aux-reserve+ 49152)
+(defsysconst +altstack-size+ 65536)
 (defsysconst +gc-page-size+ 16384)
 
 ;; Multi-thread GIL & thread registry state
@@ -82,7 +86,9 @@
     (stack-buf sa 16
       (set-u64 sa 0 (func-addr gc-write-fault))
       (set-u32 sa 8 0)
-      (set-u32 sa 12 #x40) ; Darwin SA_SIGINFO
+      (set-u32 sa 12 #x41) ; Darwin SA_SIGINFO | SA_ONSTACK
+      (when (/= (got-call "_sigaction" 11 sa (addr g-prev-segv)) 0)
+        (got-call "_abort"))
       (when (/= (got-call "_sigaction" 10 sa (addr g-prev-bus)) 0)
         (got-call "_abort")))
     (gset g-space-size sz)
@@ -241,6 +247,10 @@
   (when (/= (got-call "_mprotect" page bytes prot) 0)
     (got-call "_abort")))
 
+(defsysfun protect-aux-stacks (th prot)
+  (call gc-protect (u64 th +th-bind-end+) +aux-reserve+ prot)
+  (call gc-protect (u64 th +th-unwind-end+) +aux-reserve+ prot))
+
 (defsysfun gc-open-page (page exposed)
   (let* ((index (lsr (- page (gref g-from-base)) 14))
          (card (+ (gref g-cards) (shl index 4))))
@@ -260,10 +270,29 @@
         (when (= (u64 card 8) 0)
           (call gc-open-page page 0)
           (return 0))))
+    (let ((th (got-call "_pthread_getspecific" (gref g-thread-key))))
+      (when (and th (/= (u64 th col-abi::+th-stack-state+) 2))
+        ;; Darwin arm64 ucontext.uc_mcontext -> {exception_state, thread_state}.
+        (let* ((regs (+ (u64 context 48) 16))
+               (pc (u64 regs (* 32 8)))
+               (lisp (and (u>= pc (gref g-jit-base))
+                          (u< pc (+ (gref g-jit-base) (gref g-jit-used))))))
+          (when (or (and (= page (u64 th col-abi::+th-stack-guard+))
+                         (u<= (u64 regs (* 31 8)) (+ (+ page +gc-page-size+) 128)))
+                    (and lisp (or (= page (u64 th +th-unwind-end+))
+                                  (= page (u64 th +th-bind-end+)))))
+            (if lisp
+                (set-u64 regs (* 32 8) (func-addr col-stack-exhausted))
+                ;; Finish native operations (including GC) before entering Lisp.
+                (progn
+                  (set-u64 th col-abi::+th-stack-state+ 1)
+                  (call gc-protect page +gc-page-size+ +prot-rw+)))
+            (return 0)))))
     ;; Forward unrelated faults to the disposition present at startup.
-    (let ((handler (u64 (addr g-prev-bus) 0)))
+    (let* ((prev (if (= sig 10) (addr g-prev-bus) (addr g-prev-segv)))
+           (handler (u64 prev 0)))
       (cond ((= handler 0)
-             (got-call "_sigaction" sig (addr g-prev-bus) 0)
+             (got-call "_sigaction" sig prev 0)
              (got-call "_raise" sig))
             ((/= handler 1) (indirect-call handler sig info context))))
     0))

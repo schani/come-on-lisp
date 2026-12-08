@@ -2066,6 +2066,37 @@
              (storage-condition () t)))
     (check= (funcall fn 20) 20)))
 
+#+col
+(deftest control-stack-exhaustion
+  (labels ((descend (n)
+             (if (zerop n) 0 (1+ (descend (1- n)))))
+           (exercise ()
+             (let ((cleanups 0) (live (list :live)))
+               (dotimes (i 2)
+                 (check (eq :caught
+                            (handler-case
+                                (unwind-protect
+                                     (handler-bind ((storage-condition
+                                                      (lambda (c) (declare (ignore c)) (gc :full t))))
+                                       (descend 10000000))
+                                  (incf cleanups))
+                              (storage-condition () :caught)))))
+               (check= cleanups 2)
+               (check= live '(:live))
+               (descend 10))))
+    (check= (exercise) 10)
+    (check= (col::join-thread (col::make-thread #'exercise)) 10))
+  (let ((*jit-eval-hook* nil))
+    (dotimes (i 2)
+      (check (handler-case
+                 (eval '(labels ((descend (n) (if (zerop n) 0 (1+ (descend (1- n))))))
+                          (descend 10000000)))
+               (storage-condition () t)))))
+  (let* ((sym (gensym)) (syms (make-list 40000 :initial-element sym)))
+    (set sym :outer)
+    (check (handler-case (progv syms nil nil) (storage-condition () t)))
+    (check (eq (symbol-value sym) :outer))))
+
 (deftest control-sequence-fast-paths
   (let* ((a (list 1 2 3)) (seen nil))
     (check (eq a (mapc (lambda (x y) (push (list x y) seen)) a '(4 5))))
