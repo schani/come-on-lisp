@@ -79,7 +79,7 @@
       :fixnum->dfloat :dfloat->fixnum :sfloat->dfloat :dfloat->sfloat
       :df-add :df-sub :df-mul :df-div :df-sqrt :df-abs :df-neg :df-cmp
       :fx-mul :fx-and :fx-ior :fx-xor :fx-not :fx-ash :obj-bits :fixnum-field :integer-range-p :matrix-rows :alloc-small-array :other-widetag-p
-      :fsinf :fcosf :alloc-sized-f64 :fsinh :flog1p)
+      :fsinf :fcosf :alloc-sized-f64 :fsinh :flog1p :mv-save-all :mv-restore-all)
      t)
     (otherwise nil)))
 
@@ -3611,7 +3611,11 @@
           (loop for insn across (ir-block-insns bb) do
             (when (and (not (ir-insn-dead-p insn))
                        (= (aref live (ir-insn-id insn)) 0))
-              (setf (ir-insn-dead-p insn) t)))
+              (if (member (ir-insn-op insn) '(:mv-save-all :mv-restore-all))
+                  ;; Retain the boundary between an earlier call and a single-value use.
+                  (setf (ir-insn-op insn) :discard-values (ir-insn-args insn) nil
+                        (ir-insn-aux insn) nil (ir-insn-dst insn) nil)
+                  (setf (ir-insn-dead-p insn) t))))
           (ir-compact-block bb))))))
 
 ;;; ============================================================================

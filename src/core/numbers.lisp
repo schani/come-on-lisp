@@ -563,8 +563,16 @@
                      (locally (declare (notinline *)) (* ,a (/ ,b ,(third ratio))))))
               form))))
 
-(defun %compare-quotients-compiler-macro (form env)
+(defun %comparison-compiler-macro (form env)
   (let ((left (second form)) (right (third form)) (op (car form)))
+    (when (and (cdddr form) (member op '(< <= > >=)))
+      (let ((vars (mapcar (lambda (arg) (declare (ignore arg)) (gensym)) (cdr form))))
+        (return-from %comparison-compiler-macro
+          `(let ,(mapcar #'list vars (cdr form))
+             (if (and ,@(mapcar (lambda (v) `(%fixnump ,v)) vars))
+                 (and ,@(mapcar (lambda (a b) `(,op (the fixnum ,a) (the fixnum ,b)))
+                                vars (cdr vars)))
+                 (locally (declare (notinline ,op)) (,op ,@vars)))))))
     (if (and (= (length form) 3)
              (%positive-integer-quotient-p left env)
              (%positive-integer-quotient-p right env))
@@ -582,7 +590,7 @@
         form)))
 
 (dolist (op '(< <= > >= = /=))
-  (setf (compiler-macro-function op) #'%compare-quotients-compiler-macro))
+  (setf (compiler-macro-function op) #'%comparison-compiler-macro))
 
 (defun %num-eq2 (a b)
   (cond

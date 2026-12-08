@@ -687,8 +687,8 @@
           s)))))
 
 (defun close (stream &key abort)
-  (unless (streamp stream) (%type-error stream 'stream))
   (unless (%otherp-wt stream 23)
+    (unless (streamp stream) (%type-error stream 'stream))
     (return-from close (%gray-call :close stream abort)))
   (let ((was-open (%stream-open-p stream)))
     (when was-open
