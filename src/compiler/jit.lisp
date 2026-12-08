@@ -13,7 +13,6 @@
 (defvar *jit-struct-accessors* (make-hash-table :test 'eq))
 (defvar *jit-struct-setters* (make-hash-table :test 'eq))
 (defvar *jit-struct-constructors* (make-hash-table :test 'eq))
-(defvar *jit-key-fast-fns* (make-hash-table :test 'eq))
 (defvar *jit-code-bytes* (make-hash-table :test 'eq))
 
 #+col
@@ -64,8 +63,7 @@
           (*compile-inline-fns* *jit-inline-fns*)
           (*compile-struct-accessors* *jit-struct-accessors*)
           (*compile-struct-setters* *jit-struct-setters*)
-          (*compile-struct-constructors* *jit-struct-constructors*)
-          (*compile-key-fast-fns* *jit-key-fast-fns*))
+          (*compile-struct-constructors* *jit-struct-constructors*))
       (let ((unit (if definition-env
                       (compile-lambda-to-unit name ll body definition-env)
                       (compile-lambda-to-unit name ll body))))
@@ -163,29 +161,15 @@
                  (ll (second args))
                  (body (cddr args)))
             (check-defun-name fname)
-            (when (symbolp fname) (remhash fname *jit-key-fast-fns*))
             (let ((*compile-struct-accessors* *jit-struct-accessors*)
                   (*compile-struct-setters* *jit-struct-setters*)
                   (*compile-struct-constructors* *jit-struct-constructors*))
               (register-defun-inline-info fname ll body))
-            (multiple-value-bind (wsym wll kf-info wargs prelude)
-                (unless (and (symbolp fname) (gethash fname *jit-struct-constructors*))
-                  (analyze-key-fast-defun fname ll))
-              (if wsym
-                  (progn
-                    (setf (gethash fname *jit-key-fast-fns*) kf-info)
-                    (let* ((wbody (wrap-key-fast-worker-body fname body prelude))
-                           (wfn (jit-compile-lambda wsym `(lambda ,wll ,@wbody) :raw))
-                           (fn (jit-compile-lambda fname
-                                                   `(lambda ,ll ,@(key-fast-wrapper-body body wsym wargs)))))
-                      (cl-user::%sym-set-fn wsym wfn)
-                      (cl-user::%sym-set-fn fname fn)
-                      fname))
-                  (let ((fn (jit-compile-lambda fname `(lambda ,ll ,@body))))
-                    (if (and (consp fname) (eq (car fname) 'setf))
-                        (cl-user::%sym-set-setf-fn (second fname) fn)
-                        (cl-user::%sym-set-fn fname fn))
-                    fname)))))
+            (let ((fn (jit-compile-lambda fname `(lambda ,ll ,@body))))
+              (if (and (consp fname) (eq (car fname) 'setf))
+                  (cl-user::%sym-set-setf-fn (second fname) fn)
+                  (cl-user::%sym-set-fn fname fn))
+              fname)))
 
          (otherwise
           (multiple-value-bind (exp expanded) (cl:macroexpand-1 form)

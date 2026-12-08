@@ -4590,6 +4590,17 @@
     (check= (quotient -7/3 1/2) -5)
     (check (handler-case (progn (quotient 17 0) nil) (division-by-zero () t)))))
 
+(defvar *keyword-default-value* 42)
+(defun keyword-defaults (&key (a *keyword-default-value*) (*keyword-default-value* 77 supplied))
+  (list a *keyword-default-value* supplied))
+(defun worker-name-target (&key a) a)
+(defun worker-name-caller () (worker-name-target :a 7))
+(defun |%KF-COMMON-LISP-USER::WORKER-NAME-TARGET| (a) (+ a 100))
+(deftest keyword-binding-order
+  (check= (keyword-defaults) '(42 77 nil))
+  (check= (keyword-defaults :a nil :*keyword-default-value* 6) '(nil 6 t))
+  (check= (worker-name-caller) 7))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
