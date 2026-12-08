@@ -9,6 +9,7 @@
 
 (defvar *struct-layouts* (make-hash-table :test 'eq))
 (defvar *register-struct-class-hook* nil)
+(defvar *struct-type-cells* (make-hash-table :test 'eq))
 
 (defun %make-struct-layout (name ancestors slot-names print-fn &optional print-style ctor initfunctions)
   (let ((lay (%alloc-vec 8 7 8)))
@@ -19,6 +20,14 @@
     (%svset lay 4 print-style)
     (%svset lay 5 ctor)
     (%svset lay 6 initfunctions)
+    ;; A leaf with a single definition can be tested by layout identity.
+    ;; Invalidate that shortcut for existing code on inclusion or redefinition.
+    (let ((old (gethash name *struct-type-cells*)))
+      (if old (setf (cdr old) nil)
+          (setf (gethash name *struct-type-cells*) (cons nil lay))))
+    (dolist (parent ancestors)
+      (let ((cell (gethash parent *struct-type-cells*)))
+        (when cell (setf (cdr cell) nil))))
     (setf (gethash name *struct-layouts*) lay)
     (setf (get name '%struct-layout) lay)
     (when *register-struct-class-hook*

@@ -8,7 +8,6 @@
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defvar *deftype-generation* 0)
-  (defvar *struct-type-cells* (make-hash-table :test 'eq))
   (defvar *named-type-epoch* (cons t (make-hash-table :test 'eq)))
   (defvar *deftype-expanders* (make-hash-table :test 'eq))
   (defun %register-deftype (name fn)
@@ -17,7 +16,7 @@
              :format-control "Cannot define type ~S: already proclaimed a DECLARATION"
              :format-arguments (list name)))
     (let ((cell (gethash name *struct-type-cells*)))
-      (when cell (setf (car cell) nil)))
+      (when cell (setf (car cell) nil (cdr cell) nil)))
     (setf (gethash name *deftype-expanders*) fn)
     (let ((old *named-type-epoch*))
       (rplaca old nil)
@@ -256,12 +255,13 @@
       (%struct-typep object name)))
 
 (defun %struct-type-cell (name)
-  ;; Compiled sites share the exact layout, last matching subtype, and last miss.
-  (or (gethash name *struct-type-cells*)
-      (setf (gethash name *struct-type-cells*)
-            (list (unless (gethash name *deftype-expanders*)
-                    (let ((layout (%get-struct-layout name)))
-                      (when layout (vector layout layout nil))))))))
+  (let ((cell (or (gethash name *struct-type-cells*)
+                  (setf (gethash name *struct-type-cells*) (cons nil nil)))))
+    (cond ((gethash name *deftype-expanders*) (setf (car cell) nil (cdr cell) nil))
+          ((null (car cell))
+           (let ((layout (%get-struct-layout name)))
+             (when layout (setf (car cell) (vector layout layout nil))))))
+    cell))
 
 (defun %struct-type-cache-miss (object name cache layout)
   (let ((matches (%struct-typep object name)))
@@ -269,13 +269,14 @@
     matches))
 
 (defun %struct-type-test (value spec)
-  (let ((cache (gensym "CACHE")) (layout (gensym "LAYOUT")) (done (gensym "MATCH")))
-    `(let ((,cache (car (load-time-value (%struct-type-cell ',spec)))))
+  (let ((cell (gensym)) (cache (gensym)) (layout (gensym)) (done (gensym)))
+    `(let* ((,cell (load-time-value (%struct-type-cell ',spec))) (,cache (car ,cell)))
        (block ,done
          (unless ,cache (return-from ,done (locally (declare (notinline typep)) (typep ,value ',spec))))
          (unless (%instancep ,value) (return-from ,done nil))
          (let ((,layout (%inst-layout ,value)))
            (when (eq ,layout (%svref ,cache 0)) (return-from ,done t))
+           (when (cdr ,cell) (return-from ,done nil))
            (when (eq ,layout (%svref ,cache 1)) (return-from ,done t))
            (when (eq ,layout (%svref ,cache 2)) (return-from ,done nil))
            (%struct-type-cache-miss ,value ',spec ,cache ,layout))))))
