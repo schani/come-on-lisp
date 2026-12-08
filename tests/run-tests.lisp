@@ -4623,6 +4623,27 @@
       (check= (read-from-string text) '(12 :three 4))))
   (check= (format nil "~{~A~^;~}" (list "abc" "λ" "🙂")) "abc;λ;🙂"))
 
+(deftest buffered-string-literal-syntax
+  (let ((*readtable* (copy-readtable nil))
+        (path "build/test-string-literal.lisp"))
+    (set-syntax-from-char #\λ #\\ *readtable* nil)
+    (let* ((text "(\"éλ\"ω🙂\" #\\λ #\\S\\pace)")
+           (wide (make-array (length text) :element-type 'character :initial-contents text))
+           (expected (list "é\"ω🙂" #\λ #\Space)))
+      (check= (read-from-string wide) expected)
+      (unwind-protect
+           (progn
+             (with-open-file (s path :direction :output :if-exists :supersede)
+               (write-string text s))
+             (with-open-file (s path :external-format :utf-8) (check= (read s) expected))
+             (with-open-file (s path :direction :output :if-exists :supersede
+                                     :element-type '(unsigned-byte 8))
+               (dolist (b '(34 195 169 192 175 34)) (write-byte b s)))
+             (with-open-file (s path :external-format :utf-8)
+               (let ((*readtable* (copy-readtable nil)))
+                 (check (handler-case (progn (read s) nil) (stream-error () t))))))
+        (delete-file path)))))
+
 (deftest buffered-reader-dispatch-and-delimiters
   (with-input-from-string (in " -12 34)")
     (check= (read-preserving-whitespace in) -12)

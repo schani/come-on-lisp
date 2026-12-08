@@ -2001,6 +2001,12 @@
       (when origin (%obj-set s 12 (+ origin limit (- start direct-start))))))
   start)
 
+(defmacro %decode-buffered-utf8 (destination index buffer pos limit capacity wide)
+  (let ((limits (gensym)))
+    `(let ((,limits (%fixnum-logior (%fixnum-ash ,limit 16) ,capacity)))
+       (the fixnum (if ,wide (%rt-call 440 ,destination ,index ,buffer ,pos ,limits)
+                       (%rt-call 441 ,destination ,index ,buffer ,pos ,limits))))))
+
 (defun %fd-read-string (sequence s start end wide)
   (declare (optimize (speed 3) (safety 0)) (fixnum start end))
   (let ((buf (%obj-ref s 5)))
@@ -2023,10 +2029,8 @@
                   (incf pos ascii)
                   (incf start ascii)))
               (when (and (< pos limit) (< start end))
-                (let* ((limits (%fixnum-logior (%fixnum-ash limit 16)
-                                               (min (- end start) (- limit pos))))
-                       (result (the fixnum (if wide (%rt-call 440 sequence start buf pos limits)
-                                               (%rt-call 441 sequence start buf pos limits)))))
+                (let ((result (%decode-buffered-utf8 sequence start buf pos limit
+                                                     (min (- end start) (- limit pos)) wide)))
                   (incf start (%fixnum-logand result #xffff))
                   (incf pos (%fixnum-ash result -16))))
               (%obj-set s 6 pos)
