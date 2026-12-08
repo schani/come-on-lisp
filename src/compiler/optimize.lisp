@@ -684,17 +684,40 @@
                       (let ((dims (aref (ir-func-consts fn) (ir-insn-aux (ir-val-def dim)))))
                         (and (consp dims) (ignore-errors (list-length dims)) dims))))))))))
 
+(defun fold-read-only-scalar (fn allocation)
+  (let ((v (ir-insn-dst allocation)) (init (first (ir-insn-args allocation))) (reads nil))
+    (loop for bb across (ir-func-blocks fn) do
+      (loop for use across (ir-block-insns bb) for op = (ir-insn-op use)
+            for args = (ir-insn-args use) do
+        (when (and (eq op :phi) (rassoc v (ir-insn-aux use)))
+          (return-from fold-read-only-scalar nil))
+        (when (member v args)
+          (cond ((and (eq op :row-major-storage) (eq (first args) v)))
+                ((and (eq op :checked-vector-ref) (eq (ir-insn-aux use) 'cl:row-major-aref)
+                      (eq (first args) v) (ir-val-const-p (second args))
+                      (eql (ir-val-const-val (second args)) 0))
+                 (push use reads))
+                ((and (eq op :call-sym) (member (ir-insn-aux use) '(array-total-size array-rank))
+                      (= (length args) 2)))
+                (t (return-from fold-read-only-scalar nil))))))
+    (dolist (read reads)
+      (setf (ir-insn-op read) :copy (ir-insn-args read) (list init) (ir-insn-aux read) nil))))
+
 (defun ir-fold-array-shapes (fn)
   (loop for bb across (ir-func-blocks fn) do
     (loop for insn across (ir-block-insns bb)
           for op = (ir-insn-op insn)
           for query = (if (eq op :length-generic) 'length
                           (when (eq op :call-sym) (ir-insn-aux insn)))
+          when (and (eq op :alloc-small-array) (eq (third (ir-insn-aux insn)) :scalar))
+            do (fold-read-only-scalar fn insn)
           when (member query '(length array-rank array-total-size array-dimension)) do
       (let* ((args (if (eq op :length-generic) (ir-insn-args insn) (cdr (ir-insn-args insn))))
              (def (and (first args) (ir-val-def (first args))))
+             (scalar (and def (eq (ir-insn-op def) :alloc-small-array)
+                          (eq (third (ir-insn-aux def)) :scalar)))
              (dims (constructor-dimensions fn def)))
-        (when (and dims (= (length args) (if (eq query 'array-dimension) 2 1))
+        (when (and (or scalar dims) (= (length args) (if (eq query 'array-dimension) 2 1))
                    (every (lambda (d) (typep d '(integer 0 (#x40000000)))) dims))
           (let* ((size (reduce #'* dims))
                  (value (case query
@@ -982,7 +1005,15 @@
                     (:aref2-generic
                      (let ((ty (ir-val-type (first args))))
                        (when (and (consp ty) (eq (car ty) :matrix))
-                         (setf new-ty (specialized-vec-element-type (second ty))))))
+                         (setf new-ty (specialized-vec-element-type (second ty))))
+                       (let* ((def (ir-val-def (first args)))
+                              (et (and def (eq (ir-insn-op def) :call-sym)
+                                       (eq (ir-insn-aux def) 'cl-user::%make-known-view)
+                                       (fifth (ir-insn-args def))))
+                              (literal (and et (ir-val-def et))))
+                         (when (and literal (eq (ir-insn-op literal) :const-pool)
+                                    (eq (aref (ir-func-consts fn) (ir-insn-aux literal)) 'single-float))
+                           (setf new-ty :single-float)))))
                     (:checked-vector-ref
                      (let ((ty (ir-val-type (first args))))
                        (when (and (eq (ir-insn-aux insn) 'cl:row-major-aref)

@@ -61,7 +61,7 @@
       :df-sqrt :df-abs :df-neg
       :alloc-small-string :alloc-instance :alloc-symbol :alloc-ratio :alloc-complex :alloc-func :short-list-vector
       :alloc-wide-string-for-overwrite
-      :rest-list :call-c-f64 :alloc-small-array :alloc-list-vector)
+      :rest-list :call-c-f64 :alloc-small-array :alloc-list-vector :alloc-narrow-integer)
      t)
     ((:add-generic :sub-generic)
      (or (integer-offset-p op args) (possible-double-operands-p args)))
