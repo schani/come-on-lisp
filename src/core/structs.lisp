@@ -4,7 +4,7 @@
 
 ;;; ============================================================================
 ;;; Runtime Struct Layout Descriptor & Registry
-;;;   Layout is a simple-vector: #(name ancestor-names slot-names print-fn print-style ctor initfunctions)
+;;;   Layout is a simple-vector: #(name ancestor-names slot-names print-fn print-style ctor initfunctions marker root-name ... name)
 ;;; ============================================================================
 
 (defvar *struct-layouts* (make-hash-table :test 'eq))
@@ -12,7 +12,11 @@
 (defvar *struct-type-cells* (make-hash-table :test 'eq))
 
 (defun %make-struct-layout (name ancestors slot-names print-fn &optional print-style ctor initfunctions)
-  (let ((lay (%alloc-vec 8 7 8)))
+  (let ((lay (%alloc-vec 8 (+ 9 (length ancestors)) 8)))
+    (%svset lay 7 :%structure-lineage)
+    (do ((names (cons name ancestors) (cdr names)) (i (+ 8 (length ancestors)) (1- i)))
+        ((null names))
+      (%svset lay i (car names)))
     (%svset lay 0 name)
     (%svset lay 1 ancestors)
     (%svset lay 2 slot-names)
@@ -49,6 +53,14 @@
               (or (eq (svref lay 0) name)
                   (and (listp (svref lay 1))
                        (not (null (member name (svref lay 1) :test #'eq)))))))))
+
+(defun %require-structure-by-name (object name)
+  (unless (%struct-typep object name) (%type-error object name))
+  object)
+
+(defun %check-structure (object layout name depth)
+  (declare (ignore layout depth))
+  (%require-structure-by-name object name))
 
 (defun %included-slot-default (parent index)
   (let ((fn (nth index (svref (%get-struct-layout parent) 6))))
@@ -160,20 +172,24 @@
             (when (and (consp x) (cddr x))
               (push (caddr x) vars)))))))
 
-  (defun %struct-slot-value-form (slot form)
-    (if (eq (third slot) t) form
-        `(let ((value ,form))
-           (unless (typep value ',(third slot)) (%type-error value ',(third slot)))
-           value)))
+  (defun %struct-slot-value-form (type form)
+    (cond ((eq type t) form)
+          ((member type '(fixnum double-float)) `(%checked-struct-element ,form ',type))
+          (t (let ((value (gensym)))
+               `(let ((,value ,form))
+                  (unless (typep ,value ',type) (%type-error ,value ',type))
+                  ,value)))))
 
   (defmacro %require-structure (object name)
-    (let ((value (gensym)) (layout (gensym)))
-      `(let ((,value ,object)
-             (,layout (load-time-value (%get-struct-layout ',name))))
-         (unless (or (and ,layout (%instancep ,value) (eq (%inst-layout ,value) ,layout))
-                     (%struct-typep ,value ',name))
-           (%type-error ,value ',name))
-         ,value)))
+    (let ((depth (loop for info = (%get-struct-info name) then (%get-struct-info (second info))
+                       while (second info) count t)))
+      `(%check-structure ,object (load-time-value (%get-struct-layout ',name)) ',name ,depth)))
+
+  (defun %expand-structure-store (value receiver name index type)
+    (let ((v (gensym)) (x (gensym)))
+      `(let ((,v ,value) (,x ,receiver))
+         (%require-structure ,x ,name)
+         (%inst-set ,x ,index ,(%struct-slot-value-form type v)))))
 
   (defun %typed-struct-constructor (representation layout values)
     (let ((element-type (if (and (consp representation) (cdr representation))
@@ -396,12 +412,12 @@
                        (push `(defun ,cname (&key ,@kparams)
                                 (let ((,obj (%alloc-instance (%get-struct-layout ',name) ,nslots)))
                                   ,@(loop for slot in all-slots for var in vars for i from 0
-                                          collect `(%inst-set ,obj ,i ,(%struct-slot-value-form slot var)))
+                                          collect `(%inst-set ,obj ,i ,(%struct-slot-value-form (third slot) var)))
                                   ,obj))
                              forms)))
                     (t
                      (push `(defun ,cname (&key ,@kparams)
-                              ,(%typed-struct-constructor struct-type layout (mapcar #'%struct-slot-value-form all-slots vars)))
+                              ,(%typed-struct-constructor struct-type layout (mapcar (lambda (s v) (%struct-slot-value-form (third s) v)) all-slots vars)))
                            forms))))
                 ;; BOA constructor: (cname boa-ll)
                 (let* ((mode nil)
@@ -423,7 +439,7 @@
                        (slot-exprs
                          (mapcar (lambda (s default)
                                    (unless (member (car s) uninitialized)
-                                     (%struct-slot-value-form s (if (member (car s) bound-vars) (car s) default))))
+                                     (%struct-slot-value-form (third s) (if (member (car s) bound-vars) (car s) default))))
                                  all-slots defaults)))
                   (cond
                     ((null struct-type)
@@ -452,19 +468,21 @@
                    (push `(defun ,acc (x) ,guard (the ,stype (%inst-ref x ,idx))) forms)
                    (unless ro
                      (push `(defun (setf ,acc) (v x)
-                              ,guard (%inst-set x ,idx ,(%struct-slot-value-form s 'v))) forms))))
+                              ,guard (%inst-set x ,idx ,(%struct-slot-value-form (third s) 'v))) forms)
+                     (push `(define-compiler-macro (setf ,acc) (value object)
+                              (%expand-structure-store value object ',name ,idx ',stype)) forms))))
                 ((eq struct-type 'list)
                  (push `(defun ,acc (x) ,(if (< pos 4)
                                               (list (nth pos '(car cadr caddr cadddr)) 'x)
                                               `(nth ,pos x))) forms)
                  (unless ro
-                   (push `(defun (setf ,acc) (v x) (setf (nth ,pos x) ,(%struct-slot-value-form s 'v))) forms)))
+                   (push `(defun (setf ,acc) (v x) (setf (nth ,pos x) ,(%struct-slot-value-form (third s) 'v))) forms)))
                 (t
                  (push `(defun ,acc (x) (aref x ,pos)) forms)
                  (push `(define-compiler-macro ,acc (object) (list 'aref object ,pos)) forms)
                  (unless ro
                    (push `(defun (setf ,acc) (v x)
-                            (setf (aref x ,pos) ,(%struct-slot-value-form s (if (eq element-type t) 'v `(%checked-struct-element v ',element-type)))))
+                            (setf (aref x ,pos) ,(%struct-slot-value-form (third s) (if (eq element-type t) 'v `(%checked-struct-element v ',element-type)))))
                          forms)
                    (when (and (eq element-type t) (eq stype t))
                      (push `(define-compiler-macro (setf ,acc) (value object)

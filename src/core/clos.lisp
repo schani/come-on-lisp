@@ -1302,7 +1302,9 @@
 (defun %refresh-slot-site (cls name site &optional inline-structure read-object)
   (unless (%clos-class-p cls)
     (return-from %refresh-slot-site
-      (when (and inline-structure (simple-vector-p cls) (= (%hdr-data cls) 7))
+      (when (and inline-structure (simple-vector-p cls)
+                 (or (= (%hdr-data cls) 7)
+                     (and (> (%hdr-data cls) 7) (eq (%svref cls 7) :%structure-lineage))))
         (let ((index (position name (%svref cls 2) :test #'eq)))
           (when index
             ;; Negative locations refer to inline structure storage.

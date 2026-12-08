@@ -93,7 +93,12 @@
        (hash-table :hash-table)
        (package :package)
        (stream :stream)
-       (t :top)))
+       (t
+        #+col
+        (let ((info (and (boundp 'cl-user::*col-struct-info*)
+                         (gethash spec cl-user::*col-struct-info*))))
+          (if (and info (null (fifth info))) (list :structure spec) :top))
+        #-col :top)))
     ((consp spec)
      (let ((head (car spec)))
        (case head
@@ -196,6 +201,7 @@
   (or (eq a :bottom)
       (eq b :top)
       (eq a b)
+      (and (consp a) (eq (first a) :structure) (equal a b))
       (case b
         (:integer (member a '(:fixnum :s64 :u64)))
         (:s64 (eq a :fixnum))

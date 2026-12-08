@@ -168,16 +168,15 @@
                   (*compile-struct-setters* *jit-struct-setters*)
                   (*compile-struct-constructors* *jit-struct-constructors*))
               (register-defun-inline-info fname ll body))
-            (multiple-value-bind (wsym wll kf-info wargs prelude)
-                (unless (and (symbolp fname) (gethash fname *jit-struct-constructors*))
-                  (analyze-key-fast-defun fname ll))
+            (multiple-value-bind (wsym wll kf-info public-ll wbody public-body)
+                (analyze-key-fast-defun fname ll body)
               (if wsym
                   (progn
                     (setf (gethash fname *jit-key-fast-fns*) kf-info)
-                    (let* ((wbody (wrap-key-fast-worker-body fname body prelude))
-                           (wfn (jit-compile-lambda wsym `(lambda ,wll ,@wbody) :raw))
+                    (let* ((wfn (jit-compile-lambda wsym `(lambda ,wll ,@wbody) :raw))
                            (fn (jit-compile-lambda fname
-                                                   `(lambda ,ll ,@(key-fast-wrapper-body body wsym wargs)))))
+                                                   `(lambda ,public-ll ,@public-body))))
+                      (cl-user::%sym-set-val wsym fn)
                       (cl-user::%sym-set-fn wsym wfn)
                       (cl-user::%sym-set-fn fname fn)
                       fname))

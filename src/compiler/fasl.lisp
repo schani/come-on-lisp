@@ -794,7 +794,12 @@
            (dolist (s (cdr spec))
              (cl-user::%interp-mark-special s)
              (fw-u8 fw +fasl-op-mark-special+)
-             (fw-write-obj fw s)))))
+             (fw-write-obj fw s))))
+       (let ((settings (remove-if-not (lambda (s) (member (car s) '(inline notinline))) args)))
+         (when settings
+           (fw-u8 fw +fasl-op-exec+)
+           (fw-write-obj fw (fasl-compile-unit nil nil (list `(jit-declaim-rt ',settings))
+                                               ct-macros ct-smacs)))))
 
       (defvar
        (let ((sym (first args)))
@@ -869,21 +874,15 @@
          (check-defun-name fname)
          (when (symbolp fname) (remhash fname *jit-key-fast-fns*))
          (register-defun-inline-info fname ll body)
-         (multiple-value-bind (wsym wll kf-info wargs prelude)
-             (unless (and (symbolp fname) (gethash fname *jit-struct-constructors*))
-               (analyze-key-fast-defun fname ll))
+         (multiple-value-bind (wsym wll kf-info public-ll wbody public-body)
+             (analyze-key-fast-defun fname ll body)
            (if wsym
-               (let* ((wbody (wrap-key-fast-worker-body fname body prelude))
-                      (wunit (fasl-compile-unit wsym wll wbody ct-macros ct-smacs))
-                      (unit (fasl-compile-unit fname ll
-                                               (wrap-defun-body
-                                                fname
-                                                (key-fast-wrapper-body body wsym wargs))
-                                               ct-macros ct-smacs)))
+               (let* ((wunit (fasl-compile-unit wsym wll wbody ct-macros ct-smacs))
+                      (unit (fasl-compile-unit fname public-ll public-body ct-macros ct-smacs)))
                  (setf (gethash fname *jit-key-fast-fns*) kf-info)
                  (when ctp
                    (cl-user::%sym-set-fn wsym (fasl-materialize-func-ct wunit))
-                   (cl-user::%sym-set-fn fname (fasl-materialize-func-ct unit)))
+                   (cl-user::%sym-set-fn fname (cl-user::%sym-set-val wsym (fasl-materialize-func-ct unit))))
                  (fw-u8 fw +fasl-op-key-fast+)
                  (fw-write-obj fw fname)
                  (fw-write-obj fw wsym)
@@ -1027,9 +1026,12 @@
                    (kf-info (fr-read-obj fr))
                    (wcode (fr-read-obj fr))
                    (code (fr-read-obj fr)))
-              (setf (gethash fname *jit-key-fast-fns*) kf-info)
+              (if (and (eq (second kf-info) fname)
+                       (every (lambda (key) (= (length key) 3)) (fourth kf-info)))
+                  (setf (gethash fname *jit-key-fast-fns*) kf-info)
+                  (remhash fname *jit-key-fast-fns*))
               (cl-user::%sym-set-fn wsym (cl-user::%alloc-func wcode wsym))
-              (cl-user::%sym-set-fn fname (cl-user::%alloc-func code fname))
+              (cl-user::%sym-set-fn fname (cl-user::%sym-set-val wsym (cl-user::%alloc-func code fname)))
               (when print (format t "~&; ~S~%" fname))))
            (otherwise
             (error "LOAD FASL: unknown op ~D at offset ~D" op (- (fasl-reader-pos fr) 1)))))
