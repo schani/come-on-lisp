@@ -2520,15 +2520,23 @@
                     ;; Specialized array access!
                     (:aref-generic
                      (let* ((arr (first args)) (idx (second args))
-                            (at (ir-val-type arr)))
+                            (at (ir-val-type arr))
+                            (def (ir-val-def arr)))
                        (case (cond ((eq aux :bounded-u32) :vec-u32)
-                                   ((and (ir-val-def arr)
-                                         (eq (ir-insn-op (ir-val-def arr)) :alloc-sized-f64))
+                                   ((and def (eq (ir-insn-op def) :alloc-sized-f64))
                                     :allocated-f64)
+                                   ((and def (eq (ir-insn-op def) :alloc-list-vector))
+                                    :allocated-list-vector)
                                    (t at))
                          (:allocated-f64
-                          (let ((len (ir-val-const-val (first (ir-insn-args (ir-val-def arr))))))
-                            (read-double dst arr (checked-index idx (word-constant len) len))))
+                          (let ((len (ir-val-const-val (first (ir-insn-args def)))))
+                            (read-double dst arr
+                                         (if (and (eq aux :unchecked) (eq at :vec-f64))
+                                             (ensure-i64 idx)
+                                             (checked-index idx (word-constant len) len)))))
+                         (:allocated-list-vector
+                          (let ((len (ir-insn-aux def)))
+                            (push-i :svref-raw dst (list arr (checked-index idx (word-constant len) len)) nil)))
                          (:vector
                           (if (and (ir-val-def arr) (eq (ir-insn-op (ir-val-def arr)) :call-sym)
                                    (eq (ir-insn-aux (ir-val-def arr)) 'col::%make-sv-init))

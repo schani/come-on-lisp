@@ -44,7 +44,7 @@
       :logand-generic :logior-generic :logxor-generic
       :aref-generic :aref2-generic :aset-generic :checked-char :checked-unbox-char :checked-svset :length-generic
       :vector-push-extend :vector-push :vector-pop :checked-sym-val :check-array-axis :generic-minmax :mod-generic :require-matrix-number :abs-generic
-      :div-generic :sqrt-generic)
+      :div-generic :sqrt-generic :alloc-list-vector)
      t)
     (otherwise nil)))
 
@@ -61,7 +61,7 @@
       :df-sqrt :df-abs :df-neg
       :alloc-small-string :alloc-instance :alloc-symbol :alloc-ratio :alloc-complex :alloc-func :short-list-vector
       :alloc-wide-string-for-overwrite
-      :rest-list :call-c-f64 :alloc-small-array)
+      :rest-list :call-c-f64 :alloc-small-array :alloc-list-vector)
      t)
     ((:add-generic :sub-generic)
      (or (integer-offset-p op args) (possible-double-operands-p args)))
