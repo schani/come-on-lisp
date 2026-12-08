@@ -1190,9 +1190,10 @@
              (s (%alloc-vec 9 size 1)))
         (%rt-call 64 s 0 code size)
         s)
-      (let* ((code (%array-char-code initial-element nil))
-             (s (%alloc-vec 10 size 4)))
-        (%fill-wide-string s size code))))
+      (let ((code (%array-char-code initial-element nil)))
+        (if (<= (the fixnum size) 1048576)
+            (%rt-call 157 (%alloc-wide-string-for-overwrite size) 0 code size)
+            (%fill-wide-string (%alloc-vec 10 size 4) size code)))))
 
 (defun %check-string-index (string index)
   (let ((size (if (= (%widetag-of string) 20)

@@ -123,7 +123,7 @@
   (:report (lambda (c s)
              (let ((ctrl (simple-condition-format-control c)))
                (if ctrl
-                   (apply #'format s ctrl (simple-condition-format-arguments c))
+                   (%format s ctrl (simple-condition-format-arguments c) nil)
                    (write-string "Simple condition" s))))))
 
 (define-condition simple-warning (simple-condition warning) ())
@@ -521,11 +521,10 @@
                                    (signal simple-condition %signal-condition)))))
     (cond
       ((and (second entry) (stringp (second form)))
-       (let ((type (second entry)) (args (gensym "ARGUMENTS")))
-         `(let ((,args (list ,@(cddr form))))
-            (if (%literal-constructor (load-time-value (list nil)) ',type '(:format-control :format-arguments))
-                (,(third entry) (make-instance ',type :format-control ,(second form) :format-arguments ,args))
-                (funcall (function %apply-one) (function ,(car form)) ,(second form) ,args)))))
+       (%expand-literal-constructor
+        `(make-instance ',(second entry) :format-control ,(second form)
+                        :format-arguments (list ,@(cddr form)))
+        env (third entry) (car form)))
       ((and entry (not (eq (car form) 'warn)))
        (let* ((constructor `(make-instance ,@(cdr form)))
               (expansion (%expand-literal-constructor constructor env (third entry) (car form))))
