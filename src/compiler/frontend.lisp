@@ -2063,6 +2063,9 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (:%mv-buf-ref
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :mv-buf-ref :args vs :rep :tagged :type :top) bb)))
+      (:%dfloat-scale-normal
+       (multiple-value-bind (vs bb) (compile-args-list args env)
+         (values t (ir-emit fn bb :bounded-math :args vs :aux :fscale-normal :type :double-float) bb)))
       (:%dfloat-bits
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :dfloat-bits :args vs :rep :tagged :type :fixnum) bb)))
