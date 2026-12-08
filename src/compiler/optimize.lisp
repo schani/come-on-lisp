@@ -2776,6 +2776,9 @@
                     ;; Create unboxed phi + boxed proxy right after phis in bb
                     (let* ((u-dst (ir-new-val fn :rep target-rep :type ty))
                            (new-pairs nil))
+                      (when (eq ty :fixnum)
+                        (setf (ir-val-lo u-dst) (ir-val-lo dst)
+                              (ir-val-hi u-dst) (ir-val-hi dst)))
                       (dolist (pair (ir-insn-aux insn))
                         (let* ((pred (car pair))
                                (v (cdr pair)))

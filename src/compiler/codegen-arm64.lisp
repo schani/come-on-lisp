@@ -36,7 +36,8 @@
   epilogue-label
   next-bb
   mv-phis
-  mv-edge-mat)
+  mv-edge-mat
+  loop-tests)
 
 (defun ir-func-uses-consts-p (fn)
   "Does FN actually reference the constant pool via x24?"
@@ -5640,8 +5641,15 @@ must materialize (x0=val, x6=1) before branching."
            (let ((r0 (val-gp-reg ctx mat-val 0)))
              (unless (= r0 0) (emit-mov-reg buf 0 r0))
              (emit-mov-imm buf +reg-nargs+ 1))))
-       (unless (eq aux (cg-ctx-next-bb ctx))
-         (emit-b buf (ir-block-asm-label aux))))
+       (let ((test (cdr (assoc bb (cg-ctx-loop-tests ctx)))))
+         (cond (test
+                (let ((next (cg-ctx-next-bb ctx)) (exit (cdr test)))
+                  (setf (cg-ctx-next-bb ctx) exit)
+                  (emit-insn ctx aux (car test))
+                  (setf (cg-ctx-next-bb ctx) next)
+                  (unless (eq exit next) (emit-b buf (ir-block-asm-label exit)))))
+               ((not (eq aux (cg-ctx-next-bb ctx)))
+                (emit-b buf (ir-block-asm-label aux))))))
 
       (:cond-br
        (let ((rc (val-gp-reg ctx (first args) +reg-tmp0+))
@@ -6301,6 +6309,56 @@ must materialize (x0=val, x6=1) before branching."
             (emit-b buf resume))
           (cg-ctx-cold-stubs ctx))))
 
+(defun bounded-loop-visits (header)
+  (let* ((preds (ir-block-preds header))
+         (back (find-if (lambda (p) (>= (ir-block-rpo-num p) (ir-block-rpo-num header))) preds)))
+    (when (and back (= (length preds) 2)
+               (some (lambda (p) (< (ir-block-rpo-num p) (ir-block-rpo-num header))) preds))
+      (loop for phi across (ir-block-insns header)
+            while (eq (ir-insn-op phi) :phi) do
+        (let* ((v (ir-insn-dst phi)) (edge (cdr (assoc back (ir-insn-aux phi))))
+               (step (and edge (ir-val-def edge))))
+          (when (and (eq (ir-val-rep v) :i64) (ir-val-lo v) (ir-val-hi v)
+                     (<= +col-fixnum-min+ (ir-val-lo v) (ir-val-hi v) +col-fixnum-max+)
+                     step (eq (ir-insn-op step) :iadd) (eq v (first (ir-insn-args step)))
+                     (ir-val-const-p (second (ir-insn-args step)))
+                     (eql (ir-val-const-val (second (ir-insn-args step))) 1))
+            (return (values (1+ (- (ir-val-hi v) (ir-val-lo v))) back))))))))
+
+(defun short-loop-latch (blocks header previous)
+  ;; A poll on the sole entry covers a bounded amount of call-free work.
+  ;; Charge each instruction for the trip counts of all nested loops.
+  (when (block-ends-with-br-to-p previous header)
+    (multiple-value-bind (visits back) (bounded-loop-visits header)
+      (when (and visits (not (eq header back)))
+        (loop for k from (ir-block-rpo-num header) to (ir-block-rpo-num back)
+              for bb = (aref blocks k) for insns = (ir-block-insns bb)
+              sum (length insns) into size do
+                (when (and (not (eq bb header)) (ir-block-safepoint-p bb))
+                  (let ((inner (bounded-loop-visits bb)))
+                    (unless inner (return nil))
+                    (setf visits (* visits inner))))
+                (when (or (> (* size visits) 8192)
+                          (loop for i across insns thereis
+                            (insn-clobbers-caller-saved-p (ir-insn-op i) (ir-insn-args i))))
+                  (return nil))
+              finally (return back))))))
+
+(defun loop-entry-successor (term header pred)
+  (flet ((incoming (v)
+           (let ((d (ir-val-def v)))
+             (when (and d (eq (ir-insn-op d) :phi) (eq (ir-insn-block d) header))
+               (setf v (cdr (assoc pred (ir-insn-aux d)))))
+             (when (and v (eq (ir-val-rep v) :i64) (ir-val-const-p v)
+                        (typep (ir-val-const-val v) '(signed-byte 64)))
+               (ir-val-const-val v)))))
+    (destructuring-bind (op yes no) (ir-insn-aux term)
+      (let ((a (incoming (first (ir-insn-args term)))) (b (incoming (second (ir-insn-args term)))))
+        (when (and a b)
+          (case op (:< (if (< a b) yes no)) (:>= (if (>= a b) yes no))
+                   (:> (if (> a b) yes no)) (:<= (if (<= a b) yes no))
+                   (:= (if (= a b) yes no)) (:/= (if (/= a b) yes no))))))))
+
 (defun emit-func-into-buf (fn buf)
   "Emit FN, its cold stubs, and all its lifted local functions into shared asm-buf BUF."
   (declare (optimize (speed 3) (safety 0)))
@@ -6322,9 +6380,26 @@ must materialize (x0=val, x6=1) before branching."
       (let ((nblocks (length blocks)))
         (declare (type fixnum nblocks))
         (loop for bi fixnum from 0 below nblocks
-              for bb = (aref blocks bi) do
+              for bb = (aref blocks bi)
+              for previous = (and (plusp bi) (aref blocks (1- bi)))
+              for latch = (and previous (ir-block-safepoint-p bb) (short-loop-latch blocks bb previous))
+              for entry-edge = nil do
           (setf (cg-ctx-next-bb ctx)
                 (if (< (1+ bi) nblocks) (aref blocks (1+ bi)) nil))
+          (when latch
+            (emit-loop-safepoint ctx bb)
+            (let* ((body (cg-ctx-next-bb ctx))
+                   (term (ir-block-last bb))
+                   (succs (ir-block-succs bb))
+                   (exit (if (eq body (car succs)) (second succs) (car succs))))
+              (when (and (eq (ir-insn-op term) :br-cmp) (member body succs) exit
+                         (block-ends-with-br-to-p latch bb)
+                         (loop for i across (ir-block-insns bb) always
+                           (or (eq i term) (eq (ir-insn-op i) :phi)
+                               (and (eq (ir-insn-op i) :const-i64)
+                                    (null (ir-val-loc (ir-insn-dst i)))))))
+                (push (cons latch (cons term exit)) (cg-ctx-loop-tests ctx))
+                (setf entry-edge (loop-entry-successor term bb previous)))))
           (asm-bind-label buf (ir-block-asm-label bb))
           ;; In entry block when x0..x6 are not saved to stack, sanitize :opt-arg regs in-place
           ;; and emit all register :arg/:opt-arg/:nargs moves in parallel!
@@ -6355,9 +6430,13 @@ must materialize (x0=val, x6=1) before branching."
                            (push insn handled-entry-args)))))))
                 (when arg-pairs
                   (emit-parallel-moves ctx arg-pairs nil))))
-            (when (ir-block-safepoint-p bb)
+            (when (and (ir-block-safepoint-p bb) (not latch))
               (emit-loop-safepoint ctx bb))
-            (emit-block-insns ctx bb handled-entry-args))))
+            (cond (entry-edge
+                   (emit-phi-moves-for-edge ctx bb entry-edge)
+                   (unless (eq entry-edge (cg-ctx-next-bb ctx))
+                     (emit-b buf (ir-block-asm-label entry-edge))))
+                  (t (emit-block-insns ctx bb handled-entry-args))))))
       ;; Emit out-of-line cold stubs (GC alloc slow paths, generic arithmetic fallbacks, catch pads)
       (loop while (cg-ctx-cold-stubs ctx) do
         (dolist (stub (nreverse (shiftf (cg-ctx-cold-stubs ctx) nil)))

@@ -6067,6 +6067,26 @@
     (check= (combine -21 19 -3) '(-402 -1 -339))
     (check= (combine 21 -19 3) '(-396 0 339))))
 
+(deftest bounded-loop-exits
+  (flet ((walk (stop)
+           (let ((a 1) (b 3))
+             (declare (fixnum a b))
+             (dotimes (i 7 (list a b))
+               (when (= i stop) (return (list a b)))
+               (psetq a b b (the fixnum (+ a b)))))))
+    (check= (walk 0) '(1 3))
+    (check= (walk 3) '(7 11))
+    (check= (walk 9) '(47 76)))
+  (flet ((triangle (start)
+           (declare (type (integer 0 8) start))
+           (let ((sum 0))
+             (loop for i from start below 5 do
+               (loop for j from i below 5 do (incf sum (+ i j))))
+             sum)))
+    (check= (triangle 0) 60)
+    (check= (triangle 4) 8)
+    (check= (triangle 8) 0)))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
