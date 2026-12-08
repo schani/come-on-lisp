@@ -2088,6 +2088,7 @@
               (call gc-set-allocation th (+ from-base heap-size) (+ from-base space-size))
               (set-u64 th +th-t+ (call reloc-val (u64 hdr 48) hdr from-base new-nil))
               (set-u64 th +th-global-roots+ (call reloc-val (u64 hdr 64) hdr from-base new-nil))
+              (gset g-fp-error-symbol (call reloc-val (u64 hdr 80) hdr from-base new-nil))
               (gset g-stack-error-symbol (call reloc-val (u64 hdr 72) hdr from-base new-nil))
               (call reloc-val (u64 hdr 56) hdr from-base new-nil))))))))
 
@@ -2116,6 +2117,7 @@
         (set-u64 hdr 56 efn)
         (set-u64 hdr 64 (u64 th +th-global-roots+))
         (set-u64 hdr 72 (gref g-stack-error-symbol))
+        (set-u64 hdr 80 (gref g-fp-error-symbol))
         (let ((fd (got-call-var1 "_open" path (logior +o-wronly+ +o-creat+ +o-trunc+) #o644)))
           (setq fd (asr (shl fd 32) 32))
           (when (< fd 0) (return -1))

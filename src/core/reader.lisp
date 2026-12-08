@@ -426,7 +426,7 @@
              (<= -22 p10) (<= p10 22))
     (let* ((n (%dfloat-from-fixnum sig))
            (power (%raw-f64-ref *%small-float-powers* (if (< p10 0) (- p10) p10)))
-           (result (if (< p10 0) (%raw-dfloat-div n power) (%raw-dfloat-mul n power))))
+           (result (if (< p10 0) (%dfloat-div n power) (%dfloat-mul n power))))
       (when doublep
         (return-from %decimal-to-float (if negative (%dfloat-neg result) result)))
       ;; This exponent range stays normal in binary32. Only a binary64

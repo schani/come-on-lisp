@@ -2088,12 +2088,14 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (:%dfloat-sub
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :df-sub :args vs :rep :tagged :type :double-float) bb)))
-      (:%raw-dfloat-mul
+      ((:%dfloat-mul :%raw-dfloat-mul)
        (multiple-value-bind (vs bb) (compile-args-list args env)
-         (values t (ir-emit fn bb :df-mul :args vs :rep :tagged :type :double-float) bb)))
-      (:%raw-dfloat-div
+         (values t (ir-emit fn bb :df-mul :args vs :rep :tagged :type :double-float
+                                :aux (when (eq kw :%raw-dfloat-mul) :masked)) bb)))
+      ((:%dfloat-div :%raw-dfloat-div)
        (multiple-value-bind (vs bb) (compile-args-list args env)
-         (values t (ir-emit fn bb :df-div :args vs :rep :tagged :type :double-float) bb)))
+         (values t (ir-emit fn bb :df-div :args vs :rep :tagged :type :double-float
+                                :aux (when (eq kw :%raw-dfloat-div) :masked)) bb)))
       (:%dfloat-sqrt
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :df-sqrt :args vs :rep :tagged :type :double-float) bb)))

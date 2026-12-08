@@ -449,9 +449,11 @@
     (call col-alloc-sap th dst)))
 
 (defsysfun col-ffi-dispatch-callback (id gp-ptr fp-ptr ret-ptr)
-  (let ((th (got-call "_pthread_getspecific" (gref g-thread-key))))
+  (let* ((key (gref g-thread-key)) (registered (got-call "_pthread_getspecific" key))
+         (th registered))
     (when (= th 0)
-      (setq th (gref g-main-thread)))
+      (setq th (gref g-main-thread))
+      (got-call "_pthread_setspecific" key th))
     (let ((owned (= (gref g-gil-owner) th)))
       (unless owned
         (call col-gil-acquire th))
@@ -466,6 +468,7 @@
           (call col-enter-lisp-asm th handler)))
       (unless owned
         (call col-gil-release th))
+      (unless registered (got-call "_pthread_setspecific" key 0))
       0)))
 
 ;;; ============================================================================

@@ -5,7 +5,7 @@
 ;;;;   3. Self-Tail-Call-to-Loop Conversion
 ;;;;   4. Type Propagation & Generic Op Specialization
 ;;;;   5. Representation Selection (Unboxed i64 / f64 Loops & Box/Unbox Elimination)
-;;;;   6. Constant Folding, Strength Reduction, FMA Fusion & Compare-Branch Fusion
+;;;;   6. Constant Folding, Strength Reduction, Compare-Branch Fusion
 ;;;;   7. CSE/GVN & Dead Code Elimination (DCE)
 
 (in-package #:col-comp)
@@ -68,18 +68,18 @@
     ((:const-nil :const-t :const-tagged :const-i64 :const-f64 :const-f32
       :const-pool :arg :opt-arg :nargs :rest-list :rest-length :arg-dyn-idx :env-ref :make-closure :phi :copy :mv-ref
       :cons :alloc-complex :complex-part :alloc-sized-sv :alloc-small-string :box-fixnum :unbox-fixnum :box-f64 :unbox-f64 :box-f32 :unbox-f32
-      :dyadic-denominator :fixnum-length :i64->f64 :i64->f32 :f64->i64 :f32->f64 :f64->f32
+      :dyadic-denominator :fixnum-length :i64->f64 :i64->f32
       :umulh :imsub :iadd :isub :imul :ineg :iand :ior :ixor :inot :ishl :ishl-imm :ishr :ishr-imm
       :iash :imod :icmp :icmp-bool :matrix-storage :matrix-columns :integer-low-word :box-s64 :box-u64
-      :simple-vector-limit :row-major-storage :word-ash :iushr-imm :f32-add :f32-sub :f32-mul :fmul-rounded
-      :fadd :fsub :fmul :fdiv :fmadd :fmsub :fneg :fabs :fsqrt :fsin :fcos :fatan2 :fexp :flog :fpow :fcmp :fcmp-bool
+      :simple-vector-limit :row-major-storage :word-ash :iushr-imm
+      :fneg :fabs :fsin :fcos :fatan2 :fexp :flog :fpow
       :eq :eq-imm :nullp :fixnump :consp :listp :symbolp :funcp :instancep :otherp
       :subtag-eq :tag-of :widetag-of :hdr-data :box-char :unbox-char
       :sym-name :inst-layout :struct-layout :vlen :global-roots
-      :fixnum->dfloat :dfloat->fixnum :sfloat->dfloat :dfloat->sfloat
-      :df-add :df-sub :df-mul :df-div :df-sqrt :df-abs :df-neg :df-cmp
+      :fixnum->dfloat
+      :df-abs :df-neg
       :fx-mul :fx-and :fx-ior :fx-xor :fx-not :fx-ash :obj-bits :fixnum-field :integer-range-p :matrix-rows :alloc-small-array :other-widetag-p
-      :fsinf :fcosf :alloc-sized-f64 :fsinh :flog1p :mv-save-all :mv-restore-all :structure-match :imadd :iadd-shifted)
+      :fsinf :fcosf :alloc-sized-f64 :fsinh :flog1p :mv-save-all :mv-restore-all :structure-match :imadd :iadd-shifted :fmul-masked :fdiv-masked)
      t)
     (otherwise nil)))
 
@@ -918,6 +918,8 @@
                     (:div-generic
                      (let ((t0 (ir-val-type (first args)))
                            (t1 (ir-val-type (second args))))
+                       (when (and (eq t0 :single-float) (eq t1 :single-float))
+                         (setf new-ty :single-float))
                        (when (or (and (eq t0 :double-float)
                                       (or (type-subtypep t1 :real)
                                           (compared-real-p (second args) bb)))
@@ -1180,7 +1182,7 @@
                       :aref-bit :fx-mul :fx-div :fx-rem :fx-and :fx-ior :fx-xor :fx-not :fx-ash
                       :gc-count :obj-bits)
                      (setf new-ty :fixnum))
-                    ((:fadd :fsub :fmul :fdiv :fmadd :fmsub :fneg :fabs :fsqrt :fsin :fcos :fatan2 :fexp :flog :fpow
+                    ((:fadd :fsub :fmul :fdiv :fneg :fabs :fsqrt :fsin :fcos :fatan2 :fexp :flog :fpow
                       :unbox-f64 :box-f64 :i64->f64 :aref-f64 :float-df-generic
                       :df-add :df-sub :df-mul :df-div :df-sqrt :df-abs :df-neg)
                      (setf new-ty :double-float)))
@@ -1302,33 +1304,6 @@
                     (ir-insn-aux use) nil (ir-val-type (ir-insn-dst use)) (ir-val-type value)
                     changed t))))))
     changed))
-
-(defun positive-double-lower-exponent (v &optional (depth 0))
-  ;; For ordered results, prove v >= 2^e. Discard subnormal product bounds.
-  (when (and (eq (ir-val-type v) :double-float) (< depth 8))
-    (let* ((def (ir-val-def v)) (args (and def (ir-insn-args def))))
-      (cond ((and (ir-val-const-p v) (<= least-positive-normalized-double-float
-                                          (ir-val-const-val v) most-positive-double-float))
-             (1- (nth-value 1 (decode-float (ir-val-const-val v)))))
-            ((and def (eq (ir-insn-op def) :add-generic))
-             (or (and (nonnegative-double-p (first args))
-                      (positive-double-lower-exponent (second args) (1+ depth)))
-                 (and (nonnegative-double-p (second args))
-                      (positive-double-lower-exponent (first args) (1+ depth)))))
-            ((and def (eq (ir-insn-op def) :sqrt-generic))
-             (let ((e (positive-double-lower-exponent (first args) (1+ depth))))
-               (and e (floor e 2))))
-            ((and def (eq (ir-insn-op def) :mul-generic))
-             (let ((a (positive-double-lower-exponent (first args) (1+ depth)))
-                   (b (positive-double-lower-exponent (second args) (1+ depth))))
-               (and a b (>= (+ a b) -1022) (+ a b))))))))
-
-(defun ir-prove-nonzero-divisors (fn)
-  (loop for bb across (ir-func-blocks fn) do
-    (loop for i across (ir-block-insns bb)
-          when (and (eq (ir-insn-op i) :div-generic)
-                    (positive-double-lower-exponent (second (ir-insn-args i))))
-          do (setf (ir-insn-aux i) :nonzero-divisor))))
 
 (defun integer-complex-parts (fn v)
   (let* ((def (ir-val-def v))
@@ -2098,28 +2073,19 @@
                                  (fop (ecase op
                                         (:add-generic :fadd)
                                         (:sub-generic :fsub)
-                                        (:mul-generic
-                                         (if (some (lambda (v)
-                                                     (and (ir-val-const-p v)
-                                                          (<= -1 (ir-val-const-val v) 1)))
-                                                   args)
-                                             :fmul-rounded :fmul-checked))
-                                        (:div-generic
-                                         (if (or (eq aux :nonzero-divisor)
-                                                 (and (ir-val-const-p b) (not (zerop (ir-val-const-val b)))))
-                                             :fdiv :fdiv-checked))))
+                                        (:mul-generic :fmul)
+                                        (:div-generic :fdiv)))
                                  (fres (ir-new-val fn :rep :f64 :type :double-float)))
                             (push-i fop fres (list fa fb) nil)
                             (push-i :box-f64 dst (list fres) nil)))
                          ((and (eq td :single-float)
-                               (or (and (eq ta :single-float) (eq tb :single-float)
-                                        (member op '(:add-generic :sub-generic :mul-generic)))
+                               (or (and (eq ta :single-float) (eq tb :single-float))
                                    (and (eq op :mul-generic)
                                         (or (and (eq ta :single-float) (eq tb :fixnum))
                                             (and (eq ta :fixnum) (eq tb :single-float))))))
                           (let ((raw (ir-new-val fn :rep :f32 :type :single-float)))
                             (push-i (ecase op (:add-generic :f32-add) (:sub-generic :f32-sub)
-                                              (:mul-generic :f32-mul))
+                                              (:mul-generic :f32-mul) (:div-generic :f32-div))
                                     raw (list (ensure-f32 a) (ensure-f32 b)) nil)
                             (push-i :box-f32 dst (list raw) nil)))
                          ;; A pair of fixnums can always be added or subtracted in
@@ -2246,7 +2212,8 @@
                      (let* ((fa (ensure-f64 (first args)))
                             (fb (ensure-f64 (second args)))
                             (fop (ecase op (:df-add :fadd) (:df-sub :fsub)
-                                           (:df-mul :fmul) (:df-div :fdiv)))
+                                           (:df-mul (if aux :fmul-masked :fmul))
+                                           (:df-div (if aux :fdiv-masked :fdiv))))
                             (fres (ir-new-val fn :rep :f64 :type :double-float)))
                        (push-i fop fres (list fa fb) nil)
                        (push-i :box-f64 dst (list fres) nil)))
@@ -2937,7 +2904,7 @@
   (loop for bb across (ir-func-blocks fn) do (ir-compact-block bb)))
 
 ;;; ============================================================================
-;;; Pass 6: Constant Folding, Strength Reduction, FMA & Compare-Branch Fusion
+;;; Pass 6: Constant Folding, Strength Reduction, Compare-Branch Fusion
 ;;; ============================================================================
 
 (defun power-of-two-shift (n)
@@ -3128,45 +3095,18 @@
                             (ir-insn-args insn) (list a)
                             (ir-insn-aux insn) sh))))))
 
-              ;; Constant fold unboxed f64 ops + single-use FMA fusion!
+              ;; An exceptional constant operation must signal when executed.
               ((:fadd :fsub :fmul :fdiv)
                (let ((a (first args)) (b (second args)))
-                 (cond
-                   ((and (ir-val-const-p a) (ir-val-const-p b)
-                         (floatp (ir-val-const-val a)) (floatp (ir-val-const-val b))
-                         (not (and (eq op :fdiv) (= (ir-val-const-val b) 0.0d0))))
-                    (let* ((va (ir-val-const-val a)) (vb (ir-val-const-val b))
-                           (res (ecase op (:fadd (+ va vb)) (:fsub (- va vb))
-                                          (:fmul (* va vb)) (:fdiv (/ va vb)))))
-                      (setf (ir-insn-op insn) :const-f64
-                            (ir-insn-args insn) nil
-                            (ir-insn-aux insn) res
-                            (ir-val-const-p dst) t
-                            (ir-val-const-val dst) res)))
-                   ;; Exact IEEE-754 strength reduction: 2.0d0 * x -> x + x (avoids const-pool load & 2-cycle fadd)
-                   ((and (eq op :fmul) (ir-val-const-p a) (eql (ir-val-const-val a) 2.0d0))
-                    (setf (ir-insn-op insn) :fadd
-                          (ir-insn-args insn) (list b b)))
-                   ((and (eq op :fmul) (ir-val-const-p b) (eql (ir-val-const-val b) 2.0d0))
-                    (setf (ir-insn-op insn) :fadd
-                          (ir-insn-args insn) (list a a)))
-                   ;; FMA fusion ONLY when the fmul result has a single use (avoids redundant mul + longer latency)!
-                   ((and (eq op :fadd) (ir-val-def a) (eq (ir-insn-op (ir-val-def a)) :fmul)
-                         (= (aref use-counts (ir-val-id a)) 1))
-                    (let ((ma (ir-insn-args (ir-val-def a))))
-                      (setf (ir-insn-op insn) :fmadd
-                            (ir-insn-args insn) (list (first ma) (second ma) b))))
-                   ((and (eq op :fadd) (ir-val-def b) (eq (ir-insn-op (ir-val-def b)) :fmul)
-                         (= (aref use-counts (ir-val-id b)) 1))
-                    (let ((mb (ir-insn-args (ir-val-def b))))
-                      (setf (ir-insn-op insn) :fmadd
-                            (ir-insn-args insn) (list (first mb) (second mb) a))))
-                   ;; FMSUB fusion: fsub(z, fmul(x, y)) -> fmsub(x, y, z) (z - x*y)
-                   ((and (eq op :fsub) (ir-val-def b) (eq (ir-insn-op (ir-val-def b)) :fmul)
-                         (= (aref use-counts (ir-val-id b)) 1))
-                    (let ((mb (ir-insn-args (ir-val-def b))))
-                      (setf (ir-insn-op insn) :fmsub
-                            (ir-insn-args insn) (list (first mb) (second mb) a)))))))
+                 (when (and (ir-val-const-p a) (ir-val-const-p b)
+                            (floatp (ir-val-const-val a)) (floatp (ir-val-const-val b)))
+                   (let* ((va (ir-val-const-val a)) (vb (ir-val-const-val b))
+                          (res (ignore-errors (ecase op (:fadd (+ va vb)) (:fsub (- va vb))
+                                                       (:fmul (* va vb)) (:fdiv (/ va vb))))))
+                     (when res
+                       (setf (ir-insn-op insn) :const-f64 (ir-insn-args insn) nil
+                             (ir-insn-aux insn) res (ir-val-const-p dst) t
+                             (ir-val-const-val dst) res))))))
 
               ;; Compare + Branch Fusion! (Huge win: zero T/NIL materialization in branches!)
               (:cond-br
@@ -3292,7 +3232,7 @@
       ((member op '(:simple-vector-limit :const-f64 :const-f32 :unbox-fixnum :i64->f64
                     :fneg :fabs :ineg :inot
                     :iadd :isub :imul :iand :ior :ixor :ishl-imm :ishr-imm
-                    :fadd :fsub :fmul :matrix-rows :matrix-columns :structure-match))
+                    :matrix-rows :matrix-columns :structure-match))
        t)
       ((eq op :const-i64)
        (not (and (integerp aux) (<= 0 aux 4095))))
@@ -3901,152 +3841,6 @@
                     (ir-block-succs no) nil (ir-block-preds no) nil changed t))))))
         finally (when changed (ir-compute-rpo fn))))
 
-(defun product-exponent-bound (v arrays &optional known (depth 0))
-  ;; Bound |v| by an integral power of two whenever v is finite. Keeping
-  ;; exponents nonnegative also covers rounding into the subnormal range.
-  (or (cdr (assoc v known))
-      (let* ((def (ir-val-def v)) (op (and def (ir-insn-op def)))
-             (args (and def (ir-insn-args def))))
-        (cond
-          ((and (ir-val-const-p v) (typep (ir-val-const-val v) 'double-float))
-           (let ((x (ir-val-const-val v)))
-             (when (ignore-errors (<= (- most-positive-double-float) x most-positive-double-float))
-               (max 0 (nth-value 1 (decode-float x))))))
-          ((eq op :i64->f64) 63)
-          ((eq op :f32->f64) 128)
-          ;; A nonzero converted integer has magnitude at least one.
-          ((and (< depth 8) (member op '(:fdiv :fdiv-checked))
-                (let ((d (ir-val-def (second args)))) (and d (eq (ir-insn-op d) :i64->f64))))
-           (product-exponent-bound (first args) arrays known (1+ depth)))
-          ((member op '(:aref-f64-raw :word-ref-indexed)) (and arrays (gethash (first args) arrays)))
-          ((and (< depth 8) (member op '(:fmul-checked :fmul-rounded :fadd :fsub)))
-           (let ((a (product-exponent-bound (first args) arrays known (1+ depth)))
-                 (b (product-exponent-bound (second args) arrays known (1+ depth))))
-             (and a b (if (member op '(:fadd :fsub)) (1+ (max a b)) (+ a b)))))))))
-
-(defun private-double-vector-bounds (fn)
-  (let ((writes (make-hash-table :test 'eq)) (bounds (make-hash-table :test 'eq)))
-    (loop for bb across (ir-func-blocks fn) do
-      (loop for i across (ir-block-insns bb) for args = (ir-insn-args i) do
-        (when (or (eq (ir-insn-op i) :alloc-sized-f64)
-                  (and (eq (ir-insn-op i) :call-sym) (eq (ir-insn-aux i) 'col::%make-f64-init)))
-          (setf (gethash (ir-insn-dst i) writes) (last args)))))
-    (when (plusp (hash-table-count writes))
-      (loop for bb across (ir-func-blocks fn) do
-        (loop for i across (ir-block-insns bb) for op = (ir-insn-op i) for args = (ir-insn-args i) do
-          (when (eq op :phi)
-            (dolist (p (ir-insn-aux i)) (remhash (cdr p) writes)))
-          (loop for tail on args for v = (car tail) when (gethash v writes) do
-            (cond ((and (eq tail args) (member op '(:aset-f64-raw :word-set-indexed)))
-                   (push (third args) (gethash v writes)))
-                  ((and (eq tail args) (member op '(:aref-f64-raw :word-ref-indexed :vlen))))
-                  (t (remhash v writes))))))
-      (maphash (lambda (array values)
-                 (let ((max 0))
-                   (dolist (v values (setf (gethash array bounds) max))
-                     (let ((e (product-exponent-bound v nil)))
-                       (unless e (return))
-                       (setf max (max max e))))))
-               writes))
-    bounds))
-
-;; Guard a broad exponent range around unity so one test covers several products.
-(defconstant +product-guard-min-exponent+ -255)
-(defconstant +product-guard-max-exponent+ 257)
-
-(defun guard-product-run (insns start arrays known)
-  ;; Specialize a straight-line region on one operand's magnitude. A large
-  ;; operand takes the original region, including every store and error check.
-  (let* ((first (aref insns start)) (args (ir-insn-args first))
-         (a (first args)) (b (second args))
-         (ea (product-exponent-bound a arrays known))
-         (eb (product-exponent-bound b arrays known))
-         (division (eq (ir-insn-op first) :fdiv-checked))
-         (guard (cond (division (and ea 1)) ((and ea (not eb)) 1) ((and eb (not ea)) 0))))
-    (when guard
-      (let ((facts (if division
-                       (acons (ir-insn-dst first) (- ea +product-guard-min-exponent+) known)
-                       (acons (nth guard args) +product-guard-max-exponent+ known)))
-            (checks nil) (end nil))
-        (loop for j from start below (min (+ start 64) (length insns))
-              for i = (aref insns j) for op = (ir-insn-op i)
-              while (or (eq i first)
-                        (member op '(:fmul-checked :fmul-rounded :fadd :fsub :aref-f64-raw :aset-f64-raw
-                                     :word-ref-indexed :word-set-indexed :vector-word-offset :const-i64 :const-f64)))
-              when (eq op :fmul-checked) do
-                (let* ((args (ir-insn-args i))
-                       (x (product-exponent-bound (first args) arrays facts))
-                       (y (product-exponent-bound (second args) arrays facts)))
-                  (when (and x y (<= (+ x y) 1023)) (push i checks) (setf end j))))
-        (when (and (>= (length checks) 3) (or division (member first checks)))
-          (setf (ir-insn-aux first) (cons guard (remove first (nreverse checks))))
-          end)))))
-
-(defun group-product-checks (bb)
-  ;; A nonfinite operand stays nonfinite through IEEE add, subtract, multiply and square root.
-  ;; One finite result can therefore certify several preceding products.
-  (let ((insns (ir-block-insns bb)) (output nil) (i 0))
-    (loop while (< i (length insns)) do
-      (let ((end nil) (checks nil))
-        (when (eq (ir-insn-op (aref insns i)) :fmul-checked)
-          (let ((deps nil) (products nil))
-            (loop for j from i below (length insns)
-                  for insn = (aref insns j) for op = (ir-insn-op insn)
-                  while (member op '(:fmul-checked :fmul-rounded :fadd :fsub :fmul :fsqrt
-                                     :const-f64)) do
-                    (let ((mask 0))
-                      (dolist (v (ir-insn-args insn))
-                        (setf mask (logior mask (or (cdr (assoc v deps)) 0))))
-                      (when (eq op :fmul-checked)
-                        (setf mask (logior mask (ash 1 (length products))))
-                        (push insn products))
-                      (when (plusp mask) (push (cons (ir-insn-dst insn) mask) deps))
-                      (when (and (cdr products) (= mask (1- (ash 1 (length products)))))
-                        (setf end j checks products)))
-                  until (>= (length products) 16))))
-        (if end
-            (let ((result (ir-insn-dst (aref insns end))))
-              (unless output
-                (setf output (make-array (length insns) :adjustable t :fill-pointer 0))
-                (loop for j below i do (vector-push-extend (aref insns j) output)))
-              (loop for j from i to end do (vector-push-extend (aref insns j) output))
-              (dolist (mul (reverse checks))
-                (setf (ir-insn-op mul) :fmul-rounded)
-                (vector-push-extend
-                 (%make-ir-insn :verify-product nil (cons result (ir-insn-args mul)) nil bb)
-                 output))
-              (setf i (1+ end)))
-            (progn
-              (when output (vector-push-extend (aref insns i) output))
-              (incf i)))))
-    (when output (setf (ir-block-insns bb) output))))
-
-(defun ir-prove-products (fn)
-  (let ((arrays nil))
-    (loop for bb across (ir-func-blocks fn) do
-      (let ((known nil))
-        (loop for i across (ir-block-insns bb) when (eq (ir-insn-op i) :fmul-checked) do
-          (unless arrays (setf arrays (private-double-vector-bounds fn)))
-          (destructuring-bind (a b) (ir-insn-args i)
-            (let ((ea (product-exponent-bound a arrays known))
-                  (eb (product-exponent-bound b arrays known)))
-              (when (and ea eb (<= (+ ea eb) 1023))
-                (setf (ir-insn-op i) :fmul-rounded)))
-            ;; A finite operand larger than 2^512 would have signalled overflow.
-            (when (eq a b) (push (cons a 512) known)))))
-      (share-vector-offsets fn bb)
-      (share-vector-offsets fn bb t)
-      (group-product-checks bb)
-      (when arrays
-        (let ((known nil) (end -1) (insns (ir-block-insns bb)))
-          (loop for i across insns for j from 0 for op = (ir-insn-op i) do
-            (when (and (member op '(:fmul-checked :fdiv-checked)) (> j end))
-              (setf end (or (guard-product-run insns j arrays known) j)))
-            (let ((args (case op (:fmul-checked (ir-insn-args i))
-                                  (:verify-product (cdr (ir-insn-args i))))))
-              (when (and args (eq (first args) (second args)))
-                (push (cons (first args) 512) known)))))))))
-
 (defun ir-split-double-complex (fn)
   (unless (find-if (lambda (x) (and (complexp x) (typep (realpart x) 'double-float)))
                    (ir-func-consts fn))
@@ -4087,10 +3881,7 @@
                      (setf (ir-val-const-p v) t (ir-val-const-val v) x)
                      (put :const-f64 v nil x))
                    (product (a b)
-                     (let ((safe (some (lambda (v) (and (ir-val-const-p v)
-                                                        (<= -1d0 (ir-val-const-val v) 1d0)))
-                                       (list a b))))
-                       (put (if safe :fmul-rounded :fmul-checked) (fp) (list a b) nil)))
+                     (put :fmul (fp) (list a b) nil))
                    (box (v) (put :box-f64 (ir-new-val fn :type :double-float) (list v) nil)))
             (loop for insn across (ir-block-insns bb) do
               (let* ((op (ir-insn-op insn)) (dst (ir-insn-dst insn))
@@ -4415,7 +4206,6 @@
   (ir-split-complex-phis fn)
   (ir-expand-complex-doubles fn)
   (ir-local-list-structure-checks fn)
-  (ir-prove-nonzero-divisors fn)
   (ir-refine-index-operations fn)
   (ir-specialize-ops fn)
   (ir-unbox-phis fn)
@@ -4429,7 +4219,9 @@
   (ir-select-integer-diamonds fn)
   (ir-select-word-adds fn)
   (ir-dce fn)
-  (ir-prove-products fn)
+  (loop for bb across (ir-func-blocks fn) do
+    (share-vector-offsets fn bb)
+    (share-vector-offsets fn bb t))
   (ir-sink-exit-boxes fn)
   (ir-specialize-single-value-calls fn)
   ;; Recurse into nested closures and lifted local functions!

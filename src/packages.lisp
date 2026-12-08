@@ -148,6 +148,7 @@
    #:emit-ldrb-reg #:emit-strb-reg
    #:emit-ldp #:emit-stp #:emit-ldp-post #:emit-stp-pre #:emit-stp-post
    ;; Floating-point (f64 / f32) instructions
+   #:emit-read-fpcr #:emit-write-fpcr #:emit-quiet-fp
    #:emit-fadd-d #:emit-fsub-d #:emit-fmul-d #:emit-fdiv-d
    #:emit-fmadd-d #:emit-fmsub-d #:emit-fneg-d #:emit-fabs-d #:emit-fsqrt-d
    #:emit-fcmp-d #:emit-fcmp-d-zero #:emit-fcsel-d #:emit-fmov-d

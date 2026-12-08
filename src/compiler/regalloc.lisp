@@ -43,7 +43,7 @@
   "Does OP have a pure inline fast path with an out-of-line cold stub that preserves live caller-saved regs?"
   (declare (optimize (speed 3) (safety 0)))
   (case op
-    ((:keywordp :sbit-set :sbit-ref :verify-product :fhypot :fmul-checked :fdiv-checked :add-generic :sub-generic :mul-generic
+    ((:keywordp :sbit-set :sbit-ref :fhypot :add-generic :sub-generic :mul-generic
       :cmp-generic :br-cmp-generic
       :ash-imm-generic :ash-generic :checked-vector-ref :check-list
       :logand-generic :logior-generic :logxor-generic
@@ -61,7 +61,7 @@
   "Does OP do an inline bump-pointer allocation that may call _col_gc_alloc_trampoline?"
   (declare (optimize (speed 3) (safety 0)))
   (case op
-    ((:verify-product :fhypot :fmul-checked :fdiv-checked :cons :box-f64 :box-s64 :box-u64 :cell-make :make-closure :fixnum->dfloat
+    ((:fhypot :cons :box-f64 :box-s64 :box-u64 :cell-make :make-closure :fixnum->dfloat
       :sfloat->dfloat :df-add :df-sub :df-mul :df-div
       :df-sqrt :df-abs :df-neg
       :alloc-small-string :alloc-instance :alloc-symbol :alloc-ratio :alloc-complex :alloc-func :short-list-vector
@@ -584,10 +584,10 @@
                                                                  '(:cons :car :cdr :copy
                                                                    :iadd :isub :imul :idiv :imod
                                                                    :iand :ior :ixor :ishl :ishr
-                                                                   :fadd :fsub :fmul :fdiv :fmadd :fmsub
+                                                                   :fadd :fsub :fmul :fdiv
                                                                    :fneg :fabs :fsqrt
                                                                    :f32-add :f32-sub :f32-mul :f32-div
-                                                                   :call :call-sym :call-self :inc-if-i64 :select-i64))))
+                                                                   :call :call-sym :call-self :inc-if-i64 :select-i64 :fmul-masked :fdiv-masked))))
                                             ;; Check v is not live-in to any succ, not used by any other phi on pred->succ,
                                             ;; and pdst is not used in pred strictly after def!
                                             (let ((ok t)

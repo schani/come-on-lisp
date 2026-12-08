@@ -26,9 +26,9 @@
   (emit-stp-d buf 14 15 31 144)
 
   ;; The sentinel links nested Lisp entries and records their native root depth.
-  (emit-sub-imm buf 31 31 48)
-  (emit-stp buf 29 30 31 32)
-  (emit-add-imm buf 29 31 32)
+  (emit-sub-imm buf 31 31 64)
+  (emit-stp buf 29 30 31 48)
+  (emit-add-imm buf 29 31 48)
   (emit-ldr-imm buf 17 0 +th-c-root-ptr+)
   (emit-stur buf 17 29 -24)
   (emit-movz buf 16 0 0)
@@ -36,6 +36,21 @@
   (emit-stur buf 16 29 -8)
   (emit-ldr-imm buf 17 0 +th-saved-fp+)
   (emit-stur buf 17 29 -16)
+
+  (emit-ldr-imm buf 17 0 col-abi::+th-quiet-fp+)
+  (emit-stur buf 17 29 -40)
+  (emit-str-imm buf 31 0 col-abi::+th-quiet-fp+)
+  (emit-read-fpcr buf 16)
+  (emit-stur buf 16 29 -32)
+  (let ((ready (asm-make-label buf)))
+    (sys-emit-load-data-addr ctx 17 'g-fp-error-symbol)
+    (emit-ldr-imm buf 17 17 0)
+    (emit-cbz buf 17 ready)
+    (emit-movz buf 17 #x9800 0) ; mask underflow, inexact and input denormal
+    (emit-bic-reg buf 16 16 17)
+    (emit-orr-imm buf 16 16 #x700) ; invalid, divide-by-zero, overflow
+    (emit-write-fpcr buf 16)
+    (asm-bind-label buf ready))
 
   ;; Initialize Lisp runtime registers
   (emit-mov-reg buf 27 0)       ; thread
@@ -65,8 +80,13 @@
   (emit-ldur buf 17 29 -16)
   (emit-str-imm buf 17 27 +th-saved-fp+)
 
+  (emit-ldur buf 17 29 -40)
+  (emit-str-imm buf 17 27 col-abi::+th-quiet-fp+)
+  (emit-ldur buf 16 29 -32)
+  (emit-write-fpcr buf 16)
+
   ;; Pop sentinel entry frame & restore C callee-saved regs
-  (emit-add-imm buf 31 31 48)
+  (emit-add-imm buf 31 31 64)
   (emit-ldp buf 19 20 31 0)
   (emit-ldp buf 21 22 31 16)
   (emit-ldp buf 23 24 31 32)
@@ -280,7 +300,7 @@
   (emit-str-imm buf 29 27 80)
   (emit-stp buf 28 25 27 0)
 
-  (emit-blr buf 16)
+  (emit-quiet-fp buf (lambda () (emit-blr buf 16)))
 
   (emit-ldp buf 28 25 27 0)
   (emit-pending-stack-error buf ctx)
@@ -558,8 +578,17 @@
     (dotimes (i 8)
       (emit-ldr-imm buf i 21 (* i 8)))
 
-    ;; Invoke foreign C function
+    ;; Foreign code can inspect or change the FP environment.
+    (emit-ldr-imm buf 22 23 col-abi::+th-quiet-fp+)
+    (emit-movz buf 17 2 0) ; arbitrary foreign code owns its exception disposition
+    (emit-str-imm buf 17 23 col-abi::+th-quiet-fp+)
+    (emit-read-fpcr buf 21)
+    (emit-movz buf 17 #x9f00 0)
+    (emit-bic-reg buf 17 21 17)
+    (emit-write-fpcr buf 17)
     (emit-blr buf 20)
+    (emit-write-fpcr buf 21)
+    (emit-str-imm buf 22 23 col-abi::+th-quiet-fp+)
 
     ;; Save integer/pointer return (x0) and FP/HFA returns (d0..d3)
     (emit-str-imm   buf 0 19 0)

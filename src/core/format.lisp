@@ -95,7 +95,7 @@
 
 (defun %fmt-round-scaled-double (f power)
   (declare (optimize (speed 3) (safety 0)) (double-float f) (fixnum power))
-  (let* ((scaled (%raw-dfloat-mul (%dfloat-abs f) (%dfloat-from-fixnum power)))
+  (let* ((scaled (%dfloat-mul (%dfloat-abs f) (%dfloat-from-fixnum power)))
          (q (%dfloat-trunc-fixnum scaled))
          (comparison (%dfloat-cmp (%dfloat-sub scaled (%dfloat-from-fixnum q)) 0.5d0)))
     (declare (fixnum q))
