@@ -3628,6 +3628,26 @@
     (check= (format nil "~A ~S" 1 2) "! !")
     (check= (prin1-to-string '(1 2)) "(! !)")))
 
+(deftest conditional-mv-call-and-cleanup
+  (dolist (branch '(t nil))
+    (let ((i 0))
+      (flet ((collect (&optional a &rest rest) (list a rest i)))
+        (check= (multiple-value-call #'collect
+                  (values (incf i))
+                  (if (progn (incf i) branch) (values (incf i) (incf i)) (values)))
+                (if branch '(1 (3 4) 4) '(1 nil 2))))))
+  (let ((a 2) (b 3))
+    (check= (multiple-value-list
+             (catch 'done (unwind-protect (throw 'done (values a b)) (setq a 9 b 8))))
+            '(2 3))
+    (check= (list a b) '(9 8))
+    (check= (multiple-value-list
+             (catch 'done (unwind-protect (throw 'done (values)) (throw 'done (values b a)))))
+            '(8 9)))
+  (let ((ran nil))
+    (check= (catch 'out (unwind-protect (values (throw 'out :exit)) (setq ran t))) :exit)
+    (check ran)))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
