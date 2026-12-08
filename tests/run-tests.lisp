@@ -4624,6 +4624,36 @@
     (check-type-error (make-t-checked-pair :x (identity :bad)))
     (check-type-error (t-checked-boa (identity :bad) 2))))
 
+(deftest hash-mutable-identity
+  (let ((s (copy-seq "abc")) (h (make-hash-table)))
+    (setf (gethash s h) 7 (char s 0) #\b)
+    (check= (gethash s h) 7)
+    (dotimes (i 64) (setf (gethash i h) i))
+    #+col (col:gc)
+    (check (remhash s h))
+    (check= (hash-table-count h) 64))
+  (let* ((p (make-package "T-RENAME-HASH"))
+         (x (make-instance 't-key-class))
+         (h (make-hash-table :test 'equal))
+         (hp (sxhash p)) (hx (sxhash x)))
+    (unwind-protect
+         (progn
+           (setf (gethash (list p x) h) 9)
+           (rename-package p "T-RENAMED-HASH")
+           (change-class x 't-key-class-2)
+           #+col (col:gc)
+           (check= hp (sxhash p))
+           (check= hx (sxhash x))
+           (check= (gethash (list p x) h) 9))
+      (delete-package p))))
+
+(deftest bounded-hash-table-size
+  (dolist (bad '(-1 nil 1/2))
+    (check-type-error (make-hash-table :size bad)))
+  #+col
+  (check (handler-case (progn (make-hash-table :size most-positive-fixnum) nil)
+           (storage-condition () t))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
