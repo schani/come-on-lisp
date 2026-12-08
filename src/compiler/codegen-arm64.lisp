@@ -1255,6 +1255,10 @@ must materialize (x0=val, x6=1) before branching."
          (dst (ir-insn-dst insn))
          (args (ir-insn-args insn))
          (aux (ir-insn-aux insn)))
+    (when (eq op :alloc-sized-sv)
+      (let ((n (inline-simple-vector-length args)))
+        (when n
+          (setf op :alloc-small-array aux (list +wt-simple-vector+ n nil) args (cdr args)))))
     (case op
       ;; Phi nodes are lowered on incoming edges!
       (:phi nil)

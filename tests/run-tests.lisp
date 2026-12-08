@@ -4446,6 +4446,21 @@
         (check= (imagpart z) (if (floatp x) (float -1/2 x) -1/2))))
     (check (handler-case (progn (build :invalid) nil) (error () t)))))
 
+(deftest small-filled-simple-vectors
+  (let* ((calls 0) (item (list :fill))
+         (empty (make-array 0 :initial-element (incf calls)))
+         (odd (make-array 3 :initial-element item))
+         (even (make-array 32 :initial-element item)))
+    #+col (col:gc)
+    (check= calls 1)
+    (check= (length empty) 0)
+    (check= (length odd) 3)
+    (check= (length even) 32)
+    (check (every (lambda (x) (eq x item)) odd))
+    (check (every (lambda (x) (eq x item)) even))
+    (setf (svref odd 0) nil)
+    (check (eq (svref even 0) item))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

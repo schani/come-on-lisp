@@ -13,6 +13,10 @@
        (or (type-subtypep :double-float (ir-val-type (second args)))
            (type-subtypep :fixnum (ir-val-type (second args))))))
 
+(defun inline-simple-vector-length (args)
+  (let ((n (and args (ir-val-const-val (first args)))))
+    (when (typep n '(integer 0 32)) n)))
+
 (defun insn-clobbers-caller-saved-p (op &optional args)
   "Does OP invoke a Lisp/C call or slow-path that clobbers caller-saved x0..x15, d0..d7, d16..d29?"
   (declare (optimize (speed 3) (safety 0)))
@@ -21,11 +25,12 @@
       :fsin :fcos :fatan2 :fexp :flog :fpow
       :apply-vec :tail-apply-vec :mv-call :mv-save-all :mv-restore-all
       :float-df-generic :rem-generic
-      :alloc-sized-sv :alloc-vec :rest-list :key-lookup :values :upcase-ascii-blocks :case-base-blocks :copy-base-to-wide
+      :alloc-vec :rest-list :key-lookup :values :upcase-ascii-blocks :case-base-blocks :copy-base-to-wide
       :progv-bind :unwind-push :throw :fsinf :fcosf :alloc-sized-f64 :long-octets= :hash-string-codes :fsinh :flog1p)
      t)
     (:div-generic (not (possible-double-dividend-p args)))
     (:sqrt-generic (not (possible-double-operands-p args)))
+    (:alloc-sized-sv (not (inline-simple-vector-length args)))
     (:alloc-instance
      (let ((nslots-v (and args (second args))))
        (not (and nslots-v
@@ -63,6 +68,7 @@
       :alloc-wide-string-for-overwrite
       :rest-list :call-c-f64 :alloc-small-array :alloc-list-vector :alloc-narrow-integer)
      t)
+    (:alloc-sized-sv (inline-simple-vector-length args))
     ((:add-generic :sub-generic)
      (or (integer-offset-p op args) (possible-double-operands-p args)))
     ((:mul-generic :sqrt-generic) (possible-double-operands-p args))
