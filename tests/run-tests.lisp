@@ -2629,6 +2629,18 @@
         (when w (col:fd-close w))
         (col:fd-close r)))))
 
+#+col
+(deftest full-gc-allocation-accounting
+  (let ((thread (col::thread-sap (col:current-thread))))
+    (gc)
+    (let ((before (col:mem-ref thread :uint64 col-abi:+th-alloc-bytes+)))
+      (gc)
+      (check (<= 0 (- (col:mem-ref thread :uint64 col-abi:+th-alloc-bytes+) before) 4095))
+      (let ((live (make-array 32768 :element-type '(unsigned-byte 8) :initial-element 73)))
+        (gc)
+        (check (<= 32768 (- (col:mem-ref thread :uint64 col-abi:+th-alloc-bytes+) before) 36864))
+        (check= (aref live 32767) 73)))))
+
 (deftest buffered-composite-string-streams
   (let ((in (make-concatenated-stream
              (make-string-input-stream "")

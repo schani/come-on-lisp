@@ -2073,8 +2073,7 @@
                              (set-u64 scan 8 (call reloc-val (u64 scan 8) hdr from-base new-nil))))
                           (incf scan sz))))))
 
-              (set-u64 th +th-alloc-ptr+ (+ from-base heap-size))
-              (gset g-heap-alloc-ptr (+ from-base heap-size))
+              (call gc-set-allocation th (+ from-base heap-size) (+ from-base space-size))
               (set-u64 th +th-t+ (call reloc-val (u64 hdr 48) hdr from-base new-nil))
               (set-u64 th +th-global-roots+ (call reloc-val (u64 hdr 64) hdr from-base new-nil))
               (gset g-stack-error-symbol (call reloc-val (u64 hdr 72) hdr from-base new-nil))
