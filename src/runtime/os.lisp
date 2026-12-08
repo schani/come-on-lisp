@@ -92,6 +92,40 @@
     (set-u64 th +th-bind-ptr+ bp)
     0))
 
+(defsysfun finish-stack-recovery (th target)
+  (let ((guard (u64 th col-abi::+th-stack-guard+)))
+    (when (and (= (u64 th col-abi::+th-stack-state+) 2) (u>= (u64 target +ue-sp+) guard))
+      (call protect-aux-stacks th 0)
+      (set-u64 th col-abi::+th-stack-limit+ (+ guard +gc-page-size+))
+      (set-u64 th col-abi::+th-stack-state+ 0)
+      ;; Discard temporary C roots from abandoned calls. A callback's entry
+      ;; sentinel preserves the roots of its enclosing native invocation.
+      (let ((fp (u64 target +ue-fp+)))
+        (while (/= (logand (u64 fp -8) +frame-magic-mask+) +frame-magic-entry+)
+          (setq fp (u64 fp 0)))
+        (set-u64 th +th-c-root-ptr+ (u64 fp -24)))))
+  target)
+
+(defsysfun signal-stack-exhausted (th)
+  (let ((guard (u64 th col-abi::+th-stack-guard+))
+        (entry (u64 th +th-unwind-ptr+))
+        (sym (gref g-stack-error-symbol)))
+    (when (= (u64 th col-abi::+th-stack-state+) 1)
+      (call gc-protect guard +gc-page-size+ 0))
+    (call protect-aux-stacks th +prot-rw+)
+    (set-u64 th col-abi::+th-stack-state+ 2)
+    (set-u64 th col-abi::+th-stack-limit+ (- guard (- +stack-reserve+ 49152)))
+    ;; Only nonlocal continuations can resume. Their saved registers are roots
+    ;; on the unwind stack; skip the possibly incomplete interrupted frame.
+    (set-u64 th +th-saved-fp+ 0)
+    (while (u> entry (u64 th +th-unwind-base+))
+      (decf entry +unwind-entry-size+)
+      (unless (= (u64 entry +ue-kind+) +unwind-protect+)
+        (set-u64 th +th-saved-fp+ (u64 entry +ue-fp+))
+        (break)))
+    (when sym (call col-enter-lisp-asm th (u64 (- sym +tag-symbol+) +sym-function+)))
+    (got-call "_abort")))
+
 (defsysfun col-unwind-to (th kind tag mv03-ptr nvals)
   ;; 1. Verify target exists on unwind stack and detect intervening unwind-protects
   (let ((ubase (u64 th +th-unwind-base+))
@@ -117,7 +151,7 @@
         (when (u> (u64 th +th-bind-ptr+) ebind)
           (call unwind-bindings th ebind)))
       (set-u64 th +th-mv-count+ nvals)
-      (return found))
+      (return (call finish-stack-recovery th found)))
 
     ;; 2. Save tag + return values on C GC root stack across cleanups
     (let ((saved-roots (u64 th +th-c-root-ptr+))
@@ -171,7 +205,7 @@
                          (incf j 1)))
                      (set-u64 th +th-mv-count+ nvals)
                      (set-u64 th +th-c-root-ptr+ saved-roots)
-                     (return dst-entry)))))))))
+                     (return (call finish-stack-recovery th dst-entry))))))))))
       (got-call "_write" 2 (cstr "col: fatal: unwind target vanished
 ") 35)
       (got-call "_abort")
@@ -1379,23 +1413,37 @@
 (defsysfun init-stack-limit (th)
   (let* ((thread (got-call "_pthread_self"))
          (top (got-call "_pthread_get_stackaddr_np" thread))
-         (size (got-call "_pthread_get_stacksize_np" thread)))
-    ;; Leave room for Lisp condition handlers and cleanup forms.
-    (set-u64 th col-abi::+th-stack-limit+ (+ (- top size) 131072))))
+         (size (got-call "_pthread_get_stacksize_np" thread))
+         (guard (+ (- top size) +stack-reserve+))
+         (alt (call mmap-space +altstack-size+)))
+    (stack-buf ss 24
+      (set-u64 ss 0 alt)
+      (set-u64 ss 8 +altstack-size+)
+      (set-u64 ss 16 0)
+      (when (/= (got-call "_sigaltstack" ss 0) 0) (got-call "_abort")))
+    (set-u64 th col-abi::+th-stack-guard+ guard)
+    (set-u64 th col-abi::+th-altstack+ alt)
+    (set-u64 th col-abi::+th-stack-limit+ (+ guard +gc-page-size+))
+    (call gc-protect guard +gc-page-size+ 0)))
+
+(defsysfun init-aux-stack (th base-slot bytes)
+  ;; Base, cursor and end are consecutive thread fields. A second guard bounds
+  ;; the reserve used by condition handlers while the first guard is open.
+  (let ((base (call mmap-space (+ bytes (+ +aux-reserve+ +gc-page-size+)))))
+    (set-u64 th base-slot base)
+    (set-u64 th (+ base-slot 8) base)
+    (set-u64 th (+ base-slot 16) (+ base bytes))
+    (call gc-protect (+ base bytes) (+ +aux-reserve+ +gc-page-size+) 0)))
 
 (defsysfun init-thread (th heap-size)
   (got-call "_memset" th 0 col-abi::+th-size+)
+  (got-call "_pthread_key_create" (addr g-thread-key) 0)
+  (got-call "_pthread_setspecific" (gref g-thread-key) th)
   (call init-stack-limit th)
   (call col-gc-init th heap-size)
   (call col-jit-init th (* 256 1024 1024))
-  (let ((bs (got-call "_calloc" 65536 8)))
-    (set-u64 th +th-bind-base+ bs)
-    (set-u64 th +th-bind-ptr+  bs)
-    (set-u64 th +th-bind-end+  (+ bs (* 65536 8))))
-  (let ((us (got-call "_calloc" 16384 +unwind-entry-size+)))
-    (set-u64 th +th-unwind-base+ us)
-    (set-u64 th +th-unwind-ptr+  us)
-    (set-u64 th +th-unwind-end+  (+ us (* 16384 +unwind-entry-size+))))
+  (call init-aux-stack th +th-bind-base+ (* 65536 8))
+  (call init-aux-stack th +th-unwind-base+ (* 16384 +unwind-entry-size+))
   (set-u64 th +th-mv-buf+ (got-call "_calloc" +mv-limit+ 8))
   (let ((cr (got-call "_calloc" 4096 8)))
     (set-u64 th +th-c-root-base+ cr)
@@ -1404,14 +1452,12 @@
   (set-u64 th +th-t+ (u64 th +th-nil+))
   (set-u64 th +th-global-roots+ (u64 th +th-nil+))
   (set-u64 th +th-flags+ 1)
-  ;; Initialize GIL, thread-local key, and SIGUSR1 handler for thread interrupts
+  ;; Initialize GIL and SIGUSR1 handler for thread interrupts
   (call col-gil-init th)
-  (got-call "_pthread_key_create" (addr g-thread-key) 0)
-  (got-call "_pthread_setspecific" (gref g-thread-key) th)
   (stack-buf sa 16
     (set-u64 sa 0 (func-addr col-sigusr1-handler))
     (set-u32 sa 8 0)
-    (set-u32 sa 12 0)
+    (set-u32 sa 12 1) ; SA_ONSTACK
     (got-call "_sigaction" +sigusr1+ sa 0))
   0)
 

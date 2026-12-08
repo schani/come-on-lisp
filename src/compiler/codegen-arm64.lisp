@@ -186,6 +186,11 @@
 
 (defun emit-sub-sp (buf n)
   (declare (optimize (speed 3) (safety 0)) (type fixnum n))
+  ;; Large frames and outgoing arguments must touch each guard page they cross.
+  (loop while (>= n (/ col-abi::+stack-page+ 2)) do
+    (emit-sub-imm buf +reg-sp+ +reg-sp+ 2 1)
+    (emit-ldr-imm buf 31 +reg-sp+ 0)
+    (decf n (/ col-abi::+stack-page+ 2)))
   (cond
     ((= n 0) nil)
     ((<= n 4095) (emit-sub-imm buf +reg-sp+ +reg-sp+ n))
@@ -4873,10 +4878,10 @@ must materialize (x0=val, x6=1) before branching."
          (emit-ldur buf 13 11 1) ; old_val = sym->value
          (emit-stp buf 11 13 10 0)
          (emit-add-imm buf 10 10 16)
+         (emit-str-imm buf 10 +reg-thread+ +th-bind-ptr+)
          (emit-stur buf 12 11 1)
          (emit-b buf lp)
-         (asm-bind-label buf done)
-         (emit-str-imm buf 10 +reg-thread+ +th-bind-ptr+)))
+         (asm-bind-label buf done)))
 
       (:unbind-special
        ;; Pop AUX entries from th->bind_stack_ptr, restoring sym->value = old_val!
