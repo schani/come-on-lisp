@@ -4590,6 +4590,29 @@
     (check= (quotient -7/3 1/2) -5)
     (check (handler-case (progn (quotient 17 0) nil) (division-by-zero () t)))))
 
+(defun checked-simple-vector-read (a i)
+  (declare (type simple-vector a))
+  (aref a i))
+
+(defun checked-byte-write (i v)
+  (declare (type fixnum v))
+  (let ((a (make-array 1 :element-type '(unsigned-byte 8) :initial-element 0)))
+    (setf (aref a i) v)
+    (aref a i)))
+
+(defun checked-byte-store (a i value)
+  (declare (type (simple-array (unsigned-byte 8) (*)) a))
+  (setf (aref a i) value))
+
+(deftest specialized-vector-checks
+  (check (handler-case (progn (checked-simple-vector-read (vector 1) 1) nil) (type-error () t)))
+  (check (handler-case (progn (checked-byte-write 0 256) nil) (type-error () t)))
+  (check= (checked-byte-write 0 255) 255)
+  (let ((a (make-array 2 :element-type '(unsigned-byte 8) :initial-element 17)))
+    (dolist (args '((-1 1) (2 1) (1/2 1) (0 -1) (0 256) (0 3/2)))
+      (check (handler-case (progn (apply #'checked-byte-store a args) nil) (type-error () t))))
+    (check= (coerce a 'list) '(17 17))))
+
 (defun product-before-store (x y a observe)
   (declare (fixnum x y) (type (simple-array (unsigned-byte 8) (*)) a))
   (let ((v (* x y)))

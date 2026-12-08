@@ -2532,7 +2532,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                       (index (ir-emit fn bb :add-generic :args (list row (third vs)) :type :fixnum)))
                  (return-from try-compile-builtin
                    (values t (ir-emit fn bb :aref-generic :args (list data index)
-                                      :type (specialized-vec-element-type (second ty))) bb)))))))
+                                      :aux :unchecked :type (specialized-vec-element-type (second ty))) bb)))))))
        (when (or (= n 2) (and (= n 3) (eq op-sym 'cl:aref)))
          (multiple-value-bind (vs bb) (compile-args-list args env)
            (values t (ir-emit fn bb (if (= n 2) :aref-generic :aref2-generic)
@@ -2541,7 +2541,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (:%aset
        (when (= n 3)
          (multiple-value-bind (vs bb) (compile-args-list args env)
-           (ir-emit fn bb :aset-generic :args vs :has-dst nil)
+           (ir-emit fn bb :aset-generic :args vs :has-dst nil
+                    :aux (when (zerop (comp-env-safety env)) :unchecked))
            (values t (third vs) bb))))
       ((:vector-push :vector-pop)
        (when (and (member op-sym '(cl:vector-push cl:vector-pop))

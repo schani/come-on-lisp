@@ -1160,6 +1160,12 @@
 (defun %aset (array idx val)
   (col::%aset-slow array idx val))
 
+(defun %checked-vector-set (array idx val)
+  (%check-array-index idx (array-dimension array 0))
+  (let ((type (array-element-type array)))
+    (unless (typep val type) (%type-error val type)))
+  (col::%aset-slow array idx val))
+
 (defun col::%aset-slow (array idx val)
   (declare (optimize (speed 3) (safety 0))
            (type fixnum idx))
