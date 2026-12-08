@@ -4634,6 +4634,20 @@
             (sum-before-index most-positive-fixnum 1 #() (lambda (i) (throw 'observed i))))
           (1+ most-positive-fixnum)))
 
+(defstruct checked-left (a 0 :type fixnum))
+(defstruct (checked-child (:include checked-left (a 1)) (:conc-name checked-left-)) b)
+(defstruct checked-right b)
+(defun checked-left-write (x v) (setf (checked-left-a x) v))
+(defun checked-left-new (x) (make-checked-left :a x))
+(deftest structure-receiver-and-slot-types
+  (let ((r (make-checked-right :b 64)) (l (make-checked-left)))
+    (check (handler-case (progn (checked-left-a r) nil) (type-error () t)))
+    (check (handler-case (progn (checked-left-write r 7) nil) (type-error () t)))
+    (check (handler-case (progn (checked-left-write l :oops) nil) (type-error () t)))
+    (check (handler-case (progn (checked-left-new :oops) nil) (type-error () t)))
+    (check= (checked-left-a l) 0)
+    (check= (checked-left-a (make-checked-child)) 1)))
+
 (defun add-to-remainders (x) (list (+ 1 (rem x 2)) (+ 1 (mod x 2))))
 (deftest fractional-remainders (check= (add-to-remainders -3/2) '(-1/2 3/2)))
 
