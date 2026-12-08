@@ -6552,6 +6552,30 @@
     (check= (t-init-child-z (make-t-init-child :x nil)) 4)
     (check= (reverse *slot-init-order*) '(:override :z))))
 
+(deftest bulk-wide-file-output
+  (let* ((path "/tmp/col-test-bulk-wide-output.txt")
+         (text (make-string 150001 :element-type 'character :initial-element #\a)))
+    (dotimes (i 96) (setf (char text i) (code-char (+ 32 i))))
+    (dolist (i '(17 32769 65536 149997)) (setf (char text i) (code-char #x1f642)))
+    (setf (char text 149998) #\Newline)
+    (unwind-protect
+         (progn
+           (with-open-file (out path :direction :output :if-exists :supersede)
+             (write-char #\p out)
+             (dotimes (i 3) (write-sequence text out :start 2 :end 150000))
+             #+col (check= (%output-column out) 1)
+             (write-string "end" out)
+             (check= (file-position out) (+ 4 (* 3 (+ 149998 12)))))
+           (with-open-file (in path)
+             (check= (read-char in) #\p)
+             (let ((expected (subseq text 2 150000))
+                   (readback (make-string 149998)))
+               (dotimes (i 3)
+                 (check= (read-sequence readback in) (length readback))
+                 (check (string= readback expected))))
+             (check= (read-line in) "end")))
+      (when (probe-file path) (delete-file path)))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

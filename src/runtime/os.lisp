@@ -910,10 +910,8 @@
     (emit-cmp-imm buf 2 16)
     (emit-b-cond buf +cc-lo+ tail)
     (asm-bind-label buf loop)
-    (asm-emit32 buf #x3dc00060) ; ldr q0, [x3]
-    (asm-emit32 buf #x3dc00461) ; ldr q1, [x3, #16]
-    (asm-emit32 buf #x3dc00862) ; ldr q2, [x3, #32]
-    (asm-emit32 buf #x3dc00c63) ; ldr q3, [x3, #48]
+    (asm-emit32 buf #xad400460) ; ldp q0, q1, [x3]
+    (asm-emit32 buf #xad410c62) ; ldp q2, q3, [x3, #32]
     (asm-emit32 buf #x4ea11c04) ; orr v4.16b, v0.16b, v1.16b
     (asm-emit32 buf #x4ea31c45) ; orr v5.16b, v2.16b, v3.16b
     (asm-emit32 buf #x4ea51c84) ; orr v4.16b, v4.16b, v5.16b
@@ -921,12 +919,9 @@
     (asm-emit32 buf #x1e260089) ; fmov w9, s4
     (emit-cmp-imm buf 9 128)
     (emit-b-cond buf +cc-hs+ tail)
-    (asm-emit32 buf #x0e612800) ; xtn v0.4h, v0.4s
-    (asm-emit32 buf #x4e612820) ; xtn2 v0.8h, v1.4s
-    (asm-emit32 buf #x0e612842) ; xtn v2.4h, v2.4s
-    (asm-emit32 buf #x4e612862) ; xtn2 v2.8h, v3.4s
-    (asm-emit32 buf #x0e212800) ; xtn v0.8b, v0.8h
-    (asm-emit32 buf #x4e212840) ; xtn2 v0.16b, v2.8h
+    (asm-emit32 buf #x4e411800) ; uzp1 v0.8h, v0.8h, v1.8h
+    (asm-emit32 buf #x4e431842) ; uzp1 v2.8h, v2.8h, v3.8h
+    (asm-emit32 buf #x4e021800) ; uzp1 v0.16b, v0.16b, v2.16b
     (asm-emit32 buf #x3d800020) ; str q0, [x1]
     (emit-add-imm buf 1 1 16)
     (emit-add-imm buf 3 3 64)
