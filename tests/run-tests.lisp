@@ -2378,6 +2378,17 @@
                  (equal (arithmetic-error-operands c)
                         (if (= x 1d120) (list (* x x) x) (list x x)))))))))
 
+(deftest coerce-character-list
+  (dolist (n '(0 1 64 65 4096 4097))
+    (let* ((ch (code-char #x3a9)) (string (coerce (make-list n :initial-element ch) 'simple-string)))
+      (check= (length string) n)
+      (when (plusp n) (check= (char string (1- n)) ch))))
+  (dolist (bad (list nil "string" '(#\a)))
+    (check (handler-case (progn (coerce (list #\a bad #\z) 'string) nil)
+             (type-error (c) (eq (type-error-datum c) bad)))))
+  (check (handler-case (progn (coerce (cons #\a 1) 'string) nil)
+           (type-error () t))))
+
 (deftest full-string-order
   (let ((wide (make-string 2 :element-type 'character :initial-element #\a))
         (displaced (make-array 2 :element-type 'base-char :displaced-to

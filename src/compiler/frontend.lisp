@@ -1791,9 +1791,11 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
          (let ((base (eq kw :%alloc-base-string-for-overwrite)))
            (values t (ir-emit fn bb :alloc-wide-string-for-overwrite :args vs :aux base
                               :rep :tagged :type (if base :simple-bstring :simple-string)) bb))))
-      (:%short-list-vector
+      ((:%short-list-vector :%short-list-string)
        (multiple-value-bind (vs bb) (compile-args-list args env)
-         (values t (ir-emit fn bb :short-list-vector :args vs :rep :tagged :type :simple-vector) bb)))
+         (let ((stringp (eq kw :%short-list-string)))
+           (values t (ir-emit fn bb :short-list-vector :args vs :aux stringp :rep :tagged
+                              :type (if stringp :top :simple-vector)) bb))))
       (:%raw-u8-ref
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :raw-u8-ref :args vs :rep :tagged :type :fixnum) bb)))
