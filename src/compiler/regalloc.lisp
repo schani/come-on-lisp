@@ -49,7 +49,7 @@
       :logand-generic :logior-generic :logxor-generic
       :aref-generic :aref2-generic :aset-generic :checked-char :checked-unbox-char :checked-svset :length-generic
       :vector-push-extend :vector-push :vector-pop :checked-sym-val :check-array-axis :generic-minmax :mod-generic :abs-generic
-      :div-generic :sqrt-generic :alloc-list-vector :check-slot-type :check-structure :require-structure-match)
+      :div-generic :sqrt-generic :alloc-list-vector :check-slot-type :check-structure :require-structure-match :checked-i64-set)
      t)
     (otherwise nil)))
 

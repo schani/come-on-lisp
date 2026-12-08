@@ -5325,6 +5325,20 @@
           #+col (check= (fill-pointer v) 1)
           (setf (fill-pointer v) 1))))))
 
+(deftest checked-s64-store
+  (let ((store (compile nil '(lambda (array index value)
+                               (declare (type (simple-array (signed-byte 64) (*)) array))
+                               (setf (aref array index) value))))
+        (v (make-array 2 :element-type '(signed-byte 64) :initial-element 17)))
+    (dolist (x (list (- (ash 1 63)) -1 0 (1- (ash 1 63))))
+      (check= (funcall store v 1 x) x)
+      (check= (aref v 1) x))
+    (dolist (x (list (1- (- (ash 1 63))) (ash 1 63) :bad))
+      (check (handler-case (progn (funcall store v 0 x) nil) (type-error () t))))
+    (dolist (i (list -1 2 (ash 1 64) 1/2))
+      (check (handler-case (progn (funcall store v i 0) nil) (type-error () t))))
+    (check= (aref v 0) 17)))
+
 (deftest checked-svset-with-live-spills
   (let* ((vars (loop repeat 64 collect (gensym)))
          (fn (compile nil `(lambda (v items)

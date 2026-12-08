@@ -2652,16 +2652,17 @@
                                  (iv (if (eq aux :bounded-u32) (ensure-i64 val)
                                          (checked-index val (word-constant size) size))))
                             (push-i (if bytep :aset-u8-raw :aset-u32-raw) nil (list arr ii iv) nil)))
-                         ((:vec-f32 :vec-f64 :vec-i64 :checked-i64-vector :vec-i32)
+                         ((:vec-i64 :checked-i64-vector)
+                          (if (type-subtypep (ir-val-type val) :s64)
+                              (push-i :aset-i64-raw nil (list arr (vector-index arr idx aux) (ensure-word val)) nil)
+                              (push-i :checked-i64-set nil args nil)))
+                         ((:vec-f32 :vec-f64 :vec-i32)
                           (let ((ii (vector-index arr idx aux)))
                             (cond
                               ((and (eq at :vec-f32) (eq (ir-val-type val) :single-float))
                                (push-i :aset-f32-raw nil (list arr ii (ensure-f32 val)) nil))
                               ((and (eq at :vec-f64) (eq (ir-val-type val) :double-float))
                                (push-i :aset-f64-raw nil (list arr ii (ensure-f64 val)) nil))
-                              ((and (member at '(:vec-i64 :checked-i64-vector))
-                                    (type-subtypep (ir-val-type val) :s64))
-                               (push-i :aset-i64-raw nil (list arr ii (ensure-word val)) nil))
                               ((and (eq at :vec-i32) (ir-val-lo val) (ir-val-hi val)
                                     (<= (- (ash 1 31)) (ir-val-lo val) (ir-val-hi val) #x7fffffff))
                                (push-i :aset-i32-raw nil (list arr ii (ensure-i64 val)) nil))
@@ -3480,7 +3481,7 @@
                              :call :call-sym :call-self :call-local :call-c :call-c-f64
                              :apply-vec :tail-apply-vec :mv-call :mv-save-all :mv-restore-all
                              :div-generic :sqrt-generic :float-df-generic :rem-generic
-                             :key-lookup :progv-bind :unwind-push)
+                             :key-lookup :progv-bind :unwind-push :checked-i64-set)
                             (setf mem-alist nil))))
                        (when (eq op :check-array-axis)
                          (let* ((args (ir-insn-args insn))
