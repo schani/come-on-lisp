@@ -2348,6 +2348,22 @@
     (check= (funcall f 0) '(0.5d0 1.5d0))
     (check= (funcall f 7) '(7 8d0))))
 
+(deftest full-string-order
+  (let ((wide (make-string 2 :element-type 'character :initial-element #\a))
+        (displaced (make-array 2 :element-type 'base-char :displaced-to
+                               (coerce "cab" 'simple-base-string) :displaced-index-offset 1)))
+    (setf (char wide 1) #\z)
+    (check= (string< "ab" wide) 1)
+    (check= (string> wide displaced) 1)
+    (check= (string<= "" "") 0)
+    (check= (string>= displaced "ab") 2)
+    (check= (string/= :ab "A") 1)
+    (check (null (string-not-equal "aZ" wide)))
+    (check= (string-lessp "Ab" wide) 1)
+    (check= (string-not-greaterp wide "AZ") 2)
+    (check= (string-greaterp wide #\a) 1)
+    (check (null (string-not-lessp "ab" wide)))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
