@@ -4647,12 +4647,66 @@
            (check= (gethash (list p x) h) 9))
       (delete-package p))))
 
+(defstruct t-keyed value)
+(defun t-keyed-find (seq)
+  (declare (notinline t-keyed-value))
+  (find 1 seq :key #'t-keyed-value :test #'eq))
+(defun t-keyed-sort (seq)
+  (declare (notinline t-keyed-value))
+  (sort seq #'< :key #'t-keyed-value))
+
+(deftest redefined-sequence-key
+  (let* ((old (symbol-function 't-keyed-value))
+         (a (make-t-keyed :value 1)) (b (make-t-keyed :value -1)))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 't-keyed-value) (lambda (x) (- (funcall old x))))
+           (check (eq b (t-keyed-find (list a b))))
+           (check (eq a (aref (t-keyed-sort (vector b a)) 0))))
+      (setf (symbol-function 't-keyed-value) old))))
+
+(deftest specialized-sequence-writes
+  (dolist (type '(bit (unsigned-byte 7) (unsigned-byte 16) (signed-byte 8)
+                  single-float double-float))
+    (let* ((v (make-array 2 :element-type type :initial-element (if (subtypep type 'float) (coerce 0 type) 0)))
+           (bad (if (integerp (aref v 0)) (ash 1 32) 3)))
+      (check-type-error (replace v (list bad)))
+      (check-type-error (replace v (vector bad)))
+      (check-type-error (fill v bad))))
+  (let ((v (make-array 2 :element-type '(unsigned-byte 8))))
+    (check-type-error (fill v 256))))
+
+(deftest sequence-keyword-types
+  (let ((v (make-array 4 :initial-contents '(1 2 3 4) :fill-pointer t)))
+    (check-type-error (find 1 v :start (identity 0.0)))
+    (check-type-error (find-if #'oddp v :start (identity 0.0)))
+    (check-type-error (delete-if #'oddp v :from-end t :count (identity 1/2)))
+    (check-type-error (remove-if #'oddp v :count (identity 1/2)))
+    (check-equalp v #(1 2 3 4))))
+
 (deftest bounded-hash-table-size
   (dolist (bad '(-1 nil 1/2))
     (check-type-error (make-hash-table :size bad)))
   #+col
   (check (handler-case (progn (make-hash-table :size most-positive-fixnum) nil)
            (storage-condition () t))))
+
+(deftest map-into-arities
+  (check-equalp (map-into (vector nil nil) #'list) #(() ()))
+  (check-equalp (map-into (vector nil nil) #'list '(1 2 3) #(4 5)) #((1 4) (2 5)))
+  (check-equalp (map-into (vector nil nil) #'+ '(1 2) #(3 4) '(5) #(6 7)) #(15 nil)))
+
+#+col
+(deftest nested-notinline-concatenate
+  (let* ((expression '(length (concatenate 'string "a" "b")))
+         (fn (compile nil `(lambda ()
+                             (list ,expression
+                                   (locally (declare (notinline concatenate)) ,expression)))))
+         (original (symbol-function 'concatenate)))
+    (unwind-protect
+         (progn (setf (symbol-function 'concatenate) (lambda (&rest args) (declare (ignore args)) "abc"))
+                (check= (funcall fn) '(2 3)))
+      (setf (symbol-function 'concatenate) original))))
 
 ;;; Summary
 ;;; ----------------------------------------------------------------------------

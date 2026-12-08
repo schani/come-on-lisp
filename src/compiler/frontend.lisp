@@ -500,7 +500,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
     (let ((macs (comp-env-macros env))
           (fns (comp-env-fns env))
           (has-sm (env-has-symbol-macros-p env)))
-      (when (or macs fns has-sm)
+      (when (or macs fns has-sm (comp-env-notinline env))
         (let ((sm-alist nil)
               (mac-alist macs))
           (when has-sm
@@ -523,7 +523,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                     (push (cons fname nil) extra))))
               (when extra
                 (setf mac-alist (nconc (nreverse extra) mac-alist)))))
-          (list :%col-env nil mac-alist sm-alist))))))
+          (list :%col-env nil mac-alist sm-alist (comp-env-notinline env)))))))
 
 (defun expand-macro-for-compilation (expander form env)
   (let ((macro-env (comp-env->macro-env env)))
@@ -803,14 +803,19 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                   (and (not (eq op (car form))) (env-notinline-p env (car form))))
         (let ((cmf (cl:compiler-macro-function op)))
           (when cmf
-            (let* ((cell *compiler-macro-cache*)
-                   (ht (and cell (car cell))))
+            (let* ((macro-env (comp-env->macro-env env))
+                   (cache *compiler-macro-cache*)
+                   (cell (if (and cache macro-env)
+                             (cdr (or (assoc macro-env (cdr cache) :test #'equal)
+                                      (car (push (list macro-env nil) (cdr cache)))))
+                             cache))
+                   (ht (car cell)))
               (when ht
                 (multiple-value-bind (cached hit) (gethash form ht)
                   (when hit
                     (return-from try-compiler-macroexpand
                       (if (eq cached form) (values form nil) (values cached t))))))
-              (let ((expanded (funcall cmf form (comp-env->macro-env env))))
+              (let ((expanded (funcall cmf form macro-env)))
                 (when cell
                   (unless ht
                     (setf ht (make-hash-table :test 'eq)
@@ -2785,8 +2790,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (:find
        (when (and (eq op-sym 'cl:find) (>= n 4) (evenp n) (<= n 6)
                   (not (member (ir-func-name fn)
-                               '(cl:find col::%find-eq col::%find-key-eq col::%find-key-equal
-                                 col::%find-slot-eq col::%find-slot-equal))))
+                               '(cl:find col::%find-eq col::%find-key-eq col::%find-key-equal))))
          (let ((test-kind nil)
                (has-test nil)
                (key-form nil)
@@ -2813,52 +2817,24 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                          :aux 'col::%find-eq :rep :tagged :type :top)
                               bb)))))
                (t
-                (let* ((ksym (const-fn-sym key-form env))
-                       (acc-entry (and ksym (gethash ksym *compile-struct-accessors*))))
-                  (if acc-entry
-                      (let ((helper (if (eq test-kind :eq) 'col::%find-slot-eq 'col::%find-slot-equal)))
-                        (multiple-value-bind (vs bb) (compile-args-list (list (first args) (second args)) env)
-                          (let* ((sym-v (emit-const-literal fn bb helper))
-                                 (idx-v (emit-const-literal fn bb (car acc-entry)))
-                                 (call-op (if tail-p :tail-call-sym :call-sym)))
-                            (values t (ir-emit fn bb call-op
-                                               :args (list sym-v (first vs) (second vs) idx-v)
-                                               :aux helper :rep :tagged :type :top)
-                                    bb))))
-                      (let ((helper (if (eq test-kind :eq) 'col::%find-key-eq 'col::%find-key-equal)))
-                        (multiple-value-bind (vs bb)
-                            (compile-args-list (list (first args) (second args) key-form) env)
-                          (let* ((sym-v (emit-const-literal fn bb helper))
-                                 (call-op (if tail-p :tail-call-sym :call-sym)))
-                            (values t (ir-emit fn bb call-op
-                                               :args (list sym-v (first vs) (second vs) (third vs))
-                                               :aux helper :rep :tagged :type :top)
-                                    bb))))))))))))
+                (let ((helper (if (eq test-kind :eq) 'col::%find-key-eq 'col::%find-key-equal)))
+                  (multiple-value-bind (vs bb)
+                      (compile-args-list (list (first args) (second args) key-form) env)
+                    (let* ((sym-v (emit-const-literal fn bb helper))
+                           (call-op (if tail-p :tail-call-sym :call-sym)))
+                      (values t (ir-emit fn bb call-op
+                                         :args (cons sym-v vs)
+                                         :aux helper :rep :tagged :type :top)
+                              bb))))))))))
       ((:sort :stable-sort)
-       (when (and (member op-sym '(cl:sort cl:stable-sort))
-                  (not (member (ir-func-name fn) '(cl:sort cl:stable-sort col::%sort2 col::%sort-slot-lt))))
-         (cond
-           ((= n 2)
-            (multiple-value-bind (vs bb) (compile-args-list args env)
-              (let* ((sym-v (emit-const-literal fn bb 'col::%sort2))
-                     (call-op (if tail-p :tail-call-sym :call-sym)))
-                (values t (ir-emit fn bb call-op
-                                   :args (list sym-v (first vs) (second vs))
-                                   :aux 'col::%sort2 :rep :tagged :type :top)
-                        bb))))
-           ((and (= n 4) (eq (third args) :key)
-                 (eq (const-fn-sym (second args) env) 'cl:<))
-            (let* ((ksym (const-fn-sym (fourth args) env))
-                   (acc-entry (and ksym (gethash ksym *compile-struct-accessors*))))
-              (when acc-entry
-                (multiple-value-bind (vs bb) (compile-args-list (list (first args)) env)
-                  (let* ((sym-v (emit-const-literal fn bb 'col::%sort-slot-lt))
-                         (idx-v (emit-const-literal fn bb (car acc-entry)))
-                         (call-op (if tail-p :tail-call-sym :call-sym)))
-                    (values t (ir-emit fn bb call-op
-                                       :args (list sym-v (first vs) idx-v)
-                                       :aux 'col::%sort-slot-lt :rep :tagged :type :top)
-                            bb)))))))))
+       (when (and (member op-sym '(cl:sort cl:stable-sort)) (= n 2)
+                  (not (member (ir-func-name fn) '(cl:sort cl:stable-sort col::%sort2))))
+         (multiple-value-bind (vs bb) (compile-args-list args env)
+           (let* ((sym-v (emit-const-literal fn bb 'col::%sort2))
+                  (call-op (if tail-p :tail-call-sym :call-sym)))
+             (values t (ir-emit fn bb call-op :args (cons sym-v vs)
+                                :aux 'col::%sort2 :rep :tagged :type :top)
+                     bb)))))
       ((:every :some :find-if :remove-if)
        (when (and (= n 2)
                   (member op-sym '(cl:every cl:some cl:find-if cl:remove-if))
