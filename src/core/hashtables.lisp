@@ -212,6 +212,15 @@
   `(%fixnum-logxor (%hash-numeric-part (%obj-ref ,obj 0))
                    (%hash-numeric-part (%obj-ref ,obj 1))))
 
+(defvar *identity-hashes* nil)
+
+(defun %stable-identity-hash (object)
+  (unless *identity-hashes*
+    (setq *identity-hashes* (make-hash-table :test 'eq :weakness :key)))
+  (or (gethash object *identity-hashes*)
+      (setf (gethash object *identity-hashes*)
+            (%mix-hash (%obj-bits object)))))
+
 (defun %sxhash-depth (obj depth)
   (declare (optimize (speed 3) (safety 0))
            (type fixnum depth))
@@ -248,19 +257,13 @@
     ((bignump obj) (%hash-bignum obj))
     ((or (ratiop obj) (complexp obj)) (%hash-number-pair obj))
     ((bit-vector-p obj) (%bit-vector-hash obj))
-    ((packagep obj) (%hash-string (%obj-ref obj 0) nil))
+    ((packagep obj) (%stable-identity-hash obj))
     ((%instancep obj)
-     (let* ((lay (%inst-layout obj))
-            (lh (if (and (simple-vector-p lay) (> (%hdr-data lay) 0))
-                    (let ((tag (%svref lay 0)))
-                      (cond
-                        ((eq tag :%clos-class)
-                         (let ((nm (and (> (%hdr-data lay) 1) (%svref lay 1))))
-                           (if (symbolp nm) (%hash-simple-string (%sym-name nm)) 131)))
-                        ((symbolp tag) (%hash-simple-string (%sym-name tag)))
-                        (t 97)))
-                    97)))
-       (%mix-hash (logxor lh (%hdr-data obj)))))
+     (let ((layout (%inst-layout obj)))
+       (if (and (simple-vector-p layout) (> (%hdr-data layout) 0) (symbolp (%svref layout 0))
+                (not (eq (%svref layout 0) :%clos-class)))
+           (%mix-hash (logxor (%hash-simple-string (%sym-name (%svref layout 0))) (%hdr-data obj)))
+           (%stable-identity-hash obj))))
     ((functionp obj) 5381)
     ((%otherp obj) (%mix-hash (+ (* (%widetag-of obj) 997) (%hdr-data obj))))
     (t 42)))
@@ -409,6 +412,11 @@
 ;;;   slot 11: weak-table GC epoch, or strong EQUAL long-string hash window
 ;;; ============================================================================
 
+(defun %double-hash-capacity (capacity)
+  (when (>= capacity (ash array-dimension-limit -1))
+    (error 'storage-condition))
+  (+ capacity capacity))
+
 (defun %next-pow2 (n)
   (declare (optimize (speed 3) (safety 0))
            (type fixnum n))
@@ -434,6 +442,7 @@
 (defun col::%make-ht-fast (tn size)
   (declare (optimize (speed 3) (safety 0))
            (type fixnum size))
+  (when (> size (ash array-dimension-limit -2)) (error 'storage-condition))
   (let* ((cap (cond ((<= size 8) 8)
                     ((<= size 16) 16)
                     (t (%next-pow2 (+ size size)))))
@@ -459,6 +468,8 @@
     ht))
 
 (defun make-hash-table (&key (test 'eql) (size 8) (rehash-size 2.0) (rehash-threshold 0.7) weakness)
+  (unless (typep size '(integer 0)) (%type-error size '(integer 0)))
+  (when (> size most-positive-fixnum) (error 'storage-condition))
   (let ((mode (ecase weakness ((nil) nil) (:key 1) (:value 2)
                          (:key-and-value 3) (:key-or-value 4)))
         (ht (col::%make-ht-fast (%normalize-ht-test test) size)))
@@ -693,7 +704,8 @@
     `(let ((,tn ,test) (,obj ,key))
        (cond
          ((eq ,tn 'eq) t)
-         ((or (eq ,tn 'eql) (consp ,obj) (%fixnump ,obj)) nil)
+         ((eq ,tn 'eql) (not (or (numberp ,obj) (characterp ,obj))))
+         ((or (consp ,obj) (%fixnump ,obj)) nil)
          ((%otherp ,obj)
           (let ((tag (%widetag-of ,obj)))
             (declare (fixnum tag))
@@ -808,7 +820,7 @@
             (when (>= (1+ (%obj-ref ht 2)) (%obj-ref ht 9))
               (let ((cap (%hdr-data keys)))
                 (setq keys (%weak-ht-rehash ht (if (< (* 2 (%obj-ref ht 1)) cap)
-                                                   cap (* 2 cap))))))
+                                                   cap (%double-hash-capacity cap))))))
             (multiple-value-bind (slot existing unused) (%weak-ht-probe keys test key)
               (declare (ignore existing))
               (%inst-set new 0 key)
@@ -1335,7 +1347,7 @@
 (defun %ht-set-grow (val key ht cap)
   (declare (optimize (speed 3) (safety 0)) (fixnum cap))
   ;; Grow when a same-size rehash would soon have to copy these live keys again.
-  (%ht-rehash ht (if (< (* 3 (the fixnum (%obj-ref ht 1))) cap) cap (* cap 2)))
+  (%ht-rehash ht (if (< (* 3 (the fixnum (%obj-ref ht 1))) cap) cap (%double-hash-capacity cap)))
   (col::%ht-set val key ht))
 
 (defmacro %define-ht-structural-setter (name probe)
@@ -1415,7 +1427,7 @@
        (declare (type fixnum used))
        (when (>= (+ used 1) (the fixnum (%obj-ref ht 9)))
          (let* ((cnt (%obj-ref ht 1))
-                (new-cap (if (< (* cnt 2) cap) cap (* cap 2))))
+                (new-cap (if (< (* cnt 2) cap) cap (%double-hash-capacity cap))))
            (declare (type fixnum cnt new-cap))
            (%ht-rehash ht new-cap)
            (setq keys (%obj-ref ht 3)

@@ -518,8 +518,7 @@
               (%circle-scan (car tail) table (1+ level))))
            ((and (arrayp obj) (not (stringp obj)) (not (bit-vector-p obj))
                  (eq (array-element-type obj) t)
-                 (not (and (simple-vector-p obj) (> (length obj) 0)
-                           (member (svref obj 0) '(:%clos-class :%clos-method :%clos-slot-def :%clos-eql-spec)))))
+                 (not (and (fboundp '%clos-vector-metaobject-p) (%clos-vector-metaobject-p obj))))
             (when *print-array*
               (let* ((dims (array-dimensions obj)) (element-level (+ level (length dims))))
                 (when (or (null *print-level*) (<= element-level *print-level*))
@@ -726,8 +725,7 @@
                  (dotimes (i (length obj))
                    (write-char (if (= (bit obj i) 0) #\0 #\1) stream)))))
          (write-string "#<BIT-VECTOR>" stream)))
-    ((and (simple-vector-p obj) (> (length obj) 0)
-          (member (svref obj 0) '(:%clos-class :%clos-method :%clos-slot-def :%clos-eql-spec)))
+    ((and (fboundp '%clos-vector-metaobject-p) (%clos-vector-metaobject-p obj))
      (if *print-object-hook*
          (funcall *print-object-hook* obj stream)
          (write-string "#<METAOBJECT>" stream)))

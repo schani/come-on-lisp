@@ -5249,6 +5249,173 @@
               (random (progn (push :bound order) limit) (progn (push :state order) copy)))
       (check= order '(:state :bound :bound)))))
 
+(defstruct (t-checked-pair (:constructor make-t-checked-pair (&key x y))
+                           (:constructor t-checked-boa (x y)))
+  (x 0 :type fixnum) y)
+(defstruct (t-checked-child (:include t-checked-pair)) z)
+(defstruct t-other-pair x y)
+(defclass t-key-class () ())
+(defclass t-key-class-2 () ())
+
+(defmacro check-type-error (form)
+  `(check (handler-case (progn ,form nil) (type-error () t))))
+
+(defstruct (t-shared-parent (:conc-name t-shared-)) (x 1 :type fixnum))
+(defstruct (t-shared-child (:include t-shared-parent (x 2)) (:conc-name t-shared-)) y)
+
+(deftest checked-structure-operations
+  (check= (t-shared-x (make-t-shared-parent)) 1)
+  (check= (t-shared-x (make-t-shared-child)) 2)
+  (check-type-error (make-t-shared-child :x (identity :bad)))
+  (let* ((child (make-t-checked-child :x 3 :z 4))
+         (copy (copy-t-checked-pair child))
+         (other (make-t-other-pair :x 7)))
+    (check (t-checked-child-p copy))
+    (check= (t-checked-child-z copy) 4)
+    (setf (t-checked-pair-x copy) 8)
+    (check= (t-checked-pair-x child) 3)
+    (check-type-error (copy-t-checked-pair (make-instance 't-key-class)))
+    (check-type-error (copy-t-checked-pair other))
+    (check-type-error (funcall (symbol-function 't-checked-pair-x) other))
+    (check-type-error (funcall (fdefinition '(setf t-checked-pair-x)) 5 other))
+    (check= (t-other-pair-x other) 7)
+    (check-type-error (setf (t-checked-pair-x child) (identity :bad)))
+    (check-type-error (make-t-checked-pair :x (identity :bad)))
+    (check-type-error (t-checked-boa (identity :bad) 2))))
+
+(deftest hash-mutable-identity
+  (let ((s (copy-seq "abc")) (h (make-hash-table)))
+    (setf (gethash s h) 7 (char s 0) #\b)
+    (check= (gethash s h) 7)
+    (dotimes (i 64) (setf (gethash i h) i))
+    #+col (col:gc)
+    (check (remhash s h))
+    (check= (hash-table-count h) 64))
+  (let* ((p (make-package "T-RENAME-HASH"))
+         (x (make-instance 't-key-class))
+         (h (make-hash-table :test 'equal))
+         (hp (sxhash p)) (hx (sxhash x)))
+    (unwind-protect
+         (progn
+           (setf (gethash (list p x) h) 9)
+           (rename-package p "T-RENAMED-HASH")
+           (change-class x 't-key-class-2)
+           #+col (col:gc)
+           (check= hp (sxhash p))
+           (check= hx (sxhash x))
+           (check= (gethash (list p x) h) 9))
+      (delete-package p))))
+
+(defstruct t-keyed value)
+(defun t-keyed-find (seq)
+  (declare (notinline t-keyed-value))
+  (find 1 seq :key #'t-keyed-value :test #'eq))
+(defun t-keyed-sort (seq)
+  (declare (notinline t-keyed-value))
+  (sort seq #'< :key #'t-keyed-value))
+
+(deftest redefined-sequence-key
+  (let* ((old (symbol-function 't-keyed-value))
+         (a (make-t-keyed :value 1)) (b (make-t-keyed :value -1)))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 't-keyed-value) (lambda (x) (- (funcall old x))))
+           (check (eq b (t-keyed-find (list a b))))
+           (check (eq a (aref (t-keyed-sort (vector b a)) 0))))
+      (setf (symbol-function 't-keyed-value) old))))
+
+(deftest specialized-sequence-writes
+  (dolist (type '(bit (unsigned-byte 7) (unsigned-byte 16) (signed-byte 8)
+                  single-float double-float))
+    (let* ((v (make-array 2 :element-type type :initial-element (if (subtypep type 'float) (coerce 0 type) 0)))
+           (bad (if (integerp (aref v 0)) (ash 1 32) 3)))
+      (check-type-error (replace v (list bad)))
+      (check-type-error (replace v (vector bad)))
+      (check-type-error (fill v bad))))
+  (let ((v (make-array 2 :element-type '(unsigned-byte 8))))
+    (check-type-error (fill v 256))))
+
+(defgeneric t-vector-method (x))
+(defmethod t-vector-method ((x vector)) :vector)
+(defmethod t-vector-method (x) :other)
+(deftest vector-metaobject-dispatch
+  (dolist (v (list (vector :%clos-eql-spec 42)
+                   (make-array 12 :initial-element :%clos-slot-def)
+                   (make-array 19 :initial-element :%clos-class)))
+    (check (eq (t-vector-method v) :vector))
+    (check-equalp (read-from-string (write-to-string v :circle t)) v)))
+
+#+col
+(deftest serialized-vector-metaobjects
+  (let* ((specializer (col-mop:intern-eql-specializer 42))
+         (writer (col-comp::make-fasl-writer)))
+    (col-comp::fw-write-obj writer (vector specializer (copy-seq specializer)))
+    (let* ((bytes (copy-seq (col-comp::fasl-writer-buf writer)))
+           (loaded (col-comp::fr-read-obj (col-comp::make-fasl-reader :bytes bytes :len (length bytes)))))
+      (check (typep (aref loaded 0) 'col-mop:eql-specializer))
+      (check= (col-mop:eql-specializer-object (aref loaded 0)) 42)
+      (check (eq (class-of (aref loaded 1)) (find-class 'vector))))))
+
+(deftest sequence-keyword-types
+  (let ((v (make-array 4 :initial-contents '(1 2 3 4) :fill-pointer t)))
+    (check-type-error (find 1 v :start (identity 0.0)))
+    (check-type-error (find-if #'oddp v :start (identity 0.0)))
+    (check-type-error (delete-if #'oddp v :from-end t :count (identity 1/2)))
+    (check-type-error (remove-if #'oddp v :count (identity 1/2)))
+    (check-equalp v #(1 2 3 4))))
+
+(deftest bounded-hash-table-size
+  (dolist (bad '(-1 nil 1/2))
+    (check-type-error (make-hash-table :size bad)))
+  #+col
+  (check (handler-case (progn (make-hash-table :size most-positive-fixnum) nil)
+           (storage-condition () t))))
+
+(deftest bignum-nthcdr
+  (let* ((cycle (list 1 2 3)) (list (cons 0 cycle)) (n (1+ most-positive-fixnum)))
+    (setf (cdr (last cycle)) cycle)
+    (check (eq (nthcdr n list) (nthcdr (mod (1- n) 3) cycle)))))
+
+(deftest map-into-arities
+  (check-equalp (map-into (vector nil nil) #'1+ '(1)) #(2 nil))
+  (check-type-error (map-into (vector nil) #'car (vector 1)))
+  (check-equalp (map-into (vector nil nil) #'list) #(() ()))
+  (check-equalp (map-into (vector nil nil) #'list '(1 2 3) #(4 5)) #((1 4) (2 5)))
+  (check-equalp (map-into (vector nil nil) #'+ '(1 2) #(3 4) '(5) #(6 7)) #(15 nil)))
+
+(defgeneric t-optional-next (x &optional y))
+(defmethod t-optional-next ((x integer) &optional y) (declare (ignore y)) (call-next-method))
+(defmethod no-next-method ((gf (eql #'t-optional-next)) method &rest args)
+  (list method args))
+(deftest optional-no-next-method
+  (let* ((method (find-method #'t-optional-next nil (list (find-class 'integer))))
+         (expected (list method '(3 4))))
+    (check= (t-optional-next 3 4) expected)
+    #+col (check= (funcall (col-mop:method-function method) '(3 4) nil) expected)))
+
+#+col
+(deftest nested-notinline-concatenate
+  (let* ((expression '(length (concatenate 'string "a" "b")))
+         (fn (compile nil `(lambda ()
+                             (list ,expression
+                                   (locally (declare (notinline concatenate)) ,expression)))))
+         (original (symbol-function 'concatenate)))
+    (unwind-protect
+         (progn (setf (symbol-function 'concatenate) (lambda (&rest args) (declare (ignore args)) "abc"))
+                (check= (funcall fn) '(2 3)))
+      (setf (symbol-function 'concatenate) original))))
+
+(defvar obj :outside)
+(defclass t-special-initform () ((x :initform obj)))
+(defun t-special-construct () (make-instance 't-special-initform))
+(deftest constructor-special-hygiene
+  (dotimes (i 5) (check (eq (slot-value (t-special-construct) 'x) :outside))))
+
+(defvar a :outer)
+(deftest subst-special-hygiene
+  (check= (subst-if :new (lambda (x) (and (eql x 2) (eq a :outer))) '(1 . 2))
+          '(1 . :new)))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
