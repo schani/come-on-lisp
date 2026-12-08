@@ -14,7 +14,7 @@
 (defvar *jit-struct-setters* (make-hash-table :test 'eq))
 (defvar *jit-struct-constructors* (make-hash-table :test 'eq))
 (defvar *jit-key-fast-fns* (make-hash-table :test 'eq))
-(defvar *jit-code-bytes* (make-hash-table :test 'eq))
+(defvar *jit-code-bytes* (make-hash-table :test 'eq :weakness :key))
 
 #+col
 (defun jit-materialize-code (unit)

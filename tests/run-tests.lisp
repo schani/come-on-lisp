@@ -4627,6 +4627,26 @@
     (check-equalp v #(nil :value))))
 
 #+col
+(deftest fasl-truncation
+  (flet ((reader (bytes)
+           (col-comp::make-fasl-reader
+            :bytes (coerce bytes '(simple-array (unsigned-byte 8) (*)))
+            :len (length bytes))))
+    (dolist (bytes '(() (2 1) (9 0 0 0 0 2 0 0 0 65)
+                     (10 0 0 0 0 1 0 0 0 65)
+                     (20 0 0 0 0 0 0 0 0 0 8 0 0 0)))
+      (check (handler-case (progn (col-comp::fr-read-obj (reader bytes)) nil)
+               (error () t)))))
+  (let ((path "/tmp/col-test-missing-fasl-end"))
+    (unwind-protect
+         (progn
+           (with-open-file (out path :element-type '(unsigned-byte 8)
+                                :direction :output :if-exists :supersede)
+             (map nil (lambda (ch) (write-byte (char-code ch) out)) "COLFASL1"))
+           (check (handler-case (progn (col-comp::jit-load-fasl path) nil) (error () t))))
+      (delete-file path))))
+
+#+col
 (deftest buffered-utf8-scalar-limits
   (let ((path "/tmp/col-test-utf8-scalar-limits")
         (octets '(#xc0 #xaf #xe0 #x9f #xbf #xed #xa0 #x80
@@ -4731,6 +4751,16 @@
                        (list (aref v 0) (aref v 1) i))) '(11 20 0))
       (check= (eval `(let ((q (list nil)) (n 0))
                        (list ,(expand '(setf (car q) (incf n))) q n))) '(1 (1) 1)))))
+
+#+col
+(deftest weak-disassembly-cache
+  (check= (col:hash-table-weakness col-comp::*jit-code-bytes*) :key)
+  (let* ((col-comp::*jit-code-bytes* (make-hash-table :test 'eq :weakness :key))
+         (live (compile nil '(lambda () :live))))
+    (dotimes (i 16) (compile nil `(lambda () ,i)))
+    (gc :full t)
+    (check (gethash (%obj-ref live 1) col-comp::*jit-code-bytes*))
+    (check= (hash-table-count col-comp::*jit-code-bytes*) 1)))
 
 #+col
 (deftest macho-multipage-imports
