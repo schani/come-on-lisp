@@ -6061,7 +6061,7 @@ must materialize (x0=val, x6=1) before branching."
                     (setf last-alloc j)
                     (incf j))
                    ((or (case iop ((:const-nil :const-t :const-tagged :const-i64
-                                     :inst-ref :inst-set :unbox-f64 :fadd :fsub) t) (otherwise nil))
+                                     :inst-ref :inst-set :unbox-f64) t) (otherwise nil))
                         (and (eq iop :const-pool)
                              (integerp (ir-insn-aux ins))
                              (<= (the fixnum (ir-insn-aux ins)) 4091)))

@@ -3150,10 +3150,6 @@
                           (setf (ir-insn-op insn) (if masked :br-mask :br-cmp)
                                 (ir-insn-args insn) operands
                                 (ir-insn-aux insn) (list test then-bb else-bb))))
-                       (:fcmp-bool
-                        (setf (ir-insn-op insn) :br-fcmp
-                              (ir-insn-args insn) (ir-insn-args def)
-                              (ir-insn-aux insn) (list (ir-insn-aux def) then-bb else-bb)))
                        (:eq
                         (setf (ir-insn-op insn) :br-cmp
                               (ir-insn-args insn) (ir-insn-args def)
@@ -3186,12 +3182,13 @@
                         (setf (ir-insn-op insn) :br-tag (ir-insn-args insn) (ir-insn-args def)
                               (ir-insn-aux insn) (list (if (eq (ir-insn-op def) :subtag-eq) :subtag :widetag)
                                                        then-bb else-bb (ir-insn-aux def))))
-                       (:cmp-generic
+                       ((:cmp-generic :fcmp-bool)
                         (when (and can-kill (= (aref use-counts (ir-val-id cond-v)) 1)
                                    (eq (ir-insn-block def) bb)
                                    (let ((pos (- (length (ir-block-insns bb)) (length nullp-chain) 2)))
                                      (and (>= pos 0) (eq (aref (ir-block-insns bb) pos) def))))
-                          (setf (ir-insn-op insn) :br-cmp-generic
+                          (setf (ir-insn-op insn) (if (eq (ir-insn-op def) :fcmp-bool)
+                                                      :br-fcmp :br-cmp-generic)
                                 (ir-insn-args insn) (ir-insn-args def)
                                 (ir-insn-aux insn) (list (ir-insn-aux def) then-bb else-bb)
                                 (ir-insn-dead-p def) t)

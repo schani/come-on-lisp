@@ -2209,6 +2209,18 @@
 (defstruct pt (x 0) (y 0))
 (defstruct (pt3 (:include pt)) (z 0))
 
+#+col
+(deftest allocation-before-floating-point-trap
+  (let ((p (make-pt))
+        (publish (compile nil '(lambda (p x)
+                                 (declare (double-float x))
+                                 (%inst-set p 0 (list :before))
+                                 (list (+ x x))))))
+    (check (handler-case (progn (funcall publish p most-positive-double-float) nil)
+             (floating-point-overflow () t)))
+    (col:gc :full t)
+    (check= (pt-x p) '(:before))))
+
 (deftest structs-and-inheritance
   (let ((p (make-pt3 :x 1 :y 2 :z 3)))
     (check (pt3-p p))
