@@ -773,6 +773,15 @@
     (check (eq v (stable-sort v #'< :key #'car)))
     (check-equalp v #((0 . d) (1 . b) (1 . e) (2 . a) (2 . c)))))
 
+(deftest list-sort-runs
+  (let* ((groups '(2 1 2 0 1))
+         (items (loop for group in groups for start from 0 by 10
+                      nconc (loop for i from start below (+ start 10)
+                                  collect (cons group i))))
+         (expected (loop for group from 0 to 2
+                         nconc (remove-if-not (lambda (x) (= (car x) group)) items))))
+    (check= (stable-sort items #'< :key #'car) expected)))
+
 (deftest string-case-ranges
   (let* ((s (make-array 9 :element-type 'character :initial-contents "xáBC-2fOo"))
          (view (make-array 8 :element-type 'character :displaced-to s :displaced-index-offset 1
@@ -969,6 +978,94 @@
     (clrhash ht)
     (check= (hash-table-count ht) 0)))
 
+(defstruct hash-identity-struct payload)
+(defclass hash-identity-object () ())
+
+(deftest address-hashed-keys
+  (dolist (test '(equal equalp))
+    (dolist (weakness '(nil :key))
+      (let ((table (make-hash-table :test test :weakness weakness))
+            (keys nil))
+        (dotimes (i 32)
+          (push (make-instance 'hash-identity-object) keys)
+          (push (let ((n i)) (lambda () n)) keys)
+          (when (eq test 'equal)
+            (push (vector i) keys)
+            (push (make-array 1 :element-type '(unsigned-byte 8) :initial-element i) keys)
+            (push (make-array 1 :adjustable t :initial-element i) keys)
+            (push (make-hash-identity-struct :payload i) keys)
+            (push (make-hash-table) keys)))
+        (setf (gethash "String" table) :string)
+        (when (eq test 'equalp)
+          (let ((structure (make-hash-identity-struct :payload "X"))
+                (nested (make-hash-table)))
+            (setf (gethash :value nested) "Y"
+                  (gethash structure table) :structure
+                  (gethash nested table) :table)
+            (push structure keys)
+            (push nested keys)))
+        (let ((i 0))
+          (dolist (k keys) (setf (gethash k table) (incf i))))
+        (col:gc)
+        (let ((i 0))
+          (dolist (k keys) (check= (gethash k table) (incf i))))
+        (col:gc :full t)
+        (let ((i 0))
+          (dolist (k keys)
+            (check= (gethash k table) (incf i))
+            (setf (gethash k table) (- i))
+            (check= (gethash k table) (- i))))
+        (when (eq test 'equalp)
+          (check= (gethash (make-hash-identity-struct :payload "x") table) -2)
+          (let ((nested (make-hash-table)))
+            (setf (gethash :value nested) "y")
+            (check= (gethash nested table) -1)))
+        (check (not (nth-value 1 (gethash (make-instance 'hash-identity-object) table))))
+        (col:gc :full t)
+        (dolist (k keys)
+          (check (remhash k table))
+          (check (not (remhash k table))))
+        (when weakness (setf (gethash "String" table) :string))
+        (check= (gethash (copy-seq "String") table) :string)
+        (clrhash table)
+        (setf (gethash (car keys) table) :reused)
+        (check= (gethash (car keys) table) :reused)))))
+
+(deftest equal-cons-hash-keys
+  (let ((table (make-hash-table :test 'equal)) (vector (vector 1)))
+    (setf (gethash vector table) :vector
+          (gethash (list vector "key") table) :list)
+    (col:gc :full t)
+    (check= (gethash vector table) :vector)
+    (check= (gethash (list vector (copy-seq "key")) table) :list)
+    (check (not (gethash (list (copy-seq vector) "key") table)))
+    (check (remhash (list vector "key") table))
+    (check= (hash-table-count table) 1)))
+
+(deftest fixnum-hash-tombstones
+  (let ((table (make-hash-table)))
+    (setf (gethash 0 table) :zero (gethash 8 table) :eight)
+    (check (remhash 0 table))
+    (setf (gethash 8 table) :updated (gethash 16 table) :sixteen)
+    (check= (gethash 8 table) :updated)
+    (check= (gethash 16 table) :sixteen)
+    (check= (hash-table-count table) 2)))
+
+(deftest maphash-inline-callback
+  (let ((table (make-hash-table)) (visited nil))
+    (setf (gethash 1 table) :one (gethash 2 table) nil)
+    (check (member (block nil
+                     (maphash (lambda (k v) (declare (ignore v)) (return k)) table))
+                   '(1 2)))
+    (check= (maphash (lambda (k v)
+                       (push (list k v) visited)
+                       (remhash k table))
+                     table)
+            nil)
+    (check (member '(1 :one) visited :test #'equal))
+    (check (member '(2 nil) visited :test #'equal))
+    (check= (hash-table-count table) 0)))
+
 (deftest string-and-bignum-hash-keys
   (let* ((wide (make-array 6 :element-type 'character :initial-contents "_ABC!_"))
          (view (make-array 4 :element-type 'character :displaced-to wide :displaced-index-offset 1
@@ -982,10 +1079,25 @@
     (setf (gethash view equal) 1
           (gethash "Ábc" equalp) 2)
     (check= (gethash base equal) 1)
+    (setf (gethash base equal) 3)
+    (check= (gethash view equal) 3)
+    (check= (hash-table-count equal) 1)
+    (check (remhash base equal))
+    (check (not (nth-value 1 (gethash view equal))))
     (check= (gethash "áBC" equalp) 2)
     (check= (gethash #(#\á #\B #\C) equalp) 2)
     (check (remhash #(#\Á #\b #\c) equalp))
     (check= (hash-table-count equalp) 0))
+  (let ((table (make-hash-table :test 'equalp)))
+    (setf (gethash #(#\a #\Z) table) nil
+          (gethash "Á×÷" table) 1
+          (gethash "" table) 2)
+    (multiple-value-bind (value present) (gethash "Az" table :missing)
+      (check (and (null value) present)))
+    (check= (gethash "á×÷" table) 1)
+    (check= (gethash (copy-seq "") table) 2)
+    (check (remhash "Á×÷" table))
+    (check= (gethash "á×÷" table :missing) :missing))
   (let ((ht (make-hash-table))
         (base (expt 2 95)))
     (setf (gethash (+ base 13) ht) :positive
@@ -1020,6 +1132,28 @@
     (check= (get g1 :color) :blue)
     (remprop g1 :color)
     (check= (get g1 :color) nil)))
+
+(deftest literal-package-cache
+  (flet ((lookup () (find-package "COL-CACHE-NICK")))
+    (check (null (lookup)))
+    (let ((p (make-package "COL-CACHE-A" :nicknames '("COL-CACHE-NICK") :use nil))
+          (q (make-package "COL-CACHE-B" :use nil)))
+      (unwind-protect
+          (progn
+            (check (eq (lookup) p))
+            (col:add-package-local-nickname "COL-CACHE-NICK" q p)
+            (let ((*package* p))
+              (check (eq (lookup) q)))
+            (col:remove-package-local-nickname "COL-CACHE-NICK" p)
+            (check (eq (lookup) p))
+            (rename-package p "COL-CACHE-C")
+            (check (null (lookup)))
+            (rename-package q "COL-CACHE-NICK")
+            (check (eq (lookup) q))
+            (delete-package q)
+            (check (null (lookup))))
+        (unless (null (package-name q)) (delete-package q))
+        (delete-package p)))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 11. DEFSTRUCT (with :include inheritance)

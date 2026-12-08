@@ -33,6 +33,7 @@
 (defvar *package-local-nicknames* (make-hash-table :test 'eq))
 
 (defvar *global-package-hit* nil)
+(defvar *package-name-version* 0)
 
 (defun %find-package-global (name &optional site)
   (if (packagep name)
@@ -64,6 +65,27 @@
                 (when entry (return-from find-package (cdr entry)))))))
         (%find-package-global s))))
 
+(defun %find-package-site-miss (name site)
+  (if (eq (%obj-ref *package-local-nicknames* 1) 0)
+      (let* ((version *package-name-version*)
+             (package (%find-package-global name)))
+        (rplaca site (cons version package))
+        package)
+      (find-package name)))
+
+(setf (compiler-macro-function 'find-package)
+      (lambda (form env)
+        (declare (ignore env))
+        (if (and (= (length form) 2) (stringp (second form)))
+            (let ((site (gensym)) (hit (gensym)))
+              `(let* ((,site (load-time-value (list nil)))
+                      (,hit (car ,site)))
+                 (if (and (eq (%obj-ref *package-local-nicknames* 1) 0)
+                          (eq (car ,hit) *package-name-version*))
+                     (cdr ,hit)
+                     (%find-package-site-miss ,(second form) ,site))))
+            form)))
+
 (defun col::package-local-nicknames (package)
   (let ((p (%pkg-designator package)))
     (copy-alist (gethash p *package-local-nicknames*))))
@@ -87,8 +109,10 @@
          (plns (gethash pkg *package-local-nicknames*))
          (entry (assoc nick plns :test #'string=)))
     (when entry
-      (setf (gethash pkg *package-local-nicknames*)
-            (remove entry plns :test #'eq))
+      (let ((remaining (remove entry plns :test #'eq)))
+        (if remaining
+            (setf (gethash pkg *package-local-nicknames*) remaining)
+            (remhash pkg *package-local-nicknames*)))
       t)))
 
 (defun col::package-locally-nicknamed-by-list (package)
@@ -109,7 +133,9 @@
     (%obj-set p 4 nil)
     (%obj-set p 5 nil)
     (%obj-set p 6 nil)
-    (when register (push p *all-packages*))
+    (when register
+      (push p *all-packages*)
+      (incf *package-name-version*))
     p))
 
 (defun make-package (name &key nicknames (use '("CL")))
@@ -122,6 +148,7 @@
     (let ((p (%make-raw-package s nicknames nil)))
       (when use (use-package use p))
       (push p *all-packages*)
+      (incf *package-name-version*)
       p)))
 
 (defun rename-package (pkg new-name &optional new-nicknames)
@@ -131,6 +158,7 @@
     (setq *global-package-hit* nil)
     (%obj-set p 0 name)
     (%obj-set p 1 nicknames)
+    (incf *package-name-version*)
     p))
 
 (defun delete-package (pkg)
@@ -154,6 +182,7 @@
        (setq *all-packages* (remove p *all-packages* :test #'eq))
        (%obj-set p 0 nil)
        (%obj-set p 1 nil)
+       (incf *package-name-version*)
        t))))
 
 (defun %check-package-conflict (name sym package)
