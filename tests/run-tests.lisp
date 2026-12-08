@@ -4611,6 +4611,15 @@
       (check (handler-case (progn (lookup bad) nil) (type-error () t)))))
   (check= (char "λa" 0) #\λ))
 
+(deftest assoc-default-equality
+  (flet ((lookup (key alist) (assoc key alist)))
+    (let* ((pair (cons nil 1)) (alist (list nil pair (cons nil 2))))
+      (check (eq (lookup nil alist) pair))
+      (check (null (lookup :absent alist))))
+    (let ((pair (cons (ash 1 90) :large)))
+      (check (eq (lookup (parse-integer "1237940039285380274899124224") (list pair)) pair)))
+    (check (handler-case (progn (lookup :x '(nil 42)) nil) (type-error () t)))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
