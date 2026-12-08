@@ -498,25 +498,29 @@
   (emit-b buf (sys-get-fn-label ctx 'signal-stack-exhausted)))
 
 ;;; ============================================================================
-;;; col-ffi-call-asm(fn=x0, gp=x1, fp=x2, stack=x3, nstack=x4, ret=x5)
+;;; col-ffi-call-asm(fn=x0, gp=x1, fp=x2, stack=x3, nstack=x4, ret=x5, th=x6)
 ;;;   Universal AAPCS64 + Darwin varargs foreign function call trampoline.
 ;;;   Stores return x0 -> ret[0], return d0 -> ret[1].
 ;;; ============================================================================
 
 (defsysasm col-ffi-call-asm (buf ctx)
-  (declare (ignore ctx))
   (let ((l-regs (asm-make-label buf))
-        (l-loop (asm-make-label buf)))
-    (emit-sub-imm buf 31 31 32)
+        (l-loop (asm-make-label buf))
+        (locked (asm-make-label buf)) (done (asm-make-label buf))
+        (overflow (asm-make-label buf)))
+    (emit-sub-imm buf 31 31 64)
     (emit-stp buf 19 20 31 0)
-    (emit-stp buf 29 30 31 16)
-    (emit-add-imm buf 29 31 16)
+    (emit-stp buf 21 22 31 16)
+    (emit-stp buf 23 24 31 32)
+    (emit-stp buf 29 30 31 48)
+    (emit-add-imm buf 29 31 48)
 
     (emit-mov-reg buf 20 0)  ; fn-ptr
     (emit-mov-reg buf 19 5)  ; ret-buf
-    (emit-mov-reg buf 9  1)  ; gp-buf
-    (emit-mov-reg buf 10 2)  ; fp-buf
+    (emit-mov-reg buf 21 1)  ; gp-buf
+    (emit-mov-reg buf 22 2)  ; fp-buf
     (emit-mov-reg buf 11 3)  ; stack-buf
+    (emit-mov-reg buf 23 6)  ; thread
     (emit-mov-reg buf 12 4)  ; nstack
 
     ;; Push stack / Darwin-varargs words (16-byte aligned)
@@ -526,6 +530,9 @@
     (emit-lsl-imm buf 13 13 3)
     (emit-mov-sp  buf 16 31)
     (emit-sub-reg buf 16 16 13)
+    (emit-ldr-imm buf 15 23 col-abi::+th-stack-limit+)
+    (emit-cmp-reg buf 16 15)
+    (emit-b-cond buf +cc-lo+ overflow)
     (emit-mov-sp  buf 31 16)
     (emit-movz    buf 14 0 0)
 
@@ -538,10 +545,18 @@
 
     ;; Load FP regs d0..d7 and GP regs x0..x7
     (asm-bind-label buf l-regs)
+    ;; All arguments are now on the native stack and can survive a moving GC.
+    (sys-emit-load-data-addr ctx 24 'g-num-threads)
+    (emit-ldr-imm buf 24 24 0)
+    (emit-cmp-imm buf 24 1)
+    (emit-b-cond buf +cc-ls+ locked)
+    (emit-mov-reg buf 0 23)
+    (emit-bl buf (sys-get-fn-label ctx 'col-gil-release))
+    (asm-bind-label buf locked)
     (dotimes (i 8)
-      (emit-ldr-d-imm buf i 10 (* i 8)))
+      (emit-ldr-d-imm buf i 22 (* i 8)))
     (dotimes (i 8)
-      (emit-ldr-imm buf i 9 (* i 8)))
+      (emit-ldr-imm buf i 21 (* i 8)))
 
     ;; Invoke foreign C function
     (emit-blr buf 20)
@@ -553,12 +568,22 @@
     (emit-str-d-imm buf 2 19 24)
     (emit-str-d-imm buf 3 19 32)
 
+    (emit-cmp-imm buf 24 1)
+    (emit-b-cond buf +cc-ls+ done)
+    (emit-mov-reg buf 0 23)
+    (emit-bl buf (sys-get-fn-label ctx 'col-gil-acquire))
+    (asm-bind-label buf done)
     ;; Restore stack and return
-    (emit-sub-imm buf 31 29 16)
+    (emit-sub-imm buf 31 29 48)
     (emit-ldp buf 19 20 31 0)
-    (emit-ldp buf 29 30 31 16)
-    (emit-add-imm buf 31 31 32)
-    (emit-ret buf)))
+    (emit-ldp buf 21 22 31 16)
+    (emit-ldp buf 23 24 31 32)
+    (emit-ldp buf 29 30 31 48)
+    (emit-add-imm buf 31 31 64)
+    (emit-ret buf)
+    (asm-bind-label buf overflow)
+    (emit-mov-reg buf 0 23)
+    (emit-b buf (sys-get-fn-label ctx 'signal-stack-exhausted))))
 
 ;;; ============================================================================
 ;;; col-ffi-callback-trampoline (entered with x16 = callback id)

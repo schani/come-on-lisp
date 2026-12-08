@@ -2524,6 +2524,27 @@
                (check= (subseq buf 0 5) "àDEFð"))))
       (when (probe-file tmp) (delete-file tmp)))))
 
+#+col
+(deftest ffi-stack-arguments
+  ;; A native leaf reads a word from the caller's stack and returns it.
+  (flet ((stack-word (offset types values &optional fixed)
+           (let* ((bytes (make-array 8 :element-type '(unsigned-byte 8)))
+                  (load (logior #xb94003e0 (ash (floor offset 4) 10))))
+             (%raw-u32-set bytes 0 load) ; ldr w0, [sp, #offset]
+             (%raw-u32-set bytes 1 #xd65f03c0) ; ret
+             (let* ((code (%rt-jit-alloc-code bytes #() nil))
+                    (fn (col:make-sap (+ (%raw-u32-ref code 0) (ash (%raw-u32-ref code 1) 32)))))
+               (col:ffi-call fn :uint32 types values :fixed-args fixed)))))
+    (flet ((ints (n) (make-list n :initial-element :int)))
+      (check= (stack-word 4 (ints 10) '(1 2 3 4 5 6 7 8 9 10)) 10)
+      (check= (stack-word 0 (append (ints 8) '(:uint8 :uint8 :uint16))
+                          '(0 0 0 0 0 0 0 0 1 2 1027)) #x04030201)
+      (check= (stack-word 8 (append (ints 8) '(:uint8 :uint64))
+                          '(0 0 0 0 0 0 0 0 255 123456)) 123456)
+      (check= (stack-word 4 (make-list 10 :initial-element :float)
+                          (make-list 10 :initial-element 1.5f0)) #x3fc00000)
+      (check= (stack-word 320 (ints 50) (loop for i below 50 collect i) 9) 48))))
+
 (deftest buffered-composite-string-streams
   (let ((in (make-concatenated-stream
              (make-string-input-stream "")
