@@ -415,10 +415,10 @@
        (declare (fixnum ,x ,fold))
        (%fixnum-logxor ,fold (%fixnum-ash ,fold -16)))))
 
-(defmacro %ht-eql-fixnum-hash (key)
-  ;; Spread successive integers over the probe vector so deleted neighbors
-  ;; do not form one long cluster under repeated misses and insertions.
-  `(%fixnum-mul (%ht-fixnum-hash ,key) 2654435761))
+(defmacro %ht-next-fixnum-index (index mask)
+  ;; The odd stride visits every bucket in a power-of-two vector and jumps
+  ;; across clusters of consecutive fixnum keys and tombstones.
+  `(%fixnum-logand (+ ,index #x9e3779b1) ,mask))
 
 (defun %ht-fixnum-list-hash (key h tail)
   (declare (optimize (speed 3) (safety 0)) (fixnum h))
@@ -716,13 +716,14 @@
          (address-hashed (not (eq (%obj-ref ht 7) -1)))
          (not-equalp (not (eq test 'equalp))))
     (declare (fixnum old-cap mask))
-    (macrolet ((place-entry (start)
+    (macrolet ((place-entry (start &optional strided)
                  `(let ((idx ,start))
                     (declare (fixnum idx))
                     (tagbody
                      next
                        (unless (eq (%svref new-keys idx) unused)
-                         (setq idx (%fixnum-logand (1+ idx) mask))
+                         (setq idx ,(if strided '(%ht-next-fixnum-index idx mask)
+                                        '(%fixnum-logand (1+ idx) mask)))
                          (go next)))
                     (%svset new-keys idx k)
                     (%svset new-vals idx (%svref old-vals i)))))
@@ -732,7 +733,8 @@
             (unless (or (eq k unused) (eq k deleted))
               (cond
                 ((and not-equalp (%fixnump k))
-                 (place-entry (%fixnum-logand (if (eq test 'eql) (%ht-eql-fixnum-hash k) (%ht-fixnum-hash k)) mask)))
+                 (let ((home (%fixnum-logand (%ht-fixnum-hash k) mask)))
+                   (if (eq test 'eql) (place-entry home t) (place-entry home))))
                 ((and (eq test 'equal) (%otherp-wt k 9))
                  (place-entry (%fixnum-logand (%hash-base-bytes k) mask)))
                 ((not (and address-hashed (%ht-identity-key-p test k)))
@@ -865,7 +867,7 @@
      ;; Fast path: EQL hash table with fixnum key (no GC-epoch check, no vals load on miss)
      (when (and (eq test 'eql) (%fixnump key))
        (let* ((mask (- cap 1))
-              (h (%ht-eql-fixnum-hash key))
+              (h (%ht-fixnum-hash key))
               (idx (%fixnum-logand h mask)))
          (declare (type fixnum mask h idx))
          (tagbody
@@ -875,7 +877,7 @@
                 (return-from col::%gethash3 (values (%svref (%obj-ref ht 4) idx) t)))
               (when (eq k unused)
                 (return-from col::%gethash3 (values default nil))))
-            (setq idx (%fixnum-logand (+ idx 1) mask))
+            (setq idx (%ht-next-fixnum-index idx mask))
             (go lp-fx))))
      (when (and (eq test 'eql) (%otherp key) (= (%widetag-of key) 5))
        (let ((slot (%rt-call 133 key keys unused)))
@@ -1031,7 +1033,7 @@
   (if (and (%fixnump key) (eq (%obj-ref ht 0) 'eql) (not (%obj-ref ht 10)))
       (let* ((keys (%obj-ref ht 3))
              (mask (%obj-ref ht 8))
-             (idx (%fixnum-logand (%ht-eql-fixnum-hash key) mask))
+             (idx (%fixnum-logand (%ht-fixnum-hash key) mask))
              (unused (%make-unused))
              (deleted (%make-deleted))
              (first-del -1))
@@ -1053,7 +1055,7 @@
                   (%obj-set ht 2 (+ used 1)))
                 (go insert))
                ((and (eq k deleted) (< first-del 0)) (setq first-del idx))))
-           (setq idx (%fixnum-logand (+ idx 1) mask))
+           (setq idx (%ht-next-fixnum-index idx mask))
            (go probe)
          insert
            (%svset keys idx key)
@@ -1218,7 +1220,7 @@
   (if (and (%fixnump key) (eq (%obj-ref ht 0) 'eql) (not (%obj-ref ht 10)))
       (let* ((keys (%obj-ref ht 3))
              (mask (%obj-ref ht 8))
-             (idx (%fixnum-logand (%ht-eql-fixnum-hash key) mask)))
+             (idx (%fixnum-logand (%ht-fixnum-hash key) mask)))
         (declare (fixnum mask idx))
         (tagbody
          probe
@@ -1226,7 +1228,7 @@
              (when (eq k (%make-unused)) (return-from remhash nil))
              (when (eq k key)
                (return-from remhash (%ht-delete-slot ht keys (%obj-ref ht 4) idx))))
-           (setq idx (%fixnum-logand (1+ idx) mask))
+           (setq idx (%ht-next-fixnum-index idx mask))
            (go probe)))
       (if (and (%ht-fast-equal-key-p key) (eq (%obj-ref ht 0) 'equal) (not (%obj-ref ht 10)))
           (let* ((keys (%obj-ref ht 3))

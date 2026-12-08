@@ -2538,7 +2538,12 @@
     (loop for i from -499 to 499 by 2 do (check= (gethash i h) i))
     (loop for i from -500 to 500 by 2 do (check (not (nth-value 1 (gethash i h)))))
     (check= (gethash marker h) :marker)
-    (check= (hash-table-count h) 1501)))
+    (check= (hash-table-count h) 1501))
+  (let ((h (make-hash-table)))
+    (dotimes (i 96) (setf (gethash (* i #x10001) h) i))
+    (loop for i below 96 by 2 do (check (remhash (* i #x10001) h)))
+    (dotimes (i 96)
+      (check= (gethash (* i #x10001) h) (when (oddp i) i)))))
 
 (defstruct t-slot-parent x)
 (defstruct (t-slot-child (:include t-slot-parent)) y)
