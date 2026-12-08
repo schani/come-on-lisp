@@ -3318,6 +3318,13 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                (multiple-value-bind (vs bb) (compile-args-list args env)
                  (let ((op (if tail-p :tail-call :call)))
                    (values t (ir-emit fn bb op :args vs :rep :tagged :type :top) bb)))))))
+      ((:%hash-base-codes :%hash-wide-codes)
+       (multiple-value-bind (vs bb) (compile-args-list args env)
+         (values t (ir-emit fn bb :hash-string-codes :args vs :aux (eq kw :%hash-wide-codes)
+                            :rep :tagged :type :fixnum) bb)))
+      (:%long-octets=
+       (multiple-value-bind (vs bb) (compile-args-list args env)
+         (values t (ir-emit fn bb :long-octets= :args vs :rep :tagged :type :symbol) bb)))
       (t (values nil nil nil)))))
 
 ;;; ============================================================================

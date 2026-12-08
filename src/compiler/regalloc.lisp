@@ -14,7 +14,7 @@
       :apply-vec :tail-apply-vec :mv-call :mv-save-all :mv-restore-all
       :div-generic :sqrt-generic :float-df-generic :rem-generic
       :alloc-sized-sv :alloc-vec :rest-list :key-lookup :values :upcase-ascii-blocks :case-base-blocks :copy-base-to-wide
-      :progv-bind :unwind-push :throw)
+      :progv-bind :unwind-push :throw :long-octets= :hash-string-codes)
      t)
     (:alloc-instance
      (let ((nslots-v (and args (second args))))
