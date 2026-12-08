@@ -383,7 +383,8 @@
   (declare (ignore ctx))
   (let ((l-regs  (asm-make-label buf))
         (l-loop  (asm-make-label buf))
-        (l-call  (asm-make-label buf)))
+        (l-call  (asm-make-label buf))
+        (overflow (asm-make-label buf)))
     (emit-sub-imm buf 31 31 32)
     (emit-stp buf 29 30 31 16)
     (emit-add-imm buf 29 31 16)
@@ -407,6 +408,9 @@
     (emit-lsl-imm buf 11 11 3)
     (emit-mov-sp  buf 16 31)
     (emit-sub-reg buf 16 16 11)
+    (emit-ldr-imm buf 17 27 col-abi::+th-stack-limit+)
+    (emit-cmp-reg buf 16 17)
+    (emit-b-cond buf +cc-lo+ overflow)
     (emit-mov-sp  buf 31 16)
     (emit-movz buf 12 0 0)
 
@@ -441,7 +445,12 @@
     (emit-ldur buf 24 29 -16)
     (emit-ldp buf 29 30 31 16)
     (emit-add-imm buf 31 31 32)
-    (emit-ret buf)))
+    (emit-ret buf)
+
+    (asm-bind-label buf overflow)
+    (emit-ldur buf 7 2 9) ; error function from the caller
+    (emit-movz buf 6 0 0)
+    (emit-b buf l-call)))
 
 ;;; ============================================================================
 ;;; col-ffi-call-asm(fn=x0, gp=x1, fp=x2, stack=x3, nstack=x4, ret=x5)

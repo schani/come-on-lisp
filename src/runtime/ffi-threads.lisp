@@ -519,6 +519,7 @@
 ;;; ============================================================================
 
 (defsysfun col-thread-entry (new-th)
+  (call init-stack-limit new-th)
   (got-call "_pthread_setspecific" (gref g-thread-key) new-th)
   (call col-gil-acquire new-th)
   (let ((fn (u64 new-th +th-entry-fn+)))

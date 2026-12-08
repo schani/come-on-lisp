@@ -997,8 +997,16 @@
     (set-u64 rt (* 8 col-abi::+rt-alloc-filled-sv+) (func-addr col-alloc-filled-sv))
     rt))
 
+(defsysfun init-stack-limit (th)
+  (let* ((thread (got-call "_pthread_self"))
+         (top (got-call "_pthread_get_stackaddr_np" thread))
+         (size (got-call "_pthread_get_stacksize_np" thread)))
+    ;; Leave room for Lisp condition handlers and cleanup forms.
+    (set-u64 th col-abi::+th-stack-limit+ (+ (- top size) 131072))))
+
 (defsysfun init-thread (th heap-size)
   (got-call "_memset" th 0 col-abi::+th-size+)
+  (call init-stack-limit th)
   (call col-gc-init th heap-size)
   (call col-jit-init th (* 256 1024 1024))
   (let ((bs (got-call "_calloc" 65536 8)))

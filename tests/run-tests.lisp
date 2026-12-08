@@ -1522,6 +1522,15 @@
       (check= cell '((:young))))))
 
 ;;; ----------------------------------------------------------------------------
+;;; Spread APPLY reserves argument frames on the control stack.
+(deftest spread-apply-stack-limit
+  (labels ((descend (n &rest xs)
+             (if (zerop n) (length xs) (apply #'descend (1- n) n xs))))
+    (check= (descend 2000) 2000)
+    (check (handler-case (progn (descend 20000) nil)
+             (storage-condition () t)))
+    (check= (descend 20) 20)))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
