@@ -35,6 +35,26 @@
   (declare (optimize (speed 3) (safety 0)))
   (%hash-base-bytes s))
 
+(defparameter *latin1-upcase-outside*
+  (loop for i below 256
+        for u = (char-code (char-upcase (code-char i)))
+        when (>= u 256) collect (cons u i)))
+
+(defun %hash-fold-high (u)
+  (let ((e (assoc u *latin1-upcase-outside*)))
+    (if e (cdr e) u)))
+
+;; Case fold for EQUALP string hashing; Latin-1 results fit a byte table.
+(defmacro %hash-fold-code (code)
+  (let ((u (gensym)))
+    `(let ((,u (%case-code-up ,code)))
+       (declare (fixnum ,u))
+       (if (< ,u 256) ,u (%hash-fold-high ,u)))))
+
+(defparameter *equalp-hash-fold-table*
+  (let ((s (make-string 256 :element-type 'base-char)))
+    (dotimes (i 256 s) (setf (char s i) (code-char (%hash-fold-code i))))))
+
 (defmacro %hash-string-codes (ref fold-case)
   `(let ((h 2166136261)
           (i 0))
@@ -52,7 +72,7 @@
         (when (>= i n) (go done))
         (let ((code (,ref s i)))
           (declare (type fixnum code))
-          (setq h (%fixnum-mul (%fixnum-logxor h ,(if (eq fold-case t) '(%case-code-up code) 'code)) 16777619)))
+          (setq h (%fixnum-mul (%fixnum-logxor h ,(if (eq fold-case t) '(%hash-fold-code code) 'code)) 16777619)))
         (setq i (+ i 1))
         (go lp)
       done)
@@ -60,7 +80,7 @@
 
 (defun %hash-bstring-ci (s)
   (declare (optimize (speed 3) (safety 0)))
-  (let ((n (%hdr-data s)) (table *base-case-table*))
+  (let ((n (%hdr-data s)) (table *equalp-hash-fold-table*))
     (declare (fixnum n))
     (macrolet ((get-code (s i) `(%raw-u8-ref table (%raw-u8-ref ,s ,i))))
       (%hash-string-codes get-code :folded))))
@@ -188,7 +208,7 @@
     (dotimes (i n (%fixnum-logand h #x1FFFFFFFFFFFFFFF))
       (let ((c (aref v i)))
         (unless (characterp c) (return nil))
-        (setq h (%fixnum-mul (%fixnum-logxor h (%case-code-up (%unbox-char c))) 16777619))))))
+        (setq h (%fixnum-mul (%fixnum-logxor h (%hash-fold-code (%unbox-char c))) 16777619))))))
 
 (defun %equalp-hash-simple-vector (obj depth)
   (declare (optimize (speed 3) (safety 0)) (fixnum depth))
@@ -803,7 +823,7 @@
             (setq idx (%fixnum-logand (1+ idx) mask))
             (go probe))))
      (when (and (eq test 'equalp) (%otherp-wt key 9))
-       (let ((slot (%rt-call 305 key keys *base-case-table*)))
+       (let ((slot (%rt-call 305 key keys *equalp-hash-fold-table*)))
          (unless (eq slot -1)
            (return-from col::%gethash3
              (if slot (values (%svref (%obj-ref ht 4) slot) t) (values default nil))))))

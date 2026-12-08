@@ -1207,6 +1207,12 @@
     (check= (gethash (copy-seq "") table) 2)
     (check (remhash "Á×÷" table))
     (check= (gethash "á×÷" table :missing) :missing))
+  (let ((table (make-hash-table :test 'equalp))
+        (base (make-string 2 :element-type 'base-char :initial-element #\a)))
+    (setf (char base 0) (code-char #xFF)
+          (gethash base table) 1)
+    (check= (gethash (coerce (list (code-char #x178) #\A) 'string) table) 1)
+    (check= (gethash (vector (code-char #x178) #\a) table) 1))
   (let ((ht (make-hash-table))
         (base (expt 2 95)))
     (setf (gethash (+ base 13) ht) :positive
