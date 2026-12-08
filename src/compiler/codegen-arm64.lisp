@@ -1296,6 +1296,26 @@ must materialize (x0=val, x6=1) before branching."
     (asm-bind-label buf done)
     (store-gp-dst ctx (ir-insn-dst insn) 0)))
 
+(defun emit-libm-call (ctx insn)
+  (let* ((buf (cg-ctx-buf ctx)) (op (ir-insn-op insn))
+         (args (ir-insn-args insn)) (dst (ir-insn-dst insn))
+         (da (val-fp-reg ctx (first args) +fp-tmp0+))
+         (rt-idx (ecase op (:fsin +rt-math-sin+) (:fcos +rt-math-cos+)
+                           (:fatan2 +rt-math-atan2+) (:fexp +rt-math-exp+)
+                           (:flog +rt-math-log+) (:fpow +rt-math-pow+)
+                           (:fsinh +rt-math-sinh+) (:flog1p col-abi::+rt-math-log1p+)
+                           (:fsinf col-abi::+rt-math-sinf+) (:fcosf col-abi::+rt-math-cosf+))))
+    (when (second args)
+      (emit-fmov-d buf +fp-tmp0+ da)
+      (setf da +fp-tmp0+)
+      (emit-fmov-d buf 1 (val-fp-reg ctx (second args) +fp-tmp1+)))
+    (emit-fmov-d buf 0 da)
+    (emit-ldr-imm buf +reg-tmp0+ +reg-thread+ +th-rt-table+)
+    (emit-ldr-imm buf +reg-tmp0+ +reg-tmp0+ (* 8 rt-idx))
+    (emit-blr buf +reg-tmp0+)
+    (emit-movz buf 6 1 0)
+    (store-fp-dst ctx dst 0)))
+
 (defun emit-insn (ctx bb insn)
   (declare (optimize (speed 3) (safety 0)))
   (let* ((fn (cg-ctx-fn ctx))
@@ -2061,22 +2081,7 @@ must materialize (x0=val, x6=1) before branching."
            (:fsqrt (emit-fsqrt-d buf dd da)))
          (store-fp-dst ctx dst dd)))
       ((:fsin :fcos :fatan2 :fexp :flog :fpow :fsinf :fcosf :fsinh :flog1p)
-       (let ((da (val-fp-reg ctx (first args) +fp-tmp0+))
-             (rt-idx (ecase op (:fsin +rt-math-sin+) (:fcos +rt-math-cos+)
-                               (:fatan2 +rt-math-atan2+) (:fexp +rt-math-exp+)
-                               (:flog +rt-math-log+) (:fpow +rt-math-pow+)
-                               (:fsinh +rt-math-sinh+) (:flog1p col-abi::+rt-math-log1p+)
-                               (:fsinf col-abi::+rt-math-sinf+) (:fcosf col-abi::+rt-math-cosf+))))
-         (when (second args)
-           (emit-fmov-d buf +fp-tmp0+ da)
-           (setf da +fp-tmp0+)
-           (emit-fmov-d buf 1 (val-fp-reg ctx (second args) +fp-tmp1+)))
-         (emit-fmov-d buf 0 da)
-         (emit-ldr-imm buf +reg-tmp0+ +reg-thread+ +th-rt-table+)
-         (emit-ldr-imm buf +reg-tmp0+ +reg-tmp0+ (* 8 rt-idx))
-         (emit-quiet-fp buf (lambda () (emit-blr buf +reg-tmp0+)))
-         (emit-movz buf 6 1 0)
-         (store-fp-dst ctx dst 0)))
+       (emit-quiet-fp buf (lambda () (emit-libm-call ctx insn))))
       (:fsqrt-imag
        (let ((a (val-fp-reg ctx (first args) +fp-tmp0+))
              (rd (dst-fp-reg dst +fp-tmp0+)))
@@ -6108,6 +6113,28 @@ must materialize (x0=val, x6=1) before branching."
   (dolist (x lst nil)
     (when (eq x insn) (return t))))
 
+(defun libm-op-p (op)
+  (member op '(:fsin :fcos :fatan2 :fexp :flog :fpow :fsinf :fcosf :fsinh :flog1p)))
+
+(defun quiet-fp-preparation-p (insn)
+  ;; Converting a machine integer is finite in both formats. Multiplying
+  ;; that result by a finite constant of magnitude <= 1 cannot raise
+  ;; invalid, division by zero or overflow, the traps masked by a quiet region.
+  (let ((op (ir-insn-op insn)))
+    (case op
+      ((:i64->f32 :i64->f64 :const-f32 :const-f64) t)
+      ((:f32-mul :fmul)
+       (let* ((args (ir-insn-args insn))
+              (a (ir-val-def (first args))) (b (ir-val-def (second args)))
+              (single (eq op :f32-mul)) (convert (if single :i64->f32 :i64->f64)))
+         (when (and a b)
+           (when (eq (ir-insn-op b) convert) (rotatef a b))
+           (and (eq (ir-insn-op a) convert)
+                (eq (ir-insn-op b) (if single :const-f32 :const-f64))
+                (if single
+                    (<= (ldb (byte 31 0) (single-to-ieee32 (ir-insn-aux b))) #x3f800000)
+                    (<= (ldb (byte 63 0) (double-to-ieee64 (ir-insn-aux b))) #x3ff0000000000000)))))))))
+
 (defun emit-block-insns (ctx bb handled-entry-args)
   "Emit all instructions in basic block BB, batching consecutive :cons and :bind-special clusters."
   (declare (optimize (speed 3) (safety 0)))
@@ -6122,6 +6149,17 @@ must materialize (x0=val, x6=1) before branching."
         (cond
           ((or (ir-insn-dead-p insn) (and handled-entry-args (%insn-in-list-p insn handled-entry-args)))
            (incf ii))
+          ((libm-op-p (ir-insn-op insn))
+           (let ((end ii))
+             (loop for j from (1+ ii) below ninsns for next = (aref insns j) do
+               (cond ((libm-op-p (ir-insn-op next)) (setf end j))
+                     ((not (quiet-fp-preparation-p next)) (return))))
+             (emit-quiet-fp buf
+               (lambda ()
+                 (loop for j from ii to end for next = (aref insns j) do
+                   (if (libm-op-p (ir-insn-op next)) (emit-libm-call ctx next)
+                       (emit-insn ctx bb next)))))
+             (setf ii (1+ end))))
           ((member (ir-insn-op insn) '(:cons :box-f64 :make-closure))
            (let ((j ii)
                  (last-alloc ii)

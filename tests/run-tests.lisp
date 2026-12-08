@@ -6397,6 +6397,19 @@
                          67 0 61 35 32 217 240 232 234 152 49 169 39 89 251 75))))
       (check-equalp (col-comp::sha256-slice bytes 0 (first case)) (second case)))))
 
+#+col
+(deftest consecutive-quiet-libm-calls
+  (let ((f (compile nil '(lambda (x y)
+                           (declare (double-float x y))
+                           (+ (%rt-call-f64 28 x) (%rt-call-f64 28 y) (/ x y)))))
+        (g (compile nil '(lambda (x y)
+                           (declare (double-float x y))
+                           (+ (%rt-call-f64 28 x) (%rt-call-f64 28 (/ x y)))))))
+    (check= (funcall f 0d0 1d0) (+ 1d0 (exp 1d0)))
+    (dolist (fun (list f g))
+      (check (handler-case (progn (funcall fun 1000d0 0d0) nil)
+               (division-by-zero () t))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
