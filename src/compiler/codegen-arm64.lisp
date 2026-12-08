@@ -1353,16 +1353,11 @@ must materialize (x0=val, x6=1) before branching."
          (let ((rd (dst-gp-reg dst +reg-tmp0+)))
            (emit-mov-imm buf rd aux)
            (store-gp-dst ctx dst rd))))
-      (:const-f32
-       (let ((dd (dst-fp-reg dst +fp-tmp0+)))
-         (emit-mov-imm buf +reg-tmp0+ (single-to-ieee32 aux))
-         (emit-fmov-w-to-s buf dd +reg-tmp0+)
-         (store-fp-dst ctx dst dd)))
-      (:const-f64
-       (let ((dd (dst-fp-reg dst +fp-tmp0+))
-             (bits (double-to-ieee64 aux)))
-         (emit-mov-imm buf +reg-tmp0+ bits)
-         (emit-fmov-x-to-d buf dd +reg-tmp0+)
+      ((:const-f32 :const-f64)
+       (let* ((dd (dst-fp-reg dst +fp-tmp0+))
+              (single-p (eq op :const-f32))
+              (bits (if single-p (single-to-ieee32 aux) (double-to-ieee64 aux))))
+         (emit-float-constant buf dd bits single-p +reg-tmp0+)
          (store-fp-dst ctx dst dd)))
       (:const-pool
        (when (and dst (ir-val-loc dst) (not (eq (first (ir-val-loc dst)) :remat)))

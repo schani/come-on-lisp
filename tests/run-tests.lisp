@@ -5706,6 +5706,38 @@
       (check= (col-comp::single-to-ieee32 (%raw-f32-ref v 0)) bits))))
 
 #+col
+(deftest native-float-constants
+  (dolist (type '(single-float double-float))
+    (let* ((one (coerce 1 type))
+           (constants (list (coerce 0 type) (- (coerce 0 type)) one
+                            (scale-float one -4) (scale-float one 5)
+                            (float (+ 1 1/32) one)
+                            (if (eq type 'single-float) least-positive-single-float
+                                least-positive-double-float)
+                            (if (eq type 'single-float) most-positive-single-float
+                                most-positive-double-float)))
+           (out (make-array (length constants) :element-type type))
+           (fill (compile nil `(lambda (v)
+                                 (declare (type (simple-array ,type (*)) v))
+                                 ,@(loop for x in constants for i from 0
+                                         collect `(setf (aref v ,i) ,x))))))
+      (funcall fill out)
+      (loop for x in constants for actual across out do
+        (check= actual x)
+        (check= (float-sign actual) (float-sign x))))
+    (let ((single-p (eq type 'single-float)))
+      (dotimes (imm 256)
+        (let* ((m (+ 1 (/ (logand imm 15) 16)))
+               (e (+ (if (logbitp 6 imm) -3 1) (ldb (byte 2 4) imm)))
+               (x (coerce (* (if (logbitp 7 imm) -1 1) m (expt 2 e)) type))
+               (buf (col-asm:make-asm-buf)))
+          (col-asm:emit-float-constant buf 3 (if single-p (col-comp::single-to-ieee32 x)
+                                                 (col-comp::double-to-ieee64 x)) single-p 16)
+          (check= (col-asm:asm-pos buf) 4)
+          (check= (aref (col-asm::asm-buf-words buf) 0)
+                  (logior (if single-p #x1e201003 #x1e601003) (ash imm 13))))))))
+
+#+col
 (deftest sys-halfword-load-width
   (dolist (entry '((0 #x79400020) (2 #x79400420) (-1 #x785ff020)))
     (let ((buf (col-asm:make-asm-buf)))
