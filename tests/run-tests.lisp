@@ -2529,6 +2529,41 @@
       (check (null (gethash (cons i i) ht))))
     (check= (hash-table-count ht) 1000)))
 
+(deftest fixed-arity-multiple-value-calls
+  (let ((i 0))
+    (check= (multiple-value-call #'list (values (incf i) (values 2 99))
+                               (floor (incf i) 3) (values) (truncate (incf i) 2))
+            '(1 2 0 2 1 1)))
+  (check= (multiple-value-list (multiple-value-call #'values (floor -7 3) (values :end)))
+          '(-3 2 :end))
+  (check= (multiple-value-call #'list (values :start) (values-list '(a b c)))
+          '(:start a b c)))
+
+(deftest immediately-called-lambdas
+  (let ((a 20) (order nil))
+    (check= (multiple-value-list
+             (funcall (funcall (funcall (lambda (a) (lambda (b) (lambda (c) (values a b c))))
+                                        (progn (push 1 order) 5))
+                               (progn (push 2 order) a))
+                      (progn (push 3 order) (incf a))))
+            '(5 20 21))
+    (check= order '(3 2 1)))
+  (let ((x :outer))
+    (declare (special x))
+    (check= (funcall (funcall (lambda (x) (declare (special x)) (lambda (y) (list x y)))
+                              :inner) x)
+            '(:outer :outer))))
+
+(deftest reduce-literal-with-initial-value
+  (dolist (seq '(nil (1 2 3) #(1 2 3) #()))
+    (check= (reduce (lambda (xs x) (cons x xs)) seq :initial-value '(0))
+            (reverse (cons 0 (coerce seq 'list)))))
+  (check= (block nil
+            (reduce (lambda (acc x) (if (oddp x) (return :odd) (+ acc x)))
+                    '(2 1 4) :initial-value 0)
+            :done)
+          :odd))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
