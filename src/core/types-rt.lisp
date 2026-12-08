@@ -1722,6 +1722,8 @@
              (t (%alloc-complex (float re 1f0) (float im 1f0))))))))
 
 (defun coerce (obj result-type)
+  (when (and (consp result-type) (eq (car result-type) 'complex))
+    (return-from coerce (%coerce-complex obj result-type)))
   (when (eq result-type 'double-float)
     (unless (realp obj) (%type-error obj result-type))
     (return-from coerce (float obj 1.0d0)))
