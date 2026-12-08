@@ -3918,6 +3918,14 @@
   (let ((*print-base* 16) (*print-radix* t))
     (check (eql (read-from-string (prin1-to-string #c(15/7 19/9))) #c(15/7 19/9)))))
 
+(deftest constant-trim-bags
+  (check= (string-trim #(#\a #\b #\c #\b) "abccbab") "")
+  (check= (string-left-trim '#(#\a #\b #\c) "abcCab") "Cab")
+  (check= (string-right-trim #(#\a #\b #\c) "abcCab") "abcC")
+  (check= (string-trim #(#\a #\λ #\b) "λaZbλ") "Z")
+  (check= (string-trim #(#\a #\λ #\b) "babZaba") "Z")
+  (check= (string-trim #(#\A #\B #\C) :cabdab) "D"))
+
 (deftest buffered-text-reader
   (let ((src "x\"a\\\"b\\\\c\" z"))
     (check= (multiple-value-list (read-from-string src t nil :start 1)) '("a\"b\\c" 11))
