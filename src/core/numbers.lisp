@@ -868,7 +868,7 @@
                           (truncate 2305843009213693952 (rational (abs constant)))))
                (constant-first (double-float-p (cadr arg)))
                (x (gensym))
-               (product `(%raw-dfloat-mul
+               (product `(%dfloat-mul
                            ,(if constant-first constant `(%dfloat-from-fixnum ,x))
                            ,(if constant-first `(%dfloat-from-fixnum ,x) constant))))
           `(let ((,x ,(if constant-first (caddr arg) (cadr arg))))
@@ -1572,8 +1572,8 @@
     (return-from log (%rt-call-f64 29 number)))
   (when (and base-p (double-float-p number) (fixnump base)
              (> (the double-float number) 0d0) (> (the fixnum base) 1))
-    (return-from log (%raw-dfloat-div (%rt-call-f64 29 number)
-                                     (%rt-call-f64 29 (%dfloat-from-fixnum base)))))
+    (return-from log (%dfloat-div (%rt-call-f64 29 number)
+                                  (%rt-call-f64 29 (%dfloat-from-fixnum base)))))
   (when (and (not base-p) (complexp number))
     (let ((re (%obj-ref number 0)) (im (%obj-ref number 1)))
       (when (double-float-p re)
@@ -1608,8 +1608,8 @@
           (if (and (= (length form) 3) (typep base 'fixnum) (> base 1))
               `(let ((,v ,(second form)))
                  (if (and (double-float-p ,v) (> (the double-float ,v) 0d0))
-                     (%raw-dfloat-div (%rt-call-f64 29 (the double-float ,v))
-                                      ,(log (float base 1d0)))
+                     (%dfloat-div (%rt-call-f64 29 (the double-float ,v))
+                                  ,(log (float base 1d0)))
                      (locally (declare (notinline log)) (log ,v ,base))))
               form))))
 
