@@ -459,6 +459,8 @@
     ((and (consp x) (consp y))
      (and (equalp (car x) (car y))
           (equalp (cdr x) (cdr y))))
+    ((and (%otherp-wt x 12) (%otherp-wt y 12))
+     (%rt-call 245 x y))
     ((and (vectorp x) (vectorp y))
      (let ((lx (length x)) (ly (length y)))
        (when (= lx ly)

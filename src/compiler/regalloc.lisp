@@ -33,7 +33,7 @@
       :ash-imm-generic :ash-generic :checked-vector-ref :check-list
       :logand-generic :logior-generic :logxor-generic
       :aref-generic :aref2-generic :aset-generic :checked-char :checked-unbox-char :checked-svset :length-generic
-      :vector-push-extend :vector-push :vector-pop :checked-sym-val)
+      :vector-push-extend :vector-push :vector-pop :checked-sym-val :check-array-axis :generic-minmax :mod-generic :require-matrix-number)
      t)
     (otherwise nil)))
 
@@ -50,7 +50,7 @@
       :df-sqrt :df-abs :df-neg
       :alloc-small-string :alloc-instance :alloc-symbol :alloc-ratio :alloc-complex :alloc-func :short-list-vector
       :alloc-wide-string-for-overwrite
-      :rest-list :call-c-f64)
+      :rest-list :call-c-f64 :alloc-small-array)
      t)
     ((:add-generic :sub-generic) (integer-offset-p args))
     (otherwise nil)))
