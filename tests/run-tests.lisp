@@ -6537,6 +6537,21 @@
             (cons :replaced (cdr tree)))
     (check (handler-case (progn (sublis (list :bad) tree) nil) (type-error () t)))))
 
+(defvar *slot-init-order* nil)
+(defstruct t-init-parent (x (progn (push :x *slot-init-order*) 1))
+                         (y (progn (push :y *slot-init-order*) 2)))
+(defstruct (t-init-child (:include t-init-parent (y (progn (push :override *slot-init-order*) 3))))
+  (z (progn (push :z *slot-init-order*) 4) :type fixnum))
+(deftest structure-constructor-default-order
+  (let* ((*slot-init-order* nil)
+         (a (make-t-init-child :z (progn (push :arg *slot-init-order*) 7)
+                               :z (progn (push :duplicate *slot-init-order*) 9))))
+    (check= (reverse *slot-init-order*) '(:arg :duplicate :x :override))
+    (check= (list (t-init-child-x a) (t-init-child-y a) (t-init-child-z a)) '(1 3 7))
+    (setq *slot-init-order* nil)
+    (check= (t-init-child-z (make-t-init-child :x nil)) 4)
+    (check= (reverse *slot-init-order*) '(:override :z))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

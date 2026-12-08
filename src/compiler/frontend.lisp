@@ -50,7 +50,7 @@
   "Recognize simple defstruct slot accessors/setters/constructors for zero-overhead inlining."
   (multiple-value-bind (decls doc body-forms)
       (split-declarations-and-body body t)
-    (declare (ignore decls doc))
+    (declare (ignore doc))
     (cond
       ((symbolp fname)
        (remhash fname *compile-struct-accessors*)
@@ -132,14 +132,16 @@
                                         pmap)))
                                (t (setf kok nil))))
                            (when kok
-                             (let ((entries nil) (i 0))
+                             (let ((entries nil) (i 0)
+                                   (origins (cdr (assoc 'col::structure-slot-origins decls))))
                                (dolist (ex slot-exprs)
                                  (let* ((checked (and (consp ex) (eq (car ex) 'cl-user::%checked-struct-element)
                                                       (= (length ex) 3) (member (third ex) '('fixnum 'double-float) :test #'equal)))
                                         (pe (assoc (if checked (second ex) ex) pmap :test #'eq)))
                                    (if pe
                                        (push (list i (second pe) (third pe) (fourth pe)
-                                                   (when checked (second (third ex)))) entries)
+                                                   (when checked (second (third ex)))
+                                                   (unless (third pe) (nth i origins))) entries)
                                        (setf kok nil)))
                                  (incf i))
                                (when kok
@@ -3981,7 +3983,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (:key
        (let ((entries (fourth ctor-info)))
          (when (evenp (length args))
-           ;; Validate all keyword literals and verify every omitted slot has a constant default!
+           ;; Each omitted slot needs a constant or a registered initializer.
            (let ((ok t))
              (loop for p on args by #'cddr do
                (let ((k (car p)))
@@ -3992,7 +3994,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                    (return))))
              (when ok
                (dolist (ent entries)
-                 (unless (third ent)
+                 (unless (or (third ent) (sixth ent))
                    (let ((kw (second ent))
                          (found nil))
                      (loop for p on args by #'cddr do
@@ -4016,6 +4018,17 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                        (setf cur-bb next-bb)
                        (when (eq (svref slot-vals si) '%kf-unset)
                          (setf (svref slot-vals si) v)))))
+                 ;; Run omitted slot initializers in definition order, after all actual arguments.
+                 (dolist (ent entries)
+                   (let ((si (first ent)) (origin (sixth ent)))
+                     (when (and origin (eq (svref slot-vals si) '%kf-unset)
+                                (not (ir-block-terminated-p cur-bb)))
+                       (let ((helper 'cl-user::%included-slot-default))
+                         (setf (svref slot-vals si)
+                               (ir-emit fn cur-bb :call-sym :aux helper
+                                        :args (list (emit-const-literal fn cur-bb helper)
+                                                    (emit-const-literal fn cur-bb origin)
+                                                    (emit-const-literal fn cur-bb si))))))))
                  (if (ir-block-terminated-p cur-bb)
                      (values t (emit-const-literal fn cur-bb nil) cur-bb)
                      (let* ((lay-v (ir-emit fn cur-bb :struct-layout :aux sname :rep :tagged :type :top))
