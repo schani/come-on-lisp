@@ -3650,6 +3650,97 @@ must materialize (x0=val, x6=1) before branching."
          (emit-add-shifted buf +reg-tmp0+ +reg-tmp0+ rb 0 2)
          (emit-asr-imm buf +reg-tmp1+ rc 1)
          (emit-str-imm buf +reg-tmp1+ +reg-tmp0+ 8)))
+      (:hash-string-codes
+       ;; Four parallel AES rounds over UTF-32 lanes. The last 16 characters
+       ;; may overlap the previous block. All loads stay within the slice.
+       (let ((wide (ir-insn-aux insn)) (src 14) (end 15)
+             (n +reg-tmp0+) (tmp +reg-tmp1+) (rd (dst-gp-reg dst +reg-tmp0+))
+             (blocks (asm-make-label buf)) (last (asm-make-label buf)))
+         (flet ((mix (state input)
+                  (asm-emit32 buf (logior #x4e284800 (ash input 5) state)) ; aese
+                  (asm-emit32 buf (logior #x4e286800 (ash state 5) state)))) ; aesmc
+           (emit-sub-imm buf src (val-gp-reg ctx (first args) src) 3)
+           (emit-add-shifted buf src src (val-gp-reg ctx (second args) tmp)
+                             (if wide 0 2) 1)
+           (emit-asr-imm buf n (val-gp-reg ctx (third args) n) 1)
+           (emit-sub-imm buf end n 16)
+           (emit-add-shifted buf end src end 0 (if wide 2 0))
+           (asm-emit32 buf #x4f00e41c) ; movi v28.16b, #0
+           (asm-emit32 buf #x4f00e43d) ; movi v29.16b, #1
+           (asm-emit32 buf #x4f00e45e) ; movi v30.16b, #2
+           (asm-emit32 buf #x4f00e47f) ; movi v31.16b, #3
+           (asm-bind-label buf blocks)
+           (if wide
+               (progn
+                 (asm-emit32 buf #xad4065d8)  ; ldp q24,q25,[x14]
+                 (asm-emit32 buf #xad416dda)) ; ldp q26,q27,[x14,#32]
+               (progn
+                 (asm-emit32 buf #x3dc001db)  ; ldr q27,[x14]
+                 (asm-emit32 buf #x2f08a778)  ; uxtl v24.8h,v27.8b
+                 (asm-emit32 buf #x6f08a77a)  ; uxtl2 v26.8h,v27.16b
+                 (asm-emit32 buf #x6f10a719)  ; uxtl2 v25.4s,v24.8h
+                 (asm-emit32 buf #x2f10a718)  ; uxtl v24.4s,v24.4h
+                 (asm-emit32 buf #x6f10a75b)  ; uxtl2 v27.4s,v26.8h
+                 (asm-emit32 buf #x2f10a75a))) ; uxtl v26.4s,v26.4h
+           (dotimes (i 4) (mix (+ 28 i) (+ 24 i)))
+           (emit-cmp-reg buf src end)
+           (emit-b-cond buf +cc-eq+ last)
+           (emit-add-imm buf src src (if wide 64 16))
+           (emit-cmp-reg buf src end)
+           (emit-csel buf src src end +cc-lo+)
+           (emit-b buf blocks)
+           (asm-bind-label buf last)
+           (mix 28 29)
+           (mix 28 30)
+           (mix 28 31)
+           (asm-emit32 buf #x4f00e43d) ; movi v29.16b, #1
+           (mix 28 29)
+           (mix 28 29)
+           (emit-fmov-d-to-x buf tmp 28)
+           (emit-eor-reg buf tmp tmp n)
+           (emit-and-imm buf rd tmp #x3fffffffffffffff)
+           (emit-lsl-imm buf rd rd 1)
+           (store-gp-dst ctx dst rd))))
+      (:long-octets=
+       ;; Equal-length payloads of at least 64 bytes. Compare the last block
+       ;; first, then work back to the (possibly overlapping) first block.
+       (let ((remaining +reg-tmp0+) (step +reg-tmp1+)
+             (rd (dst-gp-reg dst +reg-tmp0+))
+             (blocks (asm-make-label buf)) (done (asm-make-label buf)))
+         (emit-asr-imm buf remaining (val-gp-reg ctx (third args) remaining) 1)
+         (emit-sub-imm buf remaining remaining 64)
+         (emit-sub-imm buf 14 (val-gp-reg ctx (first args) 14) 3)
+         (emit-sub-imm buf 15 (val-gp-reg ctx (second args) 15) 3)
+         (emit-add-reg buf 14 14 remaining)
+         (emit-add-reg buf 15 15 remaining)
+         (asm-bind-label buf blocks)
+         (asm-emit32 buf #xad4065d8) ; ldp q24,q25,[x14]
+         (asm-emit32 buf #xad406dfa) ; ldp q26,q27,[x15]
+         (asm-emit32 buf #x6e3a1f18) ; eor v24.16b,v24.16b,v26.16b
+         (asm-emit32 buf #x6e3b1f39) ; eor v25.16b,v25.16b,v27.16b
+         (asm-emit32 buf #xad416dda) ; ldp q26,q27,[x14,#32]
+         (asm-emit32 buf #xad4175fc) ; ldp q28,q29,[x15,#32]
+         (asm-emit32 buf #x6e3c1f5a) ; eor v26.16b,v26.16b,v28.16b
+         (asm-emit32 buf #x6e3d1f7b) ; eor v27.16b,v27.16b,v29.16b
+         (asm-emit32 buf #x4eb91f18) ; orr v24.16b,v24.16b,v25.16b
+         (asm-emit32 buf #x4ebb1f5a) ; orr v26.16b,v26.16b,v27.16b
+         (asm-emit32 buf #x4eba1f18) ; orr v24.16b,v24.16b,v26.16b
+         (asm-emit32 buf #x6eb0ab18) ; umaxv s24,v24.4s
+         (emit-fmov-s-to-w buf step 24)
+         (emit-cbnz buf step done)
+         (emit-cbz buf remaining done)
+         (emit-mov-imm buf step 64)
+         (emit-cmp-imm buf remaining 64)
+         (emit-csel buf step remaining step +cc-lo+)
+         (emit-sub-reg buf 14 14 step)
+         (emit-sub-reg buf 15 15 step)
+         (emit-sub-reg buf remaining remaining step)
+         (emit-b buf blocks)
+         (asm-bind-label buf done)
+         (emit-cmp-imm buf step 0)
+         (emit-ldr-imm buf step +reg-thread+ +th-t+)
+         (emit-csel buf rd step +reg-nil+ +cc-eq+)
+         (store-gp-dst ctx dst rd)))
       (:raw-octets=
        (let* ((x +reg-tmp0+) (y +reg-tmp1+)
               (index (val-gp-reg ctx (third args) 14))

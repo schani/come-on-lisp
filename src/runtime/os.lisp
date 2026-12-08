@@ -1690,7 +1690,7 @@
                              (call reloc-range (+ scan 8) (+ scan 8 (shl data 3)) hdr from-base new-nil)
                              (when (and (u>= data 8) (/= (u64 scan 64) -2))
                                (set-u64 scan 64 -4)) ; box_fixnum(-2): stale address hashes
-                             (when (u>= data 12)
+                             (when (and (u>= data 12) (/= (u64 scan 88) new-nil))
                                (set-u64 scan 96 -2)))
                             ((or (= wt +wt-simple-vector+)
                                  (= wt +wt-package+)
