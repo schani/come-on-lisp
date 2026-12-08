@@ -4693,7 +4693,12 @@
     (unwind-protect
          (progn
            (eval `(declaim (notinline ,name)))
-           (check= (funcall (compile nil `(lambda () (,name)))) :function))
+           (check= (funcall (compile nil `(lambda () (,name)))) :function)
+           #+col
+           (progn
+             (proclaim `(inline ,name))
+             (proclaim `(notinline ,name))
+             (check= (funcall (compile nil `(lambda () (,name)))) :function)))
       (setf (compiler-macro-function name) nil)
       (fmakunbound name))))
 
