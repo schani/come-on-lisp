@@ -6011,6 +6011,38 @@
     (check= (multiple-value-list (gethash 17 ht (incf calls))) '(3 nil))
     (check= (multiple-value-list (gethash -7 ht (incf calls))) '(4 nil))))
 
+(deftest checked-rank-two-stores
+  (flet ((put (array i j value) (setf (aref array i j) value)))
+    (let* ((base (make-array 9 :element-type '(unsigned-byte 4) :initial-element 0))
+           (view (make-array '(2 3) :element-type '(unsigned-byte 4)
+                             :displaced-to base :displaced-index-offset 2)))
+      (check= (put view 1 2 15) 15)
+      (check= (aref base 7) 15)
+      (check-signals type-error (put view 0 3 0))
+      (check-signals type-error (put view -1 2 0))
+      (check-signals type-error (put view 1 2 128))
+      (check= (aref base 7) 15))))
+
+(deftest constructor-index-proofs
+  (flet ((fill-part (n limit val)
+           (declare (fixnum n limit))
+           (let* ((v (make-array n :element-type '(unsigned-byte 8) :initial-element 0))
+                  (alias v))
+             (dotimes (i limit v) (setf (aref alias i) val)))))
+    (check= (coerce (fill-part 3 2 255) 'list) '(255 255 0))
+    (check-signals type-error (fill-part 2 3 0))
+    (check-signals type-error (fill-part 1 1 256))
+    (check= (length (fill-part 0 0 256)) 0)))
+
+(deftest bounded-double-vector-stores
+  (flet ((fill-part (limit value)
+           (let ((v (make-array 3 :element-type 'double-float :initial-element 0d0)))
+             (declare (type (simple-array double-float (*)) v))
+             (dotimes (i limit v) (setf (aref v i) value)))))
+    (check= (coerce (fill-part 2 -1d0) 'list) '(-1d0 -1d0 0d0))
+    (check-signals type-error (fill-part 4 1d0))
+    (check-signals type-error (fill-part 1 1))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

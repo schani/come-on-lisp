@@ -1127,14 +1127,20 @@
       ((and (>= wt 8) (<= wt 19)) (%checked-vector-ref array index wt))
       (t (%type-error array 'array)))))
 
+(defun %array-header-set (array index val)
+  (multiple-value-bind (data offset)
+      (if (%obj-ref array 3)
+          (%resolve-array-data array index)
+          (values (%obj-ref array 0) index))
+    (when (null data) (%type-error val nil))
+    (%check-array-width (ash (%obj-ref array 4) -3) val)
+    (%simple-vec-set data offset val)))
+
 (defun (setf row-major-aref) (val array index)
   (unless (arrayp array) (%type-error array 'array))
   (%check-array-index index (array-total-size array))
   (if (%otherp-wt array 20)
-      (multiple-value-bind (sv off) (%resolve-array-data array index)
-        (when (null sv) (%type-error val nil))
-        (%check-array-width (ash (%obj-ref array 4) -3) val)
-        (%simple-vec-set sv off val))
+      (%array-header-set array index val)
       (%simple-vec-set array index val)))
 
 (defun aref (array &optional (i nil i-p) (j nil j-p) &rest subscripts)
@@ -1179,7 +1185,12 @@
       (setf (row-major-aref array (apply #'array-row-major-index array subscripts)) val)))
 
 (defun col::%aset2 (array i j val)
-  (funcall #'(setf aref) val array i j))
+  (if (and (%otherp-wt array 20) (= (%hdr-data array) 2))
+      (let ((rows (%obj-ref array 5)) (cols (%obj-ref array 6)))
+        (%check-array-index i rows)
+        (%check-array-index j cols)
+        (%array-header-set array (+ (* (the fixnum i) (the fixnum cols)) (the fixnum j)) val))
+      (funcall #'(setf aref) val array i j)))
 
 (defun col::%aref1 (array idx)
   (declare (optimize (speed 3) (safety 0))
