@@ -49,7 +49,7 @@
       :logand-generic :logior-generic :logxor-generic
       :aref-generic :aref2-generic :aset-generic :checked-char :checked-unbox-char :checked-svset :length-generic
       :vector-push-extend :vector-push :vector-pop :checked-sym-val :check-array-axis :generic-minmax :mod-generic :abs-generic
-      :div-generic :sqrt-generic :alloc-list-vector :check-slot-type :check-structure :require-structure-match :checked-char-set)
+      :div-generic :sqrt-generic :alloc-list-vector :check-slot-type :check-structure :require-structure-match :checked-char-set :checked-i64-set)
      t)
     (otherwise nil)))
 
@@ -310,15 +310,15 @@
       ;; 2. Backward dataflow fixed-point ONLY over the nglobal cross-block values!
       (let* ((nw (if (> nglobal 0) (ash (+ nglobal 31) -5) 0))
              (tot (* nblocks nw))
-             (live-in  (if (> nw 0) (make-array tot :element-type '(signed-byte 64) :initial-element 0) nil))
-             (live-out (if (> nw 0) (make-array tot :element-type '(signed-byte 64) :initial-element 0) nil)))
+             (live-in  (if (> nw 0) (make-array tot :element-type '(unsigned-byte 32) :initial-element 0) nil))
+             (live-out (if (> nw 0) (make-array tot :element-type '(unsigned-byte 32) :initial-element 0) nil)))
         (declare (type fixnum nw tot))
         (when (> nw 0)
-          (let ((use-set (make-array tot :element-type '(signed-byte 64) :initial-element 0))
-                (def-set (make-array tot :element-type '(signed-byte 64) :initial-element 0))
+          (let ((use-set (make-array tot :element-type '(unsigned-byte 32) :initial-element 0))
+                (def-set (make-array tot :element-type '(unsigned-byte 32) :initial-element 0))
                 (li live-in)
                 (lo live-out))
-            (declare (type (simple-array (signed-byte 64) (*)) use-set def-set li lo))
+            (declare (type (simple-array (unsigned-byte 32) (*)) use-set def-set li lo))
             ;; Populate def-set for global values
             (dotimes (g nglobal)
               (let* ((vid (aref global-vids g))
@@ -357,11 +357,11 @@
                             (declare (type fixnum g1))
                             (when (> g1 0)
                               (unless pdefs
-                                (setf pdefs (make-array nw :element-type '(signed-byte 64) :initial-element 0)))
+                                (setf pdefs (make-array nw :element-type '(unsigned-byte 32) :initial-element 0)))
                               (let* ((g (- g1 1))
                                      (pd pdefs)
                                      (w (ash g -5)))
-                                (declare (type (simple-array (signed-byte 64) (*)) pd)
+                                (declare (type (simple-array (unsigned-byte 32) (*)) pd)
                                          (type fixnum g w))
                                 (setf (aref pd w) (logior (aref pd w) (ash 1 (logand g 31))))))))))
                     (when pdefs (setf (svref block-phi-defs bidx) pdefs))))))
@@ -389,7 +389,7 @@
                             (declare (type fixnum soff))
                             (if pdefs
                                 (let ((pd pdefs))
-                                  (declare (type (simple-array (signed-byte 64) (*)) pd))
+                                  (declare (type (simple-array (unsigned-byte 32) (*)) pd))
                                   (dotimes (w nw)
                                     (let* ((oi (+ boff w))
                                            (old (aref lo oi))
@@ -456,7 +456,7 @@
                 ;; Scan live-out and live-in global bitsets
                 (when (> nw 0)
                   (let ((lo live-out) (li live-in))
-                    (declare (type (simple-array (signed-byte 64) (*)) lo li))
+                    (declare (type (simple-array (unsigned-byte 32) (*)) lo li))
                     (dotimes (w nw)
                       (let* ((oi (+ boff w))
                              (out-w (aref lo oi))
@@ -545,9 +545,9 @@
               ;; even when pdst's linear interval extends past pred-bb into a loop exit!
               (when (> nw 0)
                 (let ((lo live-out) (li live-in))
-                  (declare (type (simple-array (signed-byte 64) (*)) lo li))
+                  (declare (type (simple-array (unsigned-byte 32) (*)) lo li))
                   (flet ((bit-set-p (arr bidx vid)
-                           (declare (type (simple-array (signed-byte 64) (*)) arr)
+                           (declare (type (simple-array (unsigned-byte 32) (*)) arr)
                                     (type fixnum bidx vid))
                            (let ((g1 (aref val-gid vid)))
                              (declare (type fixnum g1))

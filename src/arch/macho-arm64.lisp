@@ -27,6 +27,17 @@
   (declare (optimize (speed 3) (safety 0)) (type fixnum x n))
   (logand (logior (ash x (- n)) (ash x (- 32 n))) #xFFFFFFFF))
 
+(define-compiler-macro u32 (x)
+  `(logand ,x #xffffffff))
+
+(define-compiler-macro rotr32 (&whole form x count)
+  (if (typep count '(integer 0 32))
+      (let ((word (gensym "WORD")))
+        `(let ((,word ,x))
+           (logior (logand (ash ,word ,(- count)) #xffffffff)
+                   (ash (logand ,word ,(1- (ash 1 count))) ,(- 32 count)))))
+      form))
+
 (defun sha256-slice (bytes start end)
   "Compute 32-byte SHA-256 digest of BYTES[START..END) as a (simple-array (unsigned-byte 8) (32))."
   (declare (optimize (speed 3) (safety 0))
@@ -37,18 +48,14 @@
          ;; Padded length: multiple of 64 with room for 0x80 and 8-byte BE length
          (pad-len (* 64 (ceiling (+ len 9) 64)))
          (buf (make-array pad-len :element-type '(unsigned-byte 8) :initial-element 0))
-         (w (make-array 64 :element-type 'fixnum :initial-element 0))
+         (w (make-array 64 :element-type '(unsigned-byte 32) :initial-element 0))
          (h0 #x6a09e667) (h1 #xbb67ae85) (h2 #x3c6ef372) (h3 #xa54ff53a)
          (h4 #x510e527f) (h5 #x9b05688c) (h6 #x1f83d9ab) (h7 #x5be0cd19)
          (k *sha256-k*))
     (declare (type fixnum len bit-len pad-len h0 h1 h2 h3 h4 h5 h6 h7)
              (type (simple-array (unsigned-byte 8) (*)) buf)
-             (type (simple-array fixnum (*)) w))
-    (let ((i 0))
-      (declare (type fixnum i))
-      (loop while (< i len) do
-        (setf (aref buf i) (aref bytes (the fixnum (+ start i))))
-        (setq i (the fixnum (+ i 1)))))
+             (type (simple-array (unsigned-byte 32) (*)) w))
+    (replace buf bytes :start2 start :end2 end)
     (setf (aref buf len) #x80)
     ;; 64-bit big-endian bit length at end of buf
     (dotimes (j 8)
@@ -86,11 +93,11 @@
           (declare (type fixnum a b c d e f g h i))
           (loop while (< i 64) do
             (let* ((s1 (logxor (rotr32 e 6) (rotr32 e 11) (rotr32 e 25)))
-                   (ch (logxor (logand e f) (logand (u32 (lognot e)) g)))
+                   (ch (logxor g (logand e (logxor f g))))
                    (ki (the fixnum (svref k i)))
                    (t1 (u32 (the fixnum (+ h s1 ch ki (aref w i)))))
                    (s0 (logxor (rotr32 a 2) (rotr32 a 13) (rotr32 a 22)))
-                   (maj (logxor (logand a b) (logand a c) (logand b c)))
+                   (maj (logior (logand a b) (logand c (logxor a b))))
                    (t2 (u32 (the fixnum (+ s0 maj)))))
               (declare (type fixnum s1 ch ki t1 s0 maj t2))
               (setq h g
@@ -176,9 +183,9 @@
   (+ pos (length s) 1))
 
 (defun mb-put-bytes (buf pos src)
-  (dotimes (i (length src))
-    (setf (aref buf (+ pos i)) (aref src i)))
-  (+ pos (length src)))
+  (let ((end (+ pos (length src))))
+    (replace buf src :start1 pos :end1 end)
+    end))
 
 ;;; ============================================================================
 ;;; Mach-O 64-bit Constants (macOS ARM64)

@@ -5325,6 +5325,20 @@
           #+col (check= (fill-pointer v) 1)
           (setf (fill-pointer v) 1))))))
 
+(deftest checked-s64-store
+  (let ((store (compile nil '(lambda (array index value)
+                               (declare (type (simple-array (signed-byte 64) (*)) array))
+                               (setf (aref array index) value))))
+        (v (make-array 2 :element-type '(signed-byte 64) :initial-element 17)))
+    (dolist (x (list (- (ash 1 63)) -1 0 (1- (ash 1 63))))
+      (check= (funcall store v 1 x) x)
+      (check= (aref v 1) x))
+    (dolist (x (list (1- (- (ash 1 63))) (ash 1 63) :bad))
+      (check (handler-case (progn (funcall store v 0 x) nil) (type-error () t))))
+    (dolist (i (list -1 2 (ash 1 64) 1/2))
+      (check (handler-case (progn (funcall store v i 0) nil) (type-error () t))))
+    (check= (aref v 0) 17)))
+
 (deftest checked-svset-with-live-spills
   (let* ((vars (loop repeat 64 collect (gensym)))
          (fn (compile nil `(lambda (v items)
@@ -5337,6 +5351,22 @@
     (setf (aref items 55) 1)
     (check= (funcall fn v items) (coerce items 'list))
     (check-equalp v #(nil :value))))
+
+(deftest checked-s64-store-with-live-spills
+  (let* ((vars (loop repeat 96 collect (gensym)))
+         (fn (compile nil `(lambda (v items)
+                             (declare (type (simple-array (signed-byte 64) (*)) v))
+                             (let ,(loop for var in vars for i from 0
+                                         collect `(,var (aref items ,i)))
+                               (setf (aref v ,(nth 73 vars)) ,(nth 80 vars))
+                               (list ,@vars)))))
+         (v (make-array 2 :element-type '(signed-byte 64) :initial-element 0))
+         (items (make-array 96 :initial-element :filler)))
+    (setf (aref items 73) 1)
+    (dolist (x (list 77 (- (ash 1 63))))
+      (setf (aref items 80) x)
+      (check= (funcall fn v items) (coerce items 'list))
+      (check= (aref v 1) x))))
 
 #+col
 (deftest fasl-truncation
@@ -6148,6 +6178,49 @@
     (check= (triangle 0) 60)
     (check= (triangle 4) 8)
     (check= (triangle 8) 0)))
+#+col
+(deftest systems-call-argument-order
+  (let ((ctx (col-rt::make-sys-ctx)))
+    (col-rt::sys-compile-fun ctx 'entry '(x)
+      '((col-rt::call combine x (col-rt::call identity (incf x)) x -1 5 6 7 8)))
+    (col-rt::sys-compile-fun ctx 'identity '(x) '(x))
+    (col-rt::sys-compile-fun ctx 'combine '(a b c d e f g h)
+      '((+ (* 100 a) (* 10 b) c d e f g h)))
+    (let* ((bytes (col-asm:asm-finalize (col-rt::sys-ctx-buf ctx)))
+           (code (%rt-jit-alloc-code bytes #() nil))
+           (fn (col:make-sap (+ (%raw-u32-ref code 0) (ash (%raw-u32-ref code 1) 32)))))
+      (check= (col:ffi-call fn :int '(:int) '(2)) 258))))
+
+#+col
+(deftest assembler-word-bytes
+  (let ((buf (col-asm:make-asm-buf)))
+    (check= (length (col-asm:asm-finalize buf)) 0)
+    (dotimes (i 300) (col-asm:asm-emit32 buf (+ #xfedc0000 i)))
+    (let ((bytes (col-asm:asm-finalize buf)))
+      (check= (length bytes) 1200)
+      (dotimes (i 300)
+        (dotimes (j 4)
+          (check= (aref bytes (+ (* i 4) j)) (ldb (byte 8 (* j 8)) (+ #xfedc0000 i)))))))
+  (let ((words (make-array 1 :element-type '(unsigned-byte 32)))
+        (octets (make-array 5 :element-type '(unsigned-byte 8) :initial-element 7)))
+    (check (handler-case (progn (%copy-u32-octets words octets) nil) (error () t)))
+    (check-equalp octets #(7 7 7 7 7))))
+
+#+col
+(deftest constant-word-rotation
+  (dolist (n '(0 1 17 32))
+    (let ((rotate (compile nil `(lambda (x) (col-comp::rotr32 x ,n)))))
+      (dolist (x (list -1 most-negative-fixnum most-positive-fixnum #x87654321))
+        (check= (funcall rotate x)
+                (ldb (byte 32 0) (logior (ash x (- n)) (ash x (- 32 n)))))))))
+
+#+col
+(deftest sha256-padded-slice
+  (let ((bytes (make-array 70 :element-type '(unsigned-byte 8))))
+    (dotimes (i 70) (setf (aref bytes i) i))
+    (check-equalp (col-comp::sha256-slice bytes 5 65)
+                  #(28 101 121 35 110 217 175 68 136 233 141 163 66 134 102 171
+                    83 177 22 4 56 218 240 24 88 133 155 82 23 3 151 118))))
 
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
