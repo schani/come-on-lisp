@@ -4590,6 +4590,39 @@
     (check= (quotient -7/3 1/2) -5)
     (check (handler-case (progn (quotient 17 0) nil) (division-by-zero () t)))))
 
+(defun product-before-store (x y a observe)
+  (declare (fixnum x y) (type (simple-array (unsigned-byte 8) (*)) a))
+  (let ((v (* x y)))
+    (funcall observe v)
+    (setf (aref a 0) v)))
+
+(defun sum-before-index (x y a observe)
+  (declare (fixnum x y) (simple-vector a))
+  (let ((i (+ x y)))
+    (funcall observe i)
+    (aref a i)))
+
+(deftest product-before-byte-store
+  (check= (catch 'observed
+            (product-before-store (ash 1 40) (ash 1 25) (make-array 1 :element-type '(unsigned-byte 8))
+                                  (lambda (v) (throw 'observed v))))
+          (ash 1 65))
+  (check= (catch 'observed
+            (sum-before-index most-positive-fixnum 1 #() (lambda (i) (throw 'observed i))))
+          (1+ most-positive-fixnum)))
+
+(defun add-to-remainders (x) (list (+ 1 (rem x 2)) (+ 1 (mod x 2))))
+(deftest fractional-remainders (check= (add-to-remainders -3/2) '(-1/2 3/2)))
+
+(defun scoped-negative-p (x flag)
+  (if flag (locally (declare (fixnum x)) (< x 0)) (< x 0)))
+(deftest scoped-variable-type (check (scoped-negative-p -1/2 nil)))
+
+(defun changing-exit-bound ()
+  (do ((i 0 (1+ i))) ((= i (- 3 (logand i 1))) :early)
+    (when (= i 8) (return (* i (ash 1 59))))))
+(deftest varying-induction-bound (check= (changing-exit-bound) (ash 1 62)))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
