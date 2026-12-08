@@ -35,7 +35,7 @@
 (defsysvar g-target-entry-copy 96)
 (defsysvar g-argc 8)
 (defsysvar g-argv 8)
-(defsysvar g-rt-table 2560) ; 320 * 8 bytes
+(defsysvar g-rt-table 4096) ; 512 * 8 bytes
 (defsysvar g-thread col-abi::+th-size+)
 
 ;;; ============================================================================
