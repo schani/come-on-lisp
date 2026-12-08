@@ -281,31 +281,23 @@
            (go lp)))))
 
 (defun %interp-eval-with-dyn-bindings (dyn-pairs thunk)
-  "Bind dynamic variables ((sym . new-val) ...) safely across THUNK using unwind-protect."
-  (if (null dyn-pairs)
-      (funcall thunk)
-      (let ((saved nil))
-        (dolist (dp dyn-pairs)
-          (let ((sym (car dp)))
-            (push (cons sym (%sym-val sym)) saved)
-            (%sym-set-val sym (cdr dp))))
-        (unwind-protect (funcall thunk)
-          (dolist (sp saved)
-            (%sym-set-val (car sp) (cdr sp)))))))
+  (if dyn-pairs
+      (progv (mapcar #'car dyn-pairs) (mapcar #'cdr dyn-pairs) (funcall thunk))
+      (funcall thunk)))
 
 (defun %interp-make-closure (ll body env &optional name)
   (multiple-value-bind (decls doc forms) (%split-decls body t)
     (declare (ignore doc))
     (let ((decl-specials (%interp-extract-special-decls decls))
           ;; Pre-parse lambda list structure once at closure creation time!
-          (req nil) (opt nil) (rest-var nil) (keys nil) (keyp nil) (aux nil)
+          (req nil) (opt nil) (rest-var nil) (keys nil) (keyp nil) (allow-others nil) (aux nil)
           (mode :req))
       (dolist (item ll)
         (cond
           ((eq item '&optional)        (setq mode :opt))
           ((or (eq item '&rest) (eq item '&body)) (setq mode :rest))
           ((eq item '&key)             (setq mode :key keyp t))
-          ((eq item '&allow-other-keys))
+          ((eq item '&allow-other-keys) (setq allow-others t))
           ((eq item '&aux)             (setq mode :aux))
           (t
            (case mode
@@ -331,7 +323,8 @@
             opt (nreverse opt)
             keys (nreverse keys)
             aux (nreverse aux))
-      (let ((wrapped-forms (if name
+      (let ((allowed (mapcar #'car keys))
+            (wrapped-forms (if name
                                (list `(block ,(if (consp name) (second name) name) ,@forms))
                                forms)))
         (lambda (&rest args)
@@ -368,8 +361,7 @@
                 (bind-var rest-var cur-args))
               ;; Key params
               (when keyp
-                (when (oddp (length cur-args))
-                  (%key-odd-error name))
+                (%check-keyword-arguments cur-args allowed name allow-others)
                 (dolist (k keys)
                   (let ((kw (first k)) (kv (second k)) (kinit (third k)) (ksupp (fourth k))
                         (found nil) (kval nil) (p cur-args))
@@ -707,16 +699,8 @@
        (%interp-eval (first args) (%make-env)))
 
       (progv
-       (let ((syms (%interp-eval (first args) env))
-             (vals (%interp-eval (second args) env))
-             (pairs nil))
-         (do ((s syms (cdr s))
-              (v vals (cdr v)))
-             ((null s))
-           (push (cons (car s) (if v (car v) (%make-unbound))) pairs))
-         (%interp-eval-with-dyn-bindings
-          (nreverse pairs)
-          (lambda () (%interp-progn (cddr args) env)))))
+       (progv (%interp-eval (first args) env) (%interp-eval (second args) env)
+         (%interp-progn (cddr args) env)))
 
       (declaim
        (dolist (spec args)

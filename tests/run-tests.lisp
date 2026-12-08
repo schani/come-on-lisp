@@ -282,6 +282,30 @@
     (check= i 2)
     (check= (coerce a 'list) '((1) (3) (5 4)))))
 
+(defvar *thread-binding-test* :global)
+(deftest interpreted-thread-binding
+  (check= (#+col %interp-eval #-col eval
+           '(let ((*thread-binding-test* :local))
+              (list *thread-binding-test*
+                    (#+col col::join-thread #+sbcl sb-thread:join-thread
+                     (#+col col::make-thread #+sbcl sb-thread:make-thread
+                      (lambda () *thread-binding-test*)))))
+           #+col (%make-env))
+          '(:local :global))
+  (check= *thread-binding-test* :global))
+
+(deftest keyword-binding-validation
+  (dolist (fn (list (lambda (args) (destructuring-bind (&key x) args x))
+                    (lambda (args) (apply (#+col %interp-eval #-col eval
+                                           '(function (lambda (&key x) x))
+                                           #+col (%make-env)) args))))
+    (check (handler-case (progn (funcall fn '(:unknown 1)) nil) (error () t)))
+    (check (handler-case (progn (funcall fn '(:x)) nil) (error () t)))
+    (check (handler-case (progn (funcall fn '(:unknown 1 :allow-other-keys nil
+                                             :allow-other-keys t)) nil) (error () t)))
+    (check= (funcall fn '(:unknown 1 :x 2 :allow-other-keys t :x 3)) 2))
+  (check= (destructuring-bind (&key ((:a x)) &allow-other-keys) '(:b 1 :a 4) x) 4))
+
 (deftest empty-name-case-keys
   (let* ((other (make-symbol ""))
          (fn (compile nil `(lambda (x)

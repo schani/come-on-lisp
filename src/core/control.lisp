@@ -6,6 +6,18 @@
 ;;; Compile-Time & Runtime Macro Helper Functions
 ;;; ============================================================================
 
+(defun %check-keyword-arguments (plist allowed name &optional allow-others)
+  (let ((unknown nil) (unknown-p nil) (saw-allow nil))
+    (do ((p plist (cddr p))) ((null p))
+      (unless (and (consp p) (consp (cdr p))) (%key-odd-error name))
+      (let ((key (car p)))
+        (cond ((eq key :allow-other-keys)
+               (unless saw-allow
+                 (setq saw-allow t allow-others (or allow-others (cadr p)))))
+              ((not (or allow-others unknown-p (member key allowed)))
+               (setq unknown key unknown-p t)))))
+    (when (and unknown-p (not allow-others)) (%key-unknown-error name unknown))))
+
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun %split-decls (body &optional allow-doc)
     "Split BODY into (values decl-forms doc body-forms)."
@@ -31,6 +43,13 @@
 
   (defun %destructuring-car (tail)
     (if (consp tail) (car tail) (error 'program-error)))
+
+  (defun %destructuring-keywords (specs)
+    (let ((names nil))
+      (dolist (item specs (nreverse names))
+        (when (member item '(&aux &allow-other-keys)) (return (nreverse names)))
+        (let ((spec (if (consp item) (car item) item)))
+          (push (if (consp spec) (car spec) (intern (symbol-name spec) "KEYWORD")) names)))))
 
   (defun %destructure-bindings (ll expr)
     "Compile a destructuring lambda list LL against EXPR into nested LET* bindings.
@@ -65,7 +84,15 @@
                    (cond
                      ((eq item '&optional) (setq mode :opt))
                      ((or (eq item '&rest) (eq item '&body)) (setq mode :rest))
-                     ((eq item '&key) (setq mode :key))
+                     ((eq item '&key)
+                      (setq mode :key)
+                      (setq bindings
+                            (append bindings
+                                    (list (list (gensym "KEYS-")
+                                                `(%check-keyword-arguments
+                                                  ,tail-var ',(%destructuring-keywords (cdr cur))
+                                                  'destructuring-bind
+                                                  ,(not (null (member '&allow-other-keys (cdr cur))))))))))
                      ((eq item '&allow-other-keys) (setq mode :aok))
                      ((eq item '&aux)
                       (when (member mode '(:req :opt))
