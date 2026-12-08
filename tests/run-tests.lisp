@@ -698,6 +698,18 @@
              (d (funcall #'random 1.25d0 a)))
         (check= (multiple-value-list (funcall fast b)) (list n d))))))
 
+(deftest ordered-comparison-chains
+  (let ((n 0))
+    (check (< (incf n) (incf n) (incf n) (incf n)))
+    (check (not (> (incf n) (incf n) (incf n))))
+    (check= n 7))
+  (dolist (op '(< <= > >=))
+    (let ((compare (compile nil `(lambda (a b c) (,op a b c)))))
+      (dolist (args (list '(1 2 3) '(3 2 1) '(1 1 1) '(1/2 1 2d0)
+                          (list most-positive-fixnum (1+ most-positive-fixnum) (ash 1 80))))
+        (check= (apply compare args) (apply op args)))
+      (check (handler-case (progn (funcall compare 3 1 :bad) nil) (type-error () t))))))
+
 (deftest compiled-word-arithmetic
   (let ((shift (compile nil '(lambda (x n)
                                (declare (type (unsigned-byte 64) x) (fixnum n))
