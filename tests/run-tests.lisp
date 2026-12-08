@@ -49,6 +49,7 @@
   (check= (if nil 1) nil)
   (check= (cond (nil 1) ((= 2 2) 2) (t 3)) 2)
   (check= (cond ((+ 1 2))) 3)
+  (check= (multiple-value-list (cond (t))) '(t))
   (check= (case 'b (a 1) ((b c) 2) (otherwise 3)) 2)
   (check= (case 'z (a 1) (otherwise 99)) 99)
   (check= (ecase 2 (1 :one) (2 :two)) :two)
@@ -264,6 +265,53 @@
                                        (values h (+ a b) (+ c d) (+ e g)))))))))
     (check= (funcall fn #'list 1 2 3 4 5 6 7)
             '(1 3 (1 2 3 4 5 6 7 3 7 11)))))
+
+(deftest modifying-symbol-macro-places
+  (let ((i -1) (a (vector 10 50 70)))
+    (symbol-macrolet ((p (aref a (incf i))))
+      (check= (incf p) 11)
+      (check= (decf p 3) 47)
+      (check= i 1))
+    (check= (incf (aref a 0) (setf (aref a 0) 5)) 10)
+    (check= (decf (aref a 0) (progn (setf (aref a 0) 20) 3)) 17))
+  (let ((i -1) (a (vector nil '(2 3) '(4))))
+    (symbol-macrolet ((p (aref a (incf i))))
+      (push 1 p)
+      (check= (pop p) 2)
+      (pushnew 5 p))
+    (check= i 2)
+    (check= (coerce a 'list) '((1) (3) (5 4)))))
+
+(defvar *thread-binding-test* :global)
+(deftest interpreted-thread-binding
+  (check= (#+col %interp-eval #-col eval
+           '(let ((*thread-binding-test* :local))
+              (list *thread-binding-test*
+                    (#+col col::join-thread #+sbcl sb-thread:join-thread
+                     (#+col col::make-thread #+sbcl sb-thread:make-thread
+                      (lambda () *thread-binding-test*)))))
+           #+col (%make-env))
+          '(:local :global))
+  (check= *thread-binding-test* :global))
+
+(deftest keyword-binding-validation
+  (dolist (fn (list (lambda (args) (destructuring-bind (&key x) args x))
+                    (lambda (args) (apply (#+col %interp-eval #-col eval
+                                           '(function (lambda (&key x) x))
+                                           #+col (%make-env)) args))))
+    (check (handler-case (progn (funcall fn '(:unknown 1)) nil) (error () t)))
+    (check (handler-case (progn (funcall fn '(:x)) nil) (error () t)))
+    (check (handler-case (progn (funcall fn '(:unknown 1 :allow-other-keys nil
+                                             :allow-other-keys t)) nil) (error () t)))
+    (check= (funcall fn '(:unknown 1 :x 2 :allow-other-keys t :x 3)) 2))
+  (check= (destructuring-bind (&key ((:a x)) &allow-other-keys) '(:b 1 :a 4) x) 4))
+
+(deftest empty-name-case-keys
+  (let* ((other (make-symbol ""))
+         (fn (compile nil `(lambda (x)
+                             (case x (:|| 1) (,other 2)
+                               ((a b c d e f g h i j) 3) (t 4))))))
+    (check= (mapcar fn (list :|| other (make-symbol "") 'j)) '(1 2 4 3))))
 
 (deftest block-secondary-values
   (let ((receive (compile nil '(lambda (fn early)
@@ -997,6 +1045,23 @@
     (check= (aref m 0 1) :changed)
     (check= (aref v 2) :changed)))
 
+(deftest checked-array-places
+  (flet ((put-char (a x &optional (i 0)) (setf (char a i) x))
+         (put-schar (a x) (psetf (schar a 0) x))
+         (put-aref (a) (setf (aref a 0) 1)))
+    (check (handler-case (progn (put-char (vector nil) :oops) nil) (type-error () t)))
+    (check (handler-case (progn (put-char (vector nil) #\a) nil) (type-error () t)))
+    (check (handler-case (progn (put-char (copy-seq "a") :oops) nil) (type-error () t)))
+    (dolist (type '(base-char character))
+      (let ((s (make-string 2 :element-type type :initial-element #\a)))
+        (check= (put-char s #\b 1) #\b)
+        (check (handler-case (progn (put-char s #\c 2) nil) (type-error () t)))
+        (check= s "ab")))
+    (check (handler-case (progn (put-schar (make-array 1 :element-type 'character
+                                                       :adjustable t) #\a) nil)
+             (type-error () t)))
+    (check (handler-case (progn (put-aref (make-array '(1 1))) nil) (type-error () t)))))
+
 (deftest array-read-paths
   (let* ((ref (symbol-function 'aref))
          (backing (make-array 7 :adjustable t :initial-contents '(0 1 2 3 4 5 6)))
@@ -1554,6 +1619,30 @@
     (check= (hash-table-count table) 0)
     (check (not (nth-value 1 (gethash 127 table))))))
 
+#+col
+(deftest default-calendar-timezone
+  (let ((old (col:getenv "TZ")))
+    (unwind-protect
+         (progn
+           (col:setenv "TZ" "America/New_York")
+           (dolist (month '(1 7))
+             (let* ((winter (= month 1))
+                    (ut (encode-universal-time 0 0 12 1 month 2024 0))
+                    (hour (if winter 7 8))
+                    (decoded (multiple-value-list (decode-universal-time ut))))
+               (check= (third decoded) hour)
+               (check= (eighth decoded) (not winter))
+               (check= (ninth decoded) 5)
+               (check= (encode-universal-time 0 0 hour 1 month 2024) ut)))
+           (col:setenv "TZ" "Australia/Lord_Howe")
+           (let* ((ut (encode-universal-time 0 0 1 1 1 2024 0))
+                  (decoded (multiple-value-list (decode-universal-time ut))))
+             (check= (third decoded) 12)
+             (check (eighth decoded))
+             (check= (ninth decoded) -21/2)
+             (check= (encode-universal-time 0 0 12 1 1 2024) ut)))
+      (col:setenv "TZ" old))))
+
 (deftest decode-gregorian-calendar
   (check= (multiple-value-list (decode-universal-time 0 1))
           '(0 0 23 31 12 1899 6 nil 1))
@@ -1816,6 +1905,43 @@
 ;;; ----------------------------------------------------------------------------
 ;;; 10. Packages & Symbols
 ;;; ----------------------------------------------------------------------------
+(deftest mixed-package-iteration
+  (let* ((a (make-package (gensym) :use nil)) (b (make-package (gensym) :use nil))
+         (client (make-package (gensym) :use (list a b)))
+         (shared (intern "SHARED" a)) (hidden (intern "HIDDEN" a))
+         (local (intern "LOCAL" client)))
+    (unwind-protect
+         (progn
+           (shadow "HIDDEN" client)
+           (import shared b)
+           (export (list shared hidden) a)
+           (export shared b)
+           (export local client)
+           (let ((entries nil))
+             (with-package-iterator (next (list client b) :internal :external :inherited)
+               (loop (multiple-value-bind (more s status pkg) (next)
+                       (unless more (return))
+                       (push (list s status pkg) entries))))
+             #+col (check= (length entries) 4)
+             (check= (length (remove-duplicates entries :test #'equal)) 4)
+             (dolist (expected (list (list shared :inherited client) (list shared :external b)
+                                     (list local :external client)
+                                     (list (find-symbol "HIDDEN" client) :internal client)))
+               (check (member expected entries :test #'equal)))))
+      (delete-package client)
+      (delete-package b)
+      (delete-package a))))
+
+(deftest reader-adjustable-package-name
+  (let* ((name (make-array 10 :element-type 'character :adjustable t :initial-contents "FLEX-NAMED"))
+         (nick (make-array 6 :element-type 'character :adjustable t :initial-contents "F-NICK"))
+         (p (make-package name :nicknames (list nick) :use nil)))
+    (unwind-protect
+         (let ((s (intern "TOKEN" p)))
+           (check (eq s (read-from-string "FLEX-NAMED::TOKEN")))
+           (check (eq s (read-from-string "F-NICK::TOKEN"))))
+      (delete-package p))))
+
 (deftest inherited-package-iteration
   (let* ((origin (make-package (symbol-name (gensym "ORIGIN")) :use nil))
          (client (make-package (symbol-name (gensym "CLIENT")) :use (list origin)))
@@ -2170,6 +2296,16 @@
 ;;; ----------------------------------------------------------------------------
 ;;; 15. LOOP
 ;;; ----------------------------------------------------------------------------
+(deftest loop-notinline-list
+  (macrolet ((contains-call (call &environment env)
+               (labels ((walk (tree)
+                          (and (consp tree)
+                               (or (equal tree call) (walk (car tree)) (walk (cdr tree))))))
+                 (walk (macroexpand-1 `(loop repeat 1 append ,call) env)))))
+    (locally (declare (notinline list))
+      (check (contains-call (list)))
+      (check (contains-call (list 'a 'b))))))
+
 (deftest loop-comprehensive
   (check= (loop for i from 1 to 5 collect (* i i)) '(1 4 9 16 25))
   (check= (loop for i from 10 downto 2 by 2 sum i) 30)

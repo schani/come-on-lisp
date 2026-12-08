@@ -2483,17 +2483,6 @@
                         (*%clos-current-gf* gf-fn))
                     (apply a0 call-args))))))))))
 
-(defun %check-keyword-arguments (plist allowed name)
-  (when (oddp (length plist)) (%key-odd-error name))
-  (let ((allow-others (getf plist :allow-other-keys)))
-    (do ((p plist (cddr p))) ((null p))
-      (unless (cdr p) (%key-odd-error name))
-      (unless (symbolp (car p))
-        (error 'simple-program-error :format-control "Invalid keyword ~S to ~S"
-               :format-arguments (list (car p) name)))
-      (unless (or allow-others (eq (car p) :allow-other-keys) (member (car p) allowed))
-        (%key-unknown-error name (car p))))))
-
 (defun %checked-effective-method (desc methods fn)
   (let ((ll (svref desc 11)))
     (if (or (null methods)

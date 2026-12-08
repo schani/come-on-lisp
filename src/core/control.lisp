@@ -6,6 +6,18 @@
 ;;; Compile-Time & Runtime Macro Helper Functions
 ;;; ============================================================================
 
+(defun %check-keyword-arguments (plist allowed name &optional allow-others)
+  (let ((unknown nil) (unknown-p nil) (saw-allow nil))
+    (do ((p plist (cddr p))) ((null p))
+      (unless (and (consp p) (consp (cdr p))) (%key-odd-error name))
+      (let ((key (car p)))
+        (cond ((eq key :allow-other-keys)
+               (unless saw-allow
+                 (setq saw-allow t allow-others (or allow-others (cadr p)))))
+              ((not (or allow-others unknown-p (member key allowed)))
+               (setq unknown key unknown-p t)))))
+    (when (and unknown-p (not allow-others)) (%key-unknown-error name unknown))))
+
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun %split-decls (body &optional allow-doc)
     "Split BODY into (values decl-forms doc body-forms)."
@@ -31,6 +43,13 @@
 
   (defun %destructuring-car (tail)
     (if (consp tail) (car tail) (error 'program-error)))
+
+  (defun %destructuring-keywords (specs)
+    (let ((names nil))
+      (dolist (item specs (nreverse names))
+        (when (member item '(&aux &allow-other-keys)) (return (nreverse names)))
+        (let ((spec (if (consp item) (car item) item)))
+          (push (if (consp spec) (car spec) (intern (symbol-name spec) "KEYWORD")) names)))))
 
   (defun %destructure-bindings (ll expr)
     "Compile a destructuring lambda list LL against EXPR into nested LET* bindings.
@@ -65,7 +84,15 @@
                    (cond
                      ((eq item '&optional) (setq mode :opt))
                      ((or (eq item '&rest) (eq item '&body)) (setq mode :rest))
-                     ((eq item '&key) (setq mode :key))
+                     ((eq item '&key)
+                      (setq mode :key)
+                      (setq bindings
+                            (append bindings
+                                    (list (list (gensym "KEYS-")
+                                                `(%check-keyword-arguments
+                                                  ,tail-var ',(%destructuring-keywords (cdr cur))
+                                                  'destructuring-bind
+                                                  ,(not (null (member '&allow-other-keys (cdr cur))))))))))
                      ((eq item '&allow-other-keys) (setq mode :aok))
                      ((eq item '&aux)
                       (when (member mode '(:req :opt))
@@ -148,9 +175,10 @@
     sym)
 
   (defun %col-setf-macroexpand-1 (form env)
-    (if (fboundp '%symbol-macro-expansion)
-        (macroexpand-1 form env)
-        (values form nil)))
+    (cond ((and (simple-vector-p env) (fboundp '%interp-macroexpand-1))
+           (%interp-macroexpand-1 form env))
+          ((fboundp '%symbol-macro-expansion) (macroexpand-1 form env))
+          (t (values form nil))))
 
   (defun %col-get-setf-expansion (place &optional env)
     (cond
@@ -210,7 +238,7 @@
                             (list sv)
                             `(let ((,(car svs) (deposit-field ,sv ,bs-tmp ,rd))) ,wr ,sv)
                             `(mask-field ,bs-tmp ,rd)))))
-               ((member op '(car cdr aref char schar))
+               ((member op '(car cdr aref))
                 (let ((tmps (mapcar (lambda (a) (declare (ignore a)) (gensym "T-")) args))
                       (sv (gensym "V-")))
                   (cond
@@ -222,8 +250,6 @@
                      (values tmps args (list sv) `(%aset ,(car tmps) ,(car (cdr tmps)) ,sv) `(aref ,@tmps)))
                     ((and (eq op 'aref) (= (length args) 3))
                      (values tmps args (list sv) `(col::%aset2 ,@tmps ,sv) `(aref ,@tmps)))
-                    ((or (eq op 'char) (eq op 'schar))
-                     (values tmps args (list sv) `(%aset ,(car tmps) ,(car (cdr tmps)) ,sv) `(,op ,@tmps)))
                     (t
                      (values tmps args (list sv)
                              `(funcall #'(setf ,op) ,sv ,@tmps)
@@ -321,11 +347,11 @@
       (let ((c (car clauses))
             (rest (cdr clauses)))
         (cond
-          ((eq (car c) t) `(progn ,@(cdr c)))
           ((null (cdr c))
            (let ((g (gensym "COND-")))
              `(let ((,g ,(car c)))
                 (if ,g ,g (cond ,@rest)))))
+          ((eq (car c) t) `(progn ,@(cdr c)))
           (t `(if ,(car c) (progn ,@(cdr c)) (cond ,@rest)))))))
 
 (defmacro prog1 (first-form &body body)
@@ -468,7 +494,7 @@
           (seen nil)
           (arms nil)
           (def-body nil)
-          (empty-tag nil)
+          (empty-keys nil)
           (buckets nil))
       ;; Analyze clauses for large all-symbol dispatch eligibility
       (dolist (clause clauses)
@@ -492,7 +518,7 @@
                              added t)
                        (let ((nm (symbol-name k)))
                          (if (= (length nm) 0)
-                             (setq empty-tag tag)
+                             (push (cons k tag) empty-keys)
                              (setq buckets (insert-bucket (char-code (char nm 0))
                                                           (cons k tag) buckets)))))))
                (when added
@@ -516,7 +542,7 @@
                          (if (> (length ,nm-var) 0)
                              (let ((,cc-var (char-code (schar ,nm-var 0))))
                                ,tree)
-                             ,(if empty-tag `(go ,empty-tag) `(go ,def-tag))))
+                             ,(build-eq-chain kv empty-keys def-tag)))
                        (go ,def-tag))
                    ,@(nreverse arm-forms)
                    ,def-tag (return-from ,exit-blk (progn ,@def-body))))))
@@ -919,8 +945,6 @@
          ;; Fast direct path for common places (keeps SSA IR clean!)
          ((and (consp place) (eq (car place) 'aref) (= (length (cdr place)) 2))
           `(%aset ,(car (cdr place)) ,(car (cdr (cdr place))) ,val))
-         ((and (consp place) (or (eq (car place) 'char) (eq (car place) 'schar)))
-          `(%aset ,(car (cdr place)) ,(car (cdr (cdr place))) ,val))
          ((and (consp place) (eq (car place) 'car))
           (let ((gc (gensym "C-")) (gv (gensym "V-")))
             `(let ((,gc ,(car (cdr place))) (,gv ,val)) (rplaca ,gc ,gv) ,gv)))
@@ -951,67 +975,45 @@
                  `(progn ,@(reverse writers) nil))))
     (expand pairs nil)))
 
-(defmacro incf (place &optional (delta 1) &environment env)
-  (if (symbolp place)
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %expand-inc-dec (op place delta env)
+    (multiple-value-bind (vars vals stores writer reader) (%col-get-setf-expansion place env)
       (let ((d (gensym "DELTA-")))
-        `(let ((,d ,delta)) (setq ,place (+ ,place ,d))))
-      (multiple-value-bind (vars vals store-vars writer reader)
-          (%col-get-setf-expansion place env)
-        `(let* ,(append (mapcar #'list vars vals)
-                        (list (list (car store-vars) `(+ ,reader ,delta))))
-           ,writer))))
+        `(let* (,@(mapcar #'list vars vals) (,d ,delta) (,(car stores) (,op ,reader ,d)) ,@(cdr stores))
+           ,writer)))))
+
+(defmacro incf (place &optional (delta 1) &environment env)
+  (%expand-inc-dec '+ place delta env))
 
 (defmacro decf (place &optional (delta 1) &environment env)
-  (if (symbolp place)
-      (let ((d (gensym "DELTA-")))
-        `(let ((,d ,delta)) (setq ,place (- ,place ,d))))
-      (multiple-value-bind (vars vals store-vars writer reader)
-          (%col-get-setf-expansion place env)
-        `(let* ,(append (mapcar #'list vars vals)
-                        (list (list (car store-vars) `(- ,reader ,delta))))
-           ,writer))))
+  (%expand-inc-dec '- place delta env))
 
 (defmacro push (item place &environment env)
-  (if (symbolp place)
-      `(setq ,place (cons ,item ,place))
-      (let ((ig (gensym "ITEM-")))
-        (multiple-value-bind (vars vals store-vars writer reader)
-            (%col-get-setf-expansion place env)
-          (let ((bindings (cons (list ig item) (mapcar #'list vars vals))))
-            (if (and (= (length vars) 2)
-                     (equal reader `(gethash ,@vars))
-                     (equal writer `(funcall #'(setf gethash) ,(car store-vars) ,@vars)))
-                `(let* ,bindings
-                   (funcall #'(setf gethash) (cons ,ig ,reader) ,@vars))
-                `(let* (,@bindings (,(car store-vars) (cons ,ig ,reader)))
-                   ,writer)))))))
+  (let ((ig (gensym "ITEM-")))
+    (multiple-value-bind (vars vals store-vars writer reader) (%col-get-setf-expansion place env)
+      (let ((bindings (cons (list ig item) (mapcar #'list vars vals))))
+        (if (and (= (length vars) 2)
+                 (equal reader `(gethash ,@vars))
+                 (equal writer `(funcall #'(setf gethash) ,(car store-vars) ,@vars)))
+            `(let* ,bindings
+               (funcall #'(setf gethash) (cons ,ig ,reader) ,@vars))
+            `(let* (,@bindings (,(car store-vars) (cons ,ig ,reader)) ,@(cdr store-vars))
+               ,writer))))))
 
 (defmacro pop (place &environment env)
-  (if (symbolp place)
-      (let ((g (gensym "POP-")))
-        `(let ((,g (car ,place)))
-           (setq ,place (cdr ,place))
-           ,g))
-      (multiple-value-bind (vars vals store-vars writer reader)
-          (%col-get-setf-expansion place env)
-        (let ((lg (gensym "PL-")))
-          `(let* ,(append (mapcar #'list vars vals)
-                          (list (list lg reader)
-                                (list (car store-vars) `(cdr ,lg))))
-             ,writer
-             (car ,lg))))))
+  (multiple-value-bind (vars vals stores writer reader) (%col-get-setf-expansion place env)
+    (let ((old (gensym "LIST-")) (item (gensym "ITEM-")))
+      `(let* (,@(mapcar #'list vars vals) (,old ,reader) (,item (car ,old))
+              (,(car stores) (cdr ,old)) ,@(cdr stores))
+         ,writer
+         ,item))))
 
 (defmacro pushnew (item place &rest keys &environment env)
-  (let ((ig (gensym "ITEM-")))
-    (if (symbolp place)
-        `(let ((,ig ,item))
-           (setq ,place (adjoin ,ig ,place ,@keys)))
-        (multiple-value-bind (vars vals store-vars writer reader)
-            (%col-get-setf-expansion place env)
-          `(let* ,(append (list (list ig item))
-                          (mapcar #'list vars vals)
-                          (list (list (car store-vars) `(adjoin ,ig ,reader ,@keys))))
-             ,writer)))))
+  (multiple-value-bind (vars vals stores writer reader) (%col-get-setf-expansion place env)
+    (let ((ig (gensym "ITEM-")))
+      `(let* ((,ig ,item) ,@(mapcar #'list vars vals)
+              (,(car stores) (adjoin ,ig ,reader ,@keys)) ,@(cdr stores))
+         ,writer))))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun %expand-shift-places (places env rotate-p new-value)

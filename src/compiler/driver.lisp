@@ -54,11 +54,11 @@
                  (let ((c (car clauses))
                        (rest (cdr clauses)))
                    (cond
-                     ((eq (car c) t) (if (cdr c) `(progn ,@(cdr c)) t))
                      ((null (cdr c))
                       (let ((g (gensym "COND-")))
                         `(let ((,g ,(car c)))
                            (if ,g ,g (cond ,@rest)))))
+                     ((eq (car c) t) `(progn ,@(cdr c)))
                      (t `(if ,(car c) (progn ,@(cdr c)) (cond ,@rest)))))))))
     (reg 'cl:prog1
          (lambda (form env)

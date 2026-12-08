@@ -54,7 +54,7 @@
         (declare (ignore env))
         (if (equal form '(get-universal-time)) '(%rt-call 184) form)))
 
-(defmacro %decode-calendar (seconds timezone &optional fast)
+(defmacro %decode-calendar (seconds timezone daylight &optional fast)
   (let ((div (if fast '%fixnum-div 'floor))
         (mod (if fast '%fixnum-rem 'mod)))
     `(let* ((minutes (,div ,seconds 60))
@@ -78,25 +78,39 @@
            '((declare (fixnum minutes hours days civil era day-of-era year-of-era
                               day-of-year march-month day month year))))
        (values (,mod ,seconds 60) (,mod minutes 60) (,mod hours 24)
-               day month year (,mod days 7) nil ,timezone))))
+               day month year (,mod days 7) ,daylight ,timezone))))
 
-(defun %decode-calendar-fast (fast-seconds timezone)
+(defun %decode-calendar-fast (fast-seconds timezone daylight)
   (declare (optimize (speed 3) (safety 0)) (fixnum fast-seconds))
-  (%decode-calendar fast-seconds timezone t))
+  (%decode-calendar fast-seconds timezone daylight t))
+
+(defun %local-time-offset (ut)
+  (let* ((unix (- ut 2208988800))
+         ;; Map years beyond 9999 into a matching Gregorian cycle for libc.
+         (clock (if (> unix 253402300799)
+                    (+ 946684800 (mod (- unix 946684800) 12622780800))
+                    unix))
+         (zone (%rt-call 448 clock)))
+    (unless zone (error "Cannot determine local timezone for ~S" ut))
+    (if (consp zone) (values (car zone) (cdr zone)) (values zone nil))))
 
 (defun decode-universal-time (universal-time &optional time-zone)
-  (let* ((tz (or time-zone 0))
-         (seconds (if (eql tz 0) universal-time (- universal-time (* tz 3600)))))
+  (let ((seconds universal-time) (daylight nil))
+    (cond ((null time-zone)
+           (multiple-value-bind (east standard-east) (%local-time-offset universal-time)
+             (setq seconds (+ seconds east)
+                   daylight (not (null standard-east))
+                   time-zone (/ (- (or standard-east east)) 3600))))
+          ((not (eql time-zone 0)) (decf seconds (* time-zone 3600))))
     (if (and (%fixnump seconds) (>= seconds 0))
-        (%decode-calendar-fast seconds tz)
-        (%decode-calendar seconds tz))))
+        (%decode-calendar-fast seconds time-zone daylight)
+        (%decode-calendar seconds time-zone daylight))))
 
 (defun get-decoded-time ()
   (decode-universal-time (get-universal-time)))
 
 (defun encode-universal-time (second minute hour date month year &optional time-zone)
-  (let ((tz (or time-zone 0))
-        (y year))
+  (let ((y year))
     (when (and (>= y 0) (< y 100))
       (let ((cur-year (nth-value 5 (get-decoded-time))))
         (let* ((cand (+ (* (floor cur-year 100) 100) y))
@@ -115,10 +129,12 @@
                        (- (floor year-of-era 4) (floor year-of-era 100))
                        (floor (+ (* 153 march-month) 2) 5)
                        (1- date))
-                    693901)))
-      (+ (* (+ (* (+ (* days 24) hour) 60) minute) 60)
-         second
-         (* tz 3600)))))
+                    693901))
+           (local (+ (* (+ (* (+ (* days 24) hour) 60) minute) 60) second)))
+      (if time-zone
+          (+ local (* time-zone 3600))
+          (let ((guess (- local (%local-time-offset local))))
+            (- local (%local-time-offset guess)))))))
 
 (defun sleep (seconds)
   (unless (and (realp seconds) (>= seconds 0)) (%type-error seconds '(real 0)))
@@ -281,31 +297,23 @@
            (go lp)))))
 
 (defun %interp-eval-with-dyn-bindings (dyn-pairs thunk)
-  "Bind dynamic variables ((sym . new-val) ...) safely across THUNK using unwind-protect."
-  (if (null dyn-pairs)
-      (funcall thunk)
-      (let ((saved nil))
-        (dolist (dp dyn-pairs)
-          (let ((sym (car dp)))
-            (push (cons sym (%sym-val sym)) saved)
-            (%sym-set-val sym (cdr dp))))
-        (unwind-protect (funcall thunk)
-          (dolist (sp saved)
-            (%sym-set-val (car sp) (cdr sp)))))))
+  (if dyn-pairs
+      (progv (mapcar #'car dyn-pairs) (mapcar #'cdr dyn-pairs) (funcall thunk))
+      (funcall thunk)))
 
 (defun %interp-make-closure (ll body env &optional name)
   (multiple-value-bind (decls doc forms) (%split-decls body t)
     (declare (ignore doc))
     (let ((decl-specials (%interp-extract-special-decls decls))
           ;; Pre-parse lambda list structure once at closure creation time!
-          (req nil) (opt nil) (rest-var nil) (keys nil) (keyp nil) (aux nil)
+          (req nil) (opt nil) (rest-var nil) (keys nil) (keyp nil) (allow-others nil) (aux nil)
           (mode :req))
       (dolist (item ll)
         (cond
           ((eq item '&optional)        (setq mode :opt))
           ((or (eq item '&rest) (eq item '&body)) (setq mode :rest))
           ((eq item '&key)             (setq mode :key keyp t))
-          ((eq item '&allow-other-keys))
+          ((eq item '&allow-other-keys) (setq allow-others t))
           ((eq item '&aux)             (setq mode :aux))
           (t
            (case mode
@@ -331,7 +339,8 @@
             opt (nreverse opt)
             keys (nreverse keys)
             aux (nreverse aux))
-      (let ((wrapped-forms (if name
+      (let ((allowed (mapcar #'car keys))
+            (wrapped-forms (if name
                                (list `(block ,(if (consp name) (second name) name) ,@forms))
                                forms)))
         (lambda (&rest args)
@@ -368,8 +377,7 @@
                 (bind-var rest-var cur-args))
               ;; Key params
               (when keyp
-                (when (oddp (length cur-args))
-                  (%key-odd-error name))
+                (%check-keyword-arguments cur-args allowed name allow-others)
                 (dolist (k keys)
                   (let ((kw (first k)) (kv (second k)) (kinit (third k)) (ksupp (fourth k))
                         (found nil) (kval nil) (p cur-args))
@@ -707,16 +715,8 @@
        (%interp-eval (first args) (%make-env)))
 
       (progv
-       (let ((syms (%interp-eval (first args) env))
-             (vals (%interp-eval (second args) env))
-             (pairs nil))
-         (do ((s syms (cdr s))
-              (v vals (cdr v)))
-             ((null s))
-           (push (cons (car s) (if v (car v) (%make-unbound))) pairs))
-         (%interp-eval-with-dyn-bindings
-          (nreverse pairs)
-          (lambda () (%interp-progn (cddr args) env)))))
+       (progv (%interp-eval (first args) env) (%interp-eval (second args) env)
+         (%interp-progn (cddr args) env)))
 
       (declaim
        (dolist (spec args)

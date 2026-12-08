@@ -467,6 +467,22 @@
                    (got-call "_time" 0))))
       (shl (+ sec 2208988800) 1))))
 
+(defsysfun rt-os-local-timezone (th unix-time)
+  (stack-buf clock 8
+    (stack-buf tm 56
+      (set-u64 clock 0 (asr unix-time 1))
+      (got-call "_tzset")
+      (when (= (got-call "_localtime_r" clock tm) 0) (return (u64 th +th-nil+)))
+      ;; Darwin struct tm: tm_isdst at 32, tm_gmtoff (seconds east) at 40.
+      (let ((east (u64 tm 40)))
+        (if (> (s32 tm 32) 0)
+            (progn
+              (set-u32 tm 32 0)
+              (let ((standard-clock (got-call "_mktime" tm)))
+                (call col-alloc-cons th (shl east 1)
+                      (shl (+ east (- (u64 clock 0) standard-clock)) 1))))
+            (shl east 1))))))
+
 (defsysfun rt-os-sleep-ns (th ns-fix)
   (let ((ns (asr ns-fix 1)))
     (when (> ns 0)
@@ -2321,6 +2337,7 @@
     (set-u64 rt (* 8 +rt-os-run-time-ns+)     (func-addr rt-os-run-time-ns))
     (set-u64 rt (* 8 +rt-os-unix-time+)       (func-addr rt-os-unix-time))
     (set-u64 rt (* 8 col-abi::+rt-os-universal-time+) (func-addr rt-os-universal-time))
+    (set-u64 rt (* 8 col-abi::+rt-os-local-timezone+) (func-addr rt-os-local-timezone))
     (set-u64 rt (* 8 +rt-os-sleep-ns+)        (func-addr rt-os-sleep-ns))
     (set-u64 rt (* 8 +rt-os-exit+)            (func-addr rt-os-exit))
     (set-u64 rt (* 8 +rt-os-args+)            (func-addr rt-os-args))
