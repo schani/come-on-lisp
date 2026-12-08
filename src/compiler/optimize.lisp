@@ -1183,6 +1183,18 @@
                     (and (ir-val-const-p v) (ir-val-const-val v)))))
     (and (integerp value) value)))
 
+(defun rational-value-kind (fn v)
+  (let ((def (ir-val-def v)) (lo (ir-val-lo v)) (hi (ir-val-hi v)))
+    (cond
+      ((and def (or (eq (ir-insn-op def) :alloc-ratio)
+                    (and (eq (ir-insn-op def) :const-pool)
+                         (typep (aref (ir-func-consts fn) (ir-insn-aux def)) 'ratio))))
+       :nonzero)
+      ((and (not (eq (ir-val-type v) :bottom)) (type-subtypep (ir-val-type v) :integer))
+       (cond ((and (eql lo 0) (eql hi 0)) :zero)
+             ((or (and lo (plusp lo)) (and hi (minusp hi))) :nonzero)
+             (t :rational))))))
+
 (defun double-absolute-bound (v &optional (depth 0))
   (let* ((def (ir-val-def v)) (args (and def (ir-insn-args def))))
     (cond
@@ -1706,6 +1718,18 @@
     (#.+rt-math-sin+ :fsin) (#.+rt-math-cos+ :fcos) (#.+rt-math-atan2+ :fatan2)
     (#.+rt-math-exp+ :fexp) (#.+rt-math-log+ :flog) (#.+rt-math-pow+ :fpow) (#.+rt-math-sinh+ :fsinh)
     (#.col-abi::+rt-math-log1p+ :flog1p)))
+
+(defun array-store-type-proven-p (array-type value)
+  (flet ((within (low high)
+           (and (ir-val-lo value) (ir-val-hi value)
+                (<= low (ir-val-lo value) (ir-val-hi value) high))))
+    (case array-type
+      (:vec-f64 (eq (ir-val-type value) :double-float))
+      (:vec-i64 (eq (ir-val-type value) :fixnum))
+      ((:checked-u8-vector :vec-u8) (within 0 255))
+      (:vec-i32 (within -2147483648 2147483647))
+      (:vec-u32 (within 0 4294967295))
+      (otherwise t))))
 
 (defun ir-specialize-ops (fn)
   "Lower generic arithmetic/array ops into unboxed i64/f64 ops whenever types allow!"
@@ -2260,11 +2284,11 @@
                                (eq (ir-val-type (first cargs)) :fixnum))
                           (push-i :fixnum-length dst cargs nil))
                          ((and (eq sym 'cl:complex) (= (length cargs) 2)
-                               (every (lambda (v) (type-subtypep (ir-val-type v) :integer)) cargs)
-                               (ir-val-const-p (second cargs)))
-                          (if (zerop (ir-val-const-val (second cargs)))
-                              (push-i :copy dst (list (first cargs)) nil)
-                              (push-i :alloc-complex dst cargs nil)))
+                               (rational-value-kind fn (first cargs)))
+                          (case (rational-value-kind fn (second cargs))
+                            (:zero (push-i :copy dst (list (first cargs)) nil))
+                            (:nonzero (push-i :alloc-complex dst cargs nil))
+                            (otherwise (vector-push-extend insn new))))
                          ((and (float-coercion-p fn sym cargs 'double-float)
                                (exact-double-quotient-operands (first cargs)))
                           (let* ((v (first cargs))

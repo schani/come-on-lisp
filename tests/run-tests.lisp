@@ -5109,6 +5109,146 @@
                    (check= (ldb (byte 12 51) word) (if (zerop i) 2 0))))))
         (when (probe-file path) (delete-file path))))))
 
+(defmacro check-signals (type form)
+  `(let ((returned (handler-case (list ,form) (,type () nil))))
+     (when returned
+       (error "~S returned ~S, expected ~S" ',form (car returned) ',type))))
+
+(deftest displaced-row-major-store-bounds
+  (let* ((backing (vector 11 22 33))
+         (view (make-array 1 :displaced-to backing)))
+    (check-signals type-error (funcall #'(setf row-major-aref) 44 view 1))
+    (check-equalp backing #(11 22 33))))
+
+(deftest truncate-primary-zero-divisor
+  (flet ((quotient (x d) (list (truncate x d))))
+    (dolist (x (list 2 (ash 1 70)))
+      (check-signals division-by-zero (quotient x 0)))))
+
+(deftest adjustable-vector-construction
+  (flet ((build (dims fp)
+           (make-array dims :element-type 'double-float :adjustable t :fill-pointer fp)))
+    (check= (array-element-type (build '(2) 0)) 'double-float)
+    (check-signals error (build 2 3))
+    (check-signals error (build '(3 -1 0) nil))))
+
+(deftest displaced-array-retarget-validates-before-writing
+  (let ((v (make-array 3 :adjustable t :fill-pointer 3 :initial-element :old)))
+    (check-signals error (adjust-array v 2 :displaced-to #(1 2)))
+    (check-signals error (adjust-array v 3 :displaced-to "abc"))
+    (check= (array-dimensions v) '(3))
+    (check= (fill-pointer v) 3)
+    (check= (aref v 2) :old)
+    (check (null (array-displacement v))))
+  (let ((wide (make-string 2 :element-type 'character :initial-element (code-char 900))))
+    (check-signals error (make-array 1 :element-type 'base-char :displaced-to wide)))
+  (let ((base (make-string 2 :element-type 'base-char :initial-element #\a)))
+    (let ((view (make-array 1 :element-type 'character :displaced-to base)))
+      (check= (aref view 0) #\a)
+      (check= (setf (aref view 0) #\b) #\b)
+      (check= (aref base 0) #\b)
+      (check-signals type-error (setf (aref view 0) (code-char 900))))))
+
+(deftest specialized-vector-store-range
+  (flet ((store (v x) (setf (aref v 0) x))
+         (push-one (v x) (vector-push-extend x v))
+         (fill-u32 (x) (make-array 2 :element-type '(unsigned-byte 32) :initial-element x)))
+    (check-signals type-error (fill-u32 -1))
+    (let ((octets (make-array 2 :element-type '(unsigned-byte 8))))
+      (check-signals type-error (fill octets 256))
+      (check-signals type-error (replace octets '(256))))
+    (dolist (et '(bit (unsigned-byte 7) (unsigned-byte 8) (unsigned-byte 32)))
+      (let* ((bad (if (eq et 'bit) 2 (ash 1 (second (upgraded-array-element-type et)))))
+             (v (make-array 2 :element-type et :adjustable t :fill-pointer 0 :initial-element 0)))
+        (check-signals type-error (store v bad))
+        (check-signals type-error (push-one v bad))
+        #+col (check= (fill-pointer v) 0)
+        (check= (aref v 0) 0)))))
+
+(deftest subtypep-overlapping-functions-and-empty-arrays
+  (check= (multiple-value-list (subtypep '(and standard-object generic-function) nil)) '(nil t))
+  #+col
+  (let* ((types (remove nil +upgraded-array-element-types+))
+         (union (cons 'or (mapcar (lambda (et) (list 'array et)) types))))
+    (check (not (typep (make-array 0 :element-type nil) union)))
+    (check= (multiple-value-list (subtypep 'array union)) '(nil t))))
+
+#+col
+(deftest nested-notinline-arithmetic
+  (let ((f (compile nil '(lambda (x y)
+                            (list #1=(* x (/ y 7)) (locally (declare (notinline /)) #1#)))))
+        (old (symbol-function '/)) (calls 0))
+    (unwind-protect
+         (progn
+           (setf (symbol-function '/) (lambda (&rest args) (incf calls) (apply old args)))
+           (funcall f 3 5))
+      (setf (symbol-function '/) old))
+    (check= calls 1)))
+
+(deftest sized-vector-types-use-capacity
+  (let ((s (make-array 4 :element-type 'character :fill-pointer 2))
+        (b (make-array 4 :element-type 'bit :fill-pointer 1 :initial-element 0)))
+    (check (typep s '(string 4)))
+    (check (not (typep s '(string 2))))
+    (check (typep b '(bit-vector 4)))
+    (let ((result (coerce b '(bit-vector 1))))
+      (check= (array-dimension result 0) 1)
+      (check= (bit result 0) 0))))
+
+(deftest numeric-conversion-conditions
+  (check-signals floating-point-overflow (coerce (complex (ash 1 1100) 1) '(complex double-float)))
+  (check-signals floating-point-overflow (sqrt (ash 1 256)))
+  #+col
+  (check-signals arithmetic-error (truncate (%float-from-bits #x7ff8000000000001 1 t))))
+
+(deftest mixed-float-arithmetic
+  (flet ((sub (x y) (- x y)) (add (x y) (+ x y)))
+    (check (eql (float-sign (sub 0 0d0)) 1d0))
+    (check (eql (add 16777217 -16777216f0) 0f0)))
+  #+col
+  (let ((m most-positive-double-float))
+    (check= (/ (complex m m) #c(1d0 1d0)) (complex m 0d0))
+    (let ((z (complex m least-positive-double-float)))
+      (check= (/ z #c(1d0 0d0)) z))))
+
+#+col
+(deftest shifted-intersection-respects-ash-limit
+  (flet ((count-bits (a b k) (logcount (logand a (ash b k)))))
+    (check-signals arithmetic-error (count-bits 3 1 #x1000000))
+    (check= (count-bits 3 0 #x1000000) 0)))
+
+(deftest coerce-empty-string
+  (dolist (type '(base-string (string 0) (simple-base-string 0)))
+    (let ((s (coerce nil type)))
+      (check (typep s type))
+      (check= s ""))))
+
+(deftest public-accessor-type-checks
+  (let ((adjustable (make-array 1 :element-type 'bit :adjustable t)))
+    (check-signals type-error (bit #(7) 0))
+    (check-signals type-error (sbit adjustable 0))
+    (check-signals type-error (setf (sbit adjustable 0) 1)))
+  (check-signals type-error (array-in-bounds-p #() nil))
+  (check-signals type-error (array-in-bounds-p (make-array '(2 3)) -1 nil))
+  (check-signals type-error (conjugate :foo))
+  (check-signals type-error (byte -1 0)))
+
+(deftest rational-complex-parts
+  (flet ((parts (n)
+           (declare (type (integer 0 20) n))
+           (let ((im (1+ n)))
+             (list (complex n im) (complex n 0) (complex n 1/2))))
+         (mixed (re im) (complex re im)))
+    (check= (parts 4) (list #c(4 5) 4 #c(4 1/2)))
+    (check (eql (mixed 2d0 0) #c(2d0 0d0)))))
+
+(deftest random-computed-bound-and-state
+  (let ((order nil) (limit (ash 1 100)) (*random-state* (make-random-state nil)))
+    (let ((copy (make-random-state *random-state*)))
+      (check= (random (progn (push :bound order) limit))
+              (random (progn (push :bound order) limit) (progn (push :state order) copy)))
+      (check= order '(:state :bound :bound)))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

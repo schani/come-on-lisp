@@ -292,6 +292,20 @@
           (emit-tst-imm buf scratch (lognot #xff00))))
     (emit-b-cond buf +cc-ne+ slow)))
 
+(defun emit-array-width-guard (ctx array value slow)
+  ;; Header flags encode an unsigned element width above the low three bits.
+  (let ((buf (cg-ctx-buf ctx)) (ok (asm-make-label (cg-ctx-buf ctx))))
+    (emit-ldur buf +reg-tmp1+ array 29)
+    (emit-lsr-imm buf +reg-tmp1+ +reg-tmp1+ 4)
+    (emit-cbz buf +reg-tmp1+ ok)
+    (let ((reg (val-gp-reg ctx value 14)))
+      (emit-tst-imm buf reg #x8000000000000001)
+      (emit-b-cond buf +cc-ne+ slow)
+      (emit-lsr-reg buf +reg-tmp1+ reg +reg-tmp1+)
+      (emit-cmp-imm buf +reg-tmp1+ 1)
+      (emit-b-cond buf +cc-hi+ slow))
+    (asm-bind-label buf ok)))
+
 (defun val-fp-reg (ctx val scratch)
   "Return FP reg holding VAL; if spilled, load into SCRATCH and return SCRATCH."
   (declare (optimize (speed 3) (safety 0)))
@@ -3418,9 +3432,7 @@ must materialize (x0=val, x6=1) before branching."
          (emit-ldur buf +reg-tmp1+ +reg-tmp0+ 21)
          (emit-cmp-reg buf +reg-tmp1+ +reg-nil+)
          (emit-b-cond buf +cc-ne+ slow-lbl)
-         (emit-ldur buf +reg-tmp1+ +reg-tmp0+ 29)
-         (emit-cmp-imm buf +reg-tmp1+ 16)
-         (emit-b-cond buf +cc-hs+ slow-lbl)
+         (emit-array-width-guard ctx +reg-tmp0+ c slow-lbl)
          (emit-ldur buf +reg-tmp0+ +reg-tmp0+ -3)
          (emit-cmp-reg buf +reg-tmp0+ +reg-nil+)
          (emit-b-cond buf +cc-eq+ slow-lbl)
@@ -3704,6 +3716,7 @@ must materialize (x0=val, x6=1) before branching."
          (emit-b buf increment-lbl)
          ;; U8 fast path
          (asm-bind-label buf u8-lbl)
+         (emit-array-width-guard ctx rb a slow-lbl)
          (emit-tst-imm buf ra #xfffffffffffffe01)
          (emit-b-cond buf +cc-ne+ slow-lbl)
          (emit-ldur buf +reg-tmp1+ rb 5)
@@ -3717,6 +3730,7 @@ must materialize (x0=val, x6=1) before branching."
          (emit-b buf done-lbl)
          ;; U32 fast path
          (asm-bind-label buf u32-lbl)
+         (emit-array-width-guard ctx rb a slow-lbl)
          (emit-tst-imm buf ra #xfffffffe00000001)
          (emit-b-cond buf +cc-ne+ slow-lbl)
          (emit-ldur buf +reg-tmp1+ rb 5)

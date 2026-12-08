@@ -232,12 +232,9 @@
                  (or (eq head 'simple-vector)
                      (null (cdr args)) (eq (cadr args) '*)
                      (= (array-dimension obj 0) (cadr args)))))
-           ((string simple-string base-string simple-base-string)
+           ((string simple-string base-string simple-base-string bit-vector simple-bit-vector)
             (and (typep obj head)
-                 (or (null args) (eq (car args) '*) (= (length obj) (car args)))))
-           ((bit-vector simple-bit-vector)
-            (and (typep obj head)
-                 (or (null args) (eq (car args) '*) (= (length obj) (car args)))))
+                 (or (null args) (eq (car args) '*) (= (array-dimension obj 0) (car args)))))
            (function
             (if (or (null args) (equal args '(* *)) (equal args '(*)))
                 (functionp obj)
@@ -611,7 +608,7 @@
 ;;; ============================================================================
 
 (defconstant +upgraded-array-element-types+
-  '(t bit base-char character single-float double-float
+  '(nil t bit base-char character single-float double-float
     (unsigned-byte 7) (unsigned-byte 31) (unsigned-byte 63)
     (unsigned-byte 8) (unsigned-byte 32) (unsigned-byte 64)
     (signed-byte 8) (signed-byte 32) (signed-byte 64)))
@@ -1327,6 +1324,18 @@
                     (return-from %conj-empty-p (values nil t))
                     (setq all-certain nil)))))
           (return-from %conj-empty-p (values all-certain all-certain)))))
+    ;; Function and CLOS types overlap for funcallable instances.
+    (let ((fn (find :fn pos :key #'car)) (cls (find :class pos :key #'car)))
+      (when (and fn cls)
+        (let* ((name (case (second fn) (:all 'function) (:gf 'generic-function)
+                           (:sgf 'standard-generic-function)))
+               (class (and name (find-class name nil))))
+          (return-from %conj-empty-p
+            (cond ((and class (%clos-subclassp class (second cls)))
+                   (%conj-empty-p (remove cls pos :count 1) neg depth))
+                  ((and class (%clos-subclassp (second cls) class))
+                   (%conj-empty-p (remove fn pos :count 1) neg depth))
+                  (t (values nil nil)))))))
     ;; 4. Partition check among positive literals
     (let ((part nil)
           (pos-concrete nil))
@@ -1442,8 +1451,7 @@
                (dolist (na neg-arrs)
                  (when (%arr-subtype-p cur na)
                    (return-from %conj-empty-p (values t t))))
-               ;; If positive ET is * and negatives constrain specific element types,
-               ;; check if all 12 upgraded element types are covered!
+               ;; A wildcard includes every upgraded element type.
                (when (and (eq et '*) has-spec-et)
                  (let ((all-covered t))
                    (dolist (uet +upgraded-array-element-types+)
@@ -1711,9 +1719,9 @@
        (cond ((null part) (%type-error obj type))
              ((or (eq part 'double-float) (and (eq part 'float) (double-float-p re)))
               (if (and z (double-float-p re)) obj
-                  (%alloc-complex (%to-double re) (%to-double im))))
+                  (%alloc-complex (float re 1d0) (float im 1d0))))
              ((and z (single-float-p re)) obj)
-             (t (%alloc-complex (%to-single re) (%to-single im))))))))
+             (t (%alloc-complex (float re 1f0) (float im 1f0))))))))
 
 (defun coerce (obj result-type)
   (when (eq result-type 'double-float)
@@ -1751,9 +1759,9 @@
            (and (consp rt) (member (car rt) '(string simple-string base-string simple-base-string))))
        (let* ((req-len (when (and (consp rt) (cdr rt) (integerp (cadr rt))) (cadr rt)))
               (et (if (member head '(base-string simple-base-string)) 'base-char 'character))
-              (obj (if (and (eq et 'base-char) (or (symbolp obj) (characterp obj))) (string obj) obj)))
+              (obj (if (and (eq et 'base-char) (or (and obj (symbolp obj)) (characterp obj))) (string obj) obj)))
          (let ((res (cond
-                      ((or (symbolp obj) (characterp obj)) (string obj))
+                      ((or (and obj (symbolp obj)) (characterp obj)) (string obj))
                       ((listp obj)
                        (let* ((n (length obj)) (s (make-string n :element-type et)) (i 0))
                          (dolist (c obj s) (setf (char s i) c) (setq i (+ i 1)))))

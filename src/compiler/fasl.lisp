@@ -811,12 +811,7 @@
            (dolist (s (cdr spec))
              (cl-user::%interp-mark-special s)
              (fw-u8 fw +fasl-op-mark-special+)
-             (fw-write-obj fw s))))
-       (let ((settings (remove-if-not (lambda (s) (member (car s) '(inline notinline))) args)))
-         (when settings
-           (fw-u8 fw +fasl-op-exec+)
-           (fw-write-obj fw (fasl-compile-unit nil nil (list `(jit-declaim-rt ',settings))
-                                               ct-macros ct-smacs)))))
+             (fw-write-obj fw s)))))
 
       (defvar
        (let ((sym (first args)))

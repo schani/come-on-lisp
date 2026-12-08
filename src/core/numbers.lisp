@@ -152,16 +152,6 @@
      (if (eql imagpart 0) realpart (%alloc-complex realpart imagpart)))
     (t (error "COMPLEX: invalid arguments ~S ~S" realpart imagpart))))
 
-(setf (compiler-macro-function 'complex)
-      (lambda (form env)
-        (declare (ignore env))
-        (let ((im (third form)) (re (gensym)))
-          (if (and (= (length form) 3) (typep im 'ratio))
-              `(let ((,re ,(second form)))
-                 (if (rationalp ,re) (%alloc-complex ,re ,im)
-                     (locally (declare (notinline complex)) (complex ,re ,im))))
-              form))))
-
 (defun %make-canonical-ratio (num den)
   (when (and (%fixnump num) (%fixnump den) (> (the fixnum den) 0))
     (locally
@@ -227,23 +217,15 @@
     (values (car pair) (cdr pair))))
 
 (defun %int-trunc-q (a b)
+  (when (eql b 0) (error 'division-by-zero :operation 'truncate :operands (list a b)))
   (when (and (fixnump a) (fixnump b))
-    (when (= b 0) (error "Division by zero"))
     (if (and (= a most-negative-fixnum) (= b -1))
         (return-from %int-trunc-q (%int-sub 0 a))
         (return-from %int-trunc-q (%fixnum-div a b))))
   (%rt-call 66 a b))
 
 (defun %truncate2-q (a b)
-  (cond
-    ((and (fixnump a) (fixnump b))
-     (when (= b 0) (error "Division by zero"))
-     (if (and (= a most-negative-fixnum) (= b -1))
-         (%int-sub 0 a)
-         (%fixnum-div a b)))
-    ((and (integerp a) (integerp b))
-     (%rt-call 66 a b))
-    (t (truncate a b))))
+  (if (and (integerp a) (integerp b)) (%int-trunc-q a b) (truncate a b)))
 
 (defun %int-cmp (a b)
   ;; Returns fixnum -1, 0, or 1
@@ -313,7 +295,8 @@
      (%dfloat-add (%to-double a) (%to-double b)))
     ;; Single-float contagion
     ((or (single-float-p a) (single-float-p b))
-     (%dfloat-to-sfloat (%dfloat-add (%to-double a) (%to-double b))))
+     (let ((x (%to-single a)) (y (%to-single b)))
+       (+ (the single-float x) (the single-float y))))
     ;; Ratio + Rational
     ((or (ratiop a) (ratiop b))
      (%add-rationals (numerator a) (denominator a) (numerator b) (denominator b) nil))
@@ -326,7 +309,6 @@
 
 (defun %sub2 (a b)
   (cond
-    ((and (eq a 0) (floatp b)) (%negate-float b))
     ((and (double-float-p a) (double-float-p b))
      (%dfloat-sub a b))
     ((and (integerp a) (integerp b))
@@ -340,7 +322,8 @@
     ((or (double-float-p a) (double-float-p b))
      (%dfloat-sub (%to-double a) (%to-double b)))
     ((or (single-float-p a) (single-float-p b))
-     (%dfloat-to-sfloat (%dfloat-sub (%to-double a) (%to-double b))))
+     (let ((x (%to-single a)) (y (%to-single b)))
+       (- (the single-float x) (the single-float y))))
     ((or (ratiop a) (ratiop b))
      (%add-rationals (numerator a) (denominator a) (numerator b) (denominator b) t))
     (t (error "-: invalid numeric arguments ~S ~S" a b))))
@@ -436,6 +419,11 @@
          (largep (>= scale 1.0d0))
          (x (if largep (%dfloat-div ar scale) ar))
          (y (if largep (%dfloat-div ai scale) ai)))
+    ;; Halve both numerator and denominator before either sum can overflow.
+    (when (and (not (zerop r)) (not (zerop i))
+               (or (> (abs x) #.(/ most-positive-double-float 2))
+                   (> (abs y) #.(/ most-positive-double-float 2))))
+      (setq x (%dfloat-mul x 0.5d0) y (%dfloat-mul y 0.5d0) d (%dfloat-mul d 0.5d0)))
     (let ((re (%dfloat-div (+ (* x r) (* y i)) d))
           (im (%dfloat-div (- (* y r) (* x i)) d)))
       (if largep (values re im)
@@ -472,7 +460,8 @@
     ((or (double-float-p a) (double-float-p b))
      (%dfloat-div (%to-double a) (%to-double b)))
     ((or (single-float-p a) (single-float-p b))
-     (%dfloat-to-sfloat (%dfloat-div (%to-double a) (%to-double b))))
+     (let ((x (%to-single a)) (y (%to-single b)))
+       (%dfloat-to-sfloat (%dfloat-div (%sfloat-to-dfloat x) (%sfloat-to-dfloat y)))))
     (t (%make-canonical-ratio (%mul2 (numerator a) (denominator b))
                              (%mul2 (denominator a) (numerator b))))))
 
@@ -505,7 +494,10 @@
   (if supplied
       (let ((acc (- number second)))
         (dolist (n more acc) (setq acc (- acc n))))
-      (if (%fixnump number) (- 0 (the fixnum number)) (%sub2 0 number))))
+      (cond ((%fixnump number) (- 0 (the fixnum number)))
+            ((floatp number) (%negate-float number))
+            ((complexp number) (complex (- (realpart number)) (- (imagpart number))))
+            (t (%sub2 0 number)))))
 
 (defun * (&rest numbers)
   (let ((acc (if numbers (car numbers) 1)))
@@ -548,10 +540,13 @@
                (%int-mul (numerator b) (denominator a))))
     (t (%type-error (if (realp a) b a) 'real))))
 
+(defun %numeric-inline-p (name env)
+  (not (or (assoc name (third env)) (member name (fifth env)))))
+
 (defun %positive-integer-quotient-p (form env)
   (and (consp form) (eq (car form) '/) (= (length form) 3)
        (typep (third form) '(integer 1 *))
-       (not (assoc '/ (caddr env)))))
+       (%numeric-inline-p '/ env)))
 
 (setf (compiler-macro-function '*)
       (lambda (form env)
@@ -751,7 +746,8 @@
   (if (and (<= (%dfloat-cmp -4611686018427387904d0 d) 0)
            (eq (%dfloat-cmp d 4611686018427387904d0) -1))
       (%dfloat-trunc-fixnum d)
-      (%rt-call 13 d))) ; RT_BIGNUM_FROM_DOUBLE
+      (or (%rt-call 13 d)
+          (error 'floating-point-invalid-operation :operation 'truncate :operands (list d)))))
 
 (defmacro %round-unit-float (number divisor mode)
   ;; Truncation and subtraction are exact here. Only the adjustment by
@@ -875,7 +871,7 @@
                    (locally (declare (notinline floor)) (floor ,x ,y))))))))
   (let ((constant (and (consp arg) (eq (car arg) '*)
                        (consp (cdr arg)) (consp (cddr arg)) (null (cdddr arg))
-                       (not (assoc '* (caddr env)))
+                       (%numeric-inline-p '* env)
                        (if (double-float-p (cadr arg)) (cadr arg) (caddr arg)))))
     (if (and (double-float-p constant) (< (abs constant) 2305843009213693952d0))
         ;; Bound the exact product by half the fixnum limit, leaving room
@@ -1011,7 +1007,7 @@
 
 (defmacro %round-unit-primary (arg &environment env)
   (let* ((product (and (consp arg) (eq (car arg) '*) (= (length arg) 3)
-                       (not (assoc '* (caddr env)))))
+                       (%numeric-inline-p '* env)))
          (left (and product (rationalp (second arg))))
          (factor (and product (if left (second arg) (third arg)))))
     (if (and product (rationalp factor))
@@ -1069,32 +1065,6 @@
   (multiple-value-bind (q r) (floor number divisor)
     (%float-quotient-and-remainder q r number divisor)))
 
-(defun %ffloor-compiler-macro (form env)
-  (let ((arg (second form)) (d (third form)))
-    (unless (and (= (length form) 3) (%positive-integer-quotient-p arg env)
-                 (<= (third arg) (ash 1 53)) (double-float-p d)
-                 (< 0d0 (abs d)) (<= (abs d) most-positive-double-float))
-      (return-from %ffloor-compiler-macro form))
-    (let* ((scale (third arg)) (ratio (rational (abs d))) (sig (numerator ratio))
-           (odd (ash sig (- 1 (integer-length (logand sig (- sig))))))
-           ;; Bound the quotient so that multiplying it by D is exact.
-           (limit (min (ash 1 53) (floor (* scale ratio (ash 1 (max 0 (- 52 (integer-length odd))))))))
-           (x (gensym)) (f (gensym)) (q (gensym)) (fq (gensym)) (r (gensym)))
-      (if (or (zerop limit) (> (integer-length odd) 52))
-          form
-          `(let ((,x ,(second arg)))
-             (if (and (%fixnump ,x) (<= ,(- limit) (the fixnum ,x)) (<= (the fixnum ,x) ,limit))
-                 (let* ((,f (%raw-dfloat-div (%dfloat-from-fixnum ,x) ,(float scale 1d0)))
-                        (,q (%dfloat-trunc-fixnum (%raw-dfloat-div ,f ,d)))
-                        (,fq (%dfloat-from-fixnum ,q))
-                        (,r (%dfloat-sub ,f (%raw-dfloat-mul ,fq ,d))))
-                   (if (,(if (minusp d) '> '<) (the double-float ,r) 0d0)
-                       (values (%dfloat-sub ,fq 1d0) (%dfloat-add ,r ,d))
-                       (values ,(if (minusp d) `(if (eq ,x 0) -0d0 ,fq) fq) ,r)))
-                 (locally (declare (notinline ffloor)) (ffloor (/ ,x ,scale) ,d))))))))
-
-(setf (compiler-macro-function 'ffloor) #'%ffloor-compiler-macro)
-
 (defun fceiling (number &optional (divisor 1))
   (multiple-value-bind (q r) (ceiling number divisor)
     (%float-quotient-and-remainder q r number divisor)))
@@ -1132,7 +1102,7 @@
              (consp (cddr product)) (null (cdddr product)) (null (cdddr form))
              (bignump modulus) (> modulus #xFFFFFFFFFFFFFFFF)
              (<= (integer-length modulus) 128)
-             (not (assoc '* (caddr env))))
+             (%numeric-inline-p '* env))
         (let ((a (gensym)) (b (gensym)))
           `(let ((,a ,(cadr product)) (,b ,(caddr product)))
              (or (%rt-call 112 ,a ,b ',(%mod-product-data modulus))
@@ -1147,6 +1117,7 @@
 ;;; ============================================================================
 
 (defun conjugate (z)
+  (unless (numberp z) (%type-error z 'number))
   (if (complexp z)
       (let ((im (%obj-ref z 1)))
         (%alloc-complex (%obj-ref z 0)
@@ -1334,29 +1305,6 @@
         (let ((shift (- (float-digits f) (integer-length sig))))
           (values (ash sig shift) (- exp shift) sign)))))
 
-(defun %decode-scaled-literal (form env)
-  (let* ((arg (second form))
-         (input (and (consp arg) (second arg)))
-         (f (if (and (symbolp input) (boundp input) (constantp input env))
-                (symbol-value input) input)))
-    (if (and (= (length form) 2) (consp arg) (eq (car arg) 'scale-float)
-             (= (length arg) 3) (not (assoc 'scale-float (caddr env)))
-             (floatp f) (< 0 (abs f)) (<= (abs f) most-positive-double-float))
-        (multiple-value-bind (sig exp sign) (integer-decode-float f)
-          (let* ((low (if (double-float-p f) -1074 -149))
-                 (high (if (double-float-p f) 1023 127))
-                 (trailing (1- (integer-length (logand sig (- sig)))))
-                 (min (- low exp trailing)) (max (- high exp (integer-length sig) -1))
-                 (k (gensym)))
-            `(let ((,k ,(third arg)))
-               (if (and (%fixnump ,k) (<= ,min (the fixnum ,k)) (<= (the fixnum ,k) ,max))
-                   (values ,sig (+ (the fixnum ,k) ,exp) ,sign)
-                   (locally (declare (notinline integer-decode-float))
-                     (integer-decode-float (scale-float ,f ,k)))))))
-        form)))
-
-(setf (compiler-macro-function 'integer-decode-float) #'%decode-scaled-literal)
-
 (defun decode-float (f)
   (when (double-float-p f)
     (let* ((hi (%raw-u32-ref f 1))
@@ -1492,41 +1440,6 @@
       (%alloc-complex re im)
       (%alloc-complex (%dfloat-to-sfloat re) (%dfloat-to-sfloat im))))
 
-(defun %compile-rectangular-transcendental (form env)
-  (let* ((part (and (member (car form) '(realpart imagpart)) (car form)))
-         (call (if part (second form) form)) (op (and (consp call) (car call)))
-         (z (and (consp call) (second call))))
-    (unless (and (= (length form) 2) (member op '(sinh atanh)) (= (length call) 2)
-                 (not (assoc op (caddr env))) (consp z) (eq (car z) 'complex)
-                 (= (length z) 3) (not (assoc 'complex (caddr env)))
-                 (or (double-float-p (second z)) (double-float-p (third z))))
-      (return-from %compile-rectangular-transcendental form))
-    (let* ((a (gensym)) (b (gensym)) (x (gensym)) (y (gensym))
-           (re (second z)) (im (third z))
-           (fallback `(locally (declare (notinline ,op ,@(when part (list part))))
-                        ,(let ((value `(,op (%alloc-complex ,x ,y))))
-                           (if part `(,part ,value) value)))))
-      `(let* ((,a ,re) (,b ,im)
-              (,x ,(if (double-float-p re) a `(%to-double ,a)))
-              (,y ,(if (double-float-p im) b `(%to-double ,b))))
-         (declare (double-float ,x ,y))
-         ,(if (eq op 'atanh)
-              `(or (%atanh-double ,x ,y ,(case part (realpart 1) (imagpart 2) (t 0)))
-                   ,fallback)
-              (let* ((constant-angle (and (double-float-p im)
-                                          (<= (abs im) most-positive-double-float)))
-                     (real `(%raw-dfloat-mul (%rt-call-f64 22 ,x)
-                                            ,(if constant-angle (cos im) `(%rt-call-f64 16 ,y))))
-                     (imag `(%raw-dfloat-mul (%rt-call-f64 23 ,x)
-                                            ,(if constant-angle (sin im) `(%rt-call-f64 15 ,y)))))
-                `(if (and (<= (%dfloat-abs ,x) 700d0)
-                          ,(or constant-angle `(<= (%dfloat-abs ,y) most-positive-double-float)))
-                     ,(case part (realpart real) (imagpart imag) (t `(%alloc-complex ,real ,imag)))
-                     ,fallback)))))))
-
-(dolist (op '(sinh atanh realpart imagpart))
-  (setf (compiler-macro-function op) #'%compile-rectangular-transcendental))
-
 (defun %isqrt-approx (n bits)
   ;; Refine a root of the high half with one division. The result
   ;; differs from the true root by less than one.
@@ -1579,7 +1492,10 @@
 
 (defun sqrt (z)
   (when (and (bignump z) (< (the fixnum (%hdr-data z)) #x8000000000000))
-    (return-from sqrt (%rt-call 323 z)))
+    (let ((root (%rt-call 323 z)))
+      (when (> root most-positive-single-float)
+        (error 'floating-point-overflow :operation 'sqrt :operands (list z)))
+      (return-from sqrt root)))
   (unless (numberp z) (%type-error z 'number))
   (cond
     ((double-float-p z)
@@ -2000,27 +1916,22 @@
           (declare (ignore u))
           (%complex-like (%dfloat-abs v) (float-sign y angle) re)))))
 
-(defmacro %atanh-double (re im part)
-  (let ((x (gensym)) (y (gensym)) (ax (gensym)) (minus (gensym)) (square (gensym))
-        (distance (gensym)))
-    `(let* ((,x ,re) (,y ,im) (,ax (%dfloat-abs ,x)))
-       (when (and (<= ,ax 1d150) (<= (%dfloat-abs ,y) 1d150))
-         (let* ((,minus (%dfloat-sub 1d0 ,ax)) (,square (%raw-dfloat-mul ,y ,y))
-                (,distance (%dfloat-add (%raw-dfloat-mul ,minus ,minus) ,square)))
-           ;; log1p retains the real component when 1+r would round to one.
-           ;; Near the poles the scaled two-distance formula avoids overflow.
-           (when (> ,distance 1d-150)
-             ,(let ((real `(float-sign ,x (%raw-dfloat-mul 0.25d0
-                                            (%rt-call-f64 383 (%raw-dfloat-div
-                                                               (%raw-dfloat-mul 4d0 ,ax) ,distance)))))
-                    (imag `(%raw-dfloat-mul 0.5d0 (%rt-call-f64 21 (%dfloat-add ,y ,y)
-                                       (%dfloat-sub (%raw-dfloat-mul ,minus (%dfloat-add 1d0 ,ax))
-                                                    ,square)))))
-                (case part (1 real) (2 imag) (t `(%alloc-complex ,real ,imag))))))))))
+(defun %atanh-double (x y)
+  (let ((ax (%dfloat-abs x)))
+    (when (and (<= ax 1d150) (<= (%dfloat-abs y) 1d150))
+      (let* ((minus (%dfloat-sub 1d0 ax)) (square (%raw-dfloat-mul y y))
+             (distance (%dfloat-add (%raw-dfloat-mul minus minus) square)))
+        ;; Near the poles, use the scaled two-distance formula.
+        (when (> distance 1d-150)
+          (%alloc-complex
+           (float-sign x (%raw-dfloat-mul 0.25d0 (%rt-call-f64 383 (%raw-dfloat-div
+                                                                    (%raw-dfloat-mul 4d0 ax) distance))))
+           (%raw-dfloat-mul 0.5d0 (%rt-call-f64 21 (%dfloat-add y y)
+                                   (%dfloat-sub (%raw-dfloat-mul minus (%dfloat-add 1d0 ax)) square)))))))))
 
 (defun atanh (z)
   (when (and (complexp z) (double-float-p (%obj-ref z 0)))
-    (let ((result (%atanh-double (%obj-ref z 0) (%obj-ref z 1) 0)))
+    (let ((result (%atanh-double (%obj-ref z 0) (%obj-ref z 1))))
       (when result (return-from atanh result))))
   (unless (numberp z) (%type-error z 'number))
   (if (and (realp z) (< -1 z 1))
@@ -2071,14 +1982,14 @@
         (dolist (n (cdr integers) acc) (setq acc (%logand2 acc n))))
       -1))
 
-(defun %masked-multiply-add-compiler-macro (form env)
-  (when (and (= (length form) 3) (not (assoc 'truncate (caddr env))))
+(defun %logand-compiler-macro (form env)
+  (when (and (= (length form) 3) (%numeric-inline-p 'truncate env))
     (let* ((left (second form)) (right (third form))
            (mask (if (integerp left) left right)) (arg (if (integerp left) right left)))
       (when (and (typep mask '(integer 0 #x3fffffffffffffff))
                  (consp arg) (eq (car arg) 'truncate) (= (length arg) 2))
         (let ((x (gensym)) (hi (gensym)))
-          (return-from %masked-multiply-add-compiler-macro
+          (return-from %logand-compiler-macro
             `(let ((,x ,(second arg)))
                (if (and (%otherp ,x) (eq (%widetag-of ,x) 4))
                    (let ((,hi (%fixnum-logand (%raw-u32-ref ,x 1) #x7fffffff)))
@@ -2087,23 +1998,9 @@
                               (< (the fixnum ,hi) #x7ff00000))
                          0 (logand ,mask (truncate (the double-float ,x) 1))))
                    (logand ,mask (truncate ,x 1)))))))))
-  (let* ((sum (third form))
-         (product (and (consp sum) (second sum)))
-         (addend (and (consp sum) (third sum))))
-    (if (and (= (length form) 3)
-             (consp sum) (eq (car sum) '+) (= (length sum) 3)
-             (consp product) (eq (car product) '*) (= (length product) 3)
-             (typep addend '(integer 0 #x3fffffffffffffff))
-             (not (typep (second form) '(unsigned-byte 64)))
-             (not (assoc '+ (caddr env))) (not (assoc '* (caddr env))))
-        (let ((mask (gensym)) (a (gensym)) (b (gensym)))
-          `(let ((,mask ,(second form)) (,a ,(second product)) (,b ,(third product)))
-             (or (%rt-call 217 ,mask ,a ,b ,addend)
-                 (locally (declare (notinline logand))
-                   (logand ,mask (+ (* ,a ,b) ,addend))))))
-        form)))
+  form)
 
-(setf (compiler-macro-function 'logand) #'%masked-multiply-add-compiler-macro)
+(setf (compiler-macro-function 'logand) #'%logand-compiler-macro)
 
 (defun logior (&rest integers)
   (let ((acc 0))
@@ -2148,7 +2045,7 @@
 (defun %integer-length-compiler-macro (form env)
   (let ((arg (second form)))
     (if (and (= (length form) 2) (consp arg) (eq (car arg) 'ash)
-             (= (length arg) 3) (not (assoc 'ash (caddr env))))
+             (= (length arg) 3) (%numeric-inline-p 'ash env))
         (let ((n (gensym)) (k (gensym)))
           `(let ((,n ,(second arg)) (,k ,(third arg)))
              (if (and (%fixnump ,n) (%fixnump ,k) (<= 0 (the fixnum ,k)) (<= (the fixnum ,k) #xffffc0))
@@ -2172,25 +2069,14 @@
 (defun %logcount-compiler-macro (form env)
   (let ((arg (second form)))
     (when (and (= (length form) 2) (consp arg) (eq (car arg) 'boole) (= (length arg) 4)
-               (member (second arg) '(boole-nand boole-and)) (not (assoc 'boole (caddr env)))
-               (not (assoc 'logand (caddr env))))
+               (member (second arg) '(boole-nand boole-and)) (%numeric-inline-p 'boole env)
+               (%numeric-inline-p 'logand env))
       ;; Complementing an integer preserves LOGCOUNT.
       (return-from %logcount-compiler-macro `(logcount (logand ,(third arg) ,(fourth arg)))))
-    (when (and (= (length form) 2) (consp arg) (= (length arg) 4)
-               (member (car arg) '(dpb deposit-field)) (not (assoc (car arg) (caddr env)))
-               (consp (third arg)) (eq (car (third arg)) 'byte) (= (length (third arg)) 3)
-               (not (assoc 'byte (caddr env))))
-      (let ((size (gensym)) (pos (gensym)) (new (gensym)) (old (gensym)))
-        (return-from %logcount-compiler-macro
-          `(let ((,new ,(second arg)) (,size ,(second (third arg)))
-                 (,pos ,(third (third arg))) (,old ,(fourth arg)))
-             (or (%rt-call 377 ,new ,size ,pos ,old ,(if (eq (car arg) 'dpb) 2 3))
-                 (locally (declare (notinline logcount))
-                   (logcount (,(car arg) ,new (byte ,size ,pos) ,old))))))))
     (when (and (= (length form) 2) (consp arg) (= (length arg) 3)
-               (member (car arg) '(mask-field ldb)) (not (assoc (car arg) (caddr env)))
+               (member (car arg) '(mask-field ldb)) (%numeric-inline-p (car arg) env)
                (consp (second arg)) (eq (car (second arg)) 'byte) (= (length (second arg)) 3)
-               (not (assoc 'byte (caddr env))))
+               (%numeric-inline-p 'byte env))
       (let ((size (gensym)) (pos (gensym)) (n (gensym)))
         (return-from %logcount-compiler-macro
           `(let ((,size ,(second (second arg))) (,pos ,(third (second arg))) (,n ,(third arg)))
@@ -2199,10 +2085,10 @@
                    (logcount (,(car arg) (byte ,size ,pos) ,n))))))))
     (when (and (= (length form) 2) (consp arg) (eq (car arg) 'logand) (= (length arg) 3)
                (consp (third arg)) (eq (car (third arg)) 'ash) (= (length (third arg)) 3)
-               (not (assoc 'ash (caddr env))) (not (assoc 'logand (caddr env))))
+               (%numeric-inline-p 'ash env) (%numeric-inline-p 'logand env))
       (let* ((left (second arg)) (value (gensym)) (a (gensym)) (b (gensym)) (k (gensym))
              (neg (and (consp left) (eq (car left) '-) (= (length left) 2)
-                       (not (assoc '- (caddr env)))))
+                       (%numeric-inline-p '- env)))
              (negated (gensym)))
         (return-from %logcount-compiler-macro
           `(let* ((,value ,(if neg (second left) left))
@@ -2216,10 +2102,10 @@
              (= (length arg) 3)
              (not (typep (second arg) '(integer 0 #x3fffffffffffffff)))
              (not (typep (third arg) '(integer 0 #x3fffffffffffffff)))
-             (not (assoc 'logand (caddr env))))
+             (%numeric-inline-p 'logand env))
         (let* ((left (second arg))
                (shifted (and (consp left) (eq (car left) 'ash) (= (length left) 3)
-                             (not (assoc 'ash (caddr env)))))
+                             (%numeric-inline-p 'ash env)))
                (a (gensym)) (b (gensym)) (shift (gensym)))
           `(let* ((,a ,(if shifted (second left) left))
                   (,shift ,(if shifted (third left) 0)))
@@ -2287,7 +2173,10 @@
 
 (setf (compiler-macro-function 'boole) #'%boole-compiler-macro)
 
-(defun byte (size position) (cons size position))
+(defun byte (size position)
+  (unless (and (integerp size) (>= size 0)) (%type-error size 'unsigned-byte))
+  (unless (and (integerp position) (>= position 0)) (%type-error position 'unsigned-byte))
+  (cons size position))
 (defun byte-size (bytespec) (car bytespec))
 (defun byte-position (bytespec) (cdr bytespec))
 
@@ -2302,9 +2191,11 @@
            (%fixnump integer))
       (%fixnum-field size pos integer)
       (or (%rt-call 376 integer size pos 0)
-          (let ((bits (ash integer (- pos))))
-            (if (and (>= bits 0) (>= size (integer-length bits)))
-                bits (logand bits (1- (ash 1 size))))))))
+          (progn
+            (byte size pos)
+            (let ((bits (ash integer (- pos))))
+              (if (and (>= bits 0) (>= size (integer-length bits)))
+                  bits (logand bits (1- (ash 1 size)))))))))
 
 (defun ldb-test (bytespec integer)
   (let* ((size (car bytespec)) (pos (cdr bytespec))
@@ -2329,7 +2220,7 @@
          (spec (if deposit (third form) (second form))))
     (unless (and (= (length form) (if deposit 4 3))
                  (consp spec) (eq (car spec) 'byte) (= (length spec) 3)
-                 (not (assoc 'byte (caddr env))))
+                 (%numeric-inline-p 'byte env))
       (return-from %byte-field-compiler-macro form))
     (cond
       ((and (not (eq (car form) 'deposit-field)) (typep (second spec) '(integer 0 64))
@@ -2362,7 +2253,7 @@
   (let ((spec (second form)) (pos (gensym)) (val (gensym)) (result (gensym)))
     (if (and (= (length form) 3) (consp spec) (eq (car spec) 'byte)
              (= (length spec) 3) (typep (second spec) '(integer 0 64))
-             (not (assoc 'byte (caddr env))))
+             (%numeric-inline-p 'byte env))
         `(let* ((,pos ,(third spec)) (,val ,(third form))
                 (,result (%rt-call 379 ,val ,(second spec) ,pos)))
            (if ,result (not (eq ,result 0))
@@ -2523,9 +2414,9 @@
                ;; cannot round up to the limit.
                `(%raw-dfloat-mul (%dfloat-from-fixnum (%fixnum-ash (%random-next-u62 ,state) -9))
                                  ,(scale-float limit -53)))
-              ((and (symbolp limit) (cddr form))
+              (t
                (return-from %random-compiler-macro
-                 `(let ((,bound ,limit) (,state ,(third form)))
+                 `(let ((,bound ,limit) (,state ,(if (cddr form) (third form) '*random-state*)))
                     (if (and (%otherp-wt ,bound 5)
                              (< (the fixnum (%hdr-data ,bound)) #x8000000000000))
                         (progn
@@ -2534,8 +2425,7 @@
                               (%rt-call 215 ,bound ,state)
                               (%random-bignum ,bound ,state)))
                         (locally (declare (notinline random))
-                          (random ,bound ,state))))))
-              (t (return-from %random-compiler-macro form)))))
+                          (random ,bound ,state)))))))))
       `(let ((,state ,(if (cddr form) (caddr form) '*random-state*)))
          (%random-check-state ,state)
          (locally (declare (optimize (speed 3) (safety 0))) ,body)))))

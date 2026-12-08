@@ -500,7 +500,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
     (let ((macs (comp-env-macros env))
           (fns (comp-env-fns env))
           (has-sm (env-has-symbol-macros-p env)))
-      (when (or macs fns has-sm)
+      (when (or macs fns has-sm (comp-env-notinline env))
         (let ((sm-alist nil)
               (mac-alist macs))
           (when has-sm
@@ -523,7 +523,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                     (push (cons fname nil) extra))))
               (when extra
                 (setf mac-alist (nconc (nreverse extra) mac-alist)))))
-          (list :%col-env nil mac-alist sm-alist))))))
+          (list :%col-env nil mac-alist sm-alist (comp-env-notinline env)))))))
 
 (defun expand-macro-for-compilation (expander form env)
   (let ((macro-env (comp-env->macro-env env)))
