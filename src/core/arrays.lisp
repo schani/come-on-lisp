@@ -1122,8 +1122,8 @@
 
 (defun (setf aref) (val array &rest subscripts)
   (unless (arrayp array) (%type-error array 'array))
-  (if (and (null (cdr subscripts)) (consp subscripts) (not (= (%widetag-of array) 20)))
-      (%simple-vec-set array (car subscripts) val)
+  (if (and (consp subscripts) (null (cdr subscripts)))
+      (col::%aset-slow array (car subscripts) val)
       (setf (row-major-aref array (apply #'array-row-major-index array subscripts)) val)))
 
 (defun col::%aset2 (array i j val)
@@ -1161,27 +1161,9 @@
   (col::%aset-slow array idx val))
 
 (defun col::%aset-slow (array idx val)
-  (declare (optimize (speed 3) (safety 0))
-           (type fixnum idx))
-  (let ((wt (%widetag-of array)))
-    (declare (type fixnum wt))
-    (cond
-      ((= wt 8) (%svset array idx val) val)
-      ((= wt 20)
-       (if (null (%obj-ref array 3))
-           (let* ((data (%obj-ref array 0))
-                  (dwt (%widetag-of data)))
-             (declare (type fixnum dwt))
-             (cond
-               ((= dwt 8)  (%svset data idx val) val)
-               ((= dwt 19) (%raw-u8-set data idx val) val)
-               ((= dwt 17) (%raw-u32-set data idx val) val)
-               ((= dwt 9)  (%raw-u8-set data idx (%array-char-code val t)) val)
-               ((= dwt 10) (%raw-u32-set data idx (%array-char-code val nil)) val)
-               (t (%simple-vec-set data idx val))))
-           (multiple-value-bind (sv off) (%resolve-array-data array idx)
-             (%simple-vec-set sv off val))))
-      (t (%simple-vec-set array idx val)))))
+  (unless (vectorp array) (%type-error array 'vector))
+  (%check-array-index idx (if (= (%widetag-of array) 20) (%obj-ref array 5) (%hdr-data array)))
+  (setf (row-major-aref array idx) val))
 
 ;;; Vector push / pop
 (defun vector-push (new-element vector)

@@ -265,6 +265,22 @@
     (check= (funcall fn #'list 1 2 3 4 5 6 7)
             '(1 3 (1 2 3 4 5 6 7 3 7 11)))))
 
+(deftest modifying-symbol-macro-places
+  (let ((i -1) (a (vector 10 50 70)))
+    (symbol-macrolet ((p (aref a (incf i))))
+      (check= (incf p) 11)
+      (check= (decf p 3) 47)
+      (check= i 1))
+    (check= (incf (aref a 0) (setf (aref a 0) 5)) 10)
+    (check= (decf (aref a 0) (progn (setf (aref a 0) 20) 3)) 17))
+  (let ((i -1) (a (vector nil '(2 3) '(4))))
+    (symbol-macrolet ((p (aref a (incf i))))
+      (push 1 p)
+      (check= (pop p) 2)
+      (pushnew 5 p))
+    (check= i 2)
+    (check= (coerce a 'list) '((1) (3) (5 4)))))
+
 (deftest block-secondary-values
   (let ((receive (compile nil '(lambda (fn early)
                                  (multiple-value-bind (a b)
@@ -996,6 +1012,18 @@
     (setf (aref backing 4) :changed)
     (check= (aref m 0 1) :changed)
     (check= (aref v 2) :changed)))
+
+(deftest checked-array-places
+  (flet ((put-char (a x) (setf (char a 0) x))
+         (put-schar (a x) (psetf (schar a 0) x))
+         (put-aref (a) (setf (aref a 0) 1)))
+    (check (handler-case (progn (put-char (vector nil) :oops) nil) (type-error () t)))
+    (check (handler-case (progn (put-char (vector nil) #\a) nil) (type-error () t)))
+    (check (handler-case (progn (put-char (copy-seq "a") :oops) nil) (type-error () t)))
+    (check (handler-case (progn (put-schar (make-array 1 :element-type 'character
+                                                       :adjustable t) #\a) nil)
+             (type-error () t)))
+    (check (handler-case (progn (put-aref (make-array '(1 1))) nil) (type-error () t)))))
 
 (deftest array-read-paths
   (let* ((ref (symbol-function 'aref))
