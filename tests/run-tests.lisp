@@ -4461,6 +4461,17 @@
     (setf (svref odd 0) nil)
     (check (eq (svref even 0) item))))
 
+(deftest primary-floor-integers
+  (flet ((quotient (x y) (values (floor x y))))
+    (let ((d (1+ (ash 1 150))) (q (1- (ash 1 257))))
+      (dolist (a (list (* d q) (1- (* d q)) (1+ (* d q)) (1- d)))
+        (dolist (x (list a (- a)))
+          (dolist (y (list d (- d)))
+            (check= (multiple-value-list (quotient x y))
+                    (list (funcall #'floor x y)))))))
+    (check= (quotient -7/3 1/2) -5)
+    (check (handler-case (progn (quotient 17 0) nil) (division-by-zero () t)))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

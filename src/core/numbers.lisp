@@ -866,7 +866,13 @@
   (when divisor-p
     (return-from %floor-primary
       (or (%floor-exact-quotient-expansion arg divisor env)
-          `(locally (declare (notinline floor)) (floor ,arg ,divisor)))))
+          (let ((x (gensym)) (y (gensym)))
+            `(let ((,x ,arg) (,y ,divisor))
+               (if (and (%otherp-wt ,x 5) (%otherp-wt ,y 5)
+                        (eq (< (the fixnum (%hdr-data ,x)) #x8000000000000)
+                            (< (the fixnum (%hdr-data ,y)) #x8000000000000)))
+                   (%int-trunc-q ,x ,y)
+                   (locally (declare (notinline floor)) (floor ,x ,y))))))))
   (let ((constant (and (consp arg) (eq (car arg) '*)
                        (consp (cdr arg)) (consp (cddr arg)) (null (cdddr arg))
                        (not (assoc '* (caddr env)))
