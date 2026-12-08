@@ -4707,6 +4707,8 @@
     (check (eq (nthcdr n list) (nthcdr (mod (1- n) 3) cycle)))))
 
 (deftest map-into-arities
+  (check-equalp (map-into (vector nil nil) #'1+ '(1)) #(2 nil))
+  (check-type-error (map-into (vector nil) #'car (vector 1)))
   (check-equalp (map-into (vector nil nil) #'list) #(() ()))
   (check-equalp (map-into (vector nil nil) #'list '(1 2 3) #(4 5)) #((1 4) (2 5)))
   (check-equalp (map-into (vector nil nil) #'+ '(1 2) #(3 4) '(5) #(6 7)) #(15 nil)))
