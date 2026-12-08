@@ -2378,6 +2378,10 @@
                  (equal (arithmetic-error-operands c)
                         (if (= x 1d120) (list (* x x) x) (list x x)))))))))
 
+(deftest general-float-format-digits
+  (check= (mapcar (lambda (x) (format nil "~G" x)) '(0d0 9.5d0 10d0 999.5d0 1d-10))
+          '("0.    " "9.5    " "10.    " "999.5    " "1.0000000000d-10")))
+
 (deftest coerce-character-list
   (dolist (n '(0 1 64 65 4096 4097))
     (let* ((ch (code-char #x3a9)) (string (coerce (make-list n :initial-element ch) 'simple-string)))
