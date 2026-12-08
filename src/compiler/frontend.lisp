@@ -10,6 +10,7 @@
 (defvar *compile-symbol-macros* (make-hash-table :test 'eq))
 (defvar *compile-specials* (make-hash-table :test 'eq))
 (defvar *compile-constants* (make-hash-table :test 'eq))
+(defvar *compile-inline-fns* (make-hash-table :test 'eq))
 (defvar *compile-inlines* (make-hash-table :test 'eq))      ; sym -> lambda-expr
 (defvar *compile-known-fns* (make-hash-table :test 'eq))    ; sym -> (min-args . max-args)
 (defvar *compile-setf-expanders* (make-hash-table :test 'eq))
@@ -1452,7 +1453,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
              (or (eq (car form) 'function)
                  (eq (car form) 'quote))
              (symbolp (second form))
-             (not (env-find-fn env (second form))))
+             (not (env-find-fn env (second form)))
+             (not (env-notinline-p env (second form))))
     (second form)))
 
 (defun quoted-const-list-p (form)
@@ -3407,6 +3409,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                              (= (length (second farg)) 2)
                              (symbolp (second (second farg)))
                              (not (env-find-fn env (second farg)))
+                             (not (env-notinline-p env (second farg)))
                              (not (equal (ir-func-name fn) (second farg))))
                     (second (second farg))))
                 (slot-idx (and setter-acc (gethash setter-acc *compile-struct-setters*))))
@@ -4587,6 +4590,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                       :tagbodies (comp-env-tagbodies outer-env)
                       :specials (comp-env-specials outer-env)
                       :types (comp-env-types outer-env)
+                      :notinline (comp-env-notinline outer-env)
                       :speed (comp-env-speed outer-env)
                       :safety (comp-env-safety outer-env)
                       :debug (comp-env-debug outer-env)
@@ -5517,7 +5521,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
              ;; ---- Regular Function Calls (with Builtins, Self-Recursion, Local Fns!) ----
              (otherwise
               (let* ((direct (env-find-fn env op))
-                     (name (and (not direct) (spread-local-name op args)))
+                     (name (and (not direct) (not (env-notinline-p env op)) (spread-local-name op args)))
                      (spread (and name (env-find-fn env name)))
                      (local-fb (or direct
                                    (and spread (eq (fn-binding-kind spread) :local)
@@ -5573,6 +5577,12 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                            (values (ir-emit fn cur-bb call-op :args (cons fn-val arg-vals)
                                             :rep :tagged :type :top)
                                    cur-bb)))))
+                  ((env-notinline-p env op)
+                   (multiple-value-bind (vs cur-bb) (compile-args-list args env)
+                     (let* ((sym (emit-const-literal fn cur-bb op))
+                            (callee (ir-emit fn cur-bb :sym-fn :args (list sym) :aux op :type :function)))
+                       (values (ir-emit fn cur-bb (if tail-p :tail-call :call)
+                                        :args (cons callee vs)) cur-bb))))
                   ;; 2. Compiler macro expansion, Builtins/Intrinsics, Self-recursion, Global call
                   (t
                    (multiple-value-bind (cm-exp cm-p) (try-compiler-macroexpand exp env)
@@ -5621,7 +5631,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                         (values nil nil nil))
                                   (if ch
                                       (values cv cbb)
-                                      (let ((kf-info (and (not (eq op (ir-func-name fn)))
+                                      (let ((kf-info (and (eq t (gethash op *compile-inline-fns*))
+                                                          (not (eq op (ir-func-name fn)))
                                                           (gethash op *compile-key-fast-fns*))))
                                         (multiple-value-bind (kh kv kbb)
                                             (if kf-info

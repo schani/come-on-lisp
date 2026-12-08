@@ -4678,6 +4678,23 @@
   (check= (let ((x 11)) (flet ((read-x () x)) (let ((x 22)) (declare (ignore x)) (read-x)))) 11)
   (check= (funcall (local-descender) 1) 10))
 
+(defstruct replaceable-struct value)
+(defun read-replaceable (x) (declare (notinline replaceable-struct-value)) (replaceable-struct-value x))
+(defun replaceable-key (&key x) x)
+(defun call-replaceable () (declare (notinline replaceable-key)) (replaceable-key :x 3))
+(defun call-replaceable-key () (replaceable-key :x 3))
+(deftest redefined-global-calls
+  (let ((reader #'replaceable-struct-value) (key #'replaceable-key))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'replaceable-struct-value) (lambda (x) (declare (ignore x)) 80)
+                 (symbol-function 'replaceable-key) (lambda (&key x) (+ x 10)))
+           (check= (read-replaceable (make-replaceable-struct :value 4)) 80)
+           (check= (call-replaceable) 13)
+           (check= (call-replaceable-key) 13))
+      (setf (symbol-function 'replaceable-struct-value) reader
+            (symbol-function 'replaceable-key) key))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

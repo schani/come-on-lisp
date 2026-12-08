@@ -4,7 +4,6 @@
 (in-package #:col-comp)
 
 (defvar *compile-ftypes* (make-hash-table :test 'eq))
-(defvar *compile-inline-fns* (make-hash-table :test 'eq))
 
 ;;; ============================================================================
 ;;; Built-in Bootstrap Macros (available before src/core/control.lisp loads!)
