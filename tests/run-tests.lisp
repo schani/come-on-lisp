@@ -3628,6 +3628,90 @@
     (check= (format nil "~A ~S" 1 2) "! !")
     (check= (prin1-to-string '(1 2)) "(! !)")))
 
+(deftest conditional-mv-call-and-cleanup
+  (dolist (branch '(t nil))
+    (let ((i 0))
+      (flet ((collect (&optional a &rest rest) (list a rest i)))
+        (check= (multiple-value-call #'collect
+                  (values (incf i))
+                  (if (progn (incf i) branch) (values (incf i) (incf i)) (values)))
+                (if branch '(1 (3 4) 4) '(1 nil 2))))))
+  (let ((a 2) (b 3))
+    (check= (multiple-value-list
+             (catch 'done (unwind-protect (throw 'done (values a b)) (setq a 9 b 8))))
+            '(2 3))
+    (check= (list a b) '(9 8))
+    (check= (multiple-value-list
+             (catch 'done (unwind-protect (throw 'done (values)) (throw 'done (values b a)))))
+            '(8 9)))
+  (let ((ran nil))
+    (check= (catch 'out (unwind-protect (values (throw 'out :exit)) (setq ran t))) :exit)
+    (check ran)))
+
+(deftest bitwise-reduction
+  (check= (reduce #'logand nil) -1)
+  (check= (reduce #'logxor '(unused)) 'unused)
+  (let ((big (ash 1 100)))
+    (check= (reduce #'logior (list big 1 2)) (+ big 3))
+    (check= (reduce #'logxor (list big -1 big)) -1)
+    (check= (reduce #'logand (vector -1 big)) big))
+  (check (handler-case (progn (reduce #'logxor (list 1 :bad)) nil) (type-error () t))))
+
+(defgeneric t-key-next (obj &key n))
+(defmethod t-key-next ((obj t-tuple-a) &key n) (values n :second))
+(defmethod t-key-next :around ((obj t-tuple-b) &key n)
+  (declare (optimize (safety 3)))
+  (if (numberp n)
+      (call-next-method obj :n (1+ n))
+      (call-next-method n :n 0)))
+(defun t-key-next-values (obj n) (multiple-value-list (t-key-next obj :n n)))
+(defun t-key-method-count ()
+  (length (#+col col-mop::generic-function-methods #+sbcl sb-mop:generic-function-methods #'t-key-next)))
+(deftest keyword-method-chain
+  (let ((a (make-instance 't-tuple-a)) (b (make-instance 't-tuple-b)))
+    (dotimes (i 3)
+      (check= (t-key-next-values b i) (list (1+ i) :second))
+      (check= (t-key-next-values a i) (list i :second)))
+    (check (handler-case (progn (t-key-next-values b a) nil) (error () t)))
+    (check= (t-key-method-count) 2)
+    (let ((m (eval '(defmethod t-key-next ((obj t-tuple-b) &key n)
+                     (declare (ignore n)) (call-next-method)))))
+      (unwind-protect
+          (progn (check= (t-key-method-count) 3) (check= (t-key-next-values b 7) '(8 :second)))
+        (remove-method #'t-key-next m)))
+    (check= (t-key-method-count) 2)))
+
+(define-method-combination t-combination () ((primary () :required t))
+  `(values (list ,@(loop for m in primary collect `(call-method ,m)))
+           (call-method ,(first primary))))
+(defgeneric t-combine (x) (:method-combination t-combination))
+(defmethod t-combine ((x t-tuple-a)) (values))
+(defmethod t-combine ((x t-tuple-b)) (values :a :b))
+(deftest combined-method-values
+  (check= (multiple-value-list (t-combine (make-instance 't-tuple-a))) '((nil) nil))
+  (check= (multiple-value-list (t-combine (make-instance 't-tuple-b))) '((:a nil) :a)))
+
+(defmethod slot-missing (class (obj t-tuple-a) slot op &optional value)
+  (declare (ignore class obj value)) (values (list slot op) :discard))
+(defun t-missing-values (obj) (multiple-value-list (slot-value obj 'absent)))
+(deftest missing-reader-invalidation
+  (let ((a (make-instance 't-tuple-a)) (b (make-instance 't-tuple-b)))
+    (dotimes (i 2)
+      (check= (t-missing-values a) '((absent slot-value)))
+      (check= (t-missing-values b) '((absent slot-value))))
+    (let ((m (eval `(defmethod slot-missing (class (obj (eql ',a)) slot op &optional value)
+                     (declare (ignore class obj slot op value)) :exact))))
+      (unwind-protect
+          (progn (check= (t-missing-values a) '(:exact))
+                 (check= (t-missing-values (make-instance 't-tuple-a)) '((absent slot-value))))
+        (remove-method #'slot-missing m)))
+    (check= (t-missing-values a) '((absent slot-value))))
+  (eval '(defclass t-missing-redefined (t-tuple-a) ()))
+  (let ((obj (make-instance 't-missing-redefined)))
+    (check= (t-missing-values obj) '((absent slot-value)))
+    (eval '(defclass t-missing-redefined (t-tuple-a) ((absent :initform :present))))
+    (check= (t-missing-values obj) '(:present))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
