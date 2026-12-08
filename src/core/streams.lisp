@@ -17,8 +17,8 @@
 ;;;   9: col           (output column, or line origin for an owned string output buffer)
 ;;;  10: pathname      (pathname/string or nil)
 ;;;  11: extra         (aux data, including UTF-8 line scratch for character files)
-;;;  13: external format requested for file I/O
 ;;;  12: buffer cursor (file origin or first unscanned string-output character)
+;;;  13: external format requested for file I/O
 ;;; ============================================================================
 
 (defconstant +stream-buf-size+ 16384)

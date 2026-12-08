@@ -1749,18 +1749,6 @@
     (#.+rt-math-exp+ :fexp) (#.+rt-math-log+ :flog) (#.+rt-math-pow+ :fpow) (#.+rt-math-sinh+ :fsinh)
     (#.col-abi::+rt-math-log1p+ :flog1p)))
 
-(defun array-store-type-proven-p (array-type value)
-  (flet ((within (low high)
-           (and (ir-val-lo value) (ir-val-hi value)
-                (<= low (ir-val-lo value) (ir-val-hi value) high))))
-    (case array-type
-      (:vec-f64 (eq (ir-val-type value) :double-float))
-      (:vec-i64 (eq (ir-val-type value) :fixnum))
-      ((:checked-u8-vector :vec-u8) (within 0 255))
-      (:vec-i32 (within -2147483648 2147483647))
-      (:vec-u32 (within 0 4294967295))
-      (otherwise t))))
-
 (defun ir-specialize-ops (fn)
   "Lower generic arithmetic/array ops into unboxed i64/f64 ops whenever types allow!"
   (declare (optimize (speed 3) (safety 0)))

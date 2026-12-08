@@ -948,20 +948,6 @@
     (emit-sub-shifted buf 0 5 2 0 1)
     (emit-ret buf)))
 
-(defun emit-check-utf8-scalar (buf code tmp width bad)
-  (ecase width
-    (2 (emit-cmp-imm buf code #x80)
-       (emit-b-cond buf +cc-lo+ bad))
-    (3 (emit-cmp-imm buf code #x800)
-       (emit-b-cond buf +cc-lo+ bad)
-       (emit-lsr-imm buf tmp code 11)
-       (emit-cmp-imm buf tmp #x1b)
-       (emit-b-cond buf +cc-eq+ bad))
-    (4 (emit-lsr-imm buf tmp code 16)
-       (emit-cbz buf tmp bad)
-       (emit-cmp-imm buf tmp 16)
-       (emit-b-cond buf +cc-hi+ bad))))
-
 (defun emit-utf8-decode (buf wide line)
   (let ((loop (asm-make-label buf))
         (multibyte (asm-make-label buf)) (store (asm-make-label buf))
@@ -1006,7 +992,6 @@
     (col-asm::emit-utf8-multibyte buf 8 9 10 done two three four)
     (loop for width from 2 to 4 for label in (list two three four)
           do (asm-bind-label buf label)
-             (emit-check-utf8-scalar buf 8 9 width done)
              (unless wide
                (emit-cmp-imm buf 8 256)
                (emit-b-cond buf +cc-hs+ done))
@@ -1128,14 +1113,12 @@
     (asm-bind-label buf long-single)
     (col-asm::emit-utf8-multibyte buf 8 9 10 done done three four)
     (asm-bind-label buf three)
-    (emit-check-utf8-scalar buf 8 9 3 done)
     (emit-add-imm buf 3 3 3)
     (emit-tbnz buf 12 7 store)
     (asm-emit32 buf #x28813028) ; stp w8, w12, [x1], #8
     (emit-add-imm buf 3 3 1)
     (emit-b buf next)
     (asm-bind-label buf four)
-    (emit-check-utf8-scalar buf 8 9 4 done)
     (emit-add-imm buf 3 3 4)
     (emit-b buf store)
     (asm-bind-label buf done)

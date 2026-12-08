@@ -468,7 +468,7 @@
           (dolist (s all-slots)
             (let* ((stype (caddr s))
                    (ro (cadddr s))
-                   (acc (nth idx accessors))
+                   (acc (%struct-conc-sym conc-name (car s)))
                    (pos (when struct-type (position idx layout))))
               (cond
                 ((member acc (nth idx parent-accessors)))

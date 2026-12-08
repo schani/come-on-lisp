@@ -541,7 +541,7 @@
     (t (%type-error (if (realp a) b a) 'real))))
 
 (defun %numeric-inline-p (name env)
-  (not (or (assoc name (third env)) (member name (fifth env)))))
+  (not (or (assoc name (third env)) (member name (second env)))))
 
 (defun %positive-integer-quotient-p (form env)
   (and (consp form) (eq (car form) '/) (= (length form) 3)

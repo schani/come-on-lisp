@@ -1127,12 +1127,6 @@
       ((and (>= wt 8) (<= wt 19)) (%checked-vector-ref array index wt))
       (t (%type-error array 'array)))))
 
-(defun %check-narrow-array-value (array value)
-  (when (and (%otherp-wt array 20) (>= (%obj-ref array 4) 8))
-    (let ((width (ash (%obj-ref array 4) -3)))
-      (unless (and (integerp value) (<= 0 value) (<= (integer-length value) width))
-        (%type-error value (list 'unsigned-byte width))))))
-
 (defun (setf row-major-aref) (val array index)
   (unless (arrayp array) (%type-error array 'array))
   (%check-array-index index (array-total-size array))
@@ -1251,7 +1245,7 @@
           (data (%obj-ref vector 0))
           (dt (%obj-ref vector 3)))
       (declare (type fixnum fp cap))
-      (%check-narrow-array-value vector new-element)
+      (%check-array-width (ash (%obj-ref vector 4) -3) new-element)
       (when (>= fp cap)
         (unless (typep new-element (array-element-type vector))
           (%type-error new-element (array-element-type vector)))
