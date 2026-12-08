@@ -4590,6 +4590,40 @@
     (check= (quotient -7/3 1/2) -5)
     (check (handler-case (progn (quotient 17 0) nil) (division-by-zero () t)))))
 
+(defstruct (t-checked-pair (:constructor make-t-checked-pair (&key x y))
+                           (:constructor t-checked-boa (x y)))
+  (x 0 :type fixnum) y)
+(defstruct (t-checked-child (:include t-checked-pair)) z)
+(defstruct t-other-pair x y)
+(defclass t-key-class () ())
+(defclass t-key-class-2 () ())
+
+(defmacro check-type-error (form)
+  `(check (handler-case (progn ,form nil) (type-error () t))))
+
+(defstruct (t-shared-parent (:conc-name t-shared-)) (x 1 :type fixnum))
+(defstruct (t-shared-child (:include t-shared-parent (x 2)) (:conc-name t-shared-)) y)
+
+(deftest checked-structure-operations
+  (check= (t-shared-x (make-t-shared-parent)) 1)
+  (check= (t-shared-x (make-t-shared-child)) 2)
+  (check-type-error (make-t-shared-child :x (identity :bad)))
+  (let* ((child (make-t-checked-child :x 3 :z 4))
+         (copy (copy-t-checked-pair child))
+         (other (make-t-other-pair :x 7)))
+    (check (t-checked-child-p copy))
+    (check= (t-checked-child-z copy) 4)
+    (setf (t-checked-pair-x copy) 8)
+    (check= (t-checked-pair-x child) 3)
+    (check-type-error (copy-t-checked-pair (make-instance 't-key-class)))
+    (check-type-error (copy-t-checked-pair other))
+    (check-type-error (funcall (symbol-function 't-checked-pair-x) other))
+    (check-type-error (funcall (fdefinition '(setf t-checked-pair-x)) 5 other))
+    (check= (t-other-pair-x other) 7)
+    (check-type-error (setf (t-checked-pair-x child) (identity :bad)))
+    (check-type-error (make-t-checked-pair :x (identity :bad)))
+    (check-type-error (t-checked-boa (identity :bad) 2))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
