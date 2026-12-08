@@ -1990,6 +1990,23 @@
             (check= (t-cache-kind (make-instance 't-cache-empty)) :empty))
         (remove-method #'t-cache-kind m)))))
 
+(defclass t-migration-source () ((common :initarg :common)))
+(defclass t-migration-target () ((common) (added :initarg :added :initform 7)))
+(defmethod update-instance-for-different-class :before
+    ((previous t-migration-source) (current t-migration-target) &key prefill)
+  (when (or prefill (eql (slot-value previous 'common) :hook))
+    (setf (slot-value current 'added) (slot-value previous 'common))))
+
+(deftest change-class-initialization
+  (let ((old (make-instance 't-migration-source :common :hook)))
+    (change-class old 't-migration-target)
+    (check= (slot-value old 'added) :hook))
+  (dolist (args '(() (:prefill t) (:added 11)))
+    (let ((x (make-instance 't-migration-source :common 5)))
+      (check (eq (apply #'change-class x 't-migration-target args) x))
+      (check= (slot-value x 'common) 5)
+      (check= (slot-value x 'added) (cond ((null args) 7) ((getf args :prefill) 5) (t 11))))))
+
 (defclass t-shared-cache ()
   ((state :allocation :class :initform 2 :accessor t-shared-state)
    (x :initarg :x :initform 1)))
@@ -3918,6 +3935,46 @@
   (let ((*print-base* 16) (*print-radix* t))
     (check (eql (read-from-string (prin1-to-string #c(15/7 19/9))) #c(15/7 19/9)))))
 
+(deftest reader-labels
+  (let* ((items (read-from-string "(#1=(#2=#(#1# #2#) . #1#) #2# #3=nil #3#)"))
+         (loop (first items))
+         (vector (second items)))
+    (check (eq loop (cdr loop)))
+    (check (eq vector (car loop)))
+    (check (eq loop (aref vector 0)))
+    (check (eq vector (aref vector 1)))
+    (check= (cddr items) '(nil nil)))
+  (dolist (source '("#1=#1#" "(#2=nil #2=3)" "#9#"))
+    (with-input-from-string (s source)
+      (check (handler-case (progn (read s) nil)
+               (reader-error (c) (eq s (stream-error-stream c))))))))
+
+(deftest two-way-reader
+  (let* ((input (make-string-input-stream " 10 +11 0/2 1a 12"))
+         (out (make-string-output-stream))
+         (s (make-two-way-stream input out)))
+    (check= (read-preserving-whitespace s) 10)
+    (check= (read-char s) #\Space)
+    (let ((*read-base* 16))
+      (check= (read s) 17)
+      (check= (read s) 0)
+      (check= (read s) 26))
+    (unread-char (read-char s) s)
+    (check= (read s) 12)
+    (check= (read s nil :end) :end)
+    (check= (get-output-stream-string out) ""))
+  (check (handler-case (progn (make-two-way-stream (make-string-output-stream)
+                                                    (make-string-output-stream)) nil)
+           (type-error () t))))
+
+(deftest constant-trim-bags
+  (check= (string-trim #(#\a #\b #\c #\b) "abccbab") "")
+  (check= (string-left-trim '#(#\a #\b #\c) "abcCab") "Cab")
+  (check= (string-right-trim #(#\a #\b #\c) "abcCab") "abcC")
+  (check= (string-trim #(#\a #\λ #\b) "λaZbλ") "Z")
+  (check= (string-trim #(#\a #\λ #\b) "babZaba") "Z")
+  (check= (string-trim #(#\A #\B #\C) :cabdab) "D"))
+
 (deftest buffered-text-reader
   (let ((src "x\"a\\\"b\\\\c\" z"))
     (check= (multiple-value-list (read-from-string src t nil :start 1)) '("a\"b\\c" 11))
@@ -3954,6 +4011,12 @@
           21)
   (check (handler-case (read-from-string "#|##| nested |# 42") (end-of-file () t)))
   (check= (read-from-string "#12*010100001 ") #*010100001111)
+  (dotimes (offset 4)
+    (let ((text (concatenate 'string (make-string offset :initial-element #\Space)
+                             "#*1100101011x")))
+      (check= (read-from-string text t nil :start offset :end (+ offset 12)) #*1100101011)
+      (check (handler-case (progn (read-from-string text t nil :start offset) nil)
+               (reader-error () t)))))
   (check= (read-from-string "#0* ") #*)
   (with-input-from-string (in "#1*00 42")
     (check (handler-case (progn (read in) nil) (reader-error () t)))
