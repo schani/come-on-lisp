@@ -1416,6 +1416,136 @@
     (check (not (custom 1)))
     (check (custom "a"))))
 
+(deftype t-range () '(integer 0 15))
+(defun t-range-literal (x) (typep x 't-range))
+(defun t-range-variable (x spec) (typep x spec))
+(defun t-positive (x) (and (realp x) (plusp x)))
+
+(deftest guarded-type-tests
+  (dotimes (i 4)
+    (check (t-range-literal 15))
+    (check (t-range-variable 0 't-range))
+    (check (not (t-range-literal 16))))
+  (unwind-protect
+      (progn
+        (eval '(deftype t-range () 'symbol))
+        (check (not (t-range-literal 0)))
+        (check (t-range-variable :yes 't-range))
+        (check (t-range-literal :yes)))
+    (eval '(deftype t-range () '(integer 0 15))))
+  (let ((spec (list 'eql 1)))
+    (check (t-range-variable 1 spec))
+    (setf (second spec) 2)
+    (check (not (t-range-variable 1 spec))))
+  (flet ((t-positive (x) (declare (ignore x)) nil))
+    (check (typep 4 '(satisfies t-positive))))
+  (check (typep nil '(member :a :b nil)))
+  (check (not (typep nil '(member :a :b :c))))
+  (dolist (v (list (make-array 3 :element-type 'double-float)
+                   (make-array 3 :element-type 'double-float :adjustable t)
+                   (make-array '(1 3) :element-type 'double-float)
+                   (make-array 0 :element-type nil) #(1 2 3)))
+    (check (eql (typep v '(simple-array double-float (*)))
+                (and (typep v 'simple-array) (= (array-rank v) 1)
+                     (eq (array-element-type v) 'double-float)))))
+  (check= (multiple-value-list (typecase 1 (integer (values 1 2)))) '(1 2))
+  (check= (multiple-value-list (car (list (values 1 2)))) '(1)))
+
+(defstruct (t-bound-struct (:constructor t-boa (a &optional (b 2) &key (c 3)))) a b c)
+(deftest boa-argument-order
+  (check (typep (nth-value 1 (ignore-errors (copy-structure (make-instance 't-cache-empty)))) 'type-error))
+  (let* ((order nil)
+         (obj (t-boa (progn (push :a order) 1) 2
+                     :c (progn (push :c order) 3) :c (progn (push :again order) 4))))
+    (check= order '(:again :c :a))
+    (check= (t-bound-struct-c obj) 3)
+    (setf (t-bound-struct-b (copy-structure obj)) 5)
+    (check= (t-bound-struct-b obj) 2)
+    (check (equalp obj (t-boa 1)))))
+
+(defclass t-layout-root () ())
+(defclass t-layout-child (t-layout-root) ((x)))
+(defun t-layout-summary (obj)
+  (list (class-of obj) (find-class 't-layout-child)
+        (multiple-value-list (subtypep 't-layout-child 't-layout-root))
+        (slot-exists-p obj 'x)))
+
+(deftest class-name-and-slot-redefinition
+  (let* ((obj (make-instance 't-layout-child)) (cls (class-of obj)))
+    (check= (t-layout-summary obj) (list cls cls '(t t) t))
+    (unwind-protect
+        (progn
+          (eval '(defclass t-layout-child () ((y))))
+          (let ((summary (t-layout-summary obj)))
+            (check (eq (second summary) cls))
+            (check (not (first (third summary))))
+            (check (not (fourth summary))))
+          (setf (find-class 't-layout-child) (find-class 't-layout-root))
+          (check (eq (second (t-layout-summary obj)) (find-class 't-layout-root))))
+      (setf (find-class 't-layout-child) cls)
+      (eval '(defclass t-layout-child (t-layout-root) ((x)))))))
+
+(defun t-function-cell () (when (fboundp 't-cell-fn) (symbol-function 't-cell-fn)))
+(deftest mutable-function-cell
+  (unwind-protect
+      (progn
+        (setf (symbol-function 't-cell-fn) #'car)
+        (check (eq (t-function-cell) #'car))
+        (fmakunbound 't-cell-fn)
+        (check (null (t-function-cell)))
+        (setf (symbol-function 't-cell-fn) #'cdr)
+        (check (eq (t-function-cell) #'cdr)))
+    (fmakunbound 't-cell-fn)))
+
+(defgeneric t-binary (a b))
+(defmethod t-binary ((a number) (b string)) :number-string)
+(defmethod t-binary (a b) :other)
+(defun t-binary-call (a b) (t-binary a b))
+(defgeneric t-optional (x &optional y))
+(defmethod t-optional ((x integer) &optional (y 3 supplied)) (values y supplied))
+(defun t-optional-call (x) (t-optional x))
+(defgeneric t-eql-key (x))
+(defmethod t-eql-key ((x (eql :first))) :first)
+(defmethod t-eql-key (x) :default)
+(defun t-key-call (key) (t-eql-key key))
+
+(deftest polymorphic-dispatch-invalidation
+  (dotimes (i 4)
+    (check= (t-binary-call i "a") :number-string)
+    (check= (t-key-call :second) :default)
+    (check= (multiple-value-list (t-optional-call i)) '(3 nil)))
+  (let ((binary (eval '(defmethod t-binary ((a (eql 2)) (b string)) :two)))
+        (key (eval '(defmethod t-eql-key ((x (eql :second))) :second)))
+        (opt (eval '(defmethod t-optional ((x (eql 2)) &optional y)
+                     (declare (ignore y)) (values :two (call-next-method))))))
+    (unwind-protect
+        (dotimes (i 4)
+          (check= (t-binary-call 2 "a") :two)
+          (check= (t-binary-call 10 "a") :number-string)
+          (check= (t-key-call :second) :second)
+          (check= (multiple-value-list (t-optional-call 2)) '(:two 3)))
+      (remove-method #'t-binary binary)
+      (remove-method #'t-eql-key key)
+      (remove-method #'t-optional opt)))
+  (check= (t-key-call :second) :default)
+  (check= (t-binary-call 2 "a") :number-string)
+  (check= (multiple-value-list (t-optional-call 2)) '(3 nil)))
+
+(defclass t-before ()
+  ((a :initform (error "A already bound")) (b :initarg :b) (c :initform (list 1))))
+(defmethod shared-initialize :before ((obj t-before) slots &key)
+  (declare (ignore slots))
+  (check (not (slot-boundp obj 'b)))
+  (setf (slot-value obj 'a) :before (slot-value obj 'b) :before))
+(defmethod initialize-instance :after ((obj t-before) &key)
+  (push (slot-value obj 'b) (slot-value obj 'c)))
+(defun t-before-make (b) (make-instance 't-before :b b))
+(deftest shared-initialize-order
+  (dotimes (i 8)
+    (let ((obj (t-before-make i)))
+      (check= (slot-value obj 'a) :before)
+      (check= (slot-value obj 'c) (list i 1)))))
+
 ;;; ----------------------------------------------------------------------------
 ;;; 18. GC Stress Test (Heavy Allocation + Live Tree & Closure Integrity)
 ;;; ----------------------------------------------------------------------------

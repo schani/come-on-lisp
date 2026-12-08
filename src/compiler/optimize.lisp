@@ -78,7 +78,7 @@
       :sym-name :inst-layout :struct-layout :vlen :global-roots
       :fixnum->dfloat :dfloat->fixnum :sfloat->dfloat :dfloat->sfloat
       :df-add :df-sub :df-mul :df-div :df-sqrt :df-abs :df-neg :df-cmp
-      :fx-mul :fx-and :fx-ior :fx-xor :fx-not :fx-ash :obj-bits)
+      :fx-mul :fx-and :fx-ior :fx-xor :fx-not :fx-ash :obj-bits :other-widetag-p)
      t)
     (otherwise nil)))
 
@@ -2307,6 +2307,9 @@
                                                          (:instancep :instance)
                                                          (:otherp :other))
                                                        then-bb else-bb)))
+                       (:other-widetag-p
+                        (setf (ir-insn-op insn) :br-tag (ir-insn-args insn) (ir-insn-args def)
+                              (ir-insn-aux insn) (list :widetag then-bb else-bb (ir-insn-aux def))))
                        (:cmp-generic
                         (when (and can-kill (= (aref use-counts (ir-val-id cond-v)) 1))
                           (setf (ir-insn-op insn) :br-cmp-generic

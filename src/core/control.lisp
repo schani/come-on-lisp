@@ -606,18 +606,19 @@
           (go ,lp)))))
 
 (defmacro typecase (keyform &rest clauses)
-  (let ((kv (gensym "TKEY-")))
-    `(let ((,kv ,keyform))
-       (values-list
-        (cond
-          ,@(mapcar
-             (lambda (clause)
-               (let ((tp (car clause))
-                     (body (or (cdr clause) '(nil))))
-                 (list (if (or (eq tp t) (eq tp 'otherwise)) t `(typep ,kv ',tp))
-                       `(multiple-value-list (progn ,@body)))))
-             clauses)
-          (t '(nil)))))))
+  (let* ((kv (gensym "TKEY-"))
+         (single (every (lambda (clause)
+                          (let ((result (car (last (cdr clause)))))
+                            (or (and (atom result) (or (not (symbolp result)) (member result '(nil t)) (keywordp result)))
+                                (and (consp result) (eq (car result) 'quote)))))
+                        clauses))
+         (dispatch
+           `(cond
+              ,@(loop for (tp . body) in clauses collect
+                      (list (if (member tp '(t otherwise)) t `(typep ,kv ',tp))
+                            (if single `(progn ,@body) `(multiple-value-list (progn ,@body)))))
+              (t ,(unless single ''(nil))))))
+    `(let ((,kv ,keyform)) ,(if single dispatch `(values-list ,dispatch)))))
 
 (defmacro etypecase (keyform &rest clauses)
   (let* ((kv (gensym "ETKEY-"))
