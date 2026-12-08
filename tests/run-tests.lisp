@@ -4604,6 +4604,13 @@
       (check (handler-case (progn (scan "abc" (car bounds) (cadr bounds)) nil)
                (type-error () t))))))
 
+(deftest checked-literal-string-index
+  (flet ((lookup (i) (schar "abc" i)))
+    (check= (lookup 2) #\c)
+    (dolist (bad (list -1 3 (ash 1 80) :x))
+      (check (handler-case (progn (lookup bad) nil) (type-error () t)))))
+  (check= (char "λa" 0) #\λ))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

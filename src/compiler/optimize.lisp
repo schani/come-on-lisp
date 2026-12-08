@@ -1818,7 +1818,7 @@
                         :imaginary-sqrt :bounded-math :df-add :df-sub :df-mul :df-div :df-sqrt :df-abs :df-neg
                         :fixnum->dfloat :dfloat->fixnum :fixnum->sfloat
                         :fx-mul :fx-div :fx-rem :fx-and :fx-ior :fx-xor :fx-not :fx-ash
-                        :length-generic :aref-generic :aset-generic :aref-f64 :aset-f64 :integer-range-p :aref2-generic)
+                        :length-generic :aref-generic :aset-generic :aref-f64 :aset-f64 :integer-range-p :aref2-generic :checked-char)
                        t)
                       (:call (let ((def (ir-val-def (first (ir-insn-args insn)))))
                                (and def (eq (ir-insn-op def) :sym-setf-fn)
@@ -1985,6 +1985,15 @@
                       (args (ir-insn-args insn))
                       (aux (ir-insn-aux insn)))
                   (case op
+                    (:checked-char
+                     (let* ((str (first args)) (idx (second args)) (def (ir-val-def str))
+                            (literal (and def (eq (ir-insn-op def) :const-pool)
+                                          (aref (ir-func-consts fn) (ir-insn-aux def)))))
+                       (if (typep literal 'simple-base-string)
+                           (let ((len (length literal)))
+                             (push-i :aref-bchar-raw dst
+                                     (list str (checked-index idx (word-constant len) len)) nil))
+                           (vector-push-extend insn new))))
                     (:checked-vector-ref
                      (let* ((vec (first args)) (idx (second args)) (def (ir-val-def vec))
                             (size (and def
