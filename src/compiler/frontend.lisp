@@ -577,13 +577,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
              (t (values form nil))))))
     (t (values form nil))))
 
-(defvar *macroexpand-cache* nil) ; nil or (cons ht nil) lazily allocated on first macro expansion
+(defvar *macroexpand-cache* nil)
 (defvar *fasl-ltv-collector* nil) ; optional hook for COMPILE-FILE load-time-value
 
-(defun assq-eq (key alist)
-  (declare (optimize (speed 3) (safety 0)))
-  (dolist (pair alist nil)
-    (when (eq (car pair) key) (return pair))))
+(defvar *macrolet-cache* nil)
 
 (defvar *macrolet-definition-env* nil)
 
@@ -600,61 +597,49 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                              (make-fn-binding :name (fn-binding-name fb) :kind :unavailable))
                            (comp-env-fns env)))))
 
-(defun get-or-compile-macrolet-macros (form mdefs env)
-  "Compile MDEFS for a MACROLET form, caching by FORM in *macroexpand-cache* so
-   analysis and compilation passes share the exact same macro list and expansion cache."
-  (let* ((cell *macroexpand-cache*)
-         (extra (and cell (cdr cell)))
-         (cached (and extra (assq-eq form (cdr extra)))))
-    (if cached
-        (cdr cached)
-        (let ((new-macs (if env (comp-env-macros env) nil))
-              (sm-bindings (when env
-                             (let ((seen nil) (acc nil))
-                               (dolist (vb (comp-env-vars env))
-                                 (let ((vn (var-binding-name vb)))
-                                   (unless (member vn seen :test #'eq)
-                                     (push vn seen)
-                                     (when (eq (var-binding-kind vb) :symbol-macro)
-                                       (push (list vn (var-binding-expansion vb)) acc)))))
-                               (nreverse acc)))))
-          (dolist (m mdefs)
-            (let* ((mname (first m))
-                   (mll (second m))
-                   (mbody (cddr m))
-                   (plain (and (listp mll) (not sm-bindings)
-                               (do ((p mll (cdr p))) ((null p) t)
-                                 (unless (and (consp p) (symbolp (car p)) (car p)
-                                              (not (constantp (car p)))
-                                              (not (member (car p) lambda-list-keywords)))
-                                   (return nil)))))
-                   (lform (if plain
-                              (multiple-value-bind (decls doc body) (split-declarations-and-body mbody t)
-                                (declare (ignore doc))
-                                `(lambda ,mll ,@(when decls `((declare ,@decls))) (block ,mname ,@body)))
-                              (make-macro-lambda-form mname mll mbody)))
-                   (wrapped (if sm-bindings
-                                (multiple-value-bind (decls doc forms)
-                                    (split-declarations-and-body (cddr lform) t)
-                                  `(lambda ,(second lform)
-                                     ,@(when doc (list doc))
-                                     ,@(when decls `((declare ,@decls)))
-                                     (symbol-macrolet ,sm-bindings ,@forms)))
-                                lform))
-                   (expander (let ((*macrolet-definition-env* (macrolet-definition-env env)))
-                               (compile nil wrapped))))
-              (push (cons mname (if plain
-                                    (lambda (call env)
-                                      (declare (ignore env))
-                                      (apply expander (cdr call)))
-                                    expander))
-                    new-macs)))
-          (when cell
-            (unless extra
-              (setf extra (cons nil nil)
-                    (cdr cell) extra))
-            (push (cons form new-macs) (cdr extra)))
-          new-macs))))
+(defun compile-macrolet-macros (mdefs env)
+  (let ((new-macs (if env (comp-env-macros env) nil))
+        (sm-bindings (when env
+                       (let ((seen nil) (acc nil))
+                         (dolist (vb (comp-env-vars env))
+                           (let ((vn (var-binding-name vb)))
+                             (unless (member vn seen :test #'eq)
+                               (push vn seen)
+                               (when (eq (var-binding-kind vb) :symbol-macro)
+                                 (push (list vn (var-binding-expansion vb)) acc)))))
+                         (nreverse acc)))))
+    (dolist (m mdefs)
+      (let* ((mname (first m))
+             (mll (second m))
+             (mbody (cddr m))
+             (plain (and (listp mll) (not sm-bindings)
+                         (do ((p mll (cdr p))) ((null p) t)
+                           (unless (and (consp p) (symbolp (car p)) (car p)
+                                        (not (constantp (car p)))
+                                        (not (member (car p) lambda-list-keywords)))
+                             (return nil)))))
+             (lform (if plain
+                        (multiple-value-bind (decls doc body) (split-declarations-and-body mbody t)
+                          (declare (ignore doc))
+                          `(lambda ,mll ,@(when decls `((declare ,@decls))) (block ,mname ,@body)))
+                        (make-macro-lambda-form mname mll mbody)))
+             (wrapped (if sm-bindings
+                          (multiple-value-bind (decls doc forms)
+                              (split-declarations-and-body (cddr lform) t)
+                            `(lambda ,(second lform)
+                               ,@(when doc (list doc))
+                               ,@(when decls `((declare ,@decls)))
+                               (symbol-macrolet ,sm-bindings ,@forms)))
+                          lform))
+             (expander (let ((*macrolet-definition-env* (macrolet-definition-env env)))
+                         (compile nil wrapped))))
+        (push (cons mname (if plain
+                              (lambda (call env)
+                                (declare (ignore env))
+                                (apply expander (cdr call)))
+                              expander))
+              new-macs)))
+    new-macs))
 
 (defun env-symbol-macro-key (env)
   "Return a canonical alist of active (name . expansion) symbol-macros in ENV, or NIL if none."
@@ -673,46 +658,31 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                      (push (cons name :%shadowed) acc))))))
         (nreverse acc)))))
 
-(defun macroexpand-cache-find-bucket (buckets macs sm-key)
-  (declare (optimize (speed 3) (safety 0)))
-  (dolist (entry buckets nil)
-    (let ((k (car entry)))
-      (when (and (eq (car k) macs)
-                 (if (null sm-key)
-                     (null (cdr k))
-                     (equal (cdr k) sm-key)))
-        (return (cdr entry))))))
+(defun expansion-cache-table (cache env)
+  ;; Analysis and lowering build separate compiler environments. Share expansions
+  ;; only when macroexpand sees the same macros, shadowing functions and symbol macros.
+  (when cache
+    (let* ((macs (and env (comp-env-macros env)))
+           (fns (and env (mapcar #'fn-binding-name (comp-env-fns env))))
+           (sm (env-symbol-macro-key env)))
+      (if (not (or macs fns sm))
+          (or (car cache) (setf (car cache) (make-hash-table :test 'eq)))
+          (or (dolist (entry (cdr cache))
+                (when (and (equal macs (first entry)) (equal fns (second entry))
+                           (= (length sm) (length (third entry)))
+                           (every (lambda (a b) (and (eq (car a) (car b)) (eql (cdr a) (cdr b))))
+                                  sm (third entry)))
+                  (return (fourth entry))))
+              (let ((table (make-hash-table :test 'eq)))
+                (push (list macs fns sm table) (cdr cache))
+                table))))))
 
-(defun macroexpand-cache-get-ht (env)
-  (declare (optimize (speed 3) (safety 0)))
-  (let ((cell *macroexpand-cache*))
-    (when cell
-      (let ((macs (and env (comp-env-macros env)))
-            (sm-key (env-symbol-macro-key env)))
-        (if (and (null macs) (null sm-key))
-            (car cell)
-            (let ((extra (cdr cell)))
-              (and extra (macroexpand-cache-find-bucket (car extra) macs sm-key))))))))
-
-(defun macroexpand-cache-put (env form cur)
-  (declare (optimize (speed 3) (safety 0)))
-  (let ((cell *macroexpand-cache*))
-    (when cell
-      (let ((macs (and env (comp-env-macros env)))
-            (sm-key (env-symbol-macro-key env)))
-        (if (and (null macs) (null sm-key))
-            (let ((ht (car cell)))
-              (unless ht
-                (setf ht (make-hash-table :test 'eq)
-                      (car cell) ht))
-              (setf (gethash form ht) cur))
-            (let* ((extra (or (cdr cell)
-                              (setf (cdr cell) (cons nil nil))))
-                   (ht (macroexpand-cache-find-bucket (car extra) macs sm-key)))
-              (unless ht
-                (setf ht (make-hash-table :test 'eq))
-                (push (cons (cons macs sm-key) ht) (car extra)))
-              (setf (gethash form ht) cur)))))))
+(defun get-or-compile-macrolet-macros (form mdefs env)
+  (let ((table (expansion-cache-table *macrolet-cache* env)))
+    (or (and table (gethash form table))
+        (let ((macs (compile-macrolet-macros mdefs env)))
+          (when table (setf (gethash form table) macs))
+          macs))))
 
 (defun col-macroexpand (form env)
   (declare (optimize (speed 3) (safety 0)))
@@ -728,18 +698,18 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
           (let ((lm (dolist (pair (comp-env-macros env))
                       (when (eq (car pair) op) (return pair)))))
             (when lm
-              (let ((ht (macroexpand-cache-get-ht env)))
+              (let ((ht (expansion-cache-table *macroexpand-cache* env)))
                 (when ht
                   (multiple-value-bind (cached hit) (gethash form ht)
                     (when hit
-                      (return-from col-macroexpand (values cached t))))))
-              (let ((cur (expand-macro-for-compilation (cdr lm) form env)))
-                (loop
-                  (multiple-value-bind (new ex) (col-macroexpand-1 cur env)
-                    (unless ex
-                      (macroexpand-cache-put env form cur)
-                      (return-from col-macroexpand (values cur t)))
-                    (setf cur new)))))))
+                      (return-from col-macroexpand (values cached t)))))
+                (let ((cur (expand-macro-for-compilation (cdr lm) form env)))
+                  (loop
+                    (multiple-value-bind (new ex) (col-macroexpand-1 cur env)
+                      (unless ex
+                        (when ht (setf (gethash form ht) cur))
+                        (return-from col-macroexpand (values cur t)))
+                      (setf cur new))))))))
         ;; 2. Shadowed by local flet/labels?
         (when (and env (comp-env-fns env) (env-find-fn env op))
           (return-from col-macroexpand (values form nil)))
@@ -757,7 +727,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
             (return-from col-macroexpand (values form nil)))
           ;; Actual macro! Consult/populate lazy *macroexpand-cache*.
           ;; Note: local macrolet/flet shadowing of OP was already checked above.
-          (let ((ht (macroexpand-cache-get-ht env)))
+          (let ((ht (expansion-cache-table *macroexpand-cache* env)))
             (when ht
               (multiple-value-bind (cached hit) (gethash form ht)
                 (when hit
@@ -766,7 +736,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
               (loop
                 (multiple-value-bind (new ex) (col-macroexpand-1 cur env)
                   (unless ex
-                    (macroexpand-cache-put env form cur)
+                    (when ht (setf (gethash form ht) cur))
                     (return-from col-macroexpand (values cur t)))
                   (setf cur new)))))))
       (loop with cur = form
@@ -803,19 +773,14 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                   (and (not (eq op (car form))) (env-notinline-p env (car form))))
         (let ((cmf (cl:compiler-macro-function op)))
           (when cmf
-            (let* ((cell *compiler-macro-cache*)
-                   (ht (and cell (car cell))))
+            (let ((ht (expansion-cache-table *compiler-macro-cache* env)))
               (when ht
                 (multiple-value-bind (cached hit) (gethash form ht)
                   (when hit
                     (return-from try-compiler-macroexpand
                       (if (eq cached form) (values form nil) (values cached t))))))
               (let ((expanded (funcall cmf form (comp-env->macro-env env))))
-                (when cell
-                  (unless ht
-                    (setf ht (make-hash-table :test 'eq)
-                          (car cell) ht))
-                  (setf (gethash form ht) expanded))
+                (when ht (setf (gethash form ht) expanded))
                 (unless (eq expanded form)
                   (return-from try-compiler-macroexpand (values expanded t))))))))))
   (values form nil))
@@ -909,7 +874,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
          (or (null v) (eq v t) (keywordp v) (numberp v) (characterp v)
              (and (consp v) (eq (car v) 'quote) (consp (cdr v)) (null (cddr v)))))))
 
-(defun analyze-mutated-and-captured (forms env &optional initial-bound)
+(defun analyze-mutated-and-captured (forms env ll)
   "Walk FORMS (already or lazily macroexpanded) and return four hash-tables (or NIL when empty):
    (values mutated-vars captured-vars escaping-blocks escaping-tags)."
   (declare (optimize (speed 3) (safety 0)))
@@ -1155,11 +1120,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                    (declare (ignore decls doc))
                    (let ((blocks (if body-block (cons body-block active-blocks) active-blocks)))
                      (dolist (f b) (walk f inner depth 0 blocks nw)))))))
-      (let ((init-b nil))
-        (dolist (v initial-bound)
-          (push (cons v 0) init-b)
-          (setf env (shadow-sym-macro-if-needed env v)))
-        (dolist (f forms) (walk f init-b 0 0 nil env)))
+      (walk-lambda ll forms nil 0 nil env)
       (when (and mutated (or has-catch esc-blocks esc-tags))
         (unless captured (setf captured (make-hash-table :test 'eq)))
         (maphash (lambda (k v)
@@ -3559,22 +3520,13 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                   (*macroexpand-cache* (if run-analysis
                                            (cons nil nil)
                                            *macroexpand-cache*))
+                  (*macrolet-cache* (if run-analysis (cons nil nil) *macrolet-cache*))
                   (*compiler-macro-cache* (if run-analysis
                                               (cons nil nil)
                                               *compiler-macro-cache*)))
               (when run-analysis
-                (let ((init-bound (copy-list req)))
-                  (dolist (o opt)
-                    (push (first o) init-bound)
-                    (when (third o) (push (third o) init-bound)))
-                  (when rest-var (push rest-var init-bound))
-                  (dolist (k keys)
-                    (push (second k) init-bound)
-                    (when (fourth k) (push (fourth k) init-bound)))
-                  (dolist (a aux)
-                    (push (first a) init-bound))
-                  (multiple-value-setq (*mutated-vars* *captured-vars* *escaping-blocks* *escaping-tags*)
-                    (analyze-mutated-and-captured body-forms body-env init-bound))))
+                (multiple-value-setq (*mutated-vars* *captured-vars* *escaping-blocks* *escaping-tags*)
+                  (analyze-mutated-and-captured body-forms body-env ll)))
 
               ;; Emit ALL incoming register args (:arg, :opt-arg, :nargs) at top of entry-bb
               ;; before any :cell-make or :bind-special so live ranges & GC masks are exact!

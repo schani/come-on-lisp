@@ -4590,6 +4590,19 @@
     (check= (quotient -7/3 1/2) -5)
     (check (handler-case (progn (quotient 17 0) nil) (division-by-zero () t)))))
 
+(defmacro cache-inner () 1)
+(defmacro cache-outer () '(cache-inner))
+(defun cache-compiler-macro () nil)
+(define-compiler-macro cache-compiler-macro (&environment env)
+  (macroexpand 'cached-value env))
+
+(deftest lexical-expansion-cache
+  (check= (funcall (compile nil '(lambda () (list #1=(cache-outer) (flet ((cache-inner () 2)) #1#)))))
+          '(1 2))
+  (check= (funcall (compile nil '(lambda () (list (symbol-macrolet ((cached-value 3)) #2=(cache-compiler-macro))
+                                                  (symbol-macrolet ((cached-value 4)) #2#)))))
+          '(3 4)))
+
 (defvar *keyword-default-value* 42)
 (defun keyword-defaults (&key (a *keyword-default-value*) (*keyword-default-value* 77 supplied))
   (list a *keyword-default-value* supplied))
@@ -4600,6 +4613,11 @@
   (check= (keyword-defaults) '(42 77 nil))
   (check= (keyword-defaults :a nil :*keyword-default-value* 6) '(nil 6 t))
   (check= (worker-name-caller) 7))
+
+(deftest lambda-initializer-capture
+  (check= (funcall (compile nil '(lambda (a &optional (b (lambda () a))) (funcall b))) 5) 5)
+  (check= (funcall (compile nil '(lambda (a &key (b (lambda () a)) &aux (c (lambda () (funcall b))))
+                                   (funcall c))) 6) 6))
 
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
