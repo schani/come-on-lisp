@@ -1202,6 +1202,23 @@
         (check= (gethash wide table) i)
         (check= (gethash displaced table) i)))))
 
+(deftest short-string-hash-keys
+  (let ((table (make-hash-table :test 'equal))
+        (buf (make-string 11 :element-type 'base-char)))
+    (dotimes (i (length buf))
+      (setf (char buf i) (code-char (mod (* 85 (1- i)) 256))))
+    (dotimes (n 10)
+      (let* ((end (1+ n))
+             (base (subseq buf 1 end))
+             (wide (make-array (length buf) :element-type 'character :initial-contents buf))
+             (view (make-array end :element-type 'character :displaced-to wide
+                               :displaced-index-offset 1 :fill-pointer n)))
+        (check= (sxhash base) (sxhash view))
+        (setf (gethash view table) n)
+        (check= (gethash base table) n)
+        (check= (%gethash-bstring-range buf 1 end table (%hash-bstring-range buf 1 end)) n)
+        (check (remhash base table))))))
+
 (deftest hash-tables
   (let ((ht (make-hash-table :test 'equal)))
     (dotimes (i 1500)
@@ -1284,6 +1301,21 @@
     (check (not (gethash (list (copy-seq vector) "key") table)))
     (check (remhash (list vector "key") table))
     (check= (hash-table-count table) 1)))
+
+(deftest fixnum-list-hash-keys
+  (let ((table (make-hash-table :test 'equal))
+        (identity-key (vector 1))
+        (keys (list (list most-negative-fixnum) (list 1 most-positive-fixnum)
+                    '(1 2 3 4 5 6 a) '(1 2 3 4 5 6 b) '(1 2 . 3) '(1 "two"))))
+    (setf (gethash identity-key table) :identity)
+    (loop for k in keys for i from 0 do (setf (gethash k table) i))
+    (dotimes (i 200) (setf (gethash (list (- i) i) table) i))
+    (col:gc :full t)
+    (loop for k in keys for i from 0 do
+      (check= (gethash (copy-tree k) table) i)
+      (check (remhash (copy-tree k) table)))
+    (check= (gethash identity-key table) :identity)
+    (check= (gethash (list -199 199) table) 199)))
 
 (deftest fixnum-hash-tombstones
   (let ((table (make-hash-table)))
