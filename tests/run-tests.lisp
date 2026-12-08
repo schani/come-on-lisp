@@ -6042,6 +6042,19 @@
     (check= (multiple-value-list (gethash -7 ht (incf calls))) '(4 nil))))
 
 #+col
+(deftest systems-call-argument-order
+  (let ((ctx (col-rt::make-sys-ctx)))
+    (col-rt::sys-compile-fun ctx 'entry '(x)
+      '((col-rt::call combine x (col-rt::call identity (incf x)) x -1 5 6 7 8)))
+    (col-rt::sys-compile-fun ctx 'identity '(x) '(x))
+    (col-rt::sys-compile-fun ctx 'combine '(a b c d e f g h)
+      '((+ (* 100 a) (* 10 b) c d e f g h)))
+    (let* ((bytes (col-asm:asm-finalize (col-rt::sys-ctx-buf ctx)))
+           (code (%rt-jit-alloc-code bytes #() nil))
+           (fn (col:make-sap (+ (%raw-u32-ref code 0) (ash (%raw-u32-ref code 1) 32)))))
+      (check= (col:ffi-call fn :int '(:int) '(2)) 258))))
+
+#+col
 (deftest assembler-word-bytes
   (let ((buf (col-asm:make-asm-buf)))
     (check= (length (col-asm:asm-finalize buf)) 0)

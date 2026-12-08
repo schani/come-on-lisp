@@ -317,9 +317,6 @@
 ;;   we save left-hand intermediate values on the hardware stack (16-byte aligned SP push/pop!).
 ;;   Simple leaf expressions (constants, local vars) don't even touch the stack!
 
-(defun sys-simple-leaf-p (expr)
-  (or (symbolp expr) (integerp expr)))
-
 (defun emit-push1 (buf reg)
   (emit-sub-imm buf 31 31 16)
   (emit-str-imm buf reg 31 0))
@@ -331,28 +328,28 @@
 (defun sys-emit-pair (env e1 e2 r1 r2)
   "Evaluate e1 into r1 and e2 into r2 without clobbering r1."
   (let ((buf (sys-ctx-buf (fn-env-ctx env))))
-    (cond
-      ((sys-simple-leaf-p e2)
-       (sys-emit-expr env e1 r1)
-       (sys-emit-expr env e2 r2))
-      (t
-       (sys-emit-expr env e1 r1)
-       (emit-push1 buf r1)
-       (sys-emit-expr env e2 r2)
-       (emit-pop1 buf r1)))))
+    (sys-emit-expr env e1 r1)
+    (if (atom e2)
+        (sys-emit-expr env e2 r2)
+        (progn (emit-push1 buf r1)
+               (sys-emit-expr env e2 r2)
+               (emit-pop1 buf r1)))))
 
 (defun sys-emit-args (env args)
   "Evaluate up to 8 call arguments into x0..x7 safely."
-  (let* ((buf (sys-ctx-buf (fn-env-ctx env)))
-         (n (length args)))
-    (when (> n 8)
-      (error "sys-compiler: >8 arguments not supported in ~S" args))
-    (loop for tail on args do
-      (if (cdr tail)
-          (progn (sys-emit-expr env (car tail) 9)
+  (let ((buf (sys-ctx-buf (fn-env-ctx env)))
+        (save-count 0))
+    ;; Only a compound argument can overwrite earlier argument registers.
+    (loop for arg in args for i from 0 do
+      (when (= i 8)
+        (error "sys-compiler: >8 arguments not supported in ~S" args))
+      (when (consp arg) (setf save-count i)))
+    (loop for arg in args for i from 0 do
+      (if (< i save-count)
+          (progn (sys-emit-expr env arg 9)
                  (emit-push1 buf 9))
-          (sys-emit-expr env (car tail) (1- n))))
-    (loop for i from (- n 2) downto 0 do
+          (sys-emit-expr env arg i)))
+    (loop for i from (1- save-count) downto 0 do
       (emit-pop1 buf i))))
 
 (defun sys-emit-cond-branch (env test target-label branch-if-true)
@@ -403,8 +400,6 @@
        (emit-mov-imm buf dst 0))
       ((eq expr t)
        (emit-mov-imm buf dst 1))
-      ((integerp expr)
-       (emit-mov-imm buf dst expr))
       ((symbolp expr)
        (multiple-value-bind (cval cfound) (gethash expr *sys-consts*)
          (if cfound
@@ -418,7 +413,9 @@
                             (error "sys-compiler: non-integer symbol ~S = ~S" expr v))))
                      (t (error "sys-compiler in ~S: unknown symbol ~S" (fn-env-name env) expr)))))))
       ((not (consp expr))
-       (error "sys-compiler: unsupported expr ~S" expr))
+       (if (integerp expr)
+           (emit-mov-imm buf dst expr)
+           (error "sys-compiler: unsupported expr ~S" expr)))
       (t
        (let ((op (car expr))
              (args (cdr expr)))
