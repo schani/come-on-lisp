@@ -328,3 +328,8 @@
 (defconstant +rt-fill-f64+ 346)
 (defconstant +rt-alloc-filled-f64+ 347)
 (defconstant +rt-eql+ 348)
+(defconstant +rt-find-stream-byte+ 424)
+(defconstant +rt-list-saved-values+ 425)
+(defconstant +rt-copy-stream-bytes+ 427)
+(defconstant +rt-read-stream-small-integer+ 428)
+(defconstant +rt-parse-stream-integer+ 429)
