@@ -1212,6 +1212,20 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
          (setf (ir-val-const-p v) t (ir-val-const-val v) obj))
        v))))
 
+(defun recent-bound-literal (fn bb sym)
+  ;; Only cross literal loads, lexical reads, and bindings of other known symbols.
+  (let ((insns (ir-block-insns bb)))
+    (loop for i downfrom (1- (length insns)) to 0
+          for insn = (aref insns i)
+          do (case (ir-insn-op insn)
+               (:bind-special
+                (let* ((args (ir-insn-args insn)) (def (ir-val-def (first args))))
+                  (unless (and def (eq (ir-insn-op def) :const-pool)) (return nil))
+                  (when (eq sym (aref (ir-func-consts fn) (ir-insn-aux def)))
+                    (return (and (ir-val-const-p (second args)) (second args))))))
+               ((:const-nil :const-t :const-tagged :const-pool :var-get))
+               (otherwise (return nil))))))
+
 (defun emit-var-read (env sym)
   (declare (optimize (speed 3) (safety 0)))
   (let* ((fn (comp-env-cur-fn env))
@@ -1245,10 +1259,11 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
          (if found
              (emit-const-literal fn bb cval)
              ;; Dynamic/special variable lookup: sym->value
-             (let ((sym-val (emit-const-literal fn bb sym)))
-               (ir-emit fn bb (if (> (comp-env-safety env) 0) :checked-sym-val :sym-val)
-                        :args (list sym-val) :aux sym
-                        :rep :tagged :type decl-ty))))))))
+             (or (and (plusp (comp-env-bind-depth env)) (recent-bound-literal fn bb sym))
+                 (let ((sym-val (emit-const-literal fn bb sym)))
+                   (ir-emit fn bb (if (> (comp-env-safety env) 0) :checked-sym-val :sym-val)
+                            :args (list sym-val) :aux sym
+                            :rep :tagged :type decl-ty)))))))))
 
 (defun emit-var-write (env sym val)
   (declare (optimize (speed 3) (safety 0)))

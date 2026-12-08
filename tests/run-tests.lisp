@@ -2344,6 +2344,19 @@
             (macrolet ((twice (form) `(list ,form ,form)))
               (twice x))) '(:outside :outside)))
 
+(defvar *t-bound-number* 0)
+(defun t-change-bound-number () (setq *t-bound-number* 7))
+
+(deftest nested-special-reads
+  (let ((*t-bound-number* 4))
+    (check= (let ((*print-base* 10)) *t-bound-number*) 4)
+    (check= (let ((*t-bound-number* 5)) *t-bound-number*) 5)
+    (t-change-bound-number)
+    (check= *t-bound-number* 7)
+    (setq *t-bound-number* 8)
+    (check= *t-bound-number* 8))
+  (check= *t-bound-number* 0))
+
 (deftest abs-and-mixed-extrema
   (let ((f (compile nil '(lambda (x y) (list (abs x) y)))))
     (dolist (x (list most-negative-fixnum most-positive-fixnum -3/2 -0d0 #c(3d0 4d0)))
