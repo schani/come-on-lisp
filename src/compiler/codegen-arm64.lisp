@@ -324,7 +324,7 @@
 ;;; ============================================================================
 
 (defun emit-load-const (ctx reg idx)
-  "Load const-pool entry IDX into REG without clobbering any other register (for idx <= 4091)."
+  "Load const-pool entry IDX into REG without clobbering any other register."
   (let ((buf (cg-ctx-buf ctx))
         ;; x24 is tagged TAG_FUNC (+5): code_obj is at untagged +16 => [x24, #11]
         ;; code_obj is tagged TAG_OTHER (+11): consts[0] is at untagged +32 => [code, #21 + 8*idx]
@@ -337,9 +337,12 @@
           (let ((uoff (+ 32 (* 8 idx))))
             (if (<= uoff 32760)
                 (emit-ldr-imm buf reg reg uoff)
-                (let ((tmp (if (= reg +reg-tmp1+) +reg-tmp0+ +reg-tmp1+)))
-                  (emit-mov-imm buf tmp uoff)
-                  (emit-ldr-reg buf reg reg tmp))))))))
+                (progn
+                  (loop while (> uoff 32760) do
+                    (let ((pages (min 4095 (ash uoff -12))))
+                      (emit-add-imm buf reg reg pages 1)
+                      (decf uoff (ash pages 12))))
+                  (emit-ldr-imm buf reg reg uoff))))))))
 
 ;;; ============================================================================
 ;;; Inline Bump-Pointer Allocation Helper (6-insn Fast Path + Cold GC Stub!)
@@ -1028,6 +1031,24 @@ must materialize (x0=val, x6=1) before branching."
 ;;; ============================================================================
 ;;; Per-Instruction ARM64 Code Emission
 ;;; ============================================================================
+
+(defun closure-bytes (insn)
+  (align16 (+ 32 (* 8 (length (ir-insn-args insn))))))
+
+(defun emit-closure-fields (ctx insn base offset)
+  (let* ((buf (cg-ctx-buf ctx)) (args (ir-insn-args insn))
+         (sub (ir-insn-aux insn)) (name (ir-func-name sub))
+         (dst (ir-insn-dst insn)) (rd (dst-gp-reg dst +reg-tmp0+)))
+    (emit-load-const ctx 14 (gethash sub (cg-ctx-sub-unit-map ctx)))
+    (emit-ldur buf 15 14 -3)
+    (emit-mov-imm buf +reg-tmp0+ (make-hdr +wt-func+ (length args)))
+    (emit-stp buf +reg-tmp0+ 15 base offset)
+    (when name (emit-load-const ctx 15 (ir-add-const (cg-ctx-fn ctx) name)))
+    (emit-stp buf 14 (if name 15 +reg-nil+) base (+ offset 16))
+    (loop for arg in args for off from (+ offset 32) by 8 do
+      (emit-str-imm buf (val-gp-reg ctx arg 14) base off))
+    (emit-add-imm buf rd base (+ offset +tag-func+))
+    (store-gp-dst ctx dst rd)))
 
 (defun emit-checked-svset (ctx insn)
   (let* ((args (ir-insn-args insn))
@@ -3782,35 +3803,14 @@ must materialize (x0=val, x6=1) before branching."
                (emit-ldr-imm buf rd +reg-tmp0+ (+ 32 (* 8 aux)))))
          (store-gp-dst ctx dst rd)))
       (:make-closure
-       (let* ((sub-fn aux)
-              (code-idx (gethash sub-fn (cg-ctx-sub-unit-map ctx)))
-              (name-idx (ir-add-const fn (ir-func-name sub-fn)))
-              (n-env (length args))
-              (sz (align16 (+ 32 (* 8 n-env))))
-              (rd (dst-gp-reg dst +reg-tmp0+))
-              (mask (fn-live-tagged-mask fn insn)))
-         ;; Include all captured args in GC mask!
+       (let ((mask (fn-live-tagged-mask fn insn)))
          (dolist (a args)
            (let ((loc (ir-val-loc a)))
              (when (and loc (eq (first loc) :gp) (< (second loc) 24))
                (setf mask (logior mask (ash 1 (second loc)))))))
-         (emit-inline-alloc ctx sz mask
+         (emit-inline-alloc ctx (closure-bytes insn) mask
            (lambda (ptr)
-             ;; ptr is x17; set header, entry, code_obj, name, env[0..n-env-1]
-             (emit-mov-imm buf +reg-tmp0+ (make-hdr +wt-func+ n-env))
-             (emit-str-imm buf +reg-tmp0+ ptr 0)
-             ;; Load sub-fn code_obj from const pool -> ptr+16, and code_obj->code_ptr -> ptr+8!
-             (emit-load-const ctx +reg-tmp0+ code-idx)
-             (emit-str-imm buf +reg-tmp0+ ptr 16)
-             (emit-ldur buf +reg-tmp0+ +reg-tmp0+ -3) ; code_obj (+11) -> code_ptr (+8) = -3!
-             (emit-str-imm buf +reg-tmp0+ ptr 8)
-             (emit-load-const ctx +reg-tmp0+ name-idx)
-             (emit-str-imm buf +reg-tmp0+ ptr 24)
-             (loop for a in args for i from 0 do
-               (let ((r (val-gp-reg ctx a +reg-tmp0+)))
-                 (emit-str-imm buf r ptr (+ 32 (* 8 i)))))
-             (emit-add-imm buf rd ptr +tag-func+)))
-         (store-gp-dst ctx dst rd)))
+             (emit-closure-fields ctx insn ptr 0)))))
 
       ;; ---- Runtime Allocations (via C helpers) ----
       (:alloc-small-string
@@ -4603,17 +4603,19 @@ must materialize (x0=val, x6=1) before branching."
          (emit-ldr-imm buf +reg-tmp0+ +reg-thread+ +th-unwind-ptr+)
          (emit-mov-imm buf +reg-tmp1+ kind)
          (emit-stp buf +reg-tmp1+ rtag +reg-tmp0+ +ue-kind+)
-         (emit-mov-sp buf +reg-tmp1+ +reg-sp+)
-         (emit-stp buf +reg-fp+ +reg-tmp1+ +reg-tmp0+ +ue-fp+)
+         (unless (= kind +unwind-protect+)
+           (emit-mov-sp buf +reg-tmp1+ +reg-sp+)
+           (emit-stp buf +reg-fp+ +reg-tmp1+ +reg-tmp0+ +ue-fp+))
          (emit-ldr-imm buf +reg-tmp1+ +reg-thread+ +th-bind-ptr+)
          (if land-bb
              (progn
                (emit-adr buf 15 (ir-block-asm-label land-bb))
                (emit-stp buf +reg-tmp1+ 15 +reg-tmp0+ +ue-bind-sp+))
-             (emit-stp buf +reg-tmp1+ +reg-xzr+ +reg-tmp0+ +ue-bind-sp+))
-         (emit-stp buf 19 20 +reg-tmp0+ +ue-x19+)
-         (emit-stp buf 21 22 +reg-tmp0+ +ue-x21+)
-         (emit-stp buf 23 24 +reg-tmp0+ +ue-x23+)
+             (emit-str-imm buf +reg-tmp1+ +reg-tmp0+ +ue-bind-sp+))
+         (unless (= kind +unwind-protect+)
+           (emit-stp buf 19 20 +reg-tmp0+ +ue-x19+)
+           (emit-stp buf 21 22 +reg-tmp0+ +ue-x21+)
+           (emit-stp buf 23 24 +reg-tmp0+ +ue-x23+))
          (emit-add-imm buf +reg-tmp0+ +reg-tmp0+ +unwind-entry-size+)
          (emit-str-imm buf +reg-tmp0+ +reg-thread+ +th-unwind-ptr+)))
 
@@ -5016,20 +5018,24 @@ must materialize (x0=val, x6=1) before branching."
                          (emit-boxed-fp-call ctx check (cdr (ir-insn-args check)) 'cl:* nil))
                        (emit-b buf done))
                      (cg-ctx-cold-stubs ctx)))))
-          ((eq (ir-insn-op insn) :cons)
+          ((member (ir-insn-op insn) '(:cons :make-closure))
            (let ((j ii)
-                 (last-cons ii)
-                 (cons-count 0))
-             (declare (type fixnum j last-cons cons-count))
-             (loop while (and (< j ninsns) (< cons-count 16)) do
+                 (last-alloc ii)
+                 (total-bytes 0)
+                 (alloc-count 0))
+             (declare (type fixnum j last-alloc total-bytes alloc-count))
+             (loop while (and (< j ninsns) (< alloc-count 16)) do
                (let* ((ins (aref insns j))
                       (iop (ir-insn-op ins)))
                  (cond
                    ((or (ir-insn-dead-p ins) (and handled-entry-args (%insn-in-list-p ins handled-entry-args)))
                     (incf j))
-                   ((eq iop :cons)
-                    (incf cons-count)
-                    (setf last-cons j)
+                   ((member iop '(:cons :make-closure))
+                    (let ((bytes (if (eq iop :cons) 16 (closure-bytes ins))))
+                      (when (> (+ total-bytes bytes) 496) (return))
+                      (incf total-bytes bytes))
+                    (incf alloc-count)
+                    (setf last-alloc j)
                     (incf j))
                    ((or (case iop ((:const-nil :const-t :const-tagged :const-i64) t) (otherwise nil))
                         (and (eq iop :const-pool)
@@ -5037,13 +5043,12 @@ must materialize (x0=val, x6=1) before branching."
                              (<= (the fixnum (ir-insn-aux ins)) 4091)))
                     (incf j))
                    (t (return)))))
-             (if (>= cons-count 2)
+             (if (>= alloc-count 2)
                  (let ((offset 0)
-                       (total-bytes (* 16 cons-count))
                        (mask0 (fn-live-tagged-mask fn insn))
                        (slow-lbl (asm-make-label buf))
                        (done-lbl (asm-make-label buf)))
-                   ;; Single upfront heap check for all CONS-COUNT cells (100% GC-exact using first-cons mask)!
+                   ;; The whole group is initialized before another safepoint.
                    (emit-add-imm buf +reg-tmp0+ +reg-alloc+ total-bytes)
                    (emit-cmp-reg buf +reg-tmp0+ +reg-alloc-end+)
                    (emit-b-cond buf +cc-hi+ slow-lbl)
@@ -5057,10 +5062,11 @@ must materialize (x0=val, x6=1) before branching."
                            (emit-mov-reg buf +reg-alloc+ +reg-tmp0+)
                            (emit-b buf done-lbl))
                          (cg-ctx-cold-stubs ctx))
-                   (loop for k fixnum from ii to last-cons do
+                   (loop for k fixnum from ii to last-alloc do
                      (let ((ins (aref insns k)))
                        (unless (or (ir-insn-dead-p ins) (and handled-entry-args (%insn-in-list-p ins handled-entry-args)))
-                         (if (eq (ir-insn-op ins) :cons)
+                         (case (ir-insn-op ins)
+                           (:cons
                              (let* ((cargs (ir-insn-args ins))
                                     (cdst (ir-insn-dst ins))
                                     (ra (val-gp-reg ctx (first cargs) 14))
@@ -5069,10 +5075,13 @@ must materialize (x0=val, x6=1) before branching."
                                (emit-stp buf ra rb +reg-alloc+ offset)
                                (emit-add-imm buf rd +reg-alloc+ (+ offset +tag-cons+))
                                (incf offset 16)
-                               (store-gp-dst ctx cdst rd))
-                             (emit-insn ctx bb ins)))))
+                               (store-gp-dst ctx cdst rd)))
+                           (:make-closure
+                            (emit-closure-fields ctx ins +reg-alloc+ offset)
+                            (incf offset (closure-bytes ins)))
+                           (otherwise (emit-insn ctx bb ins))))))
                    (emit-add-imm buf +reg-alloc+ +reg-alloc+ total-bytes)
-                   (setf ii (1+ last-cons)))
+                   (setf ii (1+ last-alloc)))
                  (progn
                    (emit-insn ctx bb insn)
                    (incf ii)))))
