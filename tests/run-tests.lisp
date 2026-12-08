@@ -2652,6 +2652,17 @@
     (t-write-through-generic obj 7)
     (check= (slot-value obj 'x) 7)))
 
+(defstruct t-type-leaf marker)
+(defun t-leaf-p (x) (typep x 't-type-leaf))
+(deftest included-type-invalidation
+  (let ((parent (make-t-type-leaf)))
+    (check (t-leaf-p parent))
+    (check (not (t-leaf-p :other)))
+    (eval '(defstruct (t-type-subleaf (:include t-type-leaf)) extra))
+    (check (t-leaf-p (funcall 'make-t-type-subleaf)))
+    (check (t-leaf-p parent))
+    (check (not (t-leaf-p (make-t-slot-parent))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
