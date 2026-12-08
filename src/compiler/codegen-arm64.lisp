@@ -856,18 +856,22 @@ must materialize (x0=val, x6=1) before branching."
          (pos (position insn insns :test #'eq)))
     (and pos (mv-live-at-pos-p v0 bb (1- pos) nil (cg-ctx-mv-phis ctx)))))
 
+(defun emit-pop-frame (ctx)
+  (unless (cg-ctx-leaf-p ctx)
+    (let ((buf (cg-ctx-buf ctx)))
+      ;; Restore the same register pairs saved by the prologue.
+      (emit-ld-fp-list buf (cg-ctx-callee-fp-offs ctx) t)
+      (emit-ld-fp-list buf (cg-ctx-callee-unboxed-offs ctx))
+      (emit-ld-fp-list buf (cg-ctx-callee-tagged-offs ctx))
+      (emit-ldur buf +reg-cur-fn+ +reg-fp+ -16)
+      (emit-mov-sp buf +reg-sp+ +reg-fp+)
+      (emit-ldp-post buf +reg-fp+ +reg-lr+ +reg-sp+ 16))))
+
 (defun emit-epilogue (ctx &optional (set-single-val t))
   (let ((buf (cg-ctx-buf ctx)))
     (when set-single-val
       (emit-mov-imm buf +reg-nargs+ 1))
-    (unless (cg-ctx-leaf-p ctx)
-      ;; Restore callee-saved FP, unboxed GP, tagged GP, and x24 via paired LDP!
-      (emit-ld-fp-list buf (cg-ctx-callee-fp-offs ctx) t)
-      (emit-ld-fp-list buf (cg-ctx-callee-unboxed-offs ctx))
-      (emit-ld-fp-list buf (cons (cons +reg-cur-fn+ -16) (cg-ctx-callee-tagged-offs ctx)))
-      ;; 2-insn signal-safe teardown: sp = fp (= old_sp - 16), then ldp fp, lr, [sp], #16!
-      (emit-mov-sp buf +reg-sp+ +reg-fp+)
-      (emit-ldp-post buf +reg-fp+ +reg-lr+ +reg-sp+ 16))
+    (emit-pop-frame ctx)
     (emit-ret buf)))
 
 ;;; ============================================================================
@@ -5083,12 +5087,7 @@ must materialize (x0=val, x6=1) before branching."
                (unless (type-subtypep (ir-val-type (first args)) :function)
                  (emit-coerce-fn-reg ctx))))
             ;; Pop our frame cleanly and B/BR!
-            (unless (cg-ctx-leaf-p ctx)
-              (emit-ld-fp-list buf (cg-ctx-callee-fp-offs ctx) t)
-              (emit-ld-fp-list buf (cg-ctx-callee-unboxed-offs ctx))
-              (emit-ld-fp-list buf (cons (cons +reg-cur-fn+ -16) (cg-ctx-callee-tagged-offs ctx)))
-              (emit-mov-sp buf +reg-sp+ +reg-fp+)
-              (emit-ldp-post buf +reg-fp+ +reg-lr+ +reg-sp+ 16))
+            (emit-pop-frame ctx)
             (cond
               ((eq op :tail-call-self)
                (emit-b buf (ir-func-asm-fast-entry-label fn)))
