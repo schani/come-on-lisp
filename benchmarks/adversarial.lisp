@@ -23,25 +23,26 @@
 
 (defvar *adv* nil)
 (defmacro defadv (name &body body) `(push (cons ,name (lambda () ,@body)) *adv*))
+(defmacro repeat (n form) (let ((r (gensym))) `(let ((,r nil)) (dotimes (k ,n ,r) (setq ,r ,form)))))
 
 ;;; --- Algorithmic: list sequence functions using ELT (O(n^2) / O(n^3)) ---
 (defvar *list-2k* (loop for i below 2000 collect (mod (* i 7919) 2003)))
 (defvar *list-10k* (loop for i below 10000 collect (mod (* i 7919) 10007)))
-(defadv "list/remove-duplicates-2k" (length (remove-duplicates *list-2k*)))
-(defadv "list/merge-10k+10k" (length (merge 'list (copy-list *list-10k*) (copy-list *list-10k*) #'<)))
-(defadv "list/reduce-10k" (reduce #'+ *list-10k*))
-(defadv "list/count-if-10k" (count-if #'evenp *list-10k*))
-(defadv "list/map-list-10k" (length (map 'list #'1+ *list-10k*)))
-(defadv "list/replace-10k" (length (replace (copy-list *list-10k*) *list-10k*)))
-(defadv "list/mismatch-10k" (mismatch *list-10k* (copy-list *list-10k*)))
-(defadv "list/position-from-end-10k" (position 0 *list-10k* :from-end t))
-(defadv "list/substitute-10k" (length (substitute 0 5 *list-10k*)))
+(defadv "list/remove-duplicates-2k-x1000" (repeat 1000 (length (remove-duplicates *list-2k*))))
+(defadv "list/merge-10k+10k-x200" (repeat 200 (length (merge 'list (copy-list *list-10k*) (copy-list *list-10k*) #'<))))
+(defadv "list/reduce-10k-x1000" (repeat 1000 (reduce #'+ *list-10k*)))
+(defadv "list/count-if-10k-x1000" (repeat 1000 (count-if #'evenp *list-10k*)))
+(defadv "list/map-list-10k-x500" (repeat 500 (length (map 'list #'1+ *list-10k*))))
+(defadv "list/replace-10k-x500" (repeat 500 (length (replace (copy-list *list-10k*) *list-10k*))))
+(defadv "list/mismatch-10k-x500" (repeat 500 (mismatch *list-10k* (copy-list *list-10k*))))
+(defadv "list/position-from-end-10k-x1000" (repeat 1000 (position 0 *list-10k* :from-end t)))
+(defadv "list/substitute-10k-x500" (repeat 500 (length (substitute 0 5 *list-10k*))))
 
 ;;; --- Bit vectors / strings: element-at-a-time library code ---
-(defadv "bitvec/bit-xor-100kbit-x200"
+(defadv "bitvec/bit-xor-100kbit-x20000"
   (let ((a (make-array 100000 :element-type 'bit :initial-element 1))
         (b (make-array 100000 :element-type 'bit)))
-    (dotimes (i 200 (count 1 b)) (bit-xor a b b))))
+    (dotimes (i 20000 (count 1 b)) (bit-xor a b b))))
 (defadv "str/string-upcase-100ch-x100k"
   (let ((str (make-string 100 :initial-element #\a)) (s 0))
     (dotimes (i 100000 s) (incf s (char-code (char (string-upcase str) (mod i 100)))))))
@@ -86,14 +87,14 @@
 (defadv "num/typed-single-loop-10M" (adv-single 10000000))
 (defadv "num/floor-double-1M" (let ((s 0)) (dotimes (i 1000000 s) (incf s (floor (* i 1.7d0))))))
 (defadv "num/harmonic-ratio-2000" (let ((s 0)) (loop for i from 1 to 2000 do (incf s (/ 1 i))) (integer-length (denominator s))))
-(defadv "num/factorial-3000" (let ((r 1)) (loop for i from 1 to 3000 do (setq r (* r i))) (integer-length r)))
+(defadv "num/factorial-3000-x50" (repeat 50 (let ((r 1)) (loop for i from 1 to 3000 do (setq r (* r i))) (integer-length r))))
 (defadv "num/random-double-2M"
   (let ((s 0d0) (st (make-random-state nil))) (dotimes (i 2000000 (floor s)) (incf s (random 1d0 st)))))
 
 ;;; --- Printer / format / eval ---
 (defadv "io/print-double-50k"
   (let ((s 0)) (dotimes (i 50000 s) (incf s (length (prin1-to-string (/ (float i 1d0) 7d0)))))))
-(defadv "io/print-bignum-10000-digits" (length (princ-to-string (expt 10 9999))))
+(defadv "io/print-bignum-10000-digits-x100" (repeat 100 (length (princ-to-string (expt 10 9999)))))
 (defadv "io/format-complex-20k"
   (let ((s 0)) (dotimes (i 20000 s) (incf s (length (format nil "~{~A~^, ~} ~:[no~;yes~] ~8,3F ~R" (list i 2 3) (evenp i) 3.14159d0 i))))))
 (defadv "misc/eval-20k" (let ((s 0)) (dotimes (i 20000 s) (incf s (eval `(+ ,i 1 2))))))
