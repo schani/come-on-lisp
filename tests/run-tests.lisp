@@ -4590,6 +4590,20 @@
     (check= (quotient -7/3 1/2) -5)
     (check (handler-case (progn (quotient 17 0) nil) (division-by-zero () t)))))
 
+(deftest bounded-position
+  (let ((events nil))
+    (flet ((mark (tag value) (push tag events) value))
+      (check= (position (mark 1 #\a) (mark 2 "abaca")
+                        :end (mark 3 4) :start (mark 4 1)) 2)
+      (check= (reverse events) '(1 2 3 4))))
+  (flet ((scan (s start end) (position #\a s :start start :end end)))
+    (check= (scan "aλa" 1 nil) 2)
+    (check (null (scan "aaa" 2 2)))
+    (check= (scan '(#\b #\a) 0 2) 1)
+    (dolist (bounds '((-1 1) (2 1) (0 4) (0 1/2)))
+      (check (handler-case (progn (scan "abc" (car bounds) (cadr bounds)) nil)
+               (type-error () t))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
