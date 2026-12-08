@@ -2078,6 +2078,18 @@
            (check (eq s (read-from-string "F-NICK::TOKEN"))))
       (delete-package p))))
 
+(deftest reader-package-rename
+  (let* ((p (make-package "T-INDEX-PKG" :use nil))
+         (sym (intern "X" p)))
+    (unwind-protect
+         (progn
+           (check (eq sym (read-from-string "T-INDEX-PKG::X")))
+           (rename-package p "T-INDEX-RENAMED" '("T-INDEX-NICK"))
+           (check (eq sym (read-from-string "T-INDEX-NICK::X")))
+           (check (handler-case (progn (read-from-string "T-INDEX-PKG::X") nil) (error () t))))
+      (delete-package p))
+    (check (handler-case (progn (read-from-string "T-INDEX-NICK::X") nil) (error () t)))))
+
 (deftest inherited-package-iteration
   (let* ((origin (make-package (symbol-name (gensym "ORIGIN")) :use nil))
          (client (make-package (symbol-name (gensym "CLIENT")) :use (list origin)))
@@ -4435,6 +4447,16 @@
   (check= (read-from-string "(#\\nEwLiNe #\\) #\\SPACE #\\a)")
           (list #\Newline #\) #\Space #\a))
   (check (handler-case (progn (read-from-string "\"unterminated\\") nil) (end-of-file () t))))
+
+(deftest wide-reader-syntax
+  (let* ((text "(123 #|λ#|ω|# |# 456 cl:car :a\\:b |λ|)")
+         (s (make-array (length text) :element-type 'character :initial-contents text)))
+    (check= (read-from-string s) (list 123 456 'car (intern "A:B" :keyword) (intern "λ"))))
+  (let ((*readtable* (copy-readtable nil)))
+    (set-macro-character #\3 (lambda (s c) (declare (ignore s c)) :three))
+    (let ((text (make-array 6 :element-type 'character :initial-contents "(1234)")))
+      (check= (read-from-string text) '(12 :three 4))))
+  (check= (format nil "~{~A~^;~}" (list "abc" "λ" "🙂")) "abc;λ;🙂"))
 
 (deftest buffered-reader-dispatch-and-delimiters
   (with-input-from-string (in " -12 34)")
