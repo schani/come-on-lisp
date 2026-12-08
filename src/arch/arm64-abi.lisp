@@ -320,6 +320,7 @@
 (defconstant +rt-ffi-copy-to-sap+    109)
 (defconstant +rt-alloc-filled-sv+    113)
 (defconstant +rt-os-universal-time+ 184)
+(defconstant +rt-os-local-timezone+ 448)
 (defconstant +rt-equalp-bstring-lookup+ 305)
 (defconstant +rt-bignum-double-bits+ 200)
 (defconstant +rt-equalp-double-vectors+ 245)

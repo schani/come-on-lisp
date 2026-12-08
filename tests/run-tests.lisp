@@ -1614,6 +1614,30 @@
     (check= (hash-table-count table) 0)
     (check (not (nth-value 1 (gethash 127 table))))))
 
+#+col
+(deftest default-calendar-timezone
+  (let ((old (col:getenv "TZ")))
+    (unwind-protect
+         (progn
+           (col:setenv "TZ" "America/New_York")
+           (dolist (month '(1 7))
+             (let* ((winter (= month 1))
+                    (ut (encode-universal-time 0 0 12 1 month 2024 0))
+                    (hour (if winter 7 8))
+                    (decoded (multiple-value-list (decode-universal-time ut))))
+               (check= (third decoded) hour)
+               (check= (eighth decoded) (not winter))
+               (check= (ninth decoded) 5)
+               (check= (encode-universal-time 0 0 hour 1 month 2024) ut)))
+           (col:setenv "TZ" "Australia/Lord_Howe")
+           (let* ((ut (encode-universal-time 0 0 1 1 1 2024 0))
+                  (decoded (multiple-value-list (decode-universal-time ut))))
+             (check= (third decoded) 12)
+             (check (eighth decoded))
+             (check= (ninth decoded) -21/2)
+             (check= (encode-universal-time 0 0 12 1 1 2024) ut)))
+      (col:setenv "TZ" old))))
+
 (deftest decode-gregorian-calendar
   (check= (multiple-value-list (decode-universal-time 0 1))
           '(0 0 23 31 12 1899 6 nil 1))
