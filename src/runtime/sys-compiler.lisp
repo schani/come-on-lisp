@@ -252,15 +252,11 @@
         (emit-fp-addr buf 16 off)
         (emit-str-imm buf src 16 0))))
 
-(defun emit-load-var (env dst name)
-  (let* ((buf (sys-ctx-buf (fn-env-ctx env)))
-         (loc (gethash name (fn-env-var-locs env))))
-    (unless loc
-      (error "sys-compiler in ~S: unbound variable ~S" (fn-env-name env) name))
-    (ecase (car loc)
-      (:reg  (emit-mov-reg buf dst (cdr loc)))
-      (:slot (emit-fp-load buf dst (cdr loc)))
-      (:buf  (emit-fp-addr buf dst (cdr loc))))))
+(defun emit-load-var (buf dst loc)
+  (ecase (car loc)
+    (:reg  (emit-mov-reg buf dst (cdr loc)))
+    (:slot (emit-fp-load buf dst (cdr loc)))
+    (:buf  (emit-fp-addr buf dst (cdr loc)))))
 
 (defun emit-store-var (env src name)
   (let* ((buf (sys-ctx-buf (fn-env-ctx env)))
@@ -321,12 +317,8 @@
 ;;   we save left-hand intermediate values on the hardware stack (16-byte aligned SP push/pop!).
 ;;   Simple leaf expressions (constants, local vars) don't even touch the stack!
 
-(defun sys-simple-leaf-p (env expr)
-  (or (integerp expr)
-      (and (symbolp expr)
-           (or (gethash expr *sys-consts*)
-               (gethash expr (fn-env-var-locs env))
-               (boundp expr)))))
+(defun sys-simple-leaf-p (expr)
+  (or (symbolp expr) (integerp expr)))
 
 (defun emit-push1 (buf reg)
   (emit-sub-imm buf 31 31 16)
@@ -340,7 +332,7 @@
   "Evaluate e1 into r1 and e2 into r2 without clobbering r1."
   (let ((buf (sys-ctx-buf (fn-env-ctx env))))
     (cond
-      ((sys-simple-leaf-p env e2)
+      ((sys-simple-leaf-p e2)
        (sys-emit-expr env e1 r1)
        (sys-emit-expr env e2 r2))
       (t
@@ -355,18 +347,13 @@
          (n (length args)))
     (when (> n 8)
       (error "sys-compiler: >8 arguments not supported in ~S" args))
-    (cond
-      ((= n 0) nil)
-      ((= n 1)
-       (sys-emit-expr env (first args) 0))
-      (t
-       (dolist (a (butlast args))
-         (sys-emit-expr env a 9)
-         (emit-push1 buf 9))
-       (sys-emit-expr env (car (last args)) (1- n))
-       ;; Pop in reverse order into x(n-2)..x0
-       (loop for i from (- n 2) downto 0 do
-             (emit-pop1 buf i))))))
+    (loop for tail on args do
+      (if (cdr tail)
+          (progn (sys-emit-expr env (car tail) 9)
+                 (emit-push1 buf 9))
+          (sys-emit-expr env (car tail) (1- n))))
+    (loop for i from (- n 2) downto 0 do
+      (emit-pop1 buf i))))
 
 (defun sys-emit-cond-branch (env test target-label branch-if-true)
   "Emit comparison + conditional branch for TEST."
@@ -417,19 +404,19 @@
       ((eq expr t)
        (emit-mov-imm buf dst 1))
       ((integerp expr)
-       (emit-mov-imm buf dst (logand expr #xFFFFFFFFFFFFFFFF)))
+       (emit-mov-imm buf dst expr))
       ((symbolp expr)
        (multiple-value-bind (cval cfound) (gethash expr *sys-consts*)
-         (cond
-           (cfound (emit-mov-imm buf dst (logand cval #xFFFFFFFFFFFFFFFF)))
-           ((gethash expr (fn-env-var-locs env))
-            (emit-load-var env dst expr))
-           ((boundp expr)
-            (let ((v (symbol-value expr)))
-              (if (integerp v)
-                  (emit-mov-imm buf dst (logand v #xFFFFFFFFFFFFFFFF))
-                  (error "sys-compiler: non-integer symbol ~S = ~S" expr v))))
-           (t (error "sys-compiler in ~S: unknown symbol ~S" (fn-env-name env) expr)))))
+         (if cfound
+             (emit-mov-imm buf dst cval)
+             (let ((loc (gethash expr (fn-env-var-locs env))))
+               (cond (loc (emit-load-var buf dst loc))
+                     ((boundp expr)
+                      (let ((v (symbol-value expr)))
+                        (if (integerp v)
+                            (emit-mov-imm buf dst v)
+                            (error "sys-compiler: non-integer symbol ~S = ~S" expr v))))
+                     (t (error "sys-compiler in ~S: unknown symbol ~S" (fn-env-name env) expr)))))))
       ((not (consp expr))
        (error "sys-compiler: unsupported expr ~S" expr))
       (t
@@ -439,10 +426,8 @@
            (progn
             (if (null args)
                 (emit-mov-imm buf dst 0)
-                (progn
-                  (dolist (form (butlast args))
-                    (sys-emit-expr env form 9))
-                  (sys-emit-expr env (car (last args)) dst))))
+                (loop for tail on args do
+                  (sys-emit-expr env (car tail) (if (cdr tail) 9 dst)))))
 
            ((let let*)
             (dolist (b (first args))
