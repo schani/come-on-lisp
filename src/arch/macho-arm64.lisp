@@ -561,7 +561,7 @@
     (setq p (mb-put-u32-le img p +lc-main+))
     (setq p (mb-put-u32-le img p 24))
     (setq p (mb-put-u64-le img p (+ text-off entry-rel-off)))
-    (setq p (mb-put-u64-le img p 0))
+    (setq p (mb-put-u64-le img p (* 32 1024 1024)))
     ;; ---- LC 12: LC_LOAD_DYLIB /usr/lib/libSystem.B.dylib (56 bytes) ----
     (let ((start-p p))
       (setq p (mb-put-u32-le img p +lc-load-dylib+))

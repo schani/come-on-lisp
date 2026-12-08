@@ -14,14 +14,18 @@
 (defvar *break-on-signals* nil)
 (defvar *debugger-hook* nil)
 
+(defmacro %allocate-restart (name fn report-fn interactive-fn test-fn)
+  (let ((obj (gensym "RESTART")))
+    `(let ((,obj (%alloc-instance *class-restart* 5)))
+       (%inst-set ,obj 0 ,name)
+       (%inst-set ,obj 1 ,fn)
+       (%inst-set ,obj 2 ,report-fn)
+       (%inst-set ,obj 3 ,interactive-fn)
+       (%inst-set ,obj 4 ,test-fn)
+       ,obj)))
+
 (defun %make-restart (name fn report-fn interactive-fn test-fn)
-  (let ((restart (%alloc-instance *class-restart* 5)))
-    (%inst-set restart 0 name)
-    (%inst-set restart 1 fn)
-    (%inst-set restart 2 report-fn)
-    (%inst-set restart 3 interactive-fn)
-    (%inst-set restart 4 test-fn)
-    restart))
+  (%allocate-restart name fn report-fn interactive-fn test-fn))
 
 (defun restartp (object)
   (and (%instancep object) (eq (%inst-layout object) *class-restart*)))
@@ -410,7 +414,7 @@
              (rep (getf opts :report-function))
              (inter (getf opts :interactive-function))
              (test (getf opts :test-function)))
-        (push `(%make-restart ',name ,fn ,rep ,inter ,test) rforms)))
+        (push `(%allocate-restart ',name ,fn ,rep ,inter ,test) rforms)))
     `(let ((*%restart-clusters* (cons (list ,@(nreverse rforms)) *%restart-clusters*)))
        ,@forms)))
 
@@ -478,10 +482,12 @@
            ,@(nreverse dispatch-clauses))))))
 
 (defmacro with-simple-restart ((name format-control &rest format-args) &body forms)
-  `(restart-case (progn ,@forms)
-     (,name ()
-       :report (lambda (%s) (format %s ,format-control ,@format-args))
-       (values nil t))))
+  (let ((exit (gensym "RESTART")) (stream (gensym "STREAM")))
+    `(block ,exit
+       (restart-bind ((,name (lambda () (return-from ,exit (values nil t)))
+                             :report-function (lambda (,stream)
+                                                (format ,stream ,format-control ,@format-args))))
+         ,@forms))))
 
 (defmacro with-condition-restarts (condition-form restarts-form &body body)
   `(let ((*%condition-restart-assocs*

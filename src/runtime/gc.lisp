@@ -55,6 +55,7 @@
 (defsysvar g-main-thread    8)
 (defsysvar g-gil-owner      8)
 (defsysvar g-gc-count       8)
+(defsysvar g-stack-error-symbol 8)
 
 ;;; ============================================================================
 ;;; Time & Virtual Memory Helpers
@@ -497,11 +498,12 @@
         (uend (u64 cur +th-unwind-ptr+)))
     (while (u< u uend)
       (set-u64 u +ue-tag+ (call gc-evac (u64 u +ue-tag+)))
-      (set-u64 u +ue-x19+ (call gc-evac (u64 u +ue-x19+)))
-      (set-u64 u +ue-x20+ (call gc-evac (u64 u +ue-x20+)))
-      (set-u64 u +ue-x21+ (call gc-evac (u64 u +ue-x21+)))
-      (set-u64 u +ue-x22+ (call gc-evac (u64 u +ue-x22+)))
-      (set-u64 u +ue-x24+ (call gc-evac (u64 u +ue-x24+)))
+      (unless (= (u64 u +ue-kind+) +unwind-protect+)
+        (set-u64 u +ue-x19+ (call gc-evac (u64 u +ue-x19+)))
+        (set-u64 u +ue-x20+ (call gc-evac (u64 u +ue-x20+)))
+        (set-u64 u +ue-x21+ (call gc-evac (u64 u +ue-x21+)))
+        (set-u64 u +ue-x22+ (call gc-evac (u64 u +ue-x22+)))
+        (set-u64 u +ue-x24+ (call gc-evac (u64 u +ue-x24+))))
       (incf u +unwind-entry-size+)))
   ;; MV overflow buffer
   (let ((mvc (u64 cur +th-mv-count+)))
@@ -531,6 +533,7 @@
     (set-u64 th +th-t+ new-t)
     (set-u64 th +th-global-roots+ new-gr)
     (gset g-ffi-cb-handler (call gc-evac (gref g-ffi-cb-handler)))
+    (gset g-stack-error-symbol (call gc-evac (gref g-stack-error-symbol)))
     ;; 3. Trace every live thread (and keep shared t/global-roots in sync)
     (let ((cur (gref g-all-threads)))
       (if (= cur 0)

@@ -6,7 +6,8 @@
 (defconstant col-abi::+th-safepoint+ 256)
 (defconstant col-abi::+th-safepoint-tramp+ 264)
 (defconstant col-abi::+th-wait-cv+ 272)
-(defconstant col-abi::+th-size+ 280)
+(defconstant col-abi::+th-stack-limit+ 280)
+(defconstant col-abi::+th-size+ 288)
 
 (defconstant +col-fixnum-min+ (- (ash 1 62)))
 (defconstant +col-fixnum-max+ (1- (ash 1 62)))

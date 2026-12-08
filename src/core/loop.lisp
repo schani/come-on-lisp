@@ -106,7 +106,7 @@
 ;;; LOOP Parser & Code Generator
 ;;; ============================================================================
 
-(defun %expand-loop (forms)
+(defun %expand-loop (forms &optional env)
   ;; Simple LOOP: (loop form1 form2 ...) when first element is a list (non-symbol)
   (when (or (null forms) (consp (car forms)))
     (let ((tag (gensym "SLOOP-")))
@@ -192,8 +192,9 @@
                                            (if (and type (subtypep type 'float)) (coerce 0 type) 0))
                                         (t nil)))
                             (entry (list kind v tail)))
-                       (push (list v init) bindings)
-                       (when tail (push (list tail nil) bindings))
+                       (let ((list-acc (eq (acc-group kind) :list)))
+                         (push (list v (if list-acc '(cons nil nil) init)) bindings)
+                         (when tail (push (list tail (when list-acc v)) bindings)))
                        (setq default-acc entry)
                        entry)))))
 
@@ -203,6 +204,10 @@
                  (if (and cond-it-var (%loop-kw-p expr "IT"))
                      (progn (setq cond-it-used t) cond-it-var)
                      expr))
+               (link-chunk (into head tail chunk)
+                 (if into
+                     `(if ,tail (rplacd ,tail ,chunk) (setq ,head ,chunk))
+                     `(rplacd ,tail ,chunk)))
                (parse-action-clause ()
                  "Parse a single body/accumulation/conditional clause and return a Lisp form."
                  (let ((kw (next)))
@@ -233,39 +238,29 @@
                              (tail (third acc))
                              (cell (gensym "LC-")))
                         `(let ((,cell (cons ,expr nil)))
-                           (if ,tail
-                               (progn (rplacd ,tail ,cell) (setq ,tail ,cell))
-                               (setq ,head ,cell ,tail ,cell)))))
+                           ,(link-chunk into head tail cell)
+                           (setq ,tail ,cell))))
 
-                     ;; APPEND / APPENDING
-                     ((%loop-kw-in kw '("APPEND" "APPENDING"))
+                     ((%loop-kw-in kw '("APPEND" "APPENDING" "NCONC" "NCONCING"))
                       (let* ((expr (resolve-it (next)))
+                             (copy (%loop-kw-in kw '("APPEND" "APPENDING")))
                              (into (when (%loop-kw-p (peek) "INTO") (next) (next)))
-                             (acc (ensure-acc :append into))
-                             (head (second acc))
-                             (tail (third acc))
-                             (lst (gensym "LA-")))
-                        `(let ((,lst (copy-list ,expr)))
-                           (when ,lst
-                             (if ,tail
-                                 (rplacd ,tail ,lst)
-                                 (setq ,head ,lst))
-                             (setq ,tail (last ,lst))))))
-
-                     ;; NCONC / NCONCING
-                     ((%loop-kw-in kw '("NCONC" "NCONCING"))
-                      (let* ((expr (resolve-it (next)))
-                             (into (when (%loop-kw-p (peek) "INTO") (next) (next)))
-                             (acc (ensure-acc :nconc into))
-                             (head (second acc))
-                             (tail (third acc))
-                             (lst (gensym "LN-")))
-                        `(let ((,lst ,expr))
-                           (when ,lst
-                             (if ,tail
-                                 (rplacd ,tail ,lst)
-                                 (setq ,head ,lst))
-                             (setq ,tail (last ,lst))))))
+                             (acc (ensure-acc (if copy :append :nconc) into))
+                             (head (second acc)) (tail (third acc))
+                             (chunk (gensym "CHUNK")) (end (gensym "END")))
+                        (if (and (consp expr) (eq (car expr) 'list)
+                                 (or (null env) (and (consp env) (eq (car env) :%col-env)
+                                                     (not (assoc 'list (caddr env))))))
+                            (when (cdr expr)
+                              `(let* ((,end nil)
+                                      (,chunk (list* ,@(butlast (cdr expr))
+                                                     (setq ,end (list ,(car (last expr)))))))
+                                 ,(link-chunk into head tail chunk)
+                                 (setq ,tail ,end)))
+                            `(let ((,chunk ,(if copy `(copy-list ,expr) expr)))
+                               (when ,chunk
+                                 ,(link-chunk into head tail chunk)
+                                 (setq ,tail (last ,chunk)))))))
 
                      ;; COUNT / COUNTING
                      ((%loop-kw-in kw '("COUNT" "COUNTING"))
@@ -812,6 +807,7 @@
     (let ((default-result
             (cond
               ((null default-acc) nil)
+              ((member (first default-acc) '(:collect :append :nconc)) `(cdr ,(second default-acc)))
               ((eq (first default-acc) :bool) t)
               (t (second default-acc)))))
       (let* ((tests (nreverse pre-tests))
@@ -844,8 +840,8 @@
 
 ) ; end eval-when
 
-(defmacro loop (&rest forms)
-  (%expand-loop forms))
+(defmacro loop (&rest forms &environment env)
+  (%expand-loop forms env))
 
 (defmacro loop-finish ()
   '(go %loop-end))

@@ -1008,6 +1008,7 @@
               (gset g-heap-alloc-ptr (+ from-base heap-size))
               (set-u64 th +th-t+ (call reloc-val (u64 hdr 48) hdr from-base new-nil))
               (set-u64 th +th-global-roots+ (call reloc-val (u64 hdr 64) hdr from-base new-nil))
+              (gset g-stack-error-symbol (call reloc-val (u64 hdr 72) hdr from-base new-nil))
               (call reloc-val (u64 hdr 56) hdr from-base new-nil))))))))
 
 (defsysfun col-save-core (th path entry-fn)
@@ -1034,6 +1035,7 @@
         (set-u64 hdr 48 (u64 th +th-t+))
         (set-u64 hdr 56 efn)
         (set-u64 hdr 64 (u64 th +th-global-roots+))
+        (set-u64 hdr 72 (gref g-stack-error-symbol))
         (let ((fd (got-call-var1 "_open" path (logior +o-wronly+ +o-creat+ +o-trunc+) #o644)))
           (setq fd (asr (shl fd 32) 32))
           (when (< fd 0) (return -1))
@@ -1341,8 +1343,16 @@
     (set-u64 rt (* 8 col-abi::+rt-alloc-filled-sv+) (func-addr col-alloc-filled-sv))
     rt))
 
+(defsysfun init-stack-limit (th)
+  (let* ((thread (got-call "_pthread_self"))
+         (top (got-call "_pthread_get_stackaddr_np" thread))
+         (size (got-call "_pthread_get_stacksize_np" thread)))
+    ;; Leave room for Lisp condition handlers and cleanup forms.
+    (set-u64 th col-abi::+th-stack-limit+ (+ (- top size) 131072))))
+
 (defsysfun init-thread (th heap-size)
   (got-call "_memset" th 0 col-abi::+th-size+)
+  (call init-stack-limit th)
   (call col-gc-init th heap-size)
   (call col-jit-init th (* 256 1024 1024))
   (let ((bs (got-call "_calloc" 65536 8)))

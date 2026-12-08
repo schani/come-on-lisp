@@ -391,7 +391,7 @@
       (write-u64-le out (genesis-image-t-val img))
       (write-u64-le out (genesis-image-entry-fn img))
       (write-u64-le out (genesis-image-global-roots img))
-      (write-u64-le out 0)
+      (write-u64-le out (gethash 'cl-user::%control-stack-exhausted (genesis-image-sym-map img) 0))
       (write-u64-le out 0)
       (write-u64-le out 0)
       ;; static_nil (8 x uint64 = 64 bytes)

@@ -197,6 +197,9 @@
       (error 'undefined-function :name obj)
       (error 'type-error :datum obj :expected-type '(or function symbol))))
 
+(defun %control-stack-exhausted ()
+  (error 'storage-condition))
+
 (defun %arity-error (fn expected got)
   (error 'simple-program-error
          :format-control "Invalid number of arguments to ~S: expected ~A, got ~D"
