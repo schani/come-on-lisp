@@ -1522,6 +1522,55 @@
     (check= (gethash 16 table) :sixteen)
     (check= (hash-table-count table) 2)))
 
+(deftest sparse-hash-iteration
+  (let ((table (make-hash-table :size 512)))
+    (check (null (loop for k being the hash-keys of table collect k)))
+    (dotimes (i 120) (setf (gethash (* 67 i) table) i))
+    (dotimes (i 90) (remhash (* 67 i) table))
+    (check= (loop for k being the hash-keys of table using (hash-value v)
+                  sum (progn (check= k (* 67 v)) (remhash k table) v))
+            3135)
+    (check= (hash-table-count table) 0)))
+
+(deftest equalp-array-hash-keys
+  (let* ((table (make-hash-table :test 'equalp))
+         (bits (make-array '(2 3) :element-type 'bit :initial-contents '((1 0 1) (0 1 0))))
+         (store (vector :ignored 1f0 0d0 1 0 1f0 0 :ignored))
+         (view (make-array '(2 3) :displaced-to store :displaced-index-offset 1))
+         (shape (make-array '(3 2) :displaced-to store :displaced-index-offset 1))
+         (scalar (make-array nil :initial-element -0f0)))
+    (setf (gethash bits table) :bits
+          (gethash scalar table) :scalar)
+    (dotimes (i 55) (setf (gethash (make-array '(1 3) :initial-element i) table) i))
+    (check= (gethash view table) :bits)
+    (check (not (nth-value 1 (gethash shape table))))
+    (check= (gethash (make-array nil :initial-element 0) table) :scalar)
+    (setf (gethash view table) :updated)
+    (check= (gethash bits table) :updated)
+    (check= (hash-table-count table) 57)
+    (check (remhash bits table))
+    (check (not (nth-value 1 (gethash view table))))
+    (setf (gethash (make-array '(0 2) :element-type nil) table) :empty)
+    (check= (gethash (make-array '(0 2)) table) :empty)))
+
+(deftest nested-equalp-and-eql-number-hash-keys
+  (check= (float most-positive-fixnum) (float most-positive-fixnum 1f0))
+  (check= (float most-negative-fixnum) (float most-negative-fixnum 1f0))
+  (let ((table (make-hash-table :test 'equalp)))
+    (setf (gethash (vector (cons 1/2 "Ab") most-negative-fixnum) table) :nested
+          (gethash (vector -0f0 16777217) table) :exact
+          (gethash (vector least-positive-single-float) table) :subnormal)
+    (check= (gethash (vector (cons 0.5f0 "aB") (float most-negative-fixnum 1f0)) table) :nested)
+    (check (not (nth-value 1 (gethash (vector 0 16777216f0) table))))
+    (check= (gethash (vector 0 16777217) table) :exact)
+    (check= (gethash (vector (rational least-positive-single-float)) table) :subnormal))
+  (let ((table (make-hash-table)))
+    (dotimes (i 48)
+      (setf (gethash (complex i (/ 2 (+ (* i 2) 3))) table) i))
+    (check= (gethash (complex 31 (/ 4 130)) table) 31)
+    (check (remhash (complex 31 (/ 6 195)) table))
+    (check (not (nth-value 1 (gethash #c(31 2/65) table))))))
+
 (deftest maphash-inline-callback
   (let ((table (make-hash-table)) (visited nil))
     (setf (gethash 1 table) :one (gethash 2 table) nil)

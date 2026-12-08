@@ -81,6 +81,8 @@
         (t (%dfloat-to-sfloat (%to-double x)))))
 
 (defun float (number &optional (prototype nil prototype-p))
+  (when (and (%fixnump number) (not prototype-p))
+    (return-from float (%sfloat-from-fixnum number)))
   (let ((result (cond
                   ((not prototype-p)
                    (if (floatp number) number (%to-single number)))

@@ -4721,6 +4721,8 @@ must materialize (x0=val, x6=1) before branching."
          (emit-ldr-imm buf +reg-tmp0+ +reg-tmp0+ (* 8 aux))
          (if (or (= aux col-abi::+rt-os-universal-time+)
                  (= aux col-abi::+rt-equalp-bstring-lookup+)
+                 (= aux col-abi::+rt-next-live-hash-index+)
+                 (= aux col-abi::+rt-integral-single-float+)
                  (= aux col-abi::+rt-eql+))
              ;; These AAPCS64 runtime calls cannot allocate or enter Lisp.
              (progn

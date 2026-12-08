@@ -328,3 +328,5 @@
 (defconstant +rt-fill-f64+ 346)
 (defconstant +rt-alloc-filled-f64+ 347)
 (defconstant +rt-eql+ 348)
+(defconstant +rt-next-live-hash-index+ 446)
+(defconstant +rt-integral-single-float+ 447)
