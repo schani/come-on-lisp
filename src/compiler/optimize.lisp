@@ -3996,6 +3996,75 @@
                   (t (vector-push-extend insn out))))))
           (setf (ir-block-insns bb) out))))))
 
+(defun ir-inline-small-recursion (fn)
+  ;; Inline one level of linear recursion, keeping the original entry for deeper calls.
+  (when (and (= (ir-func-speed fn) 3) (not (ir-func-has-varargs-p fn))
+             (<= (ir-func-next-block-id fn) 24))
+    (let ((site nil) (has-return nil) (size 0))
+      (loop for bb across (ir-func-blocks fn) do
+        (loop for i across (ir-block-insns bb) for op = (ir-insn-op i) do
+          (incf size)
+          (unless (and (<= size 48)
+                       (member op '(:arg :br :cond-br :phi :call-self :ret
+                                    :const-tagged :const-i64 :const-nil :const-t
+                                    :box-fixnum :unbox-fixnum :iadd :isub :imul
+                                    :iand :ior :ixor :icmp :icmp-bool :nullp :copy)))
+            (return-from ir-inline-small-recursion))
+          (case op
+            (:ret (let* ((v (first (ir-insn-args i))) (def (and v (ir-val-def v))))
+                    (unless (and def (not (member (ir-insn-op def) '(:phi :call-self :copy))))
+                      (return-from ir-inline-small-recursion))
+                    (setf has-return t)))
+            (:call-self (when site (return-from ir-inline-small-recursion))
+                        (setf site i)))))
+      (when (and site has-return)
+        (let* ((source (ir-insn-block site))
+               (blocks (coerce (ir-func-blocks fn) 'list))
+               (join (ir-new-block fn :inline-return))
+               (block-map (make-hash-table :test 'eq))
+               (value-map (make-hash-table :test 'eq))
+               (returns nil))
+          (dolist (bb blocks)
+            (setf (gethash bb block-map) (ir-new-block fn :inlined))
+            (loop for i across (ir-block-insns bb) for dst = (ir-insn-dst i) when dst do
+              (setf (gethash dst value-map)
+                    (if (eq (ir-insn-op i) :arg)
+                        (nth (ir-insn-aux i) (ir-insn-args site))
+                        (let ((v (copy-ir-val dst)))
+                          (setf (ir-val-id v) (ir-func-next-val-id fn))
+                          (incf (ir-func-next-val-id fn))
+                          v)))))
+          (dolist (bb blocks)
+            (let ((block (gethash bb block-map)))
+              (loop for i across (ir-block-insns bb)
+                    for op = (ir-insn-op i) for aux = (ir-insn-aux i)
+                    for dst = (gethash (ir-insn-dst i) value-map)
+                    for args = (mapcar (lambda (v) (gethash v value-map)) (ir-insn-args i))
+                    do (case op
+                         (:arg)
+                         (:ret (push (cons block (first args)) returns)
+                               (ir-emit fn block :br :aux join :has-dst nil))
+                         (t (ir-emit fn block op :dst dst :has-dst (not (null dst)) :args args
+                                     :aux (case op
+                                            (:br (gethash aux block-map))
+                                            (:cond-br (cons (gethash (car aux) block-map) (gethash (cdr aux) block-map)))
+                                            (:phi (mapcar (lambda (p) (cons (gethash (car p) block-map)
+                                                                           (gethash (cdr p) value-map))) aux))
+                                            (t aux))))))))
+          (let* ((insns (ir-block-insns source)) (pos (position site insns)))
+            (ir-emit fn join :phi :dst (ir-insn-dst site) :aux returns)
+            (loop for j from (1+ pos) below (length insns) for i = (aref insns j) do
+              (vector-push-extend i (ir-block-insns join))
+              (setf (ir-insn-block i) join))
+            (setf (fill-pointer insns) pos (ir-block-terminated-p join) t
+                  (ir-block-terminated-p source) nil)
+            (ir-emit fn source :br :aux (gethash (ir-func-entry-block fn) block-map) :has-dst nil))
+          (dolist (succ (ir-block-succs source))
+            (loop for i across (ir-block-insns succ) when (eq (ir-insn-op i) :phi) do
+              (let ((edge (assoc source (ir-insn-aux i))))
+                (when edge (setf (car edge) join)))))
+          (ir-compute-dominators fn))))))
+
 (defun optimize-ir-func (fn)
   "Run the full SSA optimization pipeline on FN and all nested sub-funcs."
   (ir-mem2reg fn)
@@ -4020,6 +4089,7 @@
   (ir-unbox-phis fn)
   (ir-cancel-box-unbox fn)
   (ir-dce fn)
+  (ir-inline-small-recursion fn)
   (ir-const-fold-and-peephole fn)
   (ir-cancel-box-unbox fn)
   (ir-licm fn)

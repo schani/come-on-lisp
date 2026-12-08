@@ -1147,6 +1147,17 @@
       (check (handler-case (progn (update 65 i 0) nil) (type-error () t))))
     (check (handler-case (progn (update 0 0 0) nil) (type-error () t)))))
 
+(defun test-recursive-sum (n step)
+  (declare (optimize (speed 3)) (fixnum n step))
+  (if (<= n 0) step
+      (the fixnum (+ step (the fixnum (test-recursive-sum (the fixnum (1- n))
+                                                          (the fixnum (+ step 2))))))))
+
+(deftest compiled-linear-recursion
+  (check= (multiple-value-list (test-recursive-sum -1 7)) '(7))
+  (check= (multiple-value-list (test-recursive-sum 4 3)) '(35))
+  (check= (test-recursive-sum 5 -3) 12))
+
 (deftest packed-bit-operations
   (dolist (dims '(0 1 31 32 33 63 64 65 128 193 (3 43) ()))
     (let* ((a (make-array dims :element-type 'bit :initial-element 1))
