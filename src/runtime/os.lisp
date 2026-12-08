@@ -1356,6 +1356,36 @@
     (got-call "_memmove" d s n)
     dst-vec))
 
+(defsysasm rt-copy-stream-bytes (buf ctx)
+  (let ((slow (sys-get-fn-label ctx 'rt-memcpy-raw))
+        (word (asm-make-label buf)))
+    ;; Copy one or two registers, loading both ends before either store.
+    (emit-cmp-imm buf 5 64)
+    (emit-b-cond buf +cc-hi+ slow)
+    (emit-cmp-imm buf 5 16)
+    (emit-b-cond buf +cc-lo+ slow)
+    (emit-sub-imm buf 6 1 3)
+    (emit-add-shifted buf 6 6 2 2 1)
+    (emit-sub-imm buf 7 3 3)
+    (emit-add-shifted buf 7 7 4 2 1)
+    (emit-asr-imm buf 5 5 1)
+    (emit-add-reg buf 8 6 5)
+    (emit-add-reg buf 9 7 5)
+    (emit-mov-reg buf 0 1)
+    (emit-cmp-imm buf 5 16)
+    (emit-b-cond buf +cc-lo+ word)
+    (asm-emit32 buf #x3dc000e0) ; ldr q0,[x7]
+    (asm-emit32 buf #x3cdf0121) ; ldur q1,[x9,#-16]
+    (asm-emit32 buf #x3d8000c0) ; str q0,[x6]
+    (asm-emit32 buf #x3c9f0101) ; stur q1,[x8,#-16]
+    (emit-ret buf)
+    (asm-bind-label buf word)
+    (emit-ldr-imm buf 1 7 0)
+    (emit-ldur buf 2 9 -8)
+    (emit-str-imm buf 1 6 0)
+    (emit-stur buf 2 8 -8)
+    (emit-ret buf)))
+
 (defun emit-alist-scan (buf value-offset numeric-p)
   (let ((scan (asm-make-label buf)) (done (asm-make-label buf))
         (fallback (asm-make-label buf)))
@@ -2496,7 +2526,7 @@
     (set-u64 rt (* 8 275) (func-addr rt-scan-ascii-line))
     (set-u64 rt (* 8 col-abi::+rt-find-stream-byte+) (func-addr rt-find-stream-byte))
     (set-u64 rt (* 8 col-abi::+rt-list-saved-values+) (func-addr rt-list-saved-values))
-    (set-u64 rt (* 8 col-abi::+rt-copy-stream-bytes+) (func-addr rt-memcpy-raw))
+    (set-u64 rt (* 8 col-abi::+rt-copy-stream-bytes+) (func-addr rt-copy-stream-bytes))
     (set-u64 rt (* 8 col-abi::+rt-read-stream-small-integer+) (func-addr rt-read-stream-small-integer))
     (set-u64 rt (* 8 col-abi::+rt-parse-stream-integer+) (func-addr rt-parse-small-integer))
     (set-u64 rt (* 8 276) (func-addr rt-copy-wide-ascii))

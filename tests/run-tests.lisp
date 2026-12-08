@@ -3026,6 +3026,19 @@
 
 (defvar *test-synonym-buffer*)
 
+#+col
+(deftest overlapping-stream-byte-copies
+  (let ((source (make-array 64 :element-type '(unsigned-byte 8)
+                            :initial-contents (loop for i below 64 collect i))))
+    (dolist (offset '(0 1 5 11))
+      (dolist (n '(0 1 7 8 9 15 16 17 31 32 33 40))
+        (dolist (reversep '(nil t))
+          (let* ((dest (if reversep 0 offset)) (src (if reversep offset 0))
+                 (expected (copy-seq source)) (actual (copy-seq source)))
+            (replace expected source :start1 dest :start2 src :end2 (+ src n))
+            (check (eq actual (%rt-call 427 actual dest actual src n)))
+            (check-equalp actual expected)))))))
+
 (deftest string-stream-buffer-composition
   (let* ((a (make-string-input-stream "abc"))
          (s (make-concatenated-stream a (make-string-input-stream "") (make-string-input-stream "λz")))
