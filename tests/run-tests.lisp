@@ -6073,6 +6073,81 @@
       (dolist (n (list most-negative-fixnum (1+ most-negative-fixnum) -65535 -1 0 1
                        d (- d) 65535 (1- most-positive-fixnum) most-positive-fixnum))
         (check= (funcall f n) (nth-value 1 (truncate n d)))))))
+(deftest checked-rank-two-stores
+  (flet ((put (array i j value) (setf (aref array i j) value)))
+    (let* ((base (make-array 9 :element-type '(unsigned-byte 4) :initial-element 0))
+           (view (make-array '(2 3) :element-type '(unsigned-byte 4)
+                             :displaced-to base :displaced-index-offset 2)))
+      (check= (put view 1 2 15) 15)
+      (check= (aref base 7) 15)
+      (check-signals type-error (put view 0 3 0))
+      (check-signals type-error (put view -1 2 0))
+      (check-signals type-error (put view 1 2 128))
+      (check= (aref base 7) 15))))
+
+(deftest constructor-index-proofs
+  (flet ((fill-part (n limit val)
+           (declare (fixnum n limit))
+           (let* ((v (make-array n :element-type '(unsigned-byte 8) :initial-element 0))
+                  (alias v))
+             (dotimes (i limit v) (setf (aref alias i) val)))))
+    (check= (coerce (fill-part 3 2 255) 'list) '(255 255 0))
+    (check-signals type-error (fill-part 2 3 0))
+    (check-signals type-error (fill-part 1 1 256))
+    (check= (length (fill-part 0 0 256)) 0)))
+
+(deftest bounded-double-vector-stores
+  (flet ((fill-part (limit value)
+           (let ((v (make-array 3 :element-type 'double-float :initial-element 0d0)))
+             (declare (type (simple-array double-float (*)) v))
+             (dotimes (i limit v) (setf (aref v i) value)))))
+    (check= (coerce (fill-part 2 -1d0) 'list) '(-1d0 -1d0 0d0))
+    (check-signals type-error (fill-part 4 1d0))
+    (check-signals type-error (fill-part 1 1))))
+
+(deftest compared-real-quotients
+  (flet ((ratio (x ordered)
+           (when ordered (when (< x 0) (return-from ratio nil)))
+           (+ 1d0 (/ 3d0 x))))
+    (check= (ratio 3/2 t) 3d0)
+    (check= (ratio #c(0 1) nil) #c(1d0 -3d0))
+    (check-signals type-error (ratio #c(0 1) t))
+    (check-signals division-by-zero (ratio 0 t))))
+
+(deftest dynamic-fixnum-modulus
+  (flet ((residue (a b) (mod a b)))
+    (dolist (a (list most-negative-fixnum -17 -1 0 1 17 most-positive-fixnum))
+      (dolist (b (list 1 2 8 (ash 1 60) -1 -8 most-negative-fixnum 7))
+        (check= (residue a b) (- a (* b (floor a b))))))
+    (check-signals division-by-zero (residue 1 0))
+    (check= (residue 13/2 4) 5/2)))
+
+(deftest word-add-operands
+  (flet ((combine (a b c)
+           (declare (type (signed-byte 25) a b c))
+           (list (+ (* a b) c) (+ c (ash b -3)) (+ (ash a 4) c))))
+    (check= (combine -21 19 -3) '(-402 -1 -339))
+    (check= (combine 21 -19 3) '(-396 0 339))))
+
+(deftest bounded-loop-exits
+  (flet ((walk (stop)
+           (let ((a 1) (b 3))
+             (declare (fixnum a b))
+             (dotimes (i 7 (list a b))
+               (when (= i stop) (return (list a b)))
+               (psetq a b b (the fixnum (+ a b)))))))
+    (check= (walk 0) '(1 3))
+    (check= (walk 3) '(7 11))
+    (check= (walk 9) '(47 76)))
+  (flet ((triangle (start)
+           (declare (type (integer 0 8) start))
+           (let ((sum 0))
+             (loop for i from start below 5 do
+               (loop for j from i below 5 do (incf sum (+ i j))))
+             sum)))
+    (check= (triangle 0) 60)
+    (check= (triangle 4) 8)
+    (check= (triangle 8) 0)))
 
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
