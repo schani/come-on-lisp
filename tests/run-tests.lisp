@@ -6059,6 +6059,14 @@
     (write-string src s :start 1 :end 4)
     (check= (get-output-stream-string s) (format nil "a~%λ"))))
 
+(deftest numberp-representations
+  (let ((count 0))
+    (dolist (x (list 0 (ash 1 100) 1/3 1.0f0 1.0d0 #c(1 2)))
+      (check (numberp (progn (incf count) x))))
+    (check= count 6)
+    (dolist (x (list nil :symbol (list 3) #\A "abc" #(1 2) #'car))
+      (check (null (numberp x))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

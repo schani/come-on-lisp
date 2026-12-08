@@ -259,12 +259,15 @@
            (let ((w (%widetag-of x)))
              (or (= w 4) (= w 5) (= w 6))))))
 (defun complexp (x) (%otherp-wt x 7))
-(defun numberp (x)
-  (or (%fixnump x)
-      (%sfloatp x)
-      (and (%otherp x)
-           (let ((w (%widetag-of x)))
-             (and (>= w 4) (<= w 7))))))
+;; Heap number widetags occupy the aligned interval 4 through 7.
+(defmacro %numeric-object-p (object)
+  (let ((x (gensym)))
+    `(let ((,x ,object))
+       (or (%fixnump ,x) (%sfloatp ,x)
+           (and (%otherp ,x)
+                (eq (%fixnum-logand (%widetag-of ,x) -4) +wt-double-float+))))))
+
+(defun numberp (x) (%numeric-object-p x))
 
 (defun simple-vector-p (x) (%otherp-wt x 8))
 (defun simple-base-string-p (x) (%otherp-wt x 9))
@@ -1133,6 +1136,13 @@
                        form))
                   (otherwise form))
                 form)))))
+
+(setf (compiler-macro-function 'numberp)
+      (lambda (form env)
+        (declare (ignore env))
+        (if (and (eq (car form) 'numberp) (= (length form) 2))
+            (list '%numeric-object-p (second form))
+            form)))
 
 (setf (compiler-macro-function 'symbol-name)
       (lambda (form env)
