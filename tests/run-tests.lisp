@@ -2902,6 +2902,11 @@
   (declare (ignore c))
   (write-string "late report" s))
 
+(deftest wild-pathname-matching
+  (check (pathname-match-p #p"ab" #p"a*"))
+  (check (not (pathname-match-p #p"cb" #p"a*")))
+  (check (equal (namestring (translate-pathname #p"ab" #p"a*" #p"b*")) "bb")))
+
 (deftest print-functions-defined-later
   (check (string= (prin1-to-string (make-t-late-printer :x 1)) "#<LATE 1>"))
   (check (string= (princ-to-string (make-condition 't-late-report)) "late report")))
