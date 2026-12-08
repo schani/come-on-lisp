@@ -2262,7 +2262,6 @@
     (set-u64 rt (* 8 +rt-bignum-from-i64+)    (func-addr col-bignum-from-i64))
     (set-u64 rt (* 8 +rt-random-bignum+)       (func-addr rt-random-bignum))
     (set-u64 rt (* 8 +rt-bignum-power-of-two-string+) (func-addr rt-bignum-power-of-two-string))
-    (set-u64 rt (* 8 +rt-masked-mul-add+)      (func-addr rt-masked-mul-add))
     (set-u64 rt (* 8 +rt-parse-integer-prefix+) (func-addr rt-parse-integer-prefix))
     (set-u64 rt (* 8 +rt-random-short-bignum+) (func-addr rt-random-short-bignum))
     ;; Direct libSystem math function pointers from GOT (zero wrapper overhead!)

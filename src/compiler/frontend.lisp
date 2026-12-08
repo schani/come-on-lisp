@@ -500,7 +500,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
     (let ((macs (comp-env-macros env))
           (fns (comp-env-fns env))
           (has-sm (env-has-symbol-macros-p env)))
-      (when (or macs fns has-sm)
+      (when (or macs fns has-sm (comp-env-notinline env))
         (let ((sm-alist nil)
               (mac-alist macs))
           (when has-sm
@@ -523,7 +523,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                     (push (cons fname nil) extra))))
               (when extra
                 (setf mac-alist (nconc (nreverse extra) mac-alist)))))
-          (list :%col-env nil mac-alist sm-alist))))))
+          (list :%col-env nil mac-alist sm-alist (comp-env-notinline env)))))))
 
 (defun expand-macro-for-compilation (expander form env)
   (let ((macro-env (comp-env->macro-env env)))
@@ -777,6 +777,15 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
 (defvar *compiler-macro-depth* 0)
 (defvar *compiler-macro-cache* nil)
 
+(defun compiler-macro-cache-cell (env)
+  (let ((cache *compiler-macro-cache*) (policy (and env (comp-env-notinline env))))
+    (if (and cache policy)
+        (or (cdr (assoc policy (cdr cache) :test #'equal))
+            (let ((cell (list nil)))
+              (push (cons policy cell) (cdr cache))
+              cell))
+        cache)))
+
 (defun env-notinline-p (env fn-name)
   (declare (optimize (speed 3) (safety 0)))
   (and env
@@ -803,7 +812,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                   (and (not (eq op (car form))) (env-notinline-p env (car form))))
         (let ((cmf (cl:compiler-macro-function op)))
           (when cmf
-            (let* ((cell *compiler-macro-cache*)
+            (let* ((cell (compiler-macro-cache-cell env))
                    (ht (and cell (car cell))))
               (when ht
                 (multiple-value-bind (cached hit) (gethash form ht)
