@@ -163,6 +163,7 @@
 (defconstant +th-result+        232)
 (defconstant +th-pending-intr+  240)
 (defconstant +th-flags+         248)
+(defconstant +th-quiet-fp+ 312) ; 0 in Lisp, thread address in a quiet region, saved FPCR after a fault
 
 ;;; col_unwind_entry offsets (96 bytes)
 (defconstant +unwind-entry-size+ 96)

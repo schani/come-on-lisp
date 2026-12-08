@@ -840,6 +840,27 @@
 (defun %emit-fp-1op (buf op rd rn)
   (asm-emit32 buf (logior op (ash (logand rn 31) 5) (logand rd 31))))
 
+;; MOVZ XZR, #imm carries fault metadata without changing register state.
+(defconstant +fmul-two-left+  #xd280003f)
+(defconstant +fmul-two-right+ #xd280005f)
+
+(defun emit-read-fpcr (buf reg) (asm-emit32 buf (logior #xd53b4400 reg)))
+(defun emit-write-fpcr (buf reg) (asm-emit32 buf (logior #xd51b4400 reg)))
+
+;; A quiet region retries its first exceptional instruction with traps masked.
+;; Ordinary inputs avoid serializing the FP pipeline on entry and exit.
+(defun emit-quiet-fp (buf emit-body)
+  (let ((done (asm-make-label buf)) (scratch col-abi:+reg-tmp1+)
+        (thread col-abi:+reg-thread+) (slot col-abi::+th-quiet-fp+))
+    (emit-str-imm buf thread thread slot)
+    (funcall emit-body)
+    (emit-ldr-imm buf scratch thread slot)
+    (emit-str-imm buf 31 thread slot)
+    (emit-cmp-reg buf scratch thread)
+    (emit-b-cond buf +cc-eq+ done)
+    (emit-write-fpcr buf scratch)
+    (asm-bind-label buf done)))
+
 (defun emit-fadd-d (buf dd dn dm) (%emit-fp-2op buf #x1E602800 dd dn dm))
 (defun emit-fsub-d (buf dd dn dm) (%emit-fp-2op buf #x1E603800 dd dn dm))
 (defun emit-fmul-d (buf dd dn dm) (%emit-fp-2op buf #x1E600800 dd dn dm))
