@@ -503,6 +503,19 @@
       (%rt-call 374 vec length offset)
       (make-array length :displaced-to vec :displaced-index-offset offset)))
 
+(defun %check-displacement (target offset total uet)
+  (unless (arrayp target) (%type-error target 'array))
+  (unless (and (integerp offset) (>= offset 0)) (%type-error offset 'unsigned-byte))
+  (let ((tet (array-element-type target)))
+    (unless (or (equal tet uet)
+                (and (member tet '(base-char character)) (member uet '(base-char character)))
+                (and (subtypep tet uet) (subtypep uet tet)))
+      (error "Cannot displace an array of element type ~S to ~S of element type ~S."
+             uet target tet)))
+  (when (> (+ offset total) (array-total-size target))
+    (error "Displaced array of ~D elements at offset ~D does not fit in ~S of ~D elements."
+           total offset target (array-total-size target))))
+
 (defun %narrow-array-width (uet)
   (and (consp uet) (eq (car uet) 'unsigned-byte)
        (member (second uet) '(7 31 63)) (second uet)))
@@ -541,6 +554,7 @@
         `(let* ,(reverse bindings)
            (if ,target
                (let ((,array (%alloc-vec 20 ,(length dims) 8)))
+                 (%check-displacement ,target ,off ,(reduce #'* dims) ',uet)
                  (%obj-set ,array 0 ,(when uet `(%resolve-array-data ,target 0 nil)))
                  (%obj-set ,array 1 nil)
                  (%obj-set ,array 2 ,off)
@@ -576,6 +590,7 @@
     (%check-array-fill-pointer fill-pointer dims)
     (dolist (d dims) (setq total (* total d)))
     (let ((uet (upgraded-array-element-type element-type)))
+      (when displaced-to (%check-displacement displaced-to displaced-index-offset total uet))
       (when (null uet)
         (when ie-p (%type-error initial-element nil))
         (let* ((hdr (%alloc-vec 20 rank 8))
@@ -697,6 +712,8 @@
         (progn
           (if displaced-to
               (progn
+                (%check-displacement displaced-to displaced-index-offset total
+                                     (upgraded-array-element-type element-type))
                 (%obj-set array 0 (%resolve-array-data displaced-to 0 nil))
                 (%obj-set array 2 displaced-index-offset)
                 (%obj-set array 3 displaced-to))

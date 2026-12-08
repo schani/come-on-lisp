@@ -2993,6 +2993,20 @@
   (declare (ignore c))
   (write-string "late report" s))
 
+(deftest displaced-array-validation
+  (let ((v (make-array 6 :initial-element 0))
+        (s (make-string 6 :initial-element #\a)))
+    (flet ((fails (thunk) (handler-case (progn (funcall thunk) nil) (error () t))))
+      (check (fails (lambda () (make-array '(3 3) :displaced-to v))))
+      (check (fails (lambda () (make-array 7 :displaced-to v))))
+      (check (fails (lambda () (make-array '(2 2) :displaced-to v :displaced-index-offset 4))))
+      (check (fails (lambda () (make-array '(2 3) :displaced-to s))))
+      (check (fails (lambda () (make-array 2 :displaced-to v :element-type '(unsigned-byte 8)))))
+      (check (fails (lambda () (adjust-array (make-array 2 :adjustable t) 7 :displaced-to v))))
+      (check (= 1 (aref (make-array '(2 3) :displaced-to (make-array 6 :initial-element 1)) 1 2)))
+      (check (char= #\a (aref (make-array 2 :displaced-to s :displaced-index-offset 4
+                                            :element-type 'character) 1))))))
+
 (deftest wild-pathname-matching
   (check (pathname-match-p #p"ab" #p"a*"))
   (check (not (pathname-match-p #p"cb" #p"a*")))
