@@ -1095,6 +1095,10 @@
    (unless (hash-table-p ht) (%type-error ht 'hash-table))
    (col::%gethash3 key ht default))
 
+(defun %ht-current-address-key-p (ht key epoch)
+  (declare (optimize (speed 3) (safety 0)) (fixnum epoch))
+  (and (eq epoch (%ht-address-epoch 'equal)) (%ht-identity-key-p (%obj-ref ht 0) key)))
+
 (defun %gethash-compiler-macro (form env)
   (declare (ignore env))
   (if (and (eq (car form) 'gethash) (<= 3 (length form) 4))
@@ -1106,7 +1110,9 @@
           `(let ((,k ,key) (,table ,ht) (,d ,default))
              (unless (and (%otherp ,table) (= (%widetag-of ,table) 21))
                (%type-error ,table 'hash-table))
-             (if (eq (%obj-ref ,table 7) (%gc-count))
+             (if (let ((epoch (the fixnum (%obj-ref ,table 7))))
+                   (or (eq epoch (%gc-count))
+                       (and (< epoch -2) (%ht-current-address-key-p ,table ,k epoch))))
                  (block ,done
                    (let* ((,keys (%obj-ref ,table 3))
                           (,mask (%obj-ref ,table 8))
