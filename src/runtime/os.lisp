@@ -1975,6 +1975,8 @@
     (set-u64 rt (* 8 +rt-read-byte-field+) (func-addr rt-read-byte-field))
     (set-u64 rt (* 8 +rt-test-small-field+) (func-addr rt-test-small-field))
     (set-u64 rt (* 8 +rt-shifted-intersection-count+) (func-addr rt-shifted-intersection-count))
+    (set-u64 rt (* 8 +rt-rational-product+) (func-addr rt-rational-product))
+    (set-u64 rt (* 8 col-abi::+rt-math-log1p+) (got-addr "_log1p"))
     (set-u64 rt (* 8 +rt-boole+) (func-addr rt-boole))
     (set-u64 rt (* 8 +rt-write-byte-field+) (func-addr rt-write-byte-field))
     (set-u64 rt (* 8 +rt-parse-radix-chunk+) (func-addr rt-parse-radix-chunk))

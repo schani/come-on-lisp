@@ -79,7 +79,7 @@
       :fixnum->dfloat :dfloat->fixnum :sfloat->dfloat :dfloat->sfloat
       :df-add :df-sub :df-mul :df-div :df-sqrt :df-abs :df-neg :df-cmp
       :fx-mul :fx-and :fx-ior :fx-xor :fx-not :fx-ash :obj-bits :fixnum-field :integer-range-p :matrix-rows :alloc-small-array :other-widetag-p
-      :fsinf :fcosf :alloc-sized-f64)
+      :fsinf :fcosf :alloc-sized-f64 :fsinh :flog1p)
      t)
     (otherwise nil)))
 
@@ -1748,7 +1748,8 @@
 (defun direct-f64-libm-op (index)
   (case index
     (#.+rt-math-sin+ :fsin) (#.+rt-math-cos+ :fcos) (#.+rt-math-atan2+ :fatan2)
-    (#.+rt-math-exp+ :fexp) (#.+rt-math-log+ :flog) (#.+rt-math-pow+ :fpow)))
+    (#.+rt-math-exp+ :fexp) (#.+rt-math-log+ :flog) (#.+rt-math-pow+ :fpow) (#.+rt-math-sinh+ :fsinh)
+    (#.col-abi::+rt-math-log1p+ :flog1p)))
 
 (defun ir-specialize-ops (fn)
   "Lower generic arithmetic/array ops into unboxed i64/f64 ops whenever types allow!"

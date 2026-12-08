@@ -516,7 +516,7 @@
     (emit-ret buf)))
 
 (defsysfun bignum-add-sub (th av bv negate-b)
-  (when (= negate-b 0)
+  (when (or (= negate-b 0) (= (logand av 15) +tag-other+))
     (let ((a av) (b bv))
       (when (= (logand a 1) 0)
         (setq a bv b av))
@@ -526,12 +526,11 @@
                (hdr (u64 p 0))
                (negative (< hdr 0))
                (n (lsr (logand hdr (lognot +bignum-sign-bit+)) 12)))
-          (when (and (= (logand (lsr hdr 4) #xff) +wt-bignum+)
-                     (= negative (< b 0)))
-            (let* ((d (asr b 1))
-                   (lo (u64 p 8))
-                   (sum (+ lo (if (= negative 0) d (- 0 d)))))
-              (when (u>= sum lo)
+          (when (= (logand (lsr hdr 4) #xff) +wt-bignum+)
+            (let* ((d (asr b 1)) (delta (if (= negative negate-b) d (- 0 d)))
+                   (lo (u64 p 8)) (sum (+ lo delta)))
+              ;; A one-limb difference may require fixnum normalization.
+              (when (if (< delta 0) (and (u> n 1) (u< sum lo)) (u>= sum lo))
                 (let ((out (u64 th +th-alloc-ptr+))
                       (size (logand (+ 23 (shl n 3)) +untag-mask+)))
                   (when (u<= (+ out size) (u64 th +th-alloc-end+))
@@ -1590,6 +1589,16 @@
                    qv))))))))))
 
 (defsysfun rt-bignum-trunc (th av bv)
+  (when (and (= (logand av 15) +tag-other+) (= (logand bv 1) 0) (/= bv 0))
+    (let* ((p (logand av +untag-mask+)) (hdr (u64 p 0))
+           (n (lsr (logand hdr (lognot +bignum-sign-bit+)) 12)))
+      (when (and (= (logand (lsr hdr 4) 255) +wt-bignum+) (u<= n 32))
+        (let* ((b (asr bv 1)) (d (if (< b 0) (- 0 b) b)) (s (clz d)) (dn (shl d s)))
+          (stack-buf quotient 256
+            (let* ((rem (call bn-div-1-preinv-asm quotient (+ p 8) n dn (call bn-invert-limb-asm dn) s))
+                   (rv (shl (if (< hdr 0) (- 0 rem) rem) 1))
+                   (qv (call normalize-limbs th quotient n (logxor (< hdr 0) (< b 0)))))
+              (return (call col-alloc-cons th qv rv))))))))
   (stack-buf ma 32
     (stack-buf mb 32
       (stack-buf sq 4096
@@ -2429,6 +2438,35 @@
                  (incf sig 1))
                (setq bits (+ (shl (+ exponent 1022) 52) sig))))))
     (logior bits sign)))
+
+(defsysconst +rt-rational-product+ 382)
+(defsysfun rt-rational-product (th a b)
+  ;; The caller supplies fixnums or ratios. Cross-products that fit can
+  ;; be reduced with one word-sized GCD.
+  (let ((na a) (nb b) (da 2) (db 2))
+    (unless (= (logand a 1) 0)
+      (let ((p (logand a +untag-mask+))) (setq na (u64 p 8) da (u64 p 16))))
+    (unless (= (logand b 1) 0)
+      (let ((p (logand b +untag-mask+))) (setq nb (u64 p 8) db (u64 p 16))))
+    (unless (= (logand (logior (logior na nb) (logior da db)) 1) 0)
+      (return (u64 th +th-nil+)))
+    (let* ((x (asr na 1)) (y (asr nb 1)) (ax (if (< x 0) (- 0 x) x))
+           (ay (if (< y 0) (- 0 y) y)) (an (* ax ay))
+           (ad (lsr da 1)) (bd (lsr db 1)) (den (* ad bd)))
+      (when (or (/= (umulh ax ay) 0) (u> an +fixnum-max+)
+                (/= (umulh ad bd) 0) (u> den +fixnum-max+))
+        (return (u64 th +th-nil+)))
+      (let ((g den) (r (urem an den)))
+        (while (/= r 0) (let ((next (urem g r))) (setq g r r next)))
+        (unless (= g 1) (setq an (udiv an g) den (udiv den g)))
+        (let ((num (shl (if (< (logxor x y) 0) (- 0 an) an) 1)))
+          (when (= den 1) (return num))
+          (let ((p (call col-alloc-raw th 32)))
+            (set-u64 p 0 (logior (shl +wt-ratio+ 4) +tag-header+))
+            (set-u64 p 8 num)
+            (set-u64 p 16 (shl den 1))
+            (set-u64 p 24 0)
+            (logior p +tag-other+)))))))
 
 (defsysconst +rt-add-dyadic-double+ 322)
 

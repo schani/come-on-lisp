@@ -152,7 +152,7 @@
    #:emit-fmadd-d #:emit-fmsub-d #:emit-fneg-d #:emit-fabs-d #:emit-fsqrt-d
    #:emit-fcmp-d #:emit-fcmp-d-zero #:emit-fcsel-d #:emit-fmov-d
    #:emit-fmov-x-to-d #:emit-fmov-d-to-x #:emit-fmov-w-to-s #:emit-fmov-s-to-w
-   #:emit-scvtf-d #:emit-scvtf-s #:emit-ucvtf-d #:emit-fcvtms-d #:emit-fcvtzs-d #:emit-fcvtzu-d
+   #:emit-scvtf-d #:emit-scvtf-s #:emit-ucvtf-d #:emit-fcvtms-d #:emit-fcvtzs-d #:emit-fcvtzu-d #:emit-fcvtns-d
    #:emit-fcvt-d-to-s #:emit-fcvt-s-to-d
    #:emit-frintm-d #:emit-frintp-d #:emit-frintz-d #:emit-frintn-d
    #:emit-fadd-s #:emit-fsub-s #:emit-fmul-s #:emit-fdiv-s
