@@ -6365,6 +6365,54 @@ must materialize (x0=val, x6=1) before branching."
                    (:> (if (> a b) yes no)) (:<= (if (<= a b) yes no))
                    (:= (if (= a b) yes no)) (:/= (if (/= a b) yes no))))))))
 
+(defun emit-counted-loop-chunk (ctx header term)
+  ;; Four straight-line iterations share a bound check and a safepoint.
+  ;; Keep the original loop for the final zero to three iterations.
+  (let* ((args (ir-insn-args term)) (i (first args)) (limit (second args))
+         (phi (ir-val-def i)) (test (ir-insn-aux term)))
+    (when (and phi (eq (ir-insn-op phi) :phi) (eq (ir-insn-block phi) header)
+               (eq (ir-val-rep i) :i64) (eq (ir-val-rep limit) :i64)
+               (eq (ir-val-type i) :fixnum) (eq (ir-val-type limit) :fixnum)
+               (null (cg-ctx-mv-edge-mat ctx)) (not (ir-val-const-p limit)) (member (first test) '(:< :>=))
+               (ir-val-def limit)
+               (< (ir-block-rpo-num (ir-insn-block (ir-val-def limit))) (ir-block-rpo-num header))
+               (every (lambda (insn) (or (eq insn term) (eq (ir-insn-op insn) :phi)))
+                      (ir-block-insns header)))
+      (let ((body nil) (budget 24))
+        (loop for bb = (if (eq (first test) :<) (second test) (third test)) then (ir-insn-aux end)
+              for end = (ir-block-last bb) until (eq bb header) do
+          (unless (and (= (length (ir-block-preds bb)) 1)
+                       (eq (ir-insn-op end) :br) (not (member bb body))
+                       (not (minusp (decf budget (length (ir-block-insns bb)))))
+                       (every (lambda (insn)
+                                (member (ir-insn-op insn)
+                                        '(:br :iadd :isub :imul :const-i64 :iand :ior :ixor
+                                          :aref-f64-raw :aset-f64-raw :aref-i64-raw :aset-i64-raw
+                                          :aref-f32-raw :aset-f32-raw :word-ref-indexed :word-set-indexed
+                                          :vector-data-address :vector-word-offset
+                                          :fadd :fsub :fmul :fdiv :f32-add :f32-sub :f32-mul :f32-div)))
+                              (ir-block-insns bb)))
+            (return-from emit-counted-loop-chunk))
+          (push bb body))
+        (let* ((update (cdr (assoc (first body) (ir-insn-aux phi))))
+               (step (and update (ir-val-def update))))
+          (when (and step (eq (ir-insn-op step) :iadd) (eq (first (ir-insn-args step)) i)
+                     (ir-val-const-p (second (ir-insn-args step)))
+                     (eql 1 (ir-val-const-val (second (ir-insn-args step)))))
+            (let* ((buf (cg-ctx-buf ctx)) (scalar (asm-make-label buf))
+                   (back (car body)) (blocks (nreverse body)))
+              ;; Both operands fit signed 63 bits, so their difference fits 64.
+              (emit-sub-reg buf 14 (val-gp-reg ctx limit 14) (val-gp-reg ctx i 17))
+              (emit-cmp-imm buf 14 4)
+              (emit-b-cond buf +cc-lt+ scalar)
+              (dotimes (lane 4)
+                (dolist (bb blocks)
+                  (loop for insn across (ir-block-insns bb) unless (eq (ir-insn-op insn) :br)
+                        do (emit-insn ctx bb insn)))
+                (emit-phi-moves-for-edge ctx back header))
+              (emit-b buf (ir-block-asm-label header))
+              (asm-bind-label buf scalar))))))))
+
 (defun emit-func-into-buf (fn buf)
   "Emit FN, its cold stubs, and all its lifted local functions into shared asm-buf BUF."
   (declare (optimize (speed 3) (safety 0)))
@@ -6437,7 +6485,9 @@ must materialize (x0=val, x6=1) before branching."
                 (when arg-pairs
                   (emit-parallel-moves ctx arg-pairs nil))))
             (when (and (ir-block-safepoint-p bb) (not latch))
-              (emit-loop-safepoint ctx bb))
+              (emit-loop-safepoint ctx bb)
+              (when (eq (ir-insn-op (ir-block-last bb)) :br-cmp)
+                (emit-counted-loop-chunk ctx bb (ir-block-last bb))))
             (cond (entry-edge
                    (emit-phi-moves-for-edge ctx bb entry-edge)
                    (unless (eq entry-edge (cg-ctx-next-bb ctx))

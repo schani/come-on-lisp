@@ -6411,6 +6411,23 @@
     (check= (%raw-u64-ref words -1)
             (funcall (compile nil '(lambda (w i) (%raw-u64-ref w i))) words -1))))
 
+(deftest counted-loop-results
+  (let ((sum (compile nil '(lambda (v n)
+                             (declare (type (simple-array double-float (*)) v) (fixnum n)
+                                      (optimize (speed 3) (safety 0)))
+                             (let ((s 0d0))
+                               (dotimes (i n s) (incf s (aref v i)))))))
+        (v (make-array 12 :element-type 'double-float :initial-element 1.5d0)))
+    (loop for n from -1 to 12 do (check= (funcall sum v n) (* 1.5d0 (max 0 n)))))
+  (let ((f (compile nil '(lambda (k)
+                           (declare (fixnum k) (optimize (speed 3) (safety 0)))
+                           (let ((a (make-array 4 :element-type 'double-float :initial-element 0d0)))
+                             (dotimes (i 4)
+                               (setf (aref a i) (float i 1d0))
+                               (incf (aref a k) (aref a i)))
+                             a)))))
+    (check-equalp (funcall f 1) #(0d0 7d0 2d0 3d0))))
+
 (deftest checked-index-arithmetic
   (let ((v (make-array 3 :element-type 'bit :initial-element 0))
         (f (compile nil '(lambda (v x y check)
