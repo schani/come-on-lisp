@@ -4173,6 +4173,10 @@ must materialize (x0=val, x6=1) before branching."
          (emit-mov-reg buf count n)
          (emit-sub-imm buf src (val-gp-reg ctx (first args) src) 3)
          (emit-sub-imm buf out (val-gp-reg ctx (second args) out) 3)
+         (when (fourth args)
+           (let ((start (val-gp-reg ctx (fourth args) addr)))
+             (emit-add-shifted buf src src start 0 1)
+             (emit-add-shifted buf out out start 0 1)))
          (asm-emit32 buf (if (ir-insn-aux insn) #x4f02043a #x4f03043a)) ; movi v26.4s, #65 or #97
          (asm-emit32 buf #x4f00075b) ; movi v27.4s, #26
          (asm-emit32 buf #x4f01041c) ; movi v28.4s, #32

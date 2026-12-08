@@ -1502,6 +1502,14 @@
     (check (eq (nstring-upcase view :start 0 :end 1) view))
     (check= s "xÁBC-2fOo")
     (check= (string-downcase view) "ábc-2fo"))
+  (let* ((text "xaBc-λèßあbcDEFyz")
+         (s (make-array (length text) :element-type 'character :initial-contents text))
+         (v (make-array 14 :element-type 'character :displaced-to s :displaced-index-offset 1)))
+    (check (eq v (nstring-downcase v :start 2 :end 13)))
+    (check= s (concatenate 'string (subseq text 0 3)
+                           (map 'string #'char-downcase (subseq text 3 14)) (subseq text 14)))
+    (check (eq v (nstring-upcase v :end 13)))
+    (check= (subseq s 1 14) (map 'string #'char-upcase (subseq text 1 14))))
   (check= (string-upcase "á×÷京") "Á×÷京"))
 
 ;;; ----------------------------------------------------------------------------
