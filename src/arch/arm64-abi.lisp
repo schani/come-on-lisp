@@ -337,3 +337,4 @@
 (defconstant +rt-parse-stream-integer+ 429)
 (defconstant +rt-next-live-hash-index+ 446)
 (defconstant +rt-integral-single-float+ 447)
+(defconstant +rt-position-eq+ 494)

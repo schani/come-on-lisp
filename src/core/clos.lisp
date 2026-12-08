@@ -81,7 +81,7 @@
   (and (simple-vector-p x)
        (= (length x) 19)
        (eq (svref x 0) :%clos-class)
-       (gethash x *clos-vector-metaobjects*)))
+       (%weak-eq-gethash x *clos-vector-metaobjects* nil)))
 
 (defun %cls-name (c)             (svref c 1))
 (defun %cls-supers (c)           (svref c 2))
@@ -162,7 +162,7 @@
   (and (simple-vector-p x)
        (= (length x) 12)
        (eq (svref x 0) :%clos-slot-def)
-       (gethash x *clos-vector-metaobjects*)))
+       (%weak-eq-gethash x *clos-vector-metaobjects* nil)))
 
 (defun %make-slot-def (kind name initargs initform initfn allocation type readers writers location doc)
   (let ((sd (%allocate-metaobject-vector 12)))
@@ -211,7 +211,7 @@
   (and (simple-vector-p x)
        (= (length x) 2)
        (eq (svref x 0) :%clos-eql-spec)
-       (gethash x *clos-vector-metaobjects*)))
+       (%weak-eq-gethash x *clos-vector-metaobjects* nil)))
 
 (defun col-mop::intern-eql-specializer (object)
   (or (gethash object (%specializer-table *clos-eql-specializers* object))
@@ -449,6 +449,10 @@
             *class-vector*))
     (2 (if (%eql-spec-p obj) *class-eql-specializer* *class-vector*))
     (otherwise *class-vector*)))
+
+(defmacro %instance-class-layout-p (layout)
+  `(and (simple-vector-p ,layout) (= (%hdr-data ,layout) 19)
+        (eq (%svref ,layout 0) :%clos-class)))
 
 (defun class-of (obj)
   (cond
@@ -1370,6 +1374,17 @@
              (let ((,cls (%inst-layout ,obj)) (,entry (car ,cache)))
                (unless (and ,entry (eq ,cls (%svref ,entry 0))
                             (eq (%svref ,cls 5) (%svref ,entry 1)))
+                 ,@(when (eq operation :read)
+                     `((when (and ,entry (not (eq ,cls (%svref ,entry 0))) (cdr ,cache)
+                                  (%instance-class-layout-p ,cls))
+                         (setq ,entry (%svref (cdr ,cache) (%fixnum-logand (%cls-id ,cls) 31))))
+                       (when (and ,entry (eq ,cls (%svref ,entry 0))
+                                  (eq (%svref ,entry 1) :missing)
+                                  (eq (%svref ,cls 5) (%svref ,entry 2))
+                                  (eq (%inst-ref ,obj 1) (%svref ,entry 2))
+                                  (eq (%svref ,entry 3) *clos-dispatch-generation*)
+                                  (eq (%svref ,entry 4) #'slot-missing))
+                         (return-from ,done (values (funcall (%svref ,entry 5) ,cls ,obj ,name 'slot-value))))))
                  (setq ,entry (%refresh-slot-site ,cls ,name ,cache t ,(when (eq operation :read) obj)))
                  ,@(when (eq operation :read)
                      `((when (and ,entry (eq (%svref ,entry 1) :missing))
@@ -2298,13 +2313,9 @@
     ((%eql-spec-p s1) (if (%eql-spec-p s2) :equal :less))
     ((%eql-spec-p s2) :greater)
     (t
-     (let ((cpl (%cls-cpl arg-cls)))
-       (let ((p1 (position s1 cpl :test #'eq))
-             (p2 (position s2 cpl :test #'eq)))
-         (cond
-           ((and p1 p2 (< p1 p2)) :less)
-           ((and p1 p2 (> p1 p2)) :greater)
-           (t :equal)))))))
+     (dolist (class (%cls-cpl arg-cls) :equal)
+       (cond ((eq class s1) (return :less))
+             ((eq class s2) (return :greater)))))))
 
 (defun %method-more-specific-p (m1 m2 arg-classes &optional apo)
   (let ((sp1 (%inst-ref m1 3))
@@ -2571,8 +2582,7 @@
 (defmacro %dispatch-class (arg)
   `(if (%instancep ,arg)
        (let ((layout (%inst-layout ,arg)))
-         (if (and (simple-vector-p layout) (= (%hdr-data layout) 19)
-                  (eq (%svref layout 0) :%clos-class)) layout (class-of ,arg)))
+         (if (%instance-class-layout-p layout) layout (class-of ,arg)))
        (class-of ,arg)))
 
 (defun %gf-unary-emf (gf arg)
@@ -4057,8 +4067,9 @@
   (%ensure-finalized c)
   (let* ((ev (%cls-eslots c))
          (res nil))
-    (dotimes (i (length ev) (nreverse res))
-      (push (svref ev i) res))))
+    (do ((i (length ev) (1- i))) ((zerop i) res)
+      (declare (fixnum i))
+      (push (svref ev (1- i)) res))))
 
 (defun col-mop::class-default-initargs (c)
   (%ensure-finalized c)

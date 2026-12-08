@@ -1221,6 +1221,10 @@
     (check (eq (map-into v #'+ v w) v))
     (check-equalp v #(5 7 3))
     (check (not (every #'< v w))))
+  (check-equalp (merge 'vector (list '(1 a) '(3 b)) #((1 c) (2 d)) #'< :key #'first)
+                #((1 a) (1 c) (2 d) (3 b)))
+  (check-equalp (merge 'simple-vector #(2 4) (list 1 3 5) #'<) #(1 2 3 4 5))
+  (check-equalp (merge 'vector nil #(1 2) #'<) #(1 2))
   (check-equalp (merge 'vector #((1 a) (2 b)) #((1 c)) #'< :key #'first)
                 #((1 a) (1 c) (2 b))))
 
@@ -1502,6 +1506,14 @@
     (check (eq (nstring-upcase view :start 0 :end 1) view))
     (check= s "xÁBC-2fOo")
     (check= (string-downcase view) "ábc-2fo"))
+  (let* ((text "xaBc-λèßあbcDEFyz")
+         (s (make-array (length text) :element-type 'character :initial-contents text))
+         (v (make-array 14 :element-type 'character :displaced-to s :displaced-index-offset 1)))
+    (check (eq v (nstring-downcase v :start 2 :end 13)))
+    (check= s (concatenate 'string (subseq text 0 3)
+                           (map 'string #'char-downcase (subseq text 3 14)) (subseq text 14)))
+    (check (eq v (nstring-upcase v :end 13)))
+    (check= (subseq s 1 14) (map 'string #'char-upcase (subseq text 1 14))))
   (check= (string-upcase "á×÷京") "Á×÷京"))
 
 ;;; ----------------------------------------------------------------------------
@@ -2077,6 +2089,18 @@
            (check (eq s (read-from-string "FLEX-NAMED::TOKEN")))
            (check (eq s (read-from-string "F-NICK::TOKEN"))))
       (delete-package p))))
+
+(deftest reader-package-rename
+  (let* ((p (make-package "T-INDEX-PKG" :use nil))
+         (sym (intern "X" p)))
+    (unwind-protect
+         (progn
+           (check (eq sym (read-from-string "T-INDEX-PKG::X")))
+           (rename-package p "T-INDEX-RENAMED" '("T-INDEX-NICK"))
+           (check (eq sym (read-from-string "T-INDEX-NICK::X")))
+           (check (handler-case (progn (read-from-string "T-INDEX-PKG::X") nil) (error () t))))
+      (delete-package p))
+    (check (handler-case (progn (read-from-string "T-INDEX-NICK::X") nil) (error () t)))))
 
 (deftest inherited-package-iteration
   (let* ((origin (make-package (symbol-name (gensym "ORIGIN")) :use nil))
@@ -3001,6 +3025,19 @@
   (check (handler-case (progn (close 42) nil) (type-error () t))))
 
 (defvar *test-synonym-buffer*)
+
+#+col
+(deftest overlapping-stream-byte-copies
+  (let ((source (make-array 64 :element-type '(unsigned-byte 8)
+                            :initial-contents (loop for i below 64 collect i))))
+    (dolist (offset '(0 1 5 11))
+      (dolist (n '(0 1 7 8 9 15 16 17 31 32 33 40))
+        (dolist (reversep '(nil t))
+          (let* ((dest (if reversep 0 offset)) (src (if reversep offset 0))
+                 (expected (copy-seq source)) (actual (copy-seq source)))
+            (replace expected source :start1 dest :start2 src :end2 (+ src n))
+            (check (eq actual (%rt-call 427 actual dest actual src n)))
+            (check-equalp actual expected)))))))
 
 (deftest string-stream-buffer-composition
   (let* ((a (make-string-input-stream "abc"))
@@ -4435,6 +4472,16 @@
   (check= (read-from-string "(#\\nEwLiNe #\\) #\\SPACE #\\a)")
           (list #\Newline #\) #\Space #\a))
   (check (handler-case (progn (read-from-string "\"unterminated\\") nil) (end-of-file () t))))
+
+(deftest wide-reader-syntax
+  (let* ((text "(123 #|λ#|ω|# |# 456 cl:car :a\\:b |λ|)")
+         (s (make-array (length text) :element-type 'character :initial-contents text)))
+    (check= (read-from-string s) (list 123 456 'car (intern "A:B" :keyword) (intern "λ"))))
+  (let ((*readtable* (copy-readtable nil)))
+    (set-macro-character #\3 (lambda (s c) (declare (ignore s c)) :three))
+    (let ((text (make-array 6 :element-type 'character :initial-contents "(1234)")))
+      (check= (read-from-string text) '(12 :three 4))))
+  (check= (format nil "~{~A~^;~}" (list "abc" "λ" "🙂")) "abc;λ;🙂"))
 
 (deftest buffered-reader-dispatch-and-delimiters
   (with-input-from-string (in " -12 34)")
@@ -6001,6 +6048,16 @@
     (let ((x (%float-from-bits bits 1 t)))
       (check (handler-case (progn (write-to-string x :readably t) nil)
                (print-not-readable (e) (eq (print-not-readable-object e) x)))))))
+
+(deftest position-vector-ranges
+  (let* ((x (list :x)) (v (make-array 25 :initial-element nil)))
+    (dolist (i '(0 7 8 15 16 24))
+      (setf (aref v i) x))
+    (dotimes (start 26)
+      (do ((end start (1+ end))) ((> end 25))
+        (check= (position x v :start start :end end :test #'eq)
+                (loop for i from start below end when (eq x (aref v i)) return i))))
+    (check-type-error (position x v :end 26))))
 
 (deftest bounded-position
   (let ((events nil))

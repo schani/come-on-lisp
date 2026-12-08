@@ -1356,6 +1356,36 @@
     (got-call "_memmove" d s n)
     dst-vec))
 
+(defsysasm rt-copy-stream-bytes (buf ctx)
+  (let ((slow (sys-get-fn-label ctx 'rt-memcpy-raw))
+        (word (asm-make-label buf)))
+    ;; Copy one or two registers, loading both ends before either store.
+    (emit-cmp-imm buf 5 64)
+    (emit-b-cond buf +cc-hi+ slow)
+    (emit-cmp-imm buf 5 16)
+    (emit-b-cond buf +cc-lo+ slow)
+    (emit-sub-imm buf 6 1 3)
+    (emit-add-shifted buf 6 6 2 2 1)
+    (emit-sub-imm buf 7 3 3)
+    (emit-add-shifted buf 7 7 4 2 1)
+    (emit-asr-imm buf 5 5 1)
+    (emit-add-reg buf 8 6 5)
+    (emit-add-reg buf 9 7 5)
+    (emit-mov-reg buf 0 1)
+    (emit-cmp-imm buf 5 16)
+    (emit-b-cond buf +cc-lo+ word)
+    (asm-emit32 buf #x3dc000e0) ; ldr q0,[x7]
+    (asm-emit32 buf #x3cdf0121) ; ldur q1,[x9,#-16]
+    (asm-emit32 buf #x3d8000c0) ; str q0,[x6]
+    (asm-emit32 buf #x3c9f0101) ; stur q1,[x8,#-16]
+    (emit-ret buf)
+    (asm-bind-label buf word)
+    (emit-ldr-imm buf 1 7 0)
+    (emit-ldur buf 2 9 -8)
+    (emit-str-imm buf 1 6 0)
+    (emit-stur buf 2 8 -8)
+    (emit-ret buf)))
+
 (defun emit-alist-scan (buf value-offset numeric-p)
   (let ((scan (asm-make-label buf)) (done (asm-make-label buf))
         (fallback (asm-make-label buf)))
@@ -1412,6 +1442,50 @@
     (call fill-words d pairs (logior c (shl c 32)))
     (when (logand count 2) (set-u32 d (shl pairs 3) c))
     dst))
+
+(defsysasm rt-position-eq (buf ctx)
+  (declare (ignore ctx))
+  ;; x1 = simple vector, x2/x3 = checked tagged bounds, x4 = object.
+  (let ((blocks (asm-make-label buf)) (tail (asm-make-label buf))
+        (scalar (asm-make-label buf)) (found (asm-make-label buf))
+        (miss (asm-make-label buf)))
+    (emit-sub-imm buf 5 1 3)
+    (emit-add-shifted buf 5 5 2 0 2)
+    (emit-sub-reg buf 3 3 2)
+    (asm-emit32 buf #x4e080c80) ; dup v0.2d, x4
+    (asm-bind-label buf blocks)
+    (emit-cmp-imm buf 3 16)
+    (emit-b-cond buf +cc-lo+ tail)
+    (asm-emit32 buf #xad4008a1) ; ldp q1,q2,[x5]
+    (asm-emit32 buf #xad4110a3) ; ldp q3,q4,[x5,#32]
+    (dotimes (i 4)
+      (asm-emit32 buf (+ #x6ee08c21 (* i #x21)))) ; cmeq vN.2d,vN.2d,v0.2d
+    (asm-emit32 buf #x4ea21c21) ; orr v1.16b,v1.16b,v2.16b
+    (asm-emit32 buf #x4ea41c63) ; orr v3.16b,v3.16b,v4.16b
+    (asm-emit32 buf #x4ea31c21) ; orr v1.16b,v1.16b,v3.16b
+    (asm-emit32 buf #x6eb0a821) ; umaxv s1,v1.4s
+    (emit-fmov-s-to-w buf 6 1)
+    (emit-cbnz buf 6 scalar)
+    (emit-add-imm buf 2 2 16)
+    (emit-add-imm buf 5 5 64)
+    (emit-sub-imm buf 3 3 16)
+    (emit-b buf blocks)
+    (asm-bind-label buf tail)
+    (emit-cbz buf 3 miss)
+    (asm-bind-label buf scalar)
+    (emit-ldr-imm buf 6 5 0)
+    (emit-cmp-reg buf 6 4)
+    (emit-b-cond buf +cc-eq+ found)
+    (emit-add-imm buf 2 2 2)
+    (emit-add-imm buf 5 5 8)
+    (emit-sub-imm buf 3 3 2)
+    (emit-cbnz buf 3 scalar)
+    (asm-bind-label buf miss)
+    (emit-ldr-imm buf 0 0 +th-nil+)
+    (emit-ret buf)
+    (asm-bind-label buf found)
+    (emit-mov-reg buf 0 2)
+    (emit-ret buf)))
 
 (defsysasm rt-position-bits (buf ctx)
   (declare (ignore ctx))
@@ -2435,6 +2509,7 @@
     (set-u64 rt (* 8 157) (func-addr rt-fill-u32))
     (set-u64 rt (* 8 156) (func-addr rt-assoc-fixnum))
     (set-u64 rt (* 8 155) (func-addr rt-rassoc-eq))
+    (set-u64 rt (* 8 col-abi::+rt-position-eq+) (func-addr rt-position-eq))
     (set-u64 rt (* 8 368) (func-addr rt-position-bits))
     (set-u64 rt (* 8 369) (func-addr rt-copy-vector-range))
     (set-u64 rt (* 8 370) (func-addr rt-nreverse-vector-range))
@@ -2451,7 +2526,7 @@
     (set-u64 rt (* 8 275) (func-addr rt-scan-ascii-line))
     (set-u64 rt (* 8 col-abi::+rt-find-stream-byte+) (func-addr rt-find-stream-byte))
     (set-u64 rt (* 8 col-abi::+rt-list-saved-values+) (func-addr rt-list-saved-values))
-    (set-u64 rt (* 8 col-abi::+rt-copy-stream-bytes+) (func-addr rt-memcpy-raw))
+    (set-u64 rt (* 8 col-abi::+rt-copy-stream-bytes+) (func-addr rt-copy-stream-bytes))
     (set-u64 rt (* 8 col-abi::+rt-read-stream-small-integer+) (func-addr rt-read-stream-small-integer))
     (set-u64 rt (* 8 col-abi::+rt-parse-stream-integer+) (func-addr rt-parse-small-integer))
     (set-u64 rt (* 8 276) (func-addr rt-copy-wide-ascii))
