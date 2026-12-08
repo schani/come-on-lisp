@@ -802,7 +802,20 @@
         keys
         (%weak-ht-rehash ht (%hdr-data keys)))))
 
+(defun %weak-eq-gethash (key ht default)
+  (declare (optimize (speed 3) (safety 0)))
+  (let* ((keys (if (eq (%obj-ref ht 11) (%gc-count)) (%obj-ref ht 3) (%weak-ht-keys ht)))
+         (mask (1- (the fixnum (%hdr-data keys)))))
+    (do ((i (%ht-eq-index key mask) (%fixnum-logand (1+ i) mask))) (nil)
+      (declare (fixnum i))
+      (let ((cell (%svref keys i)))
+        (cond ((eq cell (%make-unused)) (return (values default nil)))
+              ((and (not (eq cell (%make-deleted))) (eq key (%inst-ref cell 0))
+                    (not (eq (%inst-ref cell 2) 0)))
+               (return (values (%inst-ref cell 1) t))))))))
+
 (defun %weak-gethash (key ht default)
+  (when (eq (%obj-ref ht 0) 'eq) (return-from %weak-gethash (%weak-eq-gethash key ht default)))
   (let ((keys (%weak-ht-keys ht)))
     (multiple-value-bind (index cell) (%weak-ht-probe keys (%obj-ref ht 0) key)
       (declare (ignore index))
