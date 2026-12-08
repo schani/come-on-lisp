@@ -539,6 +539,8 @@
 (defun emit-cmp-reg (buf rn rm)
   (declare (optimize (speed 3) (safety 0)) (type fixnum rn rm))
   (asm-emit32 buf (logior #xEB00001F (ash (logand rm 31) 16) (ash (logand rn 31) 5))))
+(defun emit-cmp-lsr (buf rn rm shift)
+  (asm-emit32 buf (logior #xeb40001f (ash rm 16) (ash shift 10) (ash rn 5))))
 (defun emit-tst-reg (buf rn rm)
   (declare (optimize (speed 3) (safety 0)) (type fixnum rn rm))
   (asm-emit32 buf (logior #xEA00001F (ash (logand rm 31) 16) (ash (logand rn 31) 5))))

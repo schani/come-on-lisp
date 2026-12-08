@@ -4590,6 +4590,60 @@
     (check= (quotient -7/3 1/2) -5)
     (check (handler-case (progn (quotient 17 0) nil) (division-by-zero () t)))))
 
+(deftest generic-array-index-and-element-checks
+  (let ((read (compile nil '(lambda (v i) (aref v i))))
+        (write (compile nil '(lambda (v i x) (setf (aref v i) x))))
+        (push-one (compile nil '(lambda (v x) (vector-push x v))))
+        (extend (compile nil '(lambda (v x) (vector-push-extend x v)))))
+    (dolist (type '(t base-char character (unsigned-byte 8) (unsigned-byte 32)
+                    (signed-byte 64) double-float))
+      (let* ((v (make-array 3 :element-type type))
+             (x (aref v 0)))
+        (dolist (i '(-1 3))
+          (check (handler-case (progn (funcall read v i) nil) (error () t)))
+          (check (handler-case (progn (funcall write v i x) nil) (error () t))))))
+    (dolist (width '(1 8 32 64))
+      (let ((v (make-array 3 :element-type (list 'unsigned-byte width)
+                            :initial-element 1 :fill-pointer 1)))
+        (dolist (x (list -1 (ash 1 width) :invalid))
+          (check (handler-case (progn (funcall write v 1 x) nil) (type-error () t)))
+          (check (handler-case (progn (funcall push-one v x) nil) (type-error () t)))
+          (check (handler-case (progn (funcall extend v x) nil) (type-error () t)))
+          (check= (aref v 1) 1)
+          #+col (check= (fill-pointer v) 1)
+          (setf (fill-pointer v) 1))))))
+
+(deftest checked-svset-with-live-spills
+  (let* ((vars (loop repeat 64 collect (gensym)))
+         (fn (compile nil `(lambda (v items)
+                             (let* ,(loop for var in vars for i from 0
+                                          collect `(,var (aref items ,i)))
+                               (setf (svref v ,(nth 55 vars)) ,(nth 50 vars))
+                               (list ,@vars)))))
+         (v (vector nil nil))
+         (items (make-array 64 :initial-element :value)))
+    (setf (aref items 55) 1)
+    (check= (funcall fn v items) (coerce items 'list))
+    (check-equalp v #(nil :value))))
+
+#+col
+(deftest grouped-special-binding-guard
+  (let ((pad (make-symbol "PADDING")) (lo 0) (hi 32769))
+    (labels ((fits (n grouped)
+               (handler-case
+                   (progv (make-list n :initial-element pad) nil
+                     (when grouped
+                       (let ((*test-bind-a* :inner) (*test-bind-b* :inner))
+                         (declare (special *test-bind-a* *test-bind-b*))
+                         (symbol-value '*test-bind-b*)))
+                     t)
+                 (storage-condition () nil))))
+      (loop while (> (- hi lo) 1) for mid = (floor (+ lo hi) 2)
+            do (if (fits mid nil) (setq lo mid) (setq hi mid)))
+      (check (not (fits (1- lo) t)))
+      (check (not (boundp '*test-bind-a*)))
+      (check (not (boundp '*test-bind-b*))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
