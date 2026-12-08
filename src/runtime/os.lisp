@@ -804,6 +804,7 @@
               (gset g-heap-alloc-ptr (+ from-base heap-size))
               (set-u64 th +th-t+ (call reloc-val (u64 hdr 48) hdr from-base new-nil))
               (set-u64 th +th-global-roots+ (call reloc-val (u64 hdr 64) hdr from-base new-nil))
+              (gset g-stack-error-symbol (call reloc-val (u64 hdr 72) hdr from-base new-nil))
               (call reloc-val (u64 hdr 56) hdr from-base new-nil))))))))
 
 (defsysfun col-save-core (th path entry-fn)
@@ -830,6 +831,7 @@
         (set-u64 hdr 48 (u64 th +th-t+))
         (set-u64 hdr 56 efn)
         (set-u64 hdr 64 (u64 th +th-global-roots+))
+        (set-u64 hdr 72 (gref g-stack-error-symbol))
         (let ((fd (got-call-var1 "_open" path (logior +o-wronly+ +o-creat+ +o-trunc+) #o644)))
           (setq fd (asr (shl fd 32) 32))
           (when (< fd 0) (return -1))

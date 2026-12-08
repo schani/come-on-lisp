@@ -55,6 +55,7 @@
 (defsysvar g-main-thread    8)
 (defsysvar g-gil-owner      8)
 (defsysvar g-gc-count       8)
+(defsysvar g-stack-error-symbol 8)
 
 ;;; ============================================================================
 ;;; Time & Virtual Memory Helpers
@@ -531,6 +532,7 @@
     (set-u64 th +th-t+ new-t)
     (set-u64 th +th-global-roots+ new-gr)
     (gset g-ffi-cb-handler (call gc-evac (gref g-ffi-cb-handler)))
+    (gset g-stack-error-symbol (call gc-evac (gref g-stack-error-symbol)))
     ;; 3. Trace every live thread (and keep shared t/global-roots in sync)
     (let ((cur (gref g-all-threads)))
       (if (= cur 0)

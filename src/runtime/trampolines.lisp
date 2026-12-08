@@ -380,7 +380,6 @@
 ;;; ============================================================================
 
 (defsysasm col-apply-trampoline (buf ctx)
-  (declare (ignore ctx))
   (let ((l-regs  (asm-make-label buf))
         (l-loop  (asm-make-label buf))
         (l-call  (asm-make-label buf))
@@ -448,7 +447,16 @@
     (emit-ret buf)
 
     (asm-bind-label buf overflow)
-    (emit-ldur buf 7 2 9) ; error function from the caller
+    (sys-emit-load-data-addr ctx 16 'g-stack-error-symbol)
+    (emit-ldr-imm buf 16 16 0)
+    (let ((ready (asm-make-label buf)))
+      (emit-cbnz buf 16 ready)
+      ;; Standalone cores can omit the Lisp condition system.
+      (emit-movz buf 0 1 0)
+      (sys-emit-load-got ctx 16 "_exit")
+      (emit-blr buf 16)
+      (asm-bind-label buf ready))
+    (emit-ldur buf 7 16 9)
     (emit-movz buf 6 0 0)
     (emit-b buf l-call)))
 
