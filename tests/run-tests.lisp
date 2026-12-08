@@ -1884,6 +1884,18 @@
     (check (not (nth-value 1 (gethash 127 table))))))
 
 #+col
+(deftest weak-hash-numeric-keys
+  (dolist (test '(eql equal equalp))
+    (let ((table (make-hash-table :test test :weakness :value)))
+      (loop for i from -100 to 100 do (setf (gethash i table) i))
+      (loop for i from -100 to 100 by 2 do (remhash i table))
+      (col:gc :full t)
+      (loop for i from -100 to 100 do
+        (check= (gethash (if (eq test 'equalp) (float i) i) table) (and (oddp i) i))
+        (setf (gethash i table) :updated))
+      (check= (hash-table-count table) 201))))
+
+#+col
 (deftest default-calendar-timezone
   (let ((old (col:getenv "TZ")))
     (unwind-protect
