@@ -148,6 +148,11 @@
               (values target (+ start (the fixnum offset)) width)))))))
 
 (defun %copy-vector-range (seq start n reversep)
+  (when (and (not reversep) (bit-vector-p seq))
+    (when (or (simple-bit-vector-p seq) (zerop n))
+      (return-from %copy-vector-range (%rt-call 392 seq start n)))
+    (multiple-value-bind (data offset) (%array-span-storage seq start n)
+      (return-from %copy-vector-range (%rt-call 392 data offset n))))
   (multiple-value-bind (data offset width) (%vector-range-storage seq start n)
     (if width
         (let ((copy (%rt-call 369 data offset n width (if reversep 1 0)))
@@ -165,6 +170,7 @@
   (cond
     ((null seq) nil)
     ((consp seq) (length seq) (copy-list seq))
+    ((simple-bit-vector-p seq) (%rt-call 392 seq 0 (%hdr-data seq)))
     ((vectorp seq) (%copy-vector-range seq 0 (length seq) nil))
     (t (%type-error seq 'sequence))))
 
@@ -186,6 +192,12 @@
         (setq tail cell cur (%cdr cur))))))
 
 (defun subseq (seq start &optional end)
+  (when (%otherp-wt seq 11)
+    (let* ((n (%hdr-data seq)) (e (or end n)))
+      (declare (fixnum n))
+      (when (and (%fixnump start) (%fixnump e) (<= 0 (the fixnum start))
+                 (<= (the fixnum start) (the fixnum e)) (<= (the fixnum e) n))
+        (return-from subseq (%rt-call 392 seq start (- (the fixnum e) (the fixnum start)))))))
   (let ((width (%simple-vector-element-width seq)))
     (when width
       (locally
@@ -392,13 +404,19 @@
                     (setf (aref res pos) x)
                     (setq pos (+ pos 1)))
                   (let ((n (length s)))
-                    (if (and (simple-vector-p s) (simple-vector-p res))
+                    (cond
+                      ((and (simple-bit-vector-p res) (bit-vector-p s))
+                       (when (plusp n)
+                         (multiple-value-bind (data offset) (%array-span-storage s 0 n)
+                           (%rt-call 393 res pos data offset n)))
+                       (incf pos n))
+                      ((and (simple-vector-p s) (simple-vector-p res))
                         (progn
                           (%rt-call 63 res (* pos 8) s 0 (* n 8))
-                          (incf pos n))
-                        (dotimes (i n)
+                          (incf pos n)))
+                      (t (dotimes (i n)
                           (setf (aref res pos) (aref s i))
-                          (setq pos (+ pos 1))))))))))))
+                          (setq pos (+ pos 1)))))))))))))
 
 (defun %concatenate-two-strings (a b)
   (declare (optimize (speed 3) (safety 0)) (notinline concatenate))
@@ -1626,9 +1644,18 @@
                     (string= item x))
             (incf result))))
       (return-from count result)))
-  (if (and (null test-not) (null key) (null test) (null end) (eql start 0)
+  (if (and (null test-not) (null key) (null test)
            (or (eql item 0) (eql item 1)) (simple-bit-vector-p seq))
-      (%count-simple-bits seq item)
+      (let ((e (%checked-sequence-end start end (%hdr-data seq))))
+        (if (and (eq start 0) (eq e (%hdr-data seq))) (%count-simple-bits seq item)
+            (let ((count 0) (i start))
+              (declare (fixnum count i start e))
+              (do () ((>= i e))
+                (if (and (zerop (logand i 31)) (<= (+ i 32) e))
+                           (progn (incf count (logcount (%raw-u32-ref seq (ash i -5))))
+                                  (incf i 32))
+                           (progn (incf count (%packed-bit-ref seq i)) (incf i))))
+              (if (eql item 1) count (- e start count)))))
       (count-if (%item-predicate item test test-not)
                 seq :from-end from-end :start start :end end :key key)))
 

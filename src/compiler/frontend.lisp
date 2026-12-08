@@ -1942,6 +1942,13 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (:%unbox-char
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :unbox-char :args vs :rep :tagged :type :fixnum) bb)))
+      (:%alloc-narrow-integer
+       (multiple-value-bind (vs bb) (compile-args-list (subseq args 0 2) env)
+         (values t (ir-emit fn bb :alloc-narrow-integer :args vs :aux (cddr args) :type :vector) bb)))
+      (:%alloc-scalar-integer
+       (multiple-value-bind (vs bb) (compile-args-list (list (first args)) env)
+         (values t (ir-emit fn bb :alloc-small-array :args vs
+                            :aux (list (second args) 1 :scalar (third args)) :type :array) bb)))
       (:%alloc-vec
        ;; (%alloc-vec widetag length elem-size)
        (multiple-value-bind (vs bb) (compile-args-list args env)
