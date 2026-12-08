@@ -4686,6 +4686,17 @@
     (check (eq (t-vector-method v) :vector))
     (check-equalp (read-from-string (write-to-string v :circle t)) v)))
 
+#+col
+(deftest serialized-vector-metaobjects
+  (let* ((specializer (col-mop:intern-eql-specializer 42))
+         (writer (col-comp::make-fasl-writer)))
+    (col-comp::fw-write-obj writer (vector specializer (copy-seq specializer)))
+    (let* ((bytes (copy-seq (col-comp::fasl-writer-buf writer)))
+           (loaded (col-comp::fr-read-obj (col-comp::make-fasl-reader :bytes bytes :len (length bytes)))))
+      (check (typep (aref loaded 0) 'col-mop:eql-specializer))
+      (check= (col-mop:eql-specializer-object (aref loaded 0)) 42)
+      (check (eq (class-of (aref loaded 1)) (find-class 'vector))))))
+
 (deftest sequence-keyword-types
   (let ((v (make-array 4 :initial-contents '(1 2 3 4) :fill-pointer t)))
     (check-type-error (find 1 v :start (identity 0.0)))

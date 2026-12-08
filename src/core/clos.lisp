@@ -72,6 +72,11 @@
 (defvar *%clos-finalizing* nil)
 (defvar *clos-documentation* (make-hash-table :test 'eq))
 
+(defun %allocate-metaobject-vector (length)
+  (let ((object (%alloc-vec 8 length 8)))
+    (setf (gethash object *clos-vector-metaobjects*) t)
+    object))
+
 (defun %clos-class-p (x)
   (and (simple-vector-p x)
        (= (length x) 19)
@@ -97,9 +102,8 @@
 (defun %cls-meta-slots (c)       (svref c 17))
 
 (defun %alloc-class-vec (name kind metaclass)
-  (let ((c (%alloc-vec 8 19 8))
+  (let ((c (%allocate-metaobject-vector 19))
         (id (setq *clos-class-id-counter* (+ *clos-class-id-counter* 1))))
-    (setf (gethash c *clos-vector-metaobjects*) t)
     (%svset c 0 :%clos-class)
     (%svset c 1 name)
     (%svset c 2 nil)
@@ -161,8 +165,7 @@
        (gethash x *clos-vector-metaobjects*)))
 
 (defun %make-slot-def (kind name initargs initform initfn allocation type readers writers location doc)
-  (let ((sd (%alloc-vec 8 12 8)))
-    (setf (gethash sd *clos-vector-metaobjects*) t)
+  (let ((sd (%allocate-metaobject-vector 12)))
     (%svset sd 0 :%clos-slot-def)
     (%svset sd 1 kind)
     (%svset sd 2 name)
@@ -212,8 +215,7 @@
 
 (defun col-mop::intern-eql-specializer (object)
   (or (gethash object (%specializer-table *clos-eql-specializers* object))
-      (let ((sp (%alloc-vec 8 2 8)))
-        (setf (gethash sp *clos-vector-metaobjects*) t)
+      (let ((sp (%allocate-metaobject-vector 2)))
         (%svset sp 0 :%clos-eql-spec)
         (%svset sp 1 object)
         (setf (gethash object (%specializer-table *clos-eql-specializers* object)) sp)
