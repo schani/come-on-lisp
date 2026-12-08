@@ -2824,6 +2824,18 @@
              (check= (read-byte in nil :eof) :eof)))
       (when (probe-file tmp) (delete-file tmp)))))
 
+(deftest formatted-file-integers
+  (let ((path "build/test-format-integers.txt"))
+    (unwind-protect
+         (progn
+           (with-open-file (s path :direction :output :if-exists :supersede)
+             (dolist (n (list 0 -1 most-negative-fixnum most-positive-fixnum))
+               (format s "~D~%" n)))
+           (with-open-file (s path)
+             (check= (loop for x = (read s nil) while x collect x)
+                     (list 0 -1 most-negative-fixnum most-positive-fixnum))))
+      (delete-file path))))
+
 (deftest open-existence-policies
   (let ((path "/tmp/col-test-open-policies"))
     (unwind-protect
@@ -3171,7 +3183,7 @@
   (let ((source (make-array 64 :element-type '(unsigned-byte 8)
                             :initial-contents (loop for i below 64 collect i))))
     (dolist (offset '(0 1 5 11))
-      (dolist (n '(0 1 7 8 9 15 16 17 31 32 33 40))
+      (dolist (n '(0 1 2 3 4 5 6 7 8 9 15 16 17 31 32 33 40))
         (dolist (reversep '(nil t))
           (let* ((dest (if reversep 0 offset)) (src (if reversep offset 0))
                  (expected (copy-seq source)) (actual (copy-seq source)))

@@ -917,6 +917,19 @@
              (%svset ,s 6 ,end)
              t))))))
 
+(defmacro %with-fd-ascii-field ((buf pos stream count) &body body)
+  ;; BODY writes COUNT single-column ASCII characters without a newline.
+  (let ((end (gensym)))
+    `(when (and (%otherp-wt ,stream 23) (eq (%svref ,stream 0) :fd)
+                (eq (%svref ,stream 1) :output) (%svref ,stream 3)
+                (member (%svref ,stream 2) '(character base-char standard-char)))
+       (let* ((,pos (the fixnum (%svref ,stream 6))) (,end (+ ,pos ,count)))
+         (when (< ,end +stream-buf-size+)
+           (let ((,buf (%svref ,stream 5))) ,@body)
+           (%svset ,stream 6 ,end)
+           (%svset ,stream 9 (+ (the fixnum (%svref ,stream 9)) ,count))
+           t)))))
+
 (defun %fd-write-ascii (s string start end)
   (declare (optimize (speed 3) (safety 0)) (fixnum start end))
   (let ((tail (the fixnum (%rt-call 279 string start end))))
@@ -1173,7 +1186,7 @@
     (let* ((pos (the fixnum (%svref s 6)))
            (end (+ pos length)))
       (when (< end +stream-buf-size+)
-        (%rt-call 63 (%svref s 5) pos string 0 length)
+        (%rt-call 427 (%svref s 5) pos string 0 length)
         (%svset s 6 end)
         (%svset s 9 (if (< tail 0) (+ (the fixnum (%svref s 9)) length) tail))
         t))))
@@ -2205,17 +2218,19 @@
               `(- (the fixnum (%svref ,stream 6)) (if (%svref ,stream 8) 1 0)))
          ,fallback)))
 
+(defmacro %buffered-output-position (stream)
+  (let ((origin (gensym)) (offset (gensym)))
+    `(when (and (%otherp-wt ,stream 23) (eq (%svref ,stream 0) :fd)
+                (eq (%svref ,stream 1) :output))
+       (let ((,origin (%svref ,stream 12)))
+         (when ,origin
+           (let ((,offset (+ ,origin (the fixnum (%svref ,stream 6)))))
+             (if (consp (%svref ,stream 2))
+                 (values (floor ,offset (%file-element-octets ,stream)))
+                 ,offset)))))))
+
 (defun %file-position-generic (stream pos-spec pos-p)
   (declare (optimize (speed 3) (safety 1)))
-  (when (and (not pos-p) (%otherp stream) (= (%widetag-of stream) 23)
-             (eq (%obj-ref stream 1) :output) (eq (%obj-ref stream 0) :fd))
-    (let ((origin (%obj-ref stream 12)))
-      (when origin
-        (let ((offset (+ (the fixnum origin) (the fixnum (%obj-ref stream 6)))))
-          (return-from %file-position-generic
-            (if (consp (%obj-ref stream 2))
-                (values (floor offset (%file-element-octets stream)))
-                offset))))))
   (when (and (%otherp stream) (= (%widetag-of stream) 23)
              (eq (%obj-ref stream 11) :ub8-input) (eq (%obj-ref stream 1) :input)
              (not (%obj-ref stream 8))
@@ -2273,7 +2288,8 @@
 (defun file-position (stream &optional (pos-spec nil pos-p))
   (if pos-p
       (%string-input-position stream pos-spec t (%file-position-generic stream pos-spec t))
-      (%string-input-position stream nil nil (%file-position-generic stream nil nil))))
+      (%string-input-position stream nil nil
+        (or (%buffered-output-position stream) (%file-position-generic stream nil nil)))))
 
 (setf (compiler-macro-function 'file-position)
       (lambda (form env)
@@ -2284,7 +2300,8 @@
               (let ((s (gensym)) (p (gensym)))
                 `(let ((,s ,stream) ,@(when pos-p (list (list p pos))))
                    (%string-input-position ,s ,p ,pos-p
-                     (%file-position-generic ,s ,(when pos-p p) ,pos-p)))))
+                     ,(if pos-p `(%file-position-generic ,s ,p t)
+                          `(or (%buffered-output-position ,s) (%file-position-generic ,s nil nil)))))))
             form)))
 
 (defun file-string-length (stream obj)
