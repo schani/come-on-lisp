@@ -79,7 +79,7 @@
       :fixnum->dfloat :dfloat->fixnum :sfloat->dfloat :dfloat->sfloat
       :df-add :df-sub :df-mul :df-div :df-sqrt :df-abs :df-neg :df-cmp
       :fx-mul :fx-and :fx-ior :fx-xor :fx-not :fx-ash :obj-bits :fixnum-field :integer-range-p :matrix-rows :alloc-small-array :other-widetag-p
-      :fsinf :fcosf :alloc-sized-f64 :fsinh :flog1p :mv-save-all :mv-restore-all :structure-match)
+      :fsinf :fcosf :alloc-sized-f64 :fsinh :flog1p :mv-save-all :mv-restore-all :structure-match :imadd :iadd-shifted)
      t)
     (otherwise nil)))
 
@@ -791,6 +791,20 @@
                       (ir-insn-args insn) nil (ir-val-type dst) :fixnum
                       (ir-val-const-p dst) t (ir-val-const-val dst) value)))))))))
 
+(defun compared-real-p (value bb)
+  ;; Either successor of an ordered numeric comparison has real operands.
+  (let ((source (ir-copy-source value)))
+    (loop for child = bb then parent
+          for parent = (ir-block-idom child)
+          while (and parent (not (eq parent child)))
+          thereis (let* ((term (ir-block-last parent))
+                         (cmp (and term (eq (ir-insn-op term) :cond-br)
+                                   (ir-val-def (first (ir-insn-args term))))))
+                    (and cmp (eq (ir-insn-op cmp) :cmp-generic)
+                         (member (ir-insn-aux cmp) '(:< :> :<= :>=))
+                         (some (lambda (v) (eq source (ir-copy-source v)))
+                               (ir-insn-args cmp)))))))
+
 (defun ir-propagate-types (fn)
   "Forward dataflow type & sound integer-interval inference until fixed point."
   ;; Seed constant ranges once
@@ -904,9 +918,12 @@
                     (:div-generic
                      (let ((t0 (ir-val-type (first args)))
                            (t1 (ir-val-type (second args))))
-                       (when (and (or (eq t0 :double-float) (eq t1 :double-float))
-                                  (member t0 '(:double-float :fixnum))
-                                  (member t1 '(:double-float :fixnum)))
+                       (when (or (and (eq t0 :double-float)
+                                      (or (type-subtypep t1 :real)
+                                          (compared-real-p (second args) bb)))
+                                 (and (eq t1 :double-float)
+                                      (or (type-subtypep t0 :real)
+                                          (compared-real-p (first args) bb))))
                          (setf new-ty :double-float))))
                     (:logand-generic
                      (let ((a0 (first args)) (a1 (second args)))
@@ -2986,12 +3003,9 @@
           (setf (ir-insn-aux phi)
                 (delete-if-not (lambda (p) (member (car p) (ir-block-preds bb))) (ir-insn-aux phi))))))))
 
-(defun ir-const-fold-and-peephole (fn)
-  (let* ((nvals (ir-func-next-val-id fn))
-         (use-counts (make-array nvals :element-type '(signed-byte 64) :initial-element 0))
-         (repl (make-array nvals :initial-element nil))
-         (has-repl nil))
-    (declare (type (simple-array (signed-byte 64) (*)) use-counts))
+(defun ir-use-counts (fn)
+  (let ((counts (make-array (ir-func-next-val-id fn) :element-type '(signed-byte 64) :initial-element 0)))
+    (declare (type (simple-array (signed-byte 64) (*)) counts))
     ;; Precompute exact use counts in one O(N) pass!
     (loop for bb across (ir-func-blocks fn) do
       (loop for insn across (ir-block-insns bb) do
@@ -2999,10 +3013,45 @@
           (if (eq (ir-insn-op insn) :phi)
               (dolist (pair (ir-insn-aux insn))
                 (let ((id (ir-val-id (cdr pair))))
-                  (incf (aref use-counts id))))
+                  (incf (aref counts id))))
               (dolist (a (ir-insn-args insn))
                 (let ((id (ir-val-id a)))
-                  (incf (aref use-counts id))))))))
+                  (incf (aref counts id))))))))
+    counts))
+
+(defun ir-select-word-adds (fn)
+  (declare (optimize (speed 3) (safety 0)))
+  (let ((counts nil))
+    (loop for bb across (ir-func-blocks fn) do
+      (loop for add across (ir-block-insns bb) when (eq (ir-insn-op add) :iadd) do
+        (destructuring-bind (a b) (ir-insn-args add)
+          (dolist (v (ir-insn-args add))
+            (let* ((def (ir-val-def v)) (op (and def (ir-insn-op def))))
+              (when (and (member op '(:imul :ishl-imm :ishr-imm :iushr-imm))
+                         ;; An immediate ADD already folds the other operand.
+                         (not (let ((other (if (eq v a) b a)))
+                                (and (ir-val-const-p other)
+                                     (typep (ir-val-const-val other) '(unsigned-byte 12)))))
+                         (eq (ir-insn-block def) bb)
+                         (or (eq op :imul) (typep (ir-insn-aux def) '(unsigned-byte 6))))
+                (unless counts (setf counts (ir-use-counts fn)))
+                (when (= (aref counts (ir-val-id v)) 1)
+                  (let ((other (if (eq v a) b a)))
+                    (if (eq op :imul)
+                        (setf (ir-insn-op add) :imadd
+                              (ir-insn-args add) (append (ir-insn-args def) (list other)))
+                        (setf (ir-insn-op add) :iadd-shifted
+                              (ir-insn-args add) (cons other (ir-insn-args def))
+                              (ir-insn-aux add) (list (ecase op (:ishl-imm 0) (:iushr-imm 1) (:ishr-imm 2))
+                                                      (ir-insn-aux def)))))
+                  (return))))))))))
+
+(defun ir-const-fold-and-peephole (fn)
+  (let* ((nvals (ir-func-next-val-id fn))
+         (use-counts (ir-use-counts fn))
+         (repl (make-array nvals :initial-element nil))
+         (has-repl nil))
+    (declare (type (simple-array (signed-byte 64) (*)) use-counts))
     (thread-boolean-branches fn use-counts)
     (loop for bb across (ir-func-blocks fn) do
       (loop for insn across (ir-block-insns bb) do
@@ -4371,6 +4420,7 @@
   (ir-licm fn)
   (ir-gvn fn)
   (ir-select-integer-diamonds fn)
+  (ir-select-word-adds fn)
   (ir-dce fn)
   (ir-prove-products fn)
   (ir-sink-exit-boxes fn)

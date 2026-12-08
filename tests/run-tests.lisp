@@ -6043,6 +6043,30 @@
     (check-signals type-error (fill-part 4 1d0))
     (check-signals type-error (fill-part 1 1))))
 
+(deftest compared-real-quotients
+  (flet ((ratio (x ordered)
+           (when ordered (when (< x 0) (return-from ratio nil)))
+           (+ 1d0 (/ 3d0 x))))
+    (check= (ratio 3/2 t) 3d0)
+    (check= (ratio #c(0 1) nil) #c(1d0 -3d0))
+    (check-signals type-error (ratio #c(0 1) t))
+    (check-signals division-by-zero (ratio 0 t))))
+
+(deftest dynamic-fixnum-modulus
+  (flet ((residue (a b) (mod a b)))
+    (dolist (a (list most-negative-fixnum -17 -1 0 1 17 most-positive-fixnum))
+      (dolist (b (list 1 2 8 (ash 1 60) -1 -8 most-negative-fixnum 7))
+        (check= (residue a b) (- a (* b (floor a b))))))
+    (check-signals division-by-zero (residue 1 0))
+    (check= (residue 13/2 4) 5/2)))
+
+(deftest word-add-operands
+  (flet ((combine (a b c)
+           (declare (type (signed-byte 25) a b c))
+           (list (+ (* a b) c) (+ c (ash b -3)) (+ (ash a 4) c))))
+    (check= (combine -21 19 -3) '(-402 -1 -339))
+    (check= (combine 21 -19 3) '(-396 0 339))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
