@@ -696,6 +696,11 @@
   (let ((side 0))
     (check= (array-total-size (make-array '(0 4) :initial-element (incf side))) 0)
     (check= side 1))
+  (let ((inputs (vector (make-array nil) (make-array 4 :fill-pointer 1) (make-array '(2 0 3)))))
+    (check= (map 'list #'array-rank inputs) '(0 1 3))
+    (check= (array-dimension (aref inputs 1) 0) 4)
+    (check= (array-dimension (aref inputs 2) 1) 0)
+    (check (handler-case (progn (array-dimension (aref inputs 0) 0) nil) (type-error () t))))
   #+col
   (let ((fn (compile nil '(lambda () (1+ (array-rank (make-array '(2 . 3))))))))
     (check (handler-case (progn (funcall fn) nil) (type-error () t))))

@@ -707,18 +707,20 @@
 ;;; ============================================================================
 
 (defun array-rank (array)
-  (unless (arrayp array) (%type-error array 'array))
-  (if (= (%widetag-of array) 20)
-      (%hdr-data array)
-      1))
+  (cond ((%otherp-wt array 20) (%hdr-data array))
+        ((arrayp array) 1)
+        (t (%type-error array 'array))))
 
 (defun array-dimension (array axis)
-  (unless (arrayp array) (%type-error array 'array))
-  (let ((rank (array-rank array)))
-    (unless (and (fixnump axis) (>= axis 0) (< axis rank))
+  (let* ((headerp (%otherp-wt array 20))
+         (rank (cond (headerp (%hdr-data array))
+                     ((arrayp array) 1)
+                     (t (%type-error array 'array)))))
+    (declare (fixnum rank))
+    (unless (and (fixnump axis) (<= 0 (the fixnum axis)) (< (the fixnum axis) rank))
       (%type-error axis `(integer 0 (,rank))))
-    (if (= (%widetag-of array) 20)
-        (%obj-ref array (+ 5 axis))
+    (if headerp
+        (%obj-ref array (+ 5 (the fixnum axis)))
         (%hdr-data array))))
 
 (defun array-dimensions (array)
