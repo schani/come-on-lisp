@@ -4908,6 +4908,207 @@
            (col-comp::phi-edge-key (col-comp::%make-ir-block a nil) (col-comp::%make-ir-block b nil))))
     (check (not (equal (key 0 #x1000002) (key 1 2))))))
 
+(deftest generic-array-index-and-element-checks
+  (let ((read (compile nil '(lambda (v i) (aref v i))))
+        (write (compile nil '(lambda (v i x) (setf (aref v i) x))))
+        (push-one (compile nil '(lambda (v x) (vector-push x v))))
+        (extend (compile nil '(lambda (v x) (vector-push-extend x v)))))
+    (dolist (type '(t base-char character (unsigned-byte 8) (unsigned-byte 32)
+                    (signed-byte 64) double-float))
+      (let* ((v (make-array 3 :element-type type))
+             (x (aref v 0)))
+        (dolist (i '(-1 3))
+          (check (handler-case (progn (funcall read v i) nil) (error () t)))
+          (check (handler-case (progn (funcall write v i x) nil) (error () t))))))
+    (dolist (width '(1 8 32 64))
+      (let ((v (make-array 3 :element-type (list 'unsigned-byte width)
+                            :initial-element 1 :fill-pointer 1)))
+        (dolist (x (list -1 (ash 1 width) :invalid))
+          (check (handler-case (progn (funcall write v 1 x) nil) (type-error () t)))
+          (check (handler-case (progn (funcall push-one v x) nil) (type-error () t)))
+          (check (handler-case (progn (funcall extend v x) nil) (type-error () t)))
+          (check= (aref v 1) 1)
+          #+col (check= (fill-pointer v) 1)
+          (setf (fill-pointer v) 1))))))
+
+(deftest checked-svset-with-live-spills
+  (let* ((vars (loop repeat 64 collect (gensym)))
+         (fn (compile nil `(lambda (v items)
+                             (let* ,(loop for var in vars for i from 0
+                                          collect `(,var (aref items ,i)))
+                               (setf (svref v ,(nth 55 vars)) ,(nth 50 vars))
+                               (list ,@vars)))))
+         (v (vector nil nil))
+         (items (make-array 64 :initial-element :value)))
+    (setf (aref items 55) 1)
+    (check= (funcall fn v items) (coerce items 'list))
+    (check-equalp v #(nil :value))))
+
+#+col
+(deftest fasl-truncation
+  (flet ((reader (bytes)
+           (col-comp::make-fasl-reader
+            :bytes (coerce bytes '(simple-array (unsigned-byte 8) (*)))
+            :len (length bytes))))
+    (dolist (bytes '(() (2 1) (9 0 0 0 0 2 0 0 0 65)
+                     (10 0 0 0 0 1 0 0 0 65)
+                     (20 0 0 0 0 0 0 0 0 0 8 0 0 0)))
+      (check (handler-case (progn (col-comp::fr-read-obj (reader bytes)) nil)
+               (error () t)))))
+  (let ((path "/tmp/col-test-missing-fasl-end"))
+    (unwind-protect
+         (progn
+           (with-open-file (out path :element-type '(unsigned-byte 8)
+                                :direction :output :if-exists :supersede)
+             (map nil (lambda (ch) (write-byte (char-code ch) out)) "COLFASL1"))
+           (check (handler-case (progn (col-comp::jit-load-fasl path) nil) (error () t))))
+      (delete-file path))))
+
+#+col
+(deftest buffered-utf8-scalar-limits
+  (let ((path "/tmp/col-test-utf8-scalar-limits")
+        (octets '(#xc0 #xaf #xe0 #x9f #xbf #xed #xa0 #x80
+                  #xf0 #x8f #xbf #xbf #xf5 #x80 #x80 #x80
+                  #xf4 #x8f #xbf #xbf 65 66 67 68 69 70 71 72)))
+    (unwind-protect
+         (progn
+           (with-open-file (out path :element-type '(unsigned-byte 8)
+                                :direction :output :if-exists :supersede)
+             (dolist (b octets) (write-byte b out)))
+           (dolist (mode '(:char :sequence :line))
+             (with-open-file (in path)
+               (let ((s (ecase mode
+                          (:char (coerce (loop for c = (read-char in nil) while c collect c) 'string))
+                          (:sequence (let ((buf (make-string 32)))
+                                       (subseq buf 0 (read-sequence buf in))))
+                          (:line (read-line in)))))
+                 (check= (map 'list #'char-code s)
+                         '(192 224 237 240 245 #x10ffff 65 66 67 68 69 70 71 72))))))
+      (delete-file path))))
+
+#+col
+(deftest grouped-special-binding-guard
+  (let ((pad (make-symbol "PADDING")) (lo 0) (hi 32769))
+    (labels ((fits (n grouped)
+               (handler-case
+                   (progv (make-list n :initial-element pad) nil
+                     (when grouped
+                       (let ((*test-bind-a* :inner) (*test-bind-b* :inner))
+                         (declare (special *test-bind-a* *test-bind-b*))
+                         (symbol-value '*test-bind-b*)))
+                     t)
+                 (storage-condition () nil))))
+      (loop while (> (- hi lo) 1) for mid = (floor (+ lo hi) 2)
+            do (if (fits mid nil) (setq lo mid) (setq hi mid)))
+      (check (not (fits (1- lo) t)))
+      (check (not (boundp '*test-bind-a*)))
+      (check (not (boundp '*test-bind-b*))))))
+
+(deftest global-notinline-compiler-macro
+  (let ((name (gensym)))
+    (setf (symbol-function name) (lambda () :function)
+          (compiler-macro-function name) (lambda (form env) (declare (ignore form env)) :macro))
+    (unwind-protect
+         (progn
+           (eval `(declaim (notinline ,name)))
+           (check= (funcall (compile nil `(lambda () (,name)))) :function)
+           #+col
+           (progn
+             (proclaim `(inline ,name))
+             (proclaim `(notinline ,name))
+             (check= (funcall (compile nil `(lambda () (,name)))) :function)))
+      (setf (compiler-macro-function name) nil)
+      (fmakunbound name))))
+
+#+col
+(deftest genesis-compound-literals
+  (let* ((img (col-comp::make-genesis-image))
+         (cell (list :a)) (vec (vector cell cell))
+         (bits (make-array 4 :element-type 'bit :fill-pointer 1 :initial-element 1)))
+    (labels ((dump (x) (col-comp::genesis-dump-literal img x))
+             (word (ptr off)
+               (col-comp::genesis-read-u64-at (col-comp::genesis-image-heap img)
+                 (+ (- (logandc2 ptr 15) col-comp::+genesis-heap-base+) off))))
+      (setf (cdr cell) vec)
+      (let ((v (dump vec)))
+        (check= (word v 8) (word v 16))
+        (check= (word (word v 8) 8) v))
+      (let* ((base (vector nil)) (a (make-array 1 :displaced-to base))
+             (b (make-array 1 :displaced-to a)))
+        (setf (aref base 0) b)
+        (check= (word (dump a) 8) (dump base))
+        (check= (word (dump b) 8) (dump base))
+        (check= (word (dump b) 32) (dump a)))
+      (let ((hdr (dump bits)))
+        (check= (word hdr 0) (col-abi:make-hdr col-abi:+wt-array-header+ 1))
+        (check= (word hdr 16) (col-abi:box-fixnum 1))
+        (check= (word hdr 48) (col-abi:box-fixnum 4))
+        (check= (word (word hdr 8) 8) 15))
+      (let ((a (dump (make-string 1 :element-type 'base-char :initial-element #\A)))
+            (b (dump (make-string 1 :element-type 'character :initial-element #\A))))
+        (check (/= a b))
+        (check= (word b 0) (col-abi:make-hdr col-abi:+wt-simple-string+ 1))))))
+
+#+col
+(deftest ieee-literal-bits
+  (dolist (bits '(#x8000000000000000 #x7ff0000000000000 #xfff8000000001234))
+    (let ((d (%alloc-vec 4 1 8)))
+      (%raw-u32-set d 0 (ldb (byte 32 0) bits))
+      (%raw-u32-set d 1 (ldb (byte 32 32) bits))
+      (check= (col-comp::double-to-ieee64 d) bits)))
+  (dolist (bits '(#x7f800000 #xffc01234))
+    (let ((v (make-array 1 :element-type 'single-float)))
+      (%raw-u32-set v 0 bits)
+      (check= (col-comp::single-to-ieee32 (%raw-f32-ref v 0)) bits))))
+
+#+col
+(deftest sys-halfword-load-width
+  (dolist (entry '((0 #x79400020) (2 #x79400420) (-1 #x785ff020)))
+    (let ((buf (col-asm:make-asm-buf)))
+      (col-rt::emit-load-mem-off buf 0 1 (first entry) nil 2 :u16)
+      (check= (col-asm:asm-pos buf) 4)
+      (check= (aref (col-asm::asm-buf-words buf) 0) (second entry)))))
+
+#+col
+(deftest bootstrap-place-semantics
+  (let ((col-comp::*compile-macros* (make-hash-table)))
+    (col-comp::install-bootstrap-macros)
+    (flet ((expand (form) (funcall (gethash (car form) col-comp::*compile-macros*) form nil)))
+      (check (eval (expand '(cond (t)))))
+      (check= (eval `(let ((v (vector 10 20)) (i -1))
+                       ,(expand '(incf (aref v (incf i))))
+                       (list (aref v 0) (aref v 1) i))) '(11 20 0))
+      (check= (eval `(let ((q (list nil)) (n 0))
+                       (list ,(expand '(setf (car q) (incf n))) q n))) '(1 (1) 1)))))
+
+#+col
+(deftest weak-disassembly-cache
+  (check= (col:hash-table-weakness col-comp::*jit-code-bytes*) :key)
+  (let* ((col-comp::*jit-code-bytes* (make-hash-table :test 'eq :weakness :key))
+         (live (compile nil '(lambda () :live))))
+    (dotimes (i 16) (compile nil `(lambda () ,i)))
+    (gc :full t)
+    (check (gethash (%obj-ref live 1) col-comp::*jit-code-bytes*))
+    (check= (hash-table-count col-comp::*jit-code-bytes*) 1)))
+
+#+col
+(deftest macho-multipage-imports
+  (let* ((imports (make-list 2049 :initial-element "_exit"))
+         (fixups (col-comp::build-chained-fixups imports 16384)))
+    (check= (aref fixups 56) 26)
+    (check= (aref fixups 76) 2)
+    (check= (subseq (coerce fixups 'list) 78 82) '(0 0 0 0))
+    (let ((path "/tmp/col-test-multipage-imports"))
+      (unwind-protect
+           (let ((layout (col-comp::write-macho-executable path #() #() imports 0)))
+             (with-open-file (in path :element-type '(unsigned-byte 8))
+               (file-position in (+ (getf layout :got-off) (* 2046 8)))
+               (dotimes (i 3)
+                 (let ((word 0))
+                   (dotimes (b 8) (incf word (ash (read-byte in) (* b 8))))
+                   (check= (ldb (byte 12 51) word) (if (zerop i) 2 0))))))
+        (when (probe-file path) (delete-file path))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

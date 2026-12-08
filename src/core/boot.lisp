@@ -1157,6 +1157,8 @@
                    (and (boundp '*col-struct-info*) (gethash s *col-struct-info*)))
            (error "~S already names a type" s))
          (setf (get s '%declaration-name) t)))
+      ((member head '(inline notinline))
+       (eval (list 'declaim decl-spec)))
       ((eq head 'special)
        (dolist (s (cdr decl-spec))
          (unless (symbolp s) (%type-error s 'symbol))

@@ -10,7 +10,7 @@
 (defvar *compile-symbol-macros* (make-hash-table :test 'eq))
 (defvar *compile-specials* (make-hash-table :test 'eq))
 (defvar *compile-constants* (make-hash-table :test 'eq))
-(defvar *compile-inline-fns* (make-hash-table :test 'eq))
+(defvar *compile-notinline* (list nil)) ; shared cell holding proclaimed function names
 (defvar *compile-inlines* (make-hash-table :test 'eq))      ; sym -> lambda-expr
 (defvar *compile-known-fns* (make-hash-table :test 'eq))    ; sym -> (min-args . max-args)
 (defvar *compile-setf-expanders* (make-hash-table :test 'eq))
@@ -255,7 +255,7 @@
   (tagbodies nil)   ; list of tagbody-binding
   (specials nil)    ; list of symbols declared special in scope
   (types nil)       ; alist (sym . compiler-type)
-  (notinline (gethash :notinline-names *compile-inline-fns*))
+  (notinline (car *compile-notinline*))   ; list of function names declared notinline in scope
   (speed 2)
   (safety 1)
   (debug 1)

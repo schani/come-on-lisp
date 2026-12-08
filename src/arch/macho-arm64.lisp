@@ -223,8 +223,9 @@
     (let* ((starts-off 32)
            ;; dyld_chained_starts_in_image: 4 (seg_count=5) + 5*4 (seg_info_offset) = 24 bytes
            (seg2-starts-rel 24)
-           ;; dyld_chained_starts_in_segment: 24 bytes (1 page)
-           (imports-off (macho-align (+ starts-off seg2-starts-rel 24) 8))
+           (pages (ceiling (* n 8) +macho-page-size+))
+           (starts-size (+ 22 (* pages 2)))
+           (imports-off (macho-align (+ starts-off seg2-starts-rel starts-size) 8))
            (symbols-off (macho-align (+ imports-off (* n 4)) 4))
            (total-size  (macho-align (+ symbols-off sym-pos) 8))
            (blob (make-array total-size :element-type '(unsigned-byte 8) :initial-element 0)))
@@ -245,13 +246,12 @@
       (mb-put-u32-le blob (+ starts-off 20) 0)              ; seg 4 __LINKEDIT
       ;; 3. dyld_chained_starts_in_segment for __DATA_CONST
       (let ((p (+ starts-off seg2-starts-rel)))
-        (mb-put-u32-le blob (+ p 0)  24)                    ; size
+        (mb-put-u32-le blob (+ p 0)  starts-size)                    ; size
         (mb-put-u16-le blob (+ p 4)  +macho-page-size+)     ; page_size = 16384
         (mb-put-u16-le blob (+ p 6)  6)                     ; DYLD_CHAINED_PTR_64_OFFSET
         (mb-put-u64-le blob (+ p 8)  data-const-fileoff)    ; segment_offset
         (mb-put-u32-le blob (+ p 16) 0)                     ; max_valid_pointer
-        (mb-put-u16-le blob (+ p 20) (if (> n 0) 1 0))      ; page_count
-        (mb-put-u16-le blob (+ p 22) 0))                    ; page_start[0] = 0
+        (mb-put-u16-le blob (+ p 20) pages))               ; every page starts at slot zero
       ;; 4. dyld_chained_import[n]: lib_ordinal=1 (bits 0..7), weak=0 (bit 8), name_offset (bits 9..31)
       (dotimes (i n)
         (let ((imp (logior 1 (ash (aref sym-offsets i) 9))))
@@ -582,7 +582,7 @@
     ;; ---- Populate __DATA_CONST,__got chained bind pointers ----
     (let ((n (length imports)))
       (dotimes (i n)
-        (let* ((next (if (< i (1- n)) 2 0)) ; stride=4 bytes => +8 bytes = 2
+        (let* ((next (if (and (< i (1- n)) (not (zerop (mod (* (1+ i) 8) +macho-page-size+)))) 2 0)) ; stride=4 bytes => +8 bytes = 2
                ;; bind=1 (bit 63), next (bits 51..62), ordinal=i (bits 0..23)
                (val (logior (ash 1 63) (ash next 51) i)))
           (mb-put-u64-le img (+ got-off (* i 8)) val))))
