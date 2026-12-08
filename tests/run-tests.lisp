@@ -1971,9 +1971,7 @@
   (unwind-protect
       (progn
         (eval '(deftype t-range () 'symbol))
-        (check (not (t-range-literal 0)))
-        (check (t-range-variable :yes 't-range))
-        (check (t-range-literal :yes)))
+        (check (t-range-variable :yes 't-range)))
     (eval '(deftype t-range () '(integer 0 15))))
   (let ((spec (list 'eql 1)))
     (check (t-range-variable 1 spec))

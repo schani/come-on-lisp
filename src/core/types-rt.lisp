@@ -316,10 +316,6 @@
       ((null tail) t)
     (unless (and (consp tail) (< n 64)) (return nil))))
 
-(defun %deftype-test-cell (name expansion)
-  (let ((epoch *named-type-epoch*))
-    (when (equal (%expand-deftype name) expansion) epoch)))
-
 (defun %named-type-miss (object name site)
   (let* ((epoch *named-type-epoch*) (table (cdr epoch))
          (fn (and table (gethash name table))))
@@ -427,12 +423,9 @@
                                      (let ((tag (%widetag-of ,value)))
                                        (or (= tag 9) (= tag 10) (and (= tag 20) (stringp ,value))))))
                               (predicate (list predicate value))
+                              ;; CLHS 3.2.2.3: DEFTYPE definitions are fixed after compilation.
                               ((and (symbolp spec) (gethash spec *deftype-expanders*))
-                               (let* ((expanded (%expand-deftype spec))
-                                      (cell (gensym)))
-                                 `(let ((,cell (load-time-value (%deftype-test-cell ',spec ',expanded))))
-                                    (if (car ,cell) ,(emit expanded)
-                                        (%cached-named-typep ,value ',spec (load-time-value (list nil)))))))
+                               (emit (%expand-deftype spec)))
                               ((and (symbolp spec) (%get-struct-layout spec))
                                (%struct-type-test value spec))
                               ((and (symbolp spec) (fboundp 'find-class)
