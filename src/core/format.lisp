@@ -1402,6 +1402,17 @@
     out))
 
 (defun %fmt-expand-single-piece (control args)
+  (when (and args (null (cdr args)) (<= 3 (length control) 4)
+             (char= (char control 0) #\~)
+             (char-equal (char control (1- (length control))) #\R)
+             (every #'digit-char-p (subseq control 1 (1- (length control)))))
+    (let ((base (parse-integer control :start 1 :end (1- (length control))))
+          (arg (gensym)))
+      (when (<= 2 base 36)
+        (return-from %fmt-expand-single-piece
+          `(let ((,arg ,(car args)))
+             (if (%fixnump ,arg) (%rt-call 125 ,arg ,base)
+                 (%format-literal nil ,control ,arg)))))))
   (when (and args (null (cdr args)) (string-equal control "~A"))
     (let ((arg (gensym)))
       (return-from %fmt-expand-single-piece

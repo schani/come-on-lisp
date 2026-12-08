@@ -710,6 +710,10 @@
            (return-from ,mode (values q (if doublep r (%dfloat-to-sfloat r)))))))))
 
 (defun truncate (number &optional (divisor 1))
+  (when (and (eq divisor 1) (floatp number))
+    (let ((d (%to-double number)))
+      (when (<= #x43d00000 (%fixnum-logand (%raw-u32-ref d 1) #x7fffffff) #x7fefffff)
+        (return-from truncate (values (%rt-call 13 d) (if (double-float-p number) 0d0 0f0))))))
   (%round-unit-float number divisor truncate)
   (unless (realp number) (%type-error number 'real))
   (unless (realp divisor) (%type-error divisor 'real))
@@ -849,6 +853,18 @@
              (if (< divisor 0) (< r 0) (> r 0)))
         (values (+ q 1) (- r divisor))
         (values q r))))
+
+(defmacro %round-quotient-primary (numerator divisor)
+  ;; With a power-of-two divisor the low bits give the Euclidean
+  ;; remainder, including for negative numerators.
+  (let ((n (gensym)) (q (gensym)) (r (gensym))
+        (shift (1- (integer-length divisor))) (half (ash divisor -1)))
+    `(let ((,n ,numerator))
+       (if (%fixnump ,n)
+           (let ((,q (%fixnum-ash ,n ,(- shift))) (,r (%fixnum-logand ,n ,(1- divisor))))
+             (if (or (> ,r ,half) (and (eq ,r ,half) (eq (%fixnum-logand ,q 1) 1)))
+                 (1+ ,q) ,q))
+           (locally (declare (notinline round)) (round (/ ,n ,divisor)))))))
 
 (defun round (number &optional (divisor 1))
   (when (and (fixnump number) (fixnump divisor) (> (the fixnum divisor) 0))
@@ -1141,7 +1157,13 @@
            (shift (- (if (= e 0) 1074 (- 1075 e)) zeros)))
       (cond ((<= shift 0) 1) ((< shift 62) (%fixnum-ash 1 shift)) (t (ash 1 shift))))))
 
+(defun %add-rational-double (a f)
+  (or (%rt-call 322 a f) (%add2 a (rational f))))
+
 (defun rational (x)
+  (when (double-float-p x)
+    (let ((r (%rt-call 322 0 x)))
+      (when r (return-from rational r))))
   (cond
     ((rationalp x) x)
     ((floatp x)
@@ -1263,7 +1285,7 @@
   (when (fixnump n)
     (when (< (the fixnum n) 0) (%type-error n '(integer 0 *)))
     (return-from isqrt (%isqrt-fixnum n)))
-  (unless (and (bignump n) (plusp n))
+  (unless (and (bignump n) (< (the fixnum (%hdr-data n)) #x8000000000000))
     (%type-error n '(integer 0 *)))
   (when (bignump n)
     (let ((root (%rt-call 130 n)))
@@ -1283,6 +1305,8 @@
             form)))
 
 (defun sqrt (z)
+  (when (and (bignump z) (< (the fixnum (%hdr-data z)) #x8000000000000))
+    (return-from sqrt (%rt-call 323 z)))
   (unless (numberp z) (%type-error z 'number))
   (cond
     ((double-float-p z)
@@ -1718,6 +1742,21 @@
       -1))
 
 (defun %masked-multiply-add-compiler-macro (form env)
+  (when (and (= (length form) 3) (not (assoc 'truncate (caddr env))))
+    (let* ((left (second form)) (right (third form))
+           (mask (if (integerp left) left right)) (arg (if (integerp left) right left)))
+      (when (and (typep mask '(integer 0 #x3fffffffffffffff))
+                 (consp arg) (eq (car arg) 'truncate) (= (length arg) 2))
+        (let ((x (gensym)) (hi (gensym)))
+          (return-from %masked-multiply-add-compiler-macro
+            `(let ((,x ,(second arg)))
+               (if (and (%otherp ,x) (eq (%widetag-of ,x) 4))
+                   (let ((,hi (%fixnum-logand (%raw-u32-ref ,x 1) #x7fffffff)))
+                     ;; The spacing between finite values clears every masked bit.
+                     (if (and (>= (the fixnum ,hi) ,(ash (+ 1075 (integer-length mask)) 20))
+                              (< (the fixnum ,hi) #x7ff00000))
+                         0 (logand ,mask (truncate (the double-float ,x) 1))))
+                   (logand ,mask (truncate ,x 1)))))))))
   (let* ((sum (third form))
          (product (and (consp sum) (second sum)))
          (addend (and (consp sum) (third sum))))
@@ -1776,54 +1815,29 @@
               `(logtest ,(third form) ,(ash 1 index))
               form))))
 
+(defun %integer-length-compiler-macro (form env)
+  (let ((arg (second form)))
+    (if (and (= (length form) 2) (consp arg) (eq (car arg) 'ash)
+             (= (length arg) 3) (not (assoc 'ash (caddr env))))
+        (let ((n (gensym)) (k (gensym)))
+          `(let ((,n ,(second arg)) (,k ,(third arg)))
+             (if (and (%fixnump ,n) (%fixnump ,k) (<= 0 (the fixnum ,k)) (<= (the fixnum ,k) #xffffc0))
+                 (if (eq ,n 0) 0 (the fixnum (+ (%fixnum-integer-length ,n) (the fixnum ,k))))
+                 (locally (declare (notinline integer-length)) (integer-length (ash ,n ,k))))))
+        form)))
+
 (defun integer-length (integer)
   (cond
     ((fixnump integer)
      (%fixnum-integer-length integer))
-    ((bignump integer)
-     (locally
-         (declare (optimize (speed 3) (safety 0)))
-       (let* ((header (%hdr-data integer))
-              (words (* 2 (%fixnum-logand header #x7FFFFFFFFFFFF)))
-              (i (1- words))
-              (top (%raw-u32-ref integer i)))
-         (declare (fixnum header words i top))
-         (when (eq top 0)
-           (decf i)
-           (setq top (%raw-u32-ref integer i)))
-         (let ((bits (+ (* i 32) (%fixnum-integer-length top))))
-           ;; INTEGER-LENGTH of a negative integer uses its complement,
-           ;; whose magnitude is one less. Only powers of two lose a bit.
-           (if (and (>= header #x8000000000000)
-                    (eq (%fixnum-logand top (1- top)) 0)
-                    (do ((j 0 (1+ j))) ((>= j i) t)
-                      (declare (fixnum j))
-                      (unless (eq (%raw-u32-ref integer j) 0) (return nil))))
-               (1- (the fixnum bits)) bits)))))
+    ((bignump integer) (%rt-call 324 integer))
     (t (%type-error integer 'integer))))
+
+(setf (compiler-macro-function 'integer-length) #'%integer-length-compiler-macro)
 
 (defun logcount (integer)
   (unless (integerp integer) (%type-error integer 'integer))
-  (locally
-      (declare (optimize (speed 3) (safety 0)))
-    (if (fixnump integer)
-        (let ((v (if (< (the fixnum integer) 0) (%fixnum-lognot integer) integer))
-              (cnt 0))
-          (declare (type fixnum v cnt))
-          (tagbody
-           lp
-             (when (= v 0) (return-from logcount cnt))
-             (setq v (%fixnum-logand v (- v 1)))
-             (setq cnt (+ cnt 1))
-             (go lp)))
-        (let ((v (if (< integer 0) (lognot integer) integer))
-              (cnt 0))
-          (tagbody
-           lp
-             (when (= v 0) (return-from logcount cnt))
-             (setq v (logand v (- v 1)))
-             (setq cnt (+ cnt 1))
-             (go lp))))))
+  (%rt-call 320 integer))
 
 (defun %logcount-compiler-macro (form env)
   (let ((arg (second form)))
