@@ -25,6 +25,7 @@
 (defsysvar g-from-end  8)
 (defsysvar g-space-size 8)
 (defsysvar g-free-ptr  8)
+(defsysvar g-allocation-start 8)
 
 ;; The nursery occupies the high end of from-space. Minor collections copy
 ;; survivors into the gap above the old generation. Major collections copy
@@ -97,6 +98,7 @@
       (gset g-from-base fb)
       (gset g-from-end (+ fb sz))
       (gset g-nursery-target (* 4 1024 1024))
+      (gset g-allocation-start fb)
       (set-u64 th +th-alloc-ptr+ fb)
       (set-u64 th +th-alloc-end+ (+ fb sz))
       (gset g-heap-alloc-ptr fb)
@@ -584,6 +586,7 @@
       (set-u64 reg-save (* 24 8) (call gc-evac (u64 reg-save (* 24 8)))))))
 
 (defsysfun gc-set-allocation (th start end)
+  (gset g-allocation-start start)
   (set-u64 th +th-alloc-ptr+ start)
   (set-u64 th +th-alloc-end+ end)
   (gset g-heap-alloc-ptr start)
@@ -678,7 +681,7 @@
       (gset g-dirty-count 0))
     (set-u64 th +th-alloc-bytes+
              (+ (u64 th +th-alloc-bytes+)
-                (- (u64 th +th-alloc-ptr+) (if (gref g-nursery) (gref g-nursery) base))))
+                (- (u64 th +th-alloc-ptr+) (gref g-allocation-start))))
     (gset g-nursery 0)
     (gset g-free-ptr dest)
     (call gc-evac-all-roots th reg-save reg-mask)

@@ -1112,8 +1112,7 @@
          (when (and (%otherp ,rt) (= (%widetag-of ,rt) 24)
                     (%fixnump ,base) (<= 2 (the fixnum ,base)) (<= (the fixnum ,base) 36))
            (%rt-call 428 ,s (%svref ,rt 1) #(:constituent :whitespace :terminating)
-                     (%fixnum-logior (%fixnum-ash ,base 1) (if ,preserve-whitespace 1 0))
-                     nil))))))
+                     (%fixnum-logior (%fixnum-ash ,base 1) (if ,preserve-whitespace 1 0))))))))
 
 (defun %read-stream (input-stream eof-error-p eof-value recursive-p preserve-whitespace)
   (let ((s (%resolve-in-stream input-stream))
@@ -1130,9 +1129,10 @@
               (*%read-labels* nil)
               (*%read-placeholders-used* nil))
           (multiple-value-bind (obj eof) (%read-object s eof-error-p eof-value)
+            (when eof (return-from %read-stream eof-value))
             (when (and *%read-placeholders-used* *%read-labels*)
               (setq obj (%patch-read-placeholders obj)))
-            (unless (or preserve-whitespace eof)
+            (unless preserve-whitespace
               (%maybe-consume-trailing-ws s))
             obj)))))
 

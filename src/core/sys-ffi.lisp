@@ -108,8 +108,30 @@
 (defun col::fd-read (fd buf start count)
   (%rt-call 39 fd buf start count))
 
+(defun %array-byte-storage (array &optional copy-bits)
+  (let ((size (array-total-size array)))
+    (multiple-value-bind (data start) (%array-span-storage array 0 size)
+      (let ((width (%simple-vector-element-width data)))
+        (cond (width (values data (* start width) (* size width)))
+              ((simple-bit-vector-p data)
+               (when (and copy-bits (logtest 7 (logior start size)))
+                 (return-from %array-byte-storage
+                   (values (%rt-call 392 data start size) 0 (ceiling size 8))))
+               (unless (zerop (mod start 8))
+                 (error "A bit-array SAP requires a byte-aligned displacement."))
+               (values data (floor start 8) (ceiling size 8)))
+              (t (error "Unsupported foreign array storage: ~S" array)))))))
+
+(defun %array-byte-range (array offset length)
+  (multiple-value-bind (data start size) (%array-byte-storage array t)
+    (unless (and (typep offset 'unsigned-byte) (typep length 'unsigned-byte)
+                 (<= (+ offset length) size))
+      (error "Byte range exceeds the array's storage."))
+    (values data (+ start offset))))
+
 (defun col::fd-write (fd buf start count)
-  (%rt-call 40 fd buf start count))
+  (multiple-value-bind (data offset) (%array-byte-range buf start count)
+    (%rt-call 40 fd data offset count)))
 
 (defun col::fd-lseek (fd offset whence)
   (%rt-call 41 fd offset whence))
@@ -142,9 +164,13 @@
 (defun col::null-sap-p (sap) (and (%sap-p sap) (= (%rt-call 88 sap) 0)))
 (defun col::sap+ (sap offset) (%rt-call 87 (+ (%rt-call 88 sap) offset)))
 (defun col::sap= (a b) (and (%sap-p a) (%sap-p b) (= (%rt-call 88 a) (%rt-call 88 b))))
-(defun col::vector-sap (vec) (%rt-call 108 vec))
+(defun col::vector-sap (vec)
+  (multiple-value-bind (data offset) (%array-byte-storage vec)
+    (%rt-call 108 data offset)))
+
 (defun col::copy-array-to-sap (dst-sap array byte-offset byte-length)
-  (%rt-call 109 dst-sap array byte-offset byte-length))
+  (multiple-value-bind (data offset) (%array-byte-range array byte-offset byte-length)
+    (%rt-call 109 dst-sap data offset byte-length)))
 
 (defun col::dlopen (path &optional (flags 2)) ; RTLD_NOW = 2 on macOS
   (%rt-call 81 (when path (namestring path)) flags))
@@ -215,12 +241,6 @@
     (%raw-u32-set vec w lo)
     (%raw-u32-set vec (+ w 1) hi)))
 
-(defun col::%ffi-copy-u64 (dst dst-idx src src-idx)
-  (let ((dw (* dst-idx 2))
-        (sw (* src-idx 2)))
-    (%raw-u32-set dst dw (%raw-u32-ref src sw))
-    (%raw-u32-set dst (+ dw 1) (%raw-u32-ref src (+ sw 1)))))
-
 (defun col::%ffi-encode-arg-u64 (type val)
   "Encode Lisp VAL as raw 64-bit integer/bit-pattern for ARM64 AAPCS64 register/stack slot."
   (case type
@@ -245,68 +265,57 @@
        ((integerp val) (logand val #xFFFFFFFFFFFFFFFF))
        (t (error "FFI-CALL: cannot marshal ~S as ~S" val type))))))
 
+(defun col::%ffi-stack-width (type)
+  (case type
+    ((:unsigned-char :uchar :uint8 :char :signed-char :int8) 1)
+    ((:unsigned-short :ushort :uint16 :short :int16) 2)
+    ((:unsigned-int :uint :uint32 :int :int32 :float) 4)
+    (otherwise 8)))
+
+(defun col::%ffi-arguments (types fixed-args function)
+  ;; Apple arm64 packs fixed spills at natural alignment. Variadic slots are words.
+  (let ((ngp 0) (nfp 0) (bytes 0) (index 0))
+    (dolist (type types bytes)
+      (let* ((vararg (and fixed-args (>= index fixed-args)))
+             (type (if (and vararg (eq type :float)) :double type))
+             (fp (member type '(:float :double))))
+        (cond ((and (not vararg) fp (< nfp 8))
+               (when function (funcall function type :fp nfp 8))
+               (incf nfp))
+              ((and (not vararg) (not fp) (< ngp 8))
+               (when function (funcall function type :gp ngp 8))
+               (incf ngp))
+              (t
+               (let* ((width (if vararg 8 (col::%ffi-stack-width type)))
+                      (offset (logand (+ bytes (1- width)) (- width))))
+                 (when function (funcall function type :stack offset width))
+                 (setq bytes (+ offset width))))))
+      (incf index))))
+
 (defun col::ffi-call (fn-sap ret-type arg-types arg-values &key fixed-args)
-  "Call foreign function at FN-SAP with ARM64 AAPCS64 + Apple Darwin varargs ABI.
-   When FIXED-ARGS is non-nil (an integer), arguments at index >= FIXED-ARGS are
-   passed on the stack (Apple Silicon Darwin variadic ABI), with :float promoted to :double."
-  (let ((gp (%alloc-vec 15 8 8))  ; WT_VEC_U64
-        (fp (%alloc-vec 15 8 8))
-        (stk (%alloc-vec 15 32 8))
-        (ngp 0)
-        (nfp 0)
-        (nstk 0)
-        (idx 0)
-        (tcur arg-types)
-        (vcur arg-values))
-    (tagbody
-     lp
-       (when (null tcur) (go dn))
-       (let* ((ty (car tcur))
-              (val (car vcur))
-              (vararg-p (and fixed-args (>= idx fixed-args)))
-              (eff-ty (if (and vararg-p (eq ty :float)) :double ty))
-              (is-double (eq eff-ty :double))
-              (is-fp (or (eq eff-ty :float) is-double)))
-         (cond
-           (vararg-p
-            ;; Apple Darwin ARM64 ABI: ALL variadic args go on the stack (8-byte slots)
-            (if is-double
-                (%raw-f64-set stk nstk (%to-double val))
-                (col::%ffi-set-u64 stk nstk (col::%ffi-encode-arg-u64 eff-ty val)))
-            (setq nstk (+ nstk 1)))
-           (is-fp
-            (if (< nfp 8)
-                (progn
-                  (if is-double
-                      (%raw-f64-set fp nfp (%to-double val))
-                      (col::%ffi-set-u64 fp nfp (col::%ffi-encode-arg-u64 eff-ty val)))
-                  (setq nfp (+ nfp 1)))
-                (progn
-                  (if is-double
-                      (%raw-f64-set stk nstk (%to-double val))
-                      (col::%ffi-set-u64 stk nstk (col::%ffi-encode-arg-u64 eff-ty val)))
-                  (setq nstk (+ nstk 1)))))
-           (t
-            (let ((raw (col::%ffi-encode-arg-u64 eff-ty val)))
-              (if (< ngp 8)
-                  (progn
-                    (col::%ffi-set-u64 gp ngp raw)
-                    (setq ngp (+ ngp 1)))
-                  (progn
-                    (col::%ffi-set-u64 stk nstk raw)
-                    (setq nstk (+ nstk 1))))))))
-       (setq idx (+ idx 1)
-             tcur (cdr tcur)
-             vcur (cdr vcur))
-       (go lp)
-     dn)
-    ;; Trim stack vec to exact nstk words (or nil if 0)
-    (let ((svec (if (= nstk 0)
-                    nil
-                    (let ((v (%alloc-vec 15 nstk 8)))
-                      (dotimes (k nstk v)
-                        (col::%ffi-copy-u64 v k stk k))))))
-      (%rt-call 91 fn-sap gp fp svec (col::%ffi-ret-type-code ret-type)))))
+  "Call a foreign function using the Darwin arm64 ABI. FIXED-ARGS counts named
+   arguments of a variadic function."
+  (unless (= (length arg-types) (length arg-values))
+    (error "FFI-CALL requires a value for each argument type."))
+  (let* ((gp (%alloc-vec 15 8 8))
+         (fp (%alloc-vec 15 8 8))
+         (bytes (col::%ffi-arguments arg-types fixed-args nil))
+         (stk (when (plusp bytes) (%alloc-vec 15 (ceiling bytes 8) 8))))
+    (col::%ffi-arguments
+     arg-types fixed-args
+     (lambda (type location offset width)
+       (let* ((val (pop arg-values))
+              (dst (case location (:gp gp) (:fp fp) (:stack stk)))
+              (slot (if (eq location :stack) (floor offset width) offset)))
+         (if (eq type :double)
+             (%raw-f64-set dst slot (%to-double val))
+             (let ((raw (col::%ffi-encode-arg-u64 type val)))
+               (case width
+                 (1 (%raw-u8-set dst slot (logand raw #xFF)))
+                 (2 (%raw-u16-set dst slot (logand raw #xFFFF)))
+                 (4 (%raw-u32-set dst slot (logand raw #xFFFFFFFF)))
+                 (8 (col::%ffi-set-u64 dst slot raw))))))))
+    (%rt-call 91 fn-sap gp fp stk (col::%ffi-ret-type-code ret-type))))
 
 ;;; Callback Registry & Universal Dispatcher
 (defvar col::*ffi-callbacks* (make-hash-table :test 'eql))

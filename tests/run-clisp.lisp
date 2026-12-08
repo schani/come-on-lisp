@@ -653,6 +653,8 @@
             (prepare-file name in)
             (let ((sections (when (string= name "number") (number-oracle-sections in))))
               (loop
+                ;; Fixture offsets identify the first non-whitespace byte.
+                (peek-char t in nil eof)
                 (setf offset (file-position in))
                 (multiple-value-bind (form form-package) (read-case-form in name (1+ index) eof)
                   (when (eq form eof) (return))

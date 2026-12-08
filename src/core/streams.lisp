@@ -4,7 +4,7 @@
 (in-package #:cl-user)
 
 ;;; ============================================================================
-;;; Stream Object Layout (WT_STREAM = 23, 13 Lisp slots)
+;;; Stream Object Layout (WT_STREAM = 23, 14 Lisp slots)
 ;;;   0: kind          (:fd :string-in :string-out :synonym :broadcast :concatenated :echo :two-way)
 ;;;   1: direction     (:input :output :io)
 ;;;   2: element-type  (character or (unsigned-byte 8))
@@ -17,13 +17,14 @@
 ;;;   9: col           (output column, or line origin for an owned string output buffer)
 ;;;  10: pathname      (pathname/string or nil)
 ;;;  11: extra         (aux data, including UTF-8 line scratch for character files)
+;;;  13: external format requested for file I/O
 ;;;  12: buffer cursor (file origin or first unscanned string-output character)
 ;;; ============================================================================
 
 (defconstant +stream-buf-size+ 16384)
 
 (defun %alloc-stream (kind direction element-type fd buf pos end pathname extra)
-  (let ((s (%alloc-vec 23 13 8)))
+  (let ((s (%alloc-vec 23 14 8)))
     (%svset s 0 kind)
     (%svset s 1 direction)
     (%svset s 2 element-type)
@@ -37,6 +38,7 @@
     (%svset s 10 pathname)
     (%svset s 11 extra)
     (%svset s 12 nil)
+    (%svset s 13 :default)
     s))
 
 (defun %stream-kind (s)         (%obj-ref s 0))
@@ -303,7 +305,7 @@
     (%type-error end `(integer ,start ,length))))
 
 (defun %alloc-string-input (string start end)
-  (let ((s (%alloc-vec 23 13 8)))
+  (let ((s (%alloc-vec 23 14 8)))
     (%svset s 0 :string-in)
     (%svset s 1 :input)
     (%svset s 2 'character)
@@ -582,15 +584,16 @@
 (defun %fd-decode-utf8-cont (s b0)
   (declare (type fixnum b0))
   (let* ((width (cond ((<= #xc0 b0 #xdf) 2) ((<= #xe0 b0 #xef) 3)
-                      ((<= #xf0 b0 #xf7) 4) (t (return-from %fd-decode-utf8-cont (%box-char b0)))))
+                      ((<= #xf0 b0 #xf7) 4) (t 1)))
          (code (logand b0 (ash #x7f (- width)))))
     (dotimes (i (1- width))
       (let ((byte (%fd-read-byte s)))
         (if (and byte (<= #x80 byte #xbf) code)
             (setq code (logior (ash code 6) (logand byte #x3f)))
             (setq code nil))))
-    (unless (and code (>= code (case width (2 #x80) (3 #x800) (4 #x10000)))
+    (unless (and (> width 1) code (>= code (case width (2 #x80) (3 #x800) (4 #x10000)))
                  (<= code #x10ffff) (not (<= #xd800 code #xdfff)))
+      (when (eq (%obj-ref s 13) :utf-8) (error 'col::stream-decoding-error :stream s))
       (setq code b0))
     (%box-char code)))
 
@@ -608,7 +611,6 @@
                            (if-exists :error if-exists-p)
                            (if-does-not-exist :default if-dne-p)
                            (external-format :default))
-  (declare (ignore external-format))
   (let* ((orig-pn (if (fboundp 'pathname)
                       (let ((p (pathname filespec)))
                         (if (and (pathnamep p) (stringp (pathname-host p)))
@@ -673,6 +675,7 @@
               (return-from open nil))
             (error 'file-error :pathname orig-pn)))
         (let ((s (%make-fd-stream fd direction :element-type element-type :pathname orig-pn)))
+          (%obj-set s 13 external-format)
           (cond
             ((logtest flags 16) (%rt-call 41 fd 0 2))
             ((and (eq direction :output) (%rt-call 445 fd))

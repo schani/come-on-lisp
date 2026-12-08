@@ -435,7 +435,7 @@
   (or (null env)
       (and (consp env) (eq (car env) :%col-env)
            (not (assoc name (third env)))
-           (not (member name (fifth env))))))
+           (not (member name (second env))))))
 
 (defun %constant-string-form (form env)
   (cond ((stringp form) form)

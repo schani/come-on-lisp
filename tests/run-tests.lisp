@@ -2643,22 +2643,139 @@
                (check= (char target 0) #\-))))
       (when (probe-file tmp) (delete-file tmp)))))
 
-#+col
 (deftest buffered-utf8-malformed-fallback
   (let ((tmp "/tmp/col-test-utf8-malformed"))
     (unwind-protect
-         (progn
+         (dolist (octets '((#xc0 #xaf) (#xc2 65) (#xf0 #x9f)
+                           (#xed #xa0 #x80) (#xf4 #x90 #x80 #x80)
+                           (#xe0 #xa0 #x80 #xe0 #x80 #x80 65 66 67)))
            (with-open-file (out tmp :direction :output :if-exists :supersede
                                    :element-type '(unsigned-byte 8))
-             (dolist (b '(#xc2 65 66 #xe0 #xa0 67 68 69 70 #xf0 #x9f))
-               (write-byte b out)))
-           (with-open-file (in tmp)
-             (check= (read-char in) #\Â)
-             (check= (read-char in) #\B)
-             (let ((buf (make-string 10)))
-               (check= (read-sequence buf in) 5)
-               (check= (subseq buf 0 5) "àDEFð"))))
+             (dolist (b octets) (write-byte b out)))
+           (with-open-file (in tmp :external-format :utf-8)
+             (check (handler-case (progn (read-sequence (make-string 16) in) nil)
+                      (stream-error (e) (eq (stream-error-stream e) in)))))
+           (with-open-file (in tmp :external-format :utf-8)
+             (check (handler-case (progn (read-line in) nil) (stream-error () t)))))
       (when (probe-file tmp) (delete-file tmp)))))
+
+(deftest read-object-equal-to-eof-value
+  (dolist (pair '(("12 x" 12) ("NIL x" nil) ("#xC x" 12)))
+    (with-input-from-string (s (first pair))
+      (check= (read s nil (second pair)) (second pair))
+      (check= (read-char s) #\x))
+    (check= (nth-value 1 (read-from-string (first pair) nil (second pair)))
+            (position #\x (first pair) :from-end t))))
+
+(deftest print-symbol-macro-character
+  (let ((*readtable* (copy-readtable)))
+    (set-macro-character #\Z (lambda (s c) (declare (ignore s c)) :macro))
+    (dolist (symbol '(:azz azz))
+      (check (eq symbol (read-from-string (prin1-to-string symbol))))
+      (check (eq symbol (read-from-string (write-to-string symbol)))))))
+
+#+col
+(deftest ffi-stack-arguments
+  ;; A native leaf reads a word from the caller's stack and returns it.
+  (flet ((stack-word (offset types values &optional fixed)
+           (let* ((bytes (make-array 8 :element-type '(unsigned-byte 8)))
+                  (load (logior #xb94003e0 (ash (floor offset 4) 10))))
+             (%raw-u32-set bytes 0 load) ; ldr w0, [sp, #offset]
+             (%raw-u32-set bytes 1 #xd65f03c0) ; ret
+             (let* ((code (%rt-jit-alloc-code bytes #() nil))
+                    (fn (col:make-sap (+ (%raw-u32-ref code 0) (ash (%raw-u32-ref code 1) 32)))))
+               (col:ffi-call fn :uint32 types values :fixed-args fixed)))))
+    (flet ((ints (n) (make-list n :initial-element :int)))
+      (check= (stack-word 4 (ints 10) '(1 2 3 4 5 6 7 8 9 10)) 10)
+      (check= (stack-word 0 (append (ints 8) '(:uint8 :uint8 :uint16))
+                          '(0 0 0 0 0 0 0 0 1 2 1027)) #x04030201)
+      (check= (stack-word 8 (append (ints 8) '(:uint8 :uint64))
+                          '(0 0 0 0 0 0 0 0 255 123456)) 123456)
+      (check= (stack-word 4 (make-list 10 :initial-element :float)
+                          (make-list 10 :initial-element 1.5f0)) #x3fc00000)
+      (check= (stack-word 320 (ints 50) (loop for i below 50 collect i) 9) 48))))
+
+#+col
+(deftest ffi-displaced-array-storage
+  (let* ((type '(unsigned-byte 32))
+         (data (make-array 4 :element-type type :initial-contents '(10 20 30 40)))
+         (a (make-array 3 :element-type type :displaced-to data :displaced-index-offset 1))
+         (b (make-array 2 :element-type type :displaced-to a :displaced-index-offset 1))
+         (dst (col:foreign-alloc 4)))
+    (unwind-protect
+         (progn
+           (check= (col:mem-ref (col:vector-sap b) :uint32) 30)
+           (col::copy-array-to-sap dst b 4 4)
+           (check= (col:mem-ref dst :uint32) 40)
+           (let ((bits (make-array 3 :element-type 'bit :displaced-to #*01101111
+                                     :displaced-index-offset 1)))
+             (col::copy-array-to-sap dst bits 0 1)
+             (check= (col:mem-ref dst :uint8) 3)
+             (check (handler-case (progn (col:vector-sap bits) nil) (error () t))))
+           (check (handler-case (progn (col::copy-array-to-sap dst b 5 4) nil) (error () t))))
+      (col:foreign-free dst))))
+
+#+col
+(deftest posix-utf8-environment
+  (let* ((text (format nil "COL-Ö-~D" (col:getpid)))
+         (base (coerce text 'simple-base-string))
+         (wide (make-array (length text) :element-type 'character :initial-contents text))
+         (long (make-string 4097 :initial-element #\Ö)))
+    (unwind-protect
+         (progn
+           (check (col:setenv wide "Öλ"))
+           (check= (col:getenv base) "Öλ")
+           (check (col:setenv base long))
+           (check= (col:getenv wide) long))
+      (col:unsetenv base))))
+
+#+col
+(deftest posix-utf8-pathnames
+  (let* ((dir (format nil "/tmp/col-λ-~D/" (col:getpid)))
+         (path (concatenate 'string dir "Ö.txt")))
+    (unwind-protect
+         (progn
+           (ensure-directories-exist dir)
+           (with-open-file (out path :direction :output) (write-line "ok" out))
+           (check (member (truename path) (directory (concatenate 'string dir "*.txt")) :test #'equal))
+           (check (search "λ" (namestring (truename dir)))))
+      (when (probe-file path) (delete-file path))
+      (col:rmdir dir))))
+
+#+col
+(deftest blocking-pipe-write
+  (multiple-value-bind (r w) (col:pipe)
+    (let* ((size (* 1024 1024))
+           (out (make-array (+ size 1) :element-type '(unsigned-byte 8) :initial-element 73))
+           (reader (col:make-thread
+                    (lambda ()
+                      (sleep 0.01)
+                      (col:gc)
+                      (let ((buf (make-array 4096 :element-type '(unsigned-byte 8))))
+                        (loop for n = (col:fd-read r buf 0 4096) while (plusp n)
+                              sum (count 73 buf :end n)))))))
+      (unwind-protect
+           (progn
+             (loop for pos = 0 then (+ pos n) while (< pos size)
+                   for n = (col:fd-write w out (1+ pos) (- size pos))
+                   do (check (plusp n)))
+             (col:fd-close w)
+             (setq w nil)
+             (check= (col:join-thread reader) size))
+        (when w (col:fd-close w))
+        (col:fd-close r)))))
+
+#+col
+(deftest full-gc-allocation-accounting
+  (let ((thread (col::thread-sap (col:current-thread))))
+    (gc)
+    (let ((before (col:mem-ref thread :uint64 col-abi:+th-alloc-bytes+)))
+      (gc)
+      (check (<= 0 (- (col:mem-ref thread :uint64 col-abi:+th-alloc-bytes+) before) 4095))
+      (let ((live (make-array 32768 :element-type '(unsigned-byte 8) :initial-element 73)))
+        (gc)
+        (check (<= 32768 (- (col:mem-ref thread :uint64 col-abi:+th-alloc-bytes+) before) 36864))
+        (check= (aref live 32767) 73)))))
 
 (deftest buffered-composite-string-streams
   (let ((in (make-concatenated-stream
