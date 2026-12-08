@@ -3935,6 +3935,20 @@
   (let ((*print-base* 16) (*print-radix* t))
     (check (eql (read-from-string (prin1-to-string #c(15/7 19/9))) #c(15/7 19/9)))))
 
+(deftest reader-labels
+  (let* ((items (read-from-string "(#1=(#2=#(#1# #2#) . #1#) #2# #3=nil #3#)"))
+         (loop (first items))
+         (vector (second items)))
+    (check (eq loop (cdr loop)))
+    (check (eq vector (car loop)))
+    (check (eq loop (aref vector 0)))
+    (check (eq vector (aref vector 1)))
+    (check= (cddr items) '(nil nil)))
+  (dolist (source '("#1=#1#" "(#2=nil #2=3)" "#9#"))
+    (with-input-from-string (s source)
+      (check (handler-case (progn (read s) nil)
+               (reader-error (c) (eq s (stream-error-stream c))))))))
+
 (deftest constant-trim-bags
   (check= (string-trim #(#\a #\b #\c #\b) "abccbab") "")
   (check= (string-left-trim '#(#\a #\b #\c) "abcCab") "Cab")
