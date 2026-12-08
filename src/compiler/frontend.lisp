@@ -1736,6 +1736,19 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
               ,done)
            ,(cond (output-tail nil) (collect `(cdr ,head)) (t first)))))))
 
+(defun compile-unary-identity (op type v env bb tail-p)
+  (let ((fn (comp-env-cur-fn env)))
+    (if (or (zerop (comp-env-safety env)) (type-subtypep (ir-val-type v) type))
+        (values t (ir-emit fn bb :copy :args (list v) :type (ir-val-type v)) bb)
+        (let ((callee (emit-const-literal fn bb op)))
+          (values t (ir-emit fn bb (if tail-p :tail-call-sym :call-sym)
+                             :args (list callee v) :aux op :type type) bb)))))
+
+(defun emit-character-code (fn bb env v)
+  (ir-emit fn bb (if (or (zerop (comp-env-safety env)) (eq (ir-val-type v) :character))
+                     :unbox-char :checked-unbox-char)
+           :args (list v) :type :fixnum))
+
 (defun try-compile-builtin (op-sym args env tail-p)
   "Attempt to lower known CL builtins and %low-level intrinsics directly to SSA IR.
    Returns (values handled-p result-val next-bb)."
@@ -2138,24 +2151,14 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                       (form-eq-comparable-const-p (second args))))
          (multiple-value-bind (vs bb) (compile-args-list args env)
            (values t (ir-emit fn bb :eq :args vs :rep :tagged :type :symbol) bb))))
-      (:char=
-       (when (and (= n 2) (eq op-sym 'cl:char=) (not (eq (ir-func-name fn) 'cl:char=)))
-         (multiple-value-bind (vs bb) (compile-args-list args env)
-           (values t (ir-emit fn bb :eq :args vs :rep :tagged :type :symbol) bb))))
-      (:char/=
-       (when (and (= n 2) (eq op-sym 'cl:char/=) (not (eq (ir-func-name fn) 'cl:char/=)))
-         (multiple-value-bind (vs bb) (compile-args-list args env)
-           (let ((eqv (ir-emit fn bb :eq :args vs :rep :tagged :type :symbol)))
-             (values t (ir-emit fn bb :nullp :args (list eqv) :rep :tagged :type :symbol) bb)))))
-      ((:char< :char<= :char> :char>=)
-       (when (and (= n 2) (member op-sym '(cl:char< cl:char<= cl:char> cl:char>=))
+      ((:char= :char/= :char< :char<= :char> :char>=)
+       (when (and (= n 2) (member op-sym '(cl:char= cl:char/= cl:char< cl:char<= cl:char> cl:char>=))
                   (not (eq (ir-func-name fn) op-sym)))
          (multiple-value-bind (vs bb) (compile-args-list args env)
-           (let ((ca (ir-emit fn bb :unbox-char :args (list (first vs)) :rep :tagged :type :fixnum))
-                 (cb (ir-emit fn bb :unbox-char :args (list (second vs)) :rep :tagged :type :fixnum))
-                 (cop (ecase kw (:char< :<) (:char<= :<=) (:char> :>) (:char>= :>=))))
-             (values t (ir-emit fn bb :cmp-generic :args (list ca cb) :aux cop
-                                :rep :tagged :type :symbol) bb)))))
+           (let ((codes (mapcar (lambda (v) (emit-character-code fn bb env v)) vs))
+                 (cmp (ecase kw (:char= :=) (:char/= :/=) (:char< :<) (:char<= :<=)
+                                (:char> :>) (:char>= :>=))))
+             (values t (ir-emit fn bb :cmp-generic :args codes :aux cmp :type :symbol) bb)))))
       (:symbol-name
        (when (and (= n 1) (= (comp-env-safety env) 0) (eq op-sym 'cl:symbol-name) (not (eq (ir-func-name fn) 'cl:symbol-name)))
          (multiple-value-bind (vs bb) (compile-args-list args env)
@@ -2319,10 +2322,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
        (when (and (= n 1) (eq op-sym 'cl:char-code)
                   (not (eq (ir-func-name fn) op-sym)))
          (multiple-value-bind (vs bb) (compile-args-list args env)
-           (values t (ir-emit fn bb (if (or (zerop (comp-env-safety env))
-                                          (eq (ir-val-type (first vs)) :character))
-                                      :unbox-char :checked-unbox-char)
-                              :args vs :rep :tagged :type :fixnum) bb))))
+           (values t (emit-character-code fn bb env (first vs)) bb))))
       (:%code-char
        (when (= n 1)
          (multiple-value-bind (vs bb) (compile-args-list args env)
@@ -2346,7 +2346,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
          ((= n 0) (values t (emit-const-literal fn (comp-env-cur-bb env) 0) (comp-env-cur-bb env)))
          ((= n 1)
           (multiple-value-bind (vs bb) (compile-args-list args env)
-            (values t (first vs) bb)))
+            (compile-unary-identity op-sym :number (first vs) env bb tail-p)))
          (t
           (multiple-value-bind (vs bb) (compile-args-list args env)
             (let ((acc (first vs)))
@@ -2385,7 +2385,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
          ((= n 0) (values t (emit-const-literal fn (comp-env-cur-bb env) 1) (comp-env-cur-bb env)))
          ((= n 1)
           (multiple-value-bind (vs bb) (compile-args-list args env)
-            (values t (first vs) bb)))
+            (compile-unary-identity op-sym :number (first vs) env bb tail-p)))
          (t
           (multiple-value-bind (vs bb) (compile-args-list args env)
             (let ((acc (first vs)))
@@ -2527,7 +2527,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                     (comp-env-cur-bb env)))
            ((= n 1)
             (multiple-value-bind (vs bb) (compile-args-list args env)
-              (values t (first vs) bb)))
+              (compile-unary-identity op-sym :integer (first vs) env bb tail-p)))
            (t
             (let ((gop (ecase kw
                          (:logand :logand-generic)
@@ -3033,7 +3033,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                        :args (cons callee vs) :aux op-sym
                                        :type (if (type-subtypep (ir-val-type (first vs)) :number)
                                                  :simple-bit-vec :array)) bb))))
-               ((and adj-val (not has-ie) (not (eq et-kind :bit)))
+               ((and adj-val (not has-ie) (not (eq et-kind :bit))
+                     (typep (first args) '(integer 0 (#x40000000)))
+                     (or (member fp-form '(nil t))
+                         (and (integerp fp-form) (<= 0 fp-form (first args)))))
                 (let ((wt (ecase et-kind (:t 8) (:bchar 9) (:char 10) (:f64 12) (:i64 14) (:u32 17) (:u8 19)))
                       (esz (ecase et-kind (:t 8) (:bchar 1) (:char 4) (:f64 8) (:i64 8) (:u32 4) (:u8 1))))
                   (multiple-value-bind (vs bb)

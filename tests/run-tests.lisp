@@ -4619,6 +4619,18 @@
   (check= (funcall (compile nil '(lambda (a &key (b (lambda () a)) &aux (c (lambda () (funcall b))))
                                    (funcall c))) 6) 6))
 
+(deftest adjustable-array-shape
+  (let ((build (compile nil '(lambda (dims) (make-array dims :element-type 'double-float :adjustable t)))))
+    (check= (array-element-type (funcall build '(2 2))) 'double-float))
+  (let ((build (compile nil '(lambda (n fp) (make-array n :adjustable t :fill-pointer fp)))))
+    (check (eq :invalid (handler-case (funcall build 2 3) (error () :invalid))))))
+
+(deftest unary-arithmetic-and-character-types
+  (dolist (op '(+ * logxor logior logand char= char/= char< char<= char> char>=))
+    (let ((fn (compile nil (list 'lambda '(x) (if (member op '(+ * logxor logior logand))
+                                                  (list op 'x) (list op 'x 'x))))))
+      (check (eq :invalid (handler-case (funcall fn :x) (type-error () :invalid)))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
