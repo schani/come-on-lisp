@@ -4389,6 +4389,14 @@
     (check (handler-case (progn (map-into (make-array 1 :element-type nil) #'identity #(7)) nil)
              (type-error (e) (eql (type-error-datum e) 7))))))
 
+(deftest complex-constant-ratio
+  (flet ((build (x) (complex x -1/2)))
+    (dolist (x (list 0 (ash 1 80) 3/7 2.0f0 -0.0d0))
+      (let ((z (build x)))
+        (check= (realpart z) x)
+        (check= (imagpart z) (if (floatp x) (float -1/2 x) -1/2))))
+    (check (handler-case (progn (build :invalid) nil) (error () t)))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

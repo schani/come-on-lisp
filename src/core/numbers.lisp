@@ -152,6 +152,16 @@
      (if (eql imagpart 0) realpart (%alloc-complex realpart imagpart)))
     (t (error "COMPLEX: invalid arguments ~S ~S" realpart imagpart))))
 
+(setf (compiler-macro-function 'complex)
+      (lambda (form env)
+        (declare (ignore env))
+        (let ((im (third form)) (re (gensym)))
+          (if (and (= (length form) 3) (typep im 'ratio))
+              `(let ((,re ,(second form)))
+                 (if (rationalp ,re) (%alloc-complex ,re ,im)
+                     (locally (declare (notinline complex)) (complex ,re ,im))))
+              form))))
+
 (defun %make-canonical-ratio (num den)
   (when (and (%fixnump num) (%fixnump den) (> (the fixnum den) 0))
     (locally
