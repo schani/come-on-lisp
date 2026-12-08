@@ -499,8 +499,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
   (when (and *jit-runtime-mode* env)
     (let ((macs (comp-env-macros env))
           (fns (comp-env-fns env))
+          (notinline (comp-env-notinline env))
           (has-sm (env-has-symbol-macros-p env)))
-      (when (or macs fns has-sm)
+      (if (not (or macs fns has-sm notinline))
+          '(:%col-env)
         (let ((sm-alist nil)
               (mac-alist macs))
           (when has-sm
@@ -523,7 +525,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                     (push (cons fname nil) extra))))
               (when extra
                 (setf mac-alist (nconc (nreverse extra) mac-alist)))))
-          (list :%col-env nil mac-alist sm-alist))))))
+          (list :%col-env notinline mac-alist sm-alist))))))
 
 (defun expand-macro-for-compilation (expander form env)
   (let ((macro-env (comp-env->macro-env env)))

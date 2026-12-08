@@ -2254,6 +2254,16 @@
 ;;; ----------------------------------------------------------------------------
 ;;; 15. LOOP
 ;;; ----------------------------------------------------------------------------
+(deftest loop-notinline-list
+  (macrolet ((contains-call (call &environment env)
+               (labels ((walk (tree)
+                          (and (consp tree)
+                               (or (equal tree call) (walk (car tree)) (walk (cdr tree))))))
+                 (walk (macroexpand-1 `(loop repeat 1 append ,call) env)))))
+    (locally (declare (notinline list))
+      (check (contains-call (list)))
+      (check (contains-call (list 'a 'b))))))
+
 (deftest loop-comprehensive
   (check= (loop for i from 1 to 5 collect (* i i)) '(1 4 9 16 25))
   (check= (loop for i from 10 downto 2 by 2 sum i) 30)
