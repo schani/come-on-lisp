@@ -4590,6 +4590,22 @@
     (check= (quotient -7/3 1/2) -5)
     (check (handler-case (progn (quotient 17 0) nil) (division-by-zero () t)))))
 
+(deftest reader-macro-file-refill
+  (let ((path "build/test-reader-macro-refill.txt")
+        (padding (make-string 81926 :initial-element #\x))
+        (*readtable* (copy-readtable)))
+    (set-macro-character #\! (lambda (s c) (declare (ignore c))
+                               (check= (read-sequence padding s) (length padding))
+                               (values)))
+    (unwind-protect
+        (progn
+          (with-open-file (s path :direction :output :if-exists :supersede)
+            (format s "!~A17 (!~A29)" padding padding))
+          (with-open-file (s path)
+            (check= (read s) 17)
+            (check= (read s) '(29))))
+      (delete-file path))))
+
 (deftest file-stream-io-errors
   (check (handler-case
              (with-open-file (s "." :element-type '(unsigned-byte 8))
@@ -4607,6 +4623,21 @@
         (check (handler-case (progn (finish-output s) nil)
                  (stream-error (e) (eq (stream-error-stream e) s)))))
       (check= (%stream-pos s) 7))))
+
+(defclass nested-reader-input (#+col col-gray:fundamental-character-input-stream
+                              #+sbcl sb-gray:fundamental-character-input-stream)
+  ((chars :initarg :chars :accessor nested-reader-chars)))
+
+(defmethod #+col col-gray:stream-read-char #+sbcl sb-gray:stream-read-char ((s nested-reader-input))
+  (let ((ch (pop (nested-reader-chars s))))
+    (when (eql ch #\B)
+      (read-from-string "(ZZZ \"nested\")"))
+    (or ch :eof)))
+
+(deftest reentrant-reader-scratch
+  (dolist (text '("AB" "\"AB\""))
+    (let ((value (read (make-instance 'nested-reader-input :chars (coerce text 'list)))))
+      (check= (if (symbolp value) (symbol-name value) value) "AB"))))
 
 (deftest character-stream-io-checks
   (check (handler-case (progn (funcall (symbol-function 'write-string) #()
@@ -4640,6 +4671,17 @@
     (write-char #\a out)
     (check (typep (get-output-stream-string out) 'base-string))))
 
+(deftest reader-extended-syntax-and-case
+  (let ((*readtable* (copy-readtable)))
+    (set-macro-character #\λ (lambda (s c) (declare (ignore s c)) 17))
+    (let ((*readtable* (copy-readtable)))
+      (check= (read-from-string "(aλé)") (list 'a 17 (intern "É")))
+      (setf (readtable-case *readtable*) :invert)
+      (check= (symbol-name (read-from-string "ÿ")) "Ÿ")
+      (set-syntax-from-char #\λ #\Space)
+      (check= (read-from-string "λ7") 7))
+    (check= (read-from-string "λ") 17)))
+
 (deftest sliced-stream-seek
   (let ((s (make-string-input-stream "abc" 1 3)))
     (read-char s)
@@ -4647,6 +4689,20 @@
     (check= (read-char s) #\b)
     (check (funcall (symbol-function 'file-position) s :start))
     (check= (read-char s) #\b)))
+
+(deftest reader-eof-value-position
+  (with-input-from-string (s "10 ")
+    (check= (read s nil 10) 10)
+    (check= (file-position s) 3))
+  (dolist (input '("#xA " "(1) " "nil "))
+    (let ((value (read-from-string input)))
+      (check= (multiple-value-list (read-from-string input nil value))
+              (list value (length input)))))
+  (check= (multiple-value-list (read-from-string " " nil :end)) '(:end 1)))
+
+(deftest escaped-character-name
+  (dolist (text '("#\\S\\pace" "#\\S|pa|ce"))
+    (check= (multiple-value-list (read-from-string text)) (list #\Space (length text)))))
 
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
