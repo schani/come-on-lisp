@@ -2763,6 +2763,12 @@
 ;;; Pass 5: Unbox Loop Phis + Box/Unbox Cancellation!
 ;;; ============================================================================
 
+(defun matching-box-p (v box-op)
+  (let ((def (ir-val-def v)))
+    (and def (or (eq (ir-insn-op def) box-op)
+                 (and (eq box-op :box-fixnum) (eq (ir-val-type v) :fixnum)
+                      (member (ir-insn-op def) '(:box-s64 :box-u64)))))))
+
 (defun ir-unbox-phis (fn)
   "Promote numeric phis with a raw incoming value, including nested loop joins."
   (let ((changed t))
@@ -2776,11 +2782,7 @@
               (push insn phis)))
           (dolist (insn (nreverse phis))
             (let* ((dst (ir-insn-dst insn))
-                   (ty (if (and (member (ir-val-type dst) '(:s64 :fixnum))
-                                (every (lambda (p) (let ((def (ir-val-def (cdr p))))
-                                                     (and def (eq (ir-insn-op def) :box-s64))))
-                                       (ir-insn-aux insn)))
-                           :s64 (ir-val-type dst))))
+                   (ty (ir-val-type dst)))
               (when (and (eq (ir-val-rep dst) :tagged)
                          (or (member ty '(:fixnum :double-float :single-float :u64 :s64))
                              (and (eq ty :integer)
@@ -2797,10 +2799,8 @@
                        (beneficial nil))
                   ;; Beneficial if any incoming edge comes from a box-op
                   (dolist (pair (ir-insn-aux insn))
-                    (let* ((v (cdr pair))
-                           (def (ir-val-def v)))
-                      (when (and def (eq (ir-insn-op def) box-op))
-                        (setf beneficial t))))
+                    (when (matching-box-p (cdr pair) box-op)
+                      (setf beneficial t)))
                   (when beneficial
                     (setf changed t)
                     ;; Create unboxed phi + boxed proxy right after phis in bb
@@ -2812,7 +2812,7 @@
                           (cond
                             ((eq v dst)
                              (push (cons pred u-dst) new-pairs))
-                            ((and (ir-val-def v) (eq (ir-insn-op (ir-val-def v)) box-op))
+                            ((matching-box-p v box-op)
                              (push (cons pred (first (ir-insn-args (ir-val-def v)))) new-pairs))
                             ((and (ir-val-const-p v) (eq target-rep :i64) (integerp (ir-val-const-val v)))
                              (let* ((cv (ir-new-val fn :rep :i64 :type :fixnum))
@@ -2900,7 +2900,7 @@
                   (:unbox-fixnum
                    (let* ((src (first args)) (def (ir-val-def src)))
                      (cond
-                       ((and def (not (ir-insn-dead-p def)) (member (ir-insn-op def) '(:box-fixnum :box-s64 :box-u64)))
+                       ((and def (not (ir-insn-dead-p def)) (matching-box-p src :box-fixnum))
                         (setf (svref repl (ir-val-id dst)) (first (ir-insn-args def))
                               (ir-insn-dead-p insn) t has-repl t changed t))
                        ((and (ir-val-const-p src) (integerp (ir-val-const-val src)))

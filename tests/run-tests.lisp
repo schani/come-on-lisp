@@ -1128,7 +1128,16 @@
     (let ((v (make-array 2 :element-type '(signed-byte 64)
                          :initial-contents '(9223372036854775807 9223372036854775805))))
       (check= (difference v 0 1) 2)
-      (check= (difference v 1 0) -2))))
+      (check= (difference v 1 0) -2)))
+  (flet ((copy-choice (v firstp)
+           (declare (type (simple-array (signed-byte 64) (*)) v))
+           (setf (aref v 2) (if firstp (aref v 0) (aref v 1)))))
+    (let ((v (make-array 3 :element-type '(signed-byte 64)
+                         :initial-contents '(-9223372036854775808 9223372036854775807 0))))
+      (dolist (firstp '(t nil))
+        (let ((expected (aref v (if firstp 0 1))))
+          (check= (copy-choice v firstp) expected)
+          (check= (aref v 2) expected))))))
 
 (deftest compiled-bit-vector-updates
   (flet ((update (n i value)
