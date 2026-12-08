@@ -334,6 +334,8 @@
         (write-char ch stream))))
 
 (defun %write-string-escaped (str stream)
+  (when (and (%otherp-wt str 9) (%try-write-escaped-base stream str))
+    (return-from %write-string-escaped #\"))
   (write-char #\" stream)
   (let ((len (length str)))
     (dotimes (i len)
