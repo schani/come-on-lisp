@@ -6535,7 +6535,7 @@
     (check= (sublis alist tree) '(:node :large nil . :keep))
     (check= (sublis '((:leaf . :replaced)) tree :key (lambda (x) (if (eq x node) :leaf x)))
             (cons :replaced (cdr tree)))
-    (check (handler-case (progn (sublis (list :bad) tree) nil) (type-error () t)))))
+    (check= (handler-case (sublis (list :bad) tree) (type-error () :invalid)) :invalid)))
 
 (defvar *slot-init-order* nil)
 (defstruct t-init-parent (x (progn (push :x *slot-init-order*) 1))
