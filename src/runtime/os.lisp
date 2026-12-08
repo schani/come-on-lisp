@@ -1014,6 +1014,7 @@
     (set-u64 rt (* 8 +rt-bignum-logior+)      (func-addr col-bignum-logior))
     (set-u64 rt (* 8 +rt-bignum-logxor+)      (func-addr col-bignum-logxor))
     (set-u64 rt (* 8 +rt-bignum-lognot+)      (func-addr col-bignum-lognot))
+    (set-u64 rt (* 8 col-abi::+rt-bignum-double-bits+) (func-addr bignum-double-bits))
     (set-u64 rt (* 8 +rt-bignum-to-double+)   (func-addr rt-bignum-to-double))
     (set-u64 rt (* 8 +rt-bignum-from-double+) (func-addr rt-bignum-from-double))
     (set-u64 rt (* 8 +rt-bignum-from-i64+)    (func-addr col-bignum-from-i64))

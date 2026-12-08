@@ -1547,6 +1547,11 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                       (not (env-find-fn env 'cl:list)) (not (assoc 'cl:list (comp-env-macros env)))
                       (not (env-notinline-p env 'cl:list)))
                  `(let* ,bindings ,(call (cdr tail))))
+                ((and (eq name 'cl:+) (not (eq helper 'cl:values-list)) (null prefix))
+                 `(let ((,rest ,tail))
+                    (cond ((consp ,rest) (cl-user::%sum-list (car ,rest) (cdr ,rest)))
+                          ((null ,rest) 0)
+                          (t (cl-user::%type-error ,rest 'list)))))
                 (arity
                  `(let* (,@bindings (,rest ,tail))
                     (block ,done
@@ -1837,6 +1842,9 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (:%dfloat-bits
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :dfloat-bits :args vs :rep :tagged :type :fixnum) bb)))
+      (:%sfloat-from-fixnum
+       (multiple-value-bind (vs bb) (compile-args-list args env)
+         (values t (ir-emit fn bb :fixnum->sfloat :args vs :rep :tagged :type :single-float) bb)))
       (:%dfloat-from-fixnum
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :fixnum->dfloat :args vs :rep :tagged :type :double-float) bb)))
@@ -2185,6 +2193,14 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
        (when (= n 2)
          (multiple-value-bind (vs bb) (compile-args-list args env)
            (values t (ir-emit fn bb :cmp-generic :args vs :aux kw :rep :tagged :type :symbol) bb))))
+      (:reduce
+       (when (and (eq op-sym 'cl:reduce) (= n 2) (not (env-notinline-p env op-sym)))
+         (let ((name (standard-call-name (first args) env)))
+           (when (member name '(cl:+ cl:max))
+             (multiple-value-bind (v bb)
+                 (compile-form (list (if (eq name 'cl:+) 'cl-user::%reduce-sum 'cl-user::%reduce-max)
+                                     (second args)) env tail-p)
+               (values t v bb))))))
       (:zerop
        (when (= n 1)
          (multiple-value-bind (vs bb) (compile-args-list args env)

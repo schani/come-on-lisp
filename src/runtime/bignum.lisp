@@ -13,7 +13,6 @@
 (defsysconst +fixnum-min+ #xC000000000000000)  ; -2^62 (signed int64)
 (defsysconst +fixnum-abs-min+ #x4000000000000000) ; 2^62 (unsigned)
 (defsysconst +ash-result-bit-limit+ #x1000000)
-(defsysconst +f64-2pow64+ #x43F0000000000000)  ; IEEE-754 double 2.0^64
 
 ;;; ============================================================================
 ;;; Extraction & Normalization Helpers
@@ -1971,21 +1970,37 @@
 ;;; Bignum <-> IEEE-754 Double Conversion (Pure Bit/FP Math, Zero Libc!)
 ;;; ============================================================================
 
+(defsysfun bignum-double-bits (av)
+  (let* ((p (logand av +untag-mask+)) (hdr (u64 p 0)) (a (+ p 8))
+         (n (lsr (logand hdr (lognot +bignum-sign-bit+)) 12))
+         (sign (logand hdr +bignum-sign-bit+)) (bits 0))
+    (cond ((= n 1) (setq bits (u64->f64bits (u64 a 0))))
+          ((u> n 16) (setq bits #x7ff0000000000000))
+          (t
+           (let* ((i (- n 1)) (hi (u64 a (shl i 3))) (shift (clz hi))
+                  (exponent (- (- (shl n 6) 1) shift))
+                  (word (shl hi shift)) (sticky 0))
+             (when (/= shift 0)
+               (decf i 1)
+               (let ((lo (u64 a (shl i 3))))
+                 (setq word (logior word (lsr lo (- 64 shift)))
+                       sticky (shl lo shift))))
+             ;; Only an exact halfway prefix needs the discarded limbs.
+             (let ((tail (logand word 2047)) (sig (lsr word 11)))
+               (when (= tail 1024)
+                 (while (and (= sticky 0) (u> i 0))
+                   (decf i 1)
+                   (setq sticky (u64 a (shl i 3)))))
+               (when (or (u> tail 1024)
+                         (and (= tail 1024) (/= (logior sticky (logand sig 1)) 0)))
+                 (incf sig 1))
+               (setq bits (+ (shl (+ exponent 1022) 52) sig))))))
+    (logior bits sign)))
+
 (defsysfun rt-bignum-to-double (th av)
-  (stack-buf ma 32
-    (call val-to-mag av ma)
-    (let ((a (u64 ma 0))
-          (na (u64 ma 8))
-          (nega (u64 ma 16))
-          (res 0)
-          (i (u64 ma 8)))
-      (while (u> i 0)
-        (decf i 1)
-        (setq res (f64-add (f64-mul res +f64-2pow64+)
-                           (u64->f64bits (u64 a (shl i 3))))))
-      (when (/= nega 0)
-        (setq res (f64-neg res)))
-      (call col-alloc-dfloat th res))))
+  (call col-alloc-dfloat th
+        (if (= (logand av 1) 0) (s64->f64bits (asr av 1))
+            (call bignum-double-bits av))))
 
 (defsysfun rt-bignum-from-double (th flt)
   ;; Extract IEEE-754 f64 bits from single-float, double-float, or fixnum

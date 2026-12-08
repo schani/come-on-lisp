@@ -641,6 +641,43 @@
     (when fillp (setf (fill-pointer result-seq) n))
     result-seq))
 
+(defmacro %define-double-list-fold (name op)
+  `(defun ,name (list initial)
+     (declare (double-float initial) (optimize (speed 3)))
+     (let ((acc initial))
+       (do () ((not (consp list)))
+         (let ((x (car list)))
+           (unless (%otherp-wt x 4)
+             (return-from ,name (reduce #',op list :initial-value acc)))
+           (let ((value (the double-float x)))
+             ,(if (eq op 'max)
+                  '(when (> value (the double-float acc)) (setq acc value))
+                  '(setq acc (+ (the double-float acc) value))))
+           (setq list (cdr list))))
+       (when list (%type-error list 'list))
+       acc)))
+
+(%define-double-list-fold %sum-double-list +)
+(%define-double-list-fold %max-double-list max)
+
+(defun %sum-single-vector (v)
+  (declare (type (simple-array single-float (*)) v) (optimize (speed 3) (safety 0)))
+  (let ((n (length v)))
+    (if (= n 0) 0
+        (do ((acc (aref v 0) (+ acc (aref v i)))
+             (i 1 (1+ i)))
+            ((>= i n) acc)
+          (declare (single-float acc) (fixnum i))))))
+
+(defun %reduce-sum (seq)
+  (cond ((%otherp-wt seq 13) (%sum-single-vector seq))
+        ((and (consp seq) (double-float-p (car seq))) (%sum-double-list (cdr seq) (car seq)))
+        (t (locally (declare (notinline reduce)) (reduce #'+ seq)))))
+
+(defun %reduce-max (seq)
+  (if (and (consp seq) (double-float-p (car seq))) (%max-double-list (cdr seq) (car seq))
+      (locally (declare (notinline reduce)) (reduce #'max seq))))
+
 (defmacro %reduce-step (f from-end acc x)
   `(if (and (eq ,f #'+) (fixnump ,acc) (fixnump ,x))
        (locally (declare (optimize (safety 1))) (+ ,acc ,x))
