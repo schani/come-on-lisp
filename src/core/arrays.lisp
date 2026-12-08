@@ -1439,6 +1439,23 @@
   (%check-string-index string index)
   (%simple-vec-set string index val))
 
+(defun %expand-string-store (form env)
+  (declare (ignore env))
+  (if (and (eq (car form) 'funcall) (= (length form) 5))
+      (destructuring-bind (fn value string index) (cdr form)
+        (let ((v (gensym "VALUE-")) (s (gensym "STRING-")) (i (gensym "INDEX-"))
+              (wt (gensym "WIDETAG-")))
+          `(let* ((,v ,value) (,s ,string) (,i ,index)
+                  (,wt (if (%otherp ,s) (%widetag-of ,s) 0)))
+             (if (or (eql ,wt 9) (eql ,wt 10))
+                 (progn (%check-array-index ,i (%hdr-data ,s)) (%aset ,s ,i ,v))
+                 (locally (declare (notinline ,(second fn)))
+                   (funcall ,fn ,v ,s ,i))))))
+      form))
+
+(setf (compiler-macro-function '(setf char)) #'%expand-string-store
+      (compiler-macro-function '(setf schar)) #'%expand-string-store)
+
 (defun string (x)
   (cond
     ((stringp x) x)

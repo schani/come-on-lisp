@@ -1046,12 +1046,17 @@
     (check= (aref v 2) :changed)))
 
 (deftest checked-array-places
-  (flet ((put-char (a x) (setf (char a 0) x))
+  (flet ((put-char (a x &optional (i 0)) (setf (char a i) x))
          (put-schar (a x) (psetf (schar a 0) x))
          (put-aref (a) (setf (aref a 0) 1)))
     (check (handler-case (progn (put-char (vector nil) :oops) nil) (type-error () t)))
     (check (handler-case (progn (put-char (vector nil) #\a) nil) (type-error () t)))
     (check (handler-case (progn (put-char (copy-seq "a") :oops) nil) (type-error () t)))
+    (dolist (type '(base-char character))
+      (let ((s (make-string 2 :element-type type :initial-element #\a)))
+        (check= (put-char s #\b 1) #\b)
+        (check (handler-case (progn (put-char s #\c 2) nil) (type-error () t)))
+        (check= s "ab")))
     (check (handler-case (progn (put-schar (make-array 1 :element-type 'character
                                                        :adjustable t) #\a) nil)
              (type-error () t)))
