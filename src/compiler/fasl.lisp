@@ -652,6 +652,13 @@
                         *fasl-declarations*)))
 
 #+col
+(defun fasl-key-worker (name signature)
+  ;; Uninterned worker symbols are private to the defining load.
+  (let ((info (gethash name *jit-key-fast-fns*)))
+    (when (and (eq (second info) name) (equal (cddr info) signature))
+      (first info))))
+
+#+col
 (defun fasl-compile-unit (name ll body ct-macros ct-smacs)
   (let* ((env (fasl-environment ct-macros ct-smacs))
          (*fasl-ltv-collector*

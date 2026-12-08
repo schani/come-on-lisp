@@ -4722,6 +4722,26 @@
   (check= (shared-key-default) 17)
   (check= (funcall (symbol-function 'shared-key-default)) 17))
 
+#+col
+(deftest compiled-keyword-caller
+  (let* ((source (format nil "/tmp/col-keyword-caller-~D.lisp" (col::getpid)))
+         (fasl (compile-file-pathname source)))
+    (unwind-protect
+         (progn
+           (eval '(defun file-key (&key (x 1) (y 2)) (list x y)))
+           (with-open-file (out source :direction :output :if-exists :supersede)
+             (write-line "(defun file-key-caller () (file-key :y 8))" out))
+           (compile-file source :output-file fasl)
+           (eval '(defun file-key (&key (x 1) (y 2)) (list :second x y)))
+           (load fasl)
+           (check= (file-key-caller) '(:second 1 8))
+           (eval '(defun file-key (&key (y 3) (x 4)) (list y x)))
+           (check= (file-key-caller) '(8 4))
+           (load fasl)
+           (check= (file-key-caller) '(8 4)))
+      (when (probe-file source) (delete-file source))
+      (when (probe-file fasl) (delete-file fasl)))))
+
 (defun read-two-receivers (x other)
   (let ((a (checked-left-a x)))
     (setq x other)

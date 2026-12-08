@@ -4167,6 +4167,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (when (and (>= (length args) required) (evenp (length tail))
                  (loop for (kw) on tail by #'cddr always (and (keywordp kw) (assoc kw keys))))
         (let* ((vars (loop repeat (length args) collect (gensym)))
+               (site (when *fasl-ltv-collector* (gensym)))
+               (entry (or site `',worker))
                (named (loop for (kw) on tail by #'cddr
                             for (nil var) on (nthcdr required vars) by #'cddr
                             collect (cons kw var)))
@@ -4177,9 +4179,11 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                                       (when supplied (list (not (null pair)))))))))
           (multiple-value-bind (value bb)
               (compile-form
-               `(let ,(mapcar #'list vars args)
-                  (if (eq (function ,fname) (cl-user::%sym-val ',worker))
-                      (,worker ,@positional)
+               `(let (,@(mapcar #'list vars args)
+                      ,@(when site
+                          `((,site (load-time-value (fasl-key-worker ',fname ',(cddr info)))))))
+                  (if (eq (function ,fname) (cl-user::%sym-val ,entry))
+                      ,(if site `(funcall (cl-user::%sym-fn ,site) ,@positional) `(,worker ,@positional))
                       (locally (declare (notinline ,fname)) (,fname ,@vars))))
                env tail-p)
             (values t value bb)))))))
