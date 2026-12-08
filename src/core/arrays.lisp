@@ -539,15 +539,18 @@
     (return-from %make-known-view
       (locally (declare (notinline make-array))
         (make-array dims :element-type element-type :adjustable (oddp flags)))))
-  (unless (and wt (%fixnump offset) (<= 0 (the fixnum offset))
-               (if (%otherp-wt target 20)
-                   (and (eq (%hdr-data target) 1)
-                        (eq (%fixnum-ash (%obj-ref target 4) -3) (%fixnum-ash flags -3))
-                        (%otherp-wt (%obj-ref target 0) wt)
-                        (<= (the fixnum offset) (- (the fixnum (%obj-ref target 5)) total)))
-                   (and (< flags 8) (%otherp-wt target wt)
-                        (<= (the fixnum offset) (- (the fixnum (%hdr-data target)) total)))))
-    (%check-displacement target offset total uet))
+  (let ((capacity
+          (when wt
+            (if (%otherp-wt target 20)
+                (and (eq (%hdr-data target) 1)
+                     ;; A nonzero width identifies the upgraded unsigned-byte type.
+                     (eq (%fixnum-ash (%obj-ref target 4) -3) (%fixnum-ash flags -3))
+                     (or (>= flags 8) (%otherp-wt (%obj-ref target 0) wt))
+                     (%obj-ref target 5))
+                (and (< flags 8) (%otherp-wt target wt) (%hdr-data target))))))
+    (unless (and capacity (%fixnump offset) (<= 0 (the fixnum offset))
+                 (<= (the fixnum offset) (- (the fixnum capacity) total)))
+      (%check-displacement target offset total uet)))
   (%rt-call 395 target dims rank offset flags))
 
 (defun %specialize-array-constructor (form env)
