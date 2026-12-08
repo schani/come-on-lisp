@@ -6526,6 +6526,17 @@
       (check (handler-case (progn (funcall fun 1000d0 0d0) nil)
                (division-by-zero () t))))))
 
+(deftest sublis-default-lookup
+  (let* ((node (list :leaf))
+         (large (ash 1 80))
+         (tree (cons node (cons large (cons :drop :keep))))
+         (alist (list nil (cons node :node) (cons (1+ (1- large)) :large)
+                      '(:drop) '(:drop . :later))))
+    (check= (sublis alist tree) '(:node :large nil . :keep))
+    (check= (sublis '((:leaf . :replaced)) tree :key (lambda (x) (if (eq x node) :leaf x)))
+            (cons :replaced (cdr tree)))
+    (check (handler-case (progn (sublis (list :bad) tree) nil) (type-error () t)))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
