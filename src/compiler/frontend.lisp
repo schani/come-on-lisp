@@ -5326,6 +5326,14 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
              (:multiple-value-call
               (let ((fn-form (first args))
                     (val-forms (cdr args)))
+                (when (and (consp val-forms) (null (cdr val-forms))
+                           (eq (standard-call-name fn-form env) 'cl:list))
+                  (multiple-value-bind (v end) (compile-form (car val-forms) env nil)
+                    (return-from compile-form
+                      (values (unless (ir-block-terminated-p end)
+                                (ir-emit fn end :mv-save-all :args (list v)
+                                         :aux :list :rep :tagged :type :list))
+                              end))))
                 (let* ((name (standard-call-name fn-form env))
                        (expanded (or (conditional-values-call fn-form val-forms env)
                                      (and name (not (eq name (ir-func-name fn)))
