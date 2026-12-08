@@ -3048,6 +3048,7 @@ must materialize (x0=val, x6=1) before branching."
               (displaced-lbl (asm-make-label buf))
               (dispatch-lbl (asm-make-label buf))
               (f64-lbl (asm-make-label buf))
+              (f32-lbl (asm-make-label buf))
               (wide-lbl (asm-make-label buf))
               (u8-lbl (asm-make-label buf))
               (u32-lbl (asm-make-label buf))
@@ -3083,6 +3084,8 @@ must materialize (x0=val, x6=1) before branching."
          (asm-bind-label buf dispatch-lbl)
          (emit-cmp-imm buf +reg-tmp1+ (make-hdr +wt-vec-f64+ 0))
          (emit-b-cond buf +cc-eq+ f64-lbl)
+         (emit-cmp-imm buf +reg-tmp1+ (make-hdr +wt-vec-f32+ 0))
+         (emit-b-cond buf +cc-eq+ f32-lbl)
          (emit-cmp-imm buf +reg-tmp1+ #x13D)          ; WT_VEC_U8
          (emit-b-cond buf +cc-eq+ u8-lbl)
          (emit-cmp-imm buf +reg-tmp1+ #x11D)          ; WT_VEC_U32
@@ -3107,6 +3110,16 @@ must materialize (x0=val, x6=1) before branching."
          (emit-ldur-w buf rd +reg-tmp0+ -3)
          (emit-lsl-imm buf rd rd 8)
          (emit-add-imm buf rd rd +subtag-char+)
+         (emit-b buf done-lbl)
+         (asm-bind-label buf f32-lbl)
+         (emit-ldur buf +reg-tmp1+ +reg-tmp0+ (- +tag-other+))
+         (emit-lsr-imm buf +reg-tmp1+ +reg-tmp1+ 11)
+         (emit-cmp-reg buf rb +reg-tmp1+)
+         (emit-b-cond buf +cc-hs+ slow-lbl)
+         (emit-add-shifted buf +reg-tmp0+ +reg-tmp0+ rb 0 1)
+         (emit-ldur-w buf rd +reg-tmp0+ -3)
+         (emit-lsl-imm buf rd rd 32)
+         (emit-add-imm buf rd rd +subtag-sfloat+)
          (emit-b buf done-lbl)
          (asm-bind-label buf u8-lbl)
          (emit-add-shifted buf +reg-tmp0+ +reg-tmp0+ rb 2 1)
@@ -4438,10 +4451,11 @@ must materialize (x0=val, x6=1) before branching."
       (:alloc-vec
        (let* ((wt (and (every #'ir-val-const-p args) (ir-val-const-val (first args))))
               (n (and wt (ir-val-const-val (second args))))
-              (boxed (member wt (list +wt-simple-vector+ +wt-hash-table+ +wt-package+
+              (boxed (member wt (list +wt-simple-vector+ +wt-array-header+ +wt-hash-table+ +wt-package+
                                       +wt-stream+ +wt-readtable+ +wt-pathname+ +wt-random-state+)))
               (bytes (when (typep n '(integer 0 64))
-                       (cond ((and boxed (eql (ir-val-const-val (third args)) 8)) (* n 8))
+                       (cond ((eql wt +wt-array-header+) (* (+ 5 n) 8))
+                             ((and boxed (eql (ir-val-const-val (third args)) 8)) (* n 8))
                              ((eql wt +wt-simple-base-string+) (+ n 1))))))
          (if bytes
              (let ((rd (dst-gp-reg dst +reg-tmp0+)))

@@ -138,14 +138,12 @@
 
 (defun complex (realpart &optional (imagpart 0))
   (cond
-    ((or (double-float-p realpart) (double-float-p imagpart))
+    ((or (%otherp-wt realpart 4) (%otherp-wt imagpart 4))
      (%alloc-complex (%to-double realpart) (%to-double imagpart)))
-    ((or (single-float-p realpart) (single-float-p imagpart))
+    ((or (%sfloatp realpart) (%sfloatp imagpart))
      (%alloc-complex (%to-single realpart) (%to-single imagpart)))
-    ((and (rationalp realpart) (eql imagpart 0))
-     realpart)
     ((and (rationalp realpart) (rationalp imagpart))
-     (%alloc-complex realpart imagpart))
+     (if (eql imagpart 0) realpart (%alloc-complex realpart imagpart)))
     (t (error "COMPLEX: invalid arguments ~S ~S" realpart imagpart))))
 
 (defun %make-canonical-ratio (num den)
