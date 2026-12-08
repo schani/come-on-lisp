@@ -658,9 +658,16 @@
     ((bit-vector-p obj)
      (if *print-array*
          (progn
-           (write-string "#*" stream)
-           (dotimes (i (length obj))
-             (write-char (if (= (bit obj i) 0) #\0 #\1) stream)))
+           (if (simple-bit-vector-p obj)
+               (let* ((n (%hdr-data obj))
+                      (s (%alloc-base-string-for-overwrite (+ n 2))))
+                 (%raw-u8-set s 0 35)
+                 (%raw-u8-set s 1 42)
+                 (write-string (%rt-call 373 s obj n) stream))
+               (progn
+                 (write-string "#*" stream)
+                 (dotimes (i (length obj))
+                   (write-char (if (= (bit obj i) 0) #\0 #\1) stream)))))
          (write-string "#<BIT-VECTOR>" stream)))
     ((and (simple-vector-p obj) (> (length obj) 0)
           (member (svref obj 0) '(:%clos-class :%clos-method :%clos-slot-def :%clos-eql-spec)))

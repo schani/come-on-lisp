@@ -980,13 +980,13 @@
                        (unless (or (eq et :top) (type-subtypep old-ty et))
                          (setf new-ty et))
                        (case at
-                         (:vec-u8  (setf new-lo 0 new-hi 255))
+                         ((:vec-u8 :checked-u8-vector) (setf new-lo 0 new-hi 255))
                          (:vec-i8  (setf new-lo -128 new-hi 127))
                          (:vec-u31-header (setf new-lo 0 new-hi #x7fffffff))
                          (:vec-u32 (setf new-lo 0 new-hi 4294967295))
                          (:vec-i32 (setf new-lo -2147483648 new-hi 2147483647))
                          (:simple-bit-vec (setf new-lo 0 new-hi 1)))))
-                    (:unbox-char
+                    ((:unbox-char :checked-unbox-char)
                      (setf new-ty :fixnum new-lo 0 new-hi 1114111))
                     ((:vlen :length-generic :vector-push-extend)
                      (setf new-ty :fixnum new-lo 0 new-hi max-vlen))
@@ -995,6 +995,9 @@
                            (cargs (cdr args)))
                        (when (and (symbolp sym) (not (eq sym (ir-func-name fn))))
                          (cond
+                           ((and (eq sym 'col::%make-u8-init) (= (length cargs) 2)
+                                 (type-subtypep (ir-val-type (first cargs)) :integer))
+                            (setf new-ty :checked-u8-vector))
                            ((and (eq sym 'cl:integer-length) (= (length cargs) 1)
                                  (eq (ir-val-type (first cargs)) :fixnum))
                             (setf new-ty :fixnum new-lo 0 new-hi 62))
@@ -1714,9 +1717,11 @@
                  (matrix-access (args dst storep)
                    (let* ((arr (first args)) (ty (ir-val-type arr)) (value (fourth args)))
                      (when (and (consp ty) (eq (car ty) :matrix)
-                                (member (second ty) '(:simple-vector :vec-f64 :vec-u8 :simple-bit-vec))
+                                (member (second ty) '(:simple-vector :vec-f64 :vec-u8 :simple-bit-vec
+                                                      :simple-string :simple-bstring))
                                 (or (not storep) (eq (second ty) :simple-vector)
-                                    (and (eq (second ty) :vec-f64) (eq (ir-val-type value) :double-float))))
+                                    (and (eq (second ty) :vec-f64) (eq (ir-val-type value) :double-float))
+                                    (and (eq (second ty) :simple-string) (eq (ir-val-type value) :character))))
                        (let ((sizes nil) (indices (cdr args))
                              (data (ir-new-val fn :type (second ty))))
                          (loop for dim in (list (fourth ty) (third ty))
@@ -1740,12 +1745,23 @@
                            (push-i :matrix-storage data (list arr) nil)
                            (if storep
                                (progn
-                                 (if (eq (second ty) :simple-vector)
-                                     (push-i :svset-raw nil (list data off value) nil)
-                                     (push-i :aset-f64-raw nil (list data off (ensure-f64 value)) nil))
+                                 (ecase (second ty)
+                                   (:simple-vector (push-i :svset-raw nil (list data off value) nil))
+                                   (:vec-f64 (push-i :aset-f64-raw nil (list data off (ensure-f64 value)) nil))
+                                   (:simple-string
+                                    (let ((code (ir-new-val fn :type :fixnum)))
+                                      (push-i :unbox-char code (list value) nil)
+                                      (push-i :aset-u32-raw nil (list data off (ensure-i64 code)) nil))))
                                  (push-i :copy dst (list value) nil))
                                (case (second ty)
                                  (:simple-vector (push-i :svref-raw dst (list data off) nil))
+                                 (:simple-bstring (push-i :aref-bchar-raw dst (list data off) nil))
+                                 (:simple-string
+                                  (let ((raw (ir-new-val fn :rep :i64 :type :fixnum))
+                                        (code (ir-new-val fn :type :fixnum)))
+                                    (push-i :aref-u32-raw raw (list data off) nil)
+                                    (push-i :box-fixnum code (list raw) nil)
+                                    (push-i :box-char dst (list code) nil)))
                                  (:simple-bit-vec
                                   (let ((boxed (ir-new-val fn :type :fixnum)))
                                     (push-i :box-fixnum boxed (list off) nil)
@@ -2340,6 +2356,13 @@
                                 (push-i :simple-vector-limit limit (list arr) nil)
                                 (push-i :checked-vector-ref dst (list arr idx arr limit) 'cl:aref))
                               (vector-push-extend insn new)))
+                         (:checked-u8-vector
+                          (let ((n (ir-new-val fn :rep :i64 :type :fixnum))
+                                (v (ir-new-val fn :rep :i64 :type :fixnum)))
+                            (push-i :vlen n (list arr) nil)
+                            (push-i :check-array-axis nil (list idx n) nil)
+                            (push-i :aref-u8-raw v (list arr (ensure-i64 idx)) nil)
+                            (push-i :box-fixnum dst (list v) nil)))
                          (:checked-i64-vector
                           (let ((n (ir-new-val fn :rep :i64 :type :fixnum))
                                 (v (ir-new-val fn :rep :i64 :type :s64)))
@@ -2395,6 +2418,13 @@
                      (let* ((arr (first args)) (idx (second args)) (val (third args))
                             (at (ir-val-type arr)))
                        (case (if (eq aux :bounded-u32) :vec-u32 at)
+                         (:checked-u8-vector
+                          (let ((n (ir-new-val fn :rep :i64 :type :fixnum)))
+                            (push-i :vlen n (list arr) nil)
+                            (push-i :check-array-axis nil (list idx n) nil)
+                            (if (eq (ir-val-type val) :fixnum)
+                                (push-i :aset-u8-raw nil (list arr (ensure-i64 idx) (ensure-i64 val)) nil)
+                                (vector-push-extend insn new))))
                          (:checked-i64-vector
                           (let ((n (ir-new-val fn :rep :i64 :type :fixnum)))
                             (push-i :vlen n (list arr) nil)

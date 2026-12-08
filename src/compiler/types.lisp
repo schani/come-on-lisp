@@ -215,7 +215,7 @@
         (:string (member a '(:simple-bstring :simple-string)))
         (:vector (member a '(:simple-vector :vec-f64 :vec-f32 :vec-i64 :vec-u64
                              :vec-i32 :vec-u32 :vec-i8 :vec-u8
-                             :simple-bstring :simple-string :string :simple-bit-vec :checked-i64-vector)))
+                             :simple-bstring :simple-string :string :simple-bit-vec :checked-i64-vector :checked-u8-vector)))
         (:array (or (type-subtypep a :vector) (and (consp a) (eq (car a) :matrix)) (eq a :array)))
         (t nil))))
 
@@ -261,7 +261,7 @@
     (:vec-i32 :fixnum)
     ((:vec-u31-header :vec-u32) :fixnum)
     (:vec-i8 :fixnum)
-    (:vec-u8 :fixnum)
+    ((:vec-u8 :checked-u8-vector) :fixnum)
     (:simple-bstring :character)
     (:simple-string :character)
     (:simple-bit-vec :fixnum)
