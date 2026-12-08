@@ -3445,37 +3445,6 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
 ;;; Special Forms & General Expression Compilation
 ;;; ============================================================================
 
-(defun specialize-double-recursion (name params forms)
-  ;; Prove the result and every recursive argument double under the entry guard.
-  (let ((form (first forms)) (worker (gensym "DOUBLE-WORKER"))
-        (recursive nil) (float-literal nil))
-    (unless (and (null (cdr forms)) (consp form) (eq (first form) 'block)
-                 (eq (second form) name) (= (length form) 3))
-      (return-from specialize-double-recursion forms))
-    (labels ((number-form (x)
-               (cond ((member x params :test #'eq) x)
-                     ((typep x 'double-float) (setf float-literal t) x)
-                     ((atom x) (return-from specialize-double-recursion forms))
-                     ((and (eq (car x) name) (= (length (cdr x)) (length params)))
-                      (setf recursive t)
-                      `(the double-float (,worker ,@(mapcar #'number-form (cdr x)))))
-                     ((and (member (car x) '(+ - *)) (= (length x) 3))
-                      (cons (car x) (mapcar #'number-form (cdr x))))
-                     ((and (eq (car x) 'if) (= (length x) 4)
-                           (consp (second x)) (= (length (second x)) 3)
-                           (member (car (second x)) '(< <= = > >=)))
-                      `(if (,(car (second x)) ,@(mapcar #'number-form (cdr (second x))))
-                           ,(number-form (third x)) ,(number-form (fourth x))))
-                     (t (return-from specialize-double-recursion forms)))))
-      (let ((fast (number-form (third form))))
-        (if (and recursive float-literal)
-            (list `(block ,name
-                     (if (and ,@(loop for p in params collect `(typep ,p 'double-float)))
-                         (labels ((,worker ,params (declare (double-float ,@params)) ,fast))
-                           (,worker ,@params))
-                         ,(third form))))
-            forms)))))
-
 (defun compact-closure-captures (fn bindings)
   ;; Nested closures materialize their captures with ENV-REF in this function.
   (when (and bindings (not (ir-func-local-funcs fn)))
@@ -3506,10 +3475,6 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                              (parsed-ll-key-p pll)
                              (and opt (or (null max-args) (> max-args 6))))))
     (multiple-value-bind (decls doc body-forms) (split-declarations-and-body body t)
-      (when (and name (symbolp name) (null decls) (null (comp-env-cur-fn outer-env))
-                 (null (comp-env-fns outer-env)) (null (comp-env-macros outer-env))
-                 req (equal req ll) (notany (lambda (p) (env-special-p outer-env p)) req))
-        (setf body-forms (specialize-double-recursion name req body-forms)))
       ;; If top-level (no analysis active), run capture/mutation analysis!
       (let* ((run-analysis (not *analysis-active*))
              (inner-fn (make-ir-func name

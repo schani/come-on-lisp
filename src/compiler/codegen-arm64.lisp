@@ -1532,20 +1532,6 @@ must materialize (x0=val, x6=1) before branching."
              (rd (dst-gp-reg dst +reg-tmp0+)))
          (emit-ldur buf rd ra (- (* 8 (1+ aux)) +tag-other+))
          (store-gp-dst ctx dst rd)))
-      (:require-matrix-number
-       (let ((r (val-gp-reg ctx (first args) 14)) (rd (dst-gp-reg dst +reg-tmp0+))
-             (bad (asm-make-label buf)))
-         (emit-cmp-reg buf r +reg-nil+)
-         (emit-b-cond buf +cc-eq+ bad)
-         (emit-mov-reg buf rd r)
-         (store-gp-dst ctx dst rd)
-         (push (lambda ()
-                 (asm-bind-label buf bad)
-                 (emit-cold-stub-call ctx insn
-                   (lambda () (emit-mov-reg buf 0 +reg-nil+)
-                              (emit-load-const ctx 1 (ir-add-const fn 'number)))
-                   2 'cl-user::%type-error))
-               (cg-ctx-cold-stubs ctx))))
       (:check-array-axis
        (let ((idx (val-gp-reg ctx (first args) 14))
              (size (val-gp-reg ctx (second args) 15))

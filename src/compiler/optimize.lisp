@@ -749,55 +749,6 @@
                       (ir-insn-args insn) nil (ir-val-type dst) :fixnum
                       (ir-val-const-p dst) t (ir-val-const-val dst) value)))))))))
 
-(defun local-double-matrix-reads (fn matrix)
-  ;; Prove that every reachable element is either NIL or a double. Reject
-  ;; escapes, including aliases through phi nodes and the stored value.
-  (let ((reads nil) (writes nil))
-    (loop for bb across (ir-func-blocks fn) do
-      (loop for insn across (ir-block-insns bb)
-            for args = (ir-insn-args insn) for op = (ir-insn-op insn) do
-        (when (and (eq op :phi) (rassoc matrix (ir-insn-aux insn)))
-          (return-from local-double-matrix-reads nil))
-        (when (member matrix args)
-          (cond ((and (eq op :aref2-generic) (eq (first args) matrix)
-                      (not (member matrix (cdr args))))
-                 (push (ir-insn-dst insn) reads))
-                ((and (eq op :call-sym) (eq (ir-insn-aux insn) 'col::%aset2)
-                      (eq (second args) matrix) (not (member matrix (cddr args))))
-                 (push (fifth args) writes))
-                (t (return-from local-double-matrix-reads nil))))))
-    (labels ((numeric-double-p (v depth)
-               (let ((def (ir-val-def v)))
-                 (or (eq (ir-val-type v) :double-float)
-                     (member v reads)
-                     (and (< depth 12) def
-                          (member (ir-insn-op def) '(:add-generic :sub-generic :mul-generic :div-generic))
-                          (every (lambda (arg) (numeric-double-p arg (1+ depth))) (ir-insn-args def)))))))
-      (when (and writes (every (lambda (v) (numeric-double-p v 0)) writes)) reads))))
-
-(defun ir-refine-matrix-arithmetic (fn)
-  (let ((reads nil))
-    (loop for bb across (ir-func-blocks fn) do
-      (loop for insn across (ir-block-insns bb)
-            when (and (eq (ir-insn-op insn) :call-sym) (eq (ir-insn-aux insn) 'col::%make-matrix)
-                      (consp (ir-val-type (ir-insn-dst insn)))
-                      (eq (second (ir-val-type (ir-insn-dst insn))) :simple-vector)
-                      (member (ir-val-type (fifth (ir-insn-args insn))) '(:null :double-float)))
-            do (setf reads (nconc (local-double-matrix-reads fn (ir-insn-dst insn)) reads))))
-    (when reads
-      (loop for bb across (ir-func-blocks fn) do
-        (let ((out (make-array 16 :adjustable t :fill-pointer 0)))
-          (loop for insn across (ir-block-insns bb) do
-            (when (member (ir-insn-op insn) '(:add-generic :sub-generic :mul-generic :div-generic))
-              (loop for args on (ir-insn-args insn) when (member (car args) reads) do
-                (let* ((v (ir-new-val fn :type :double-float))
-                       (check (%make-ir-insn :require-matrix-number v (list (car args)) nil bb)))
-                  (setf (ir-val-def v) check (car args) v)
-                  (vector-push-extend check out))))
-            (vector-push-extend insn out))
-          (setf (ir-block-insns bb) out)))
-      t)))
-
 (defun ir-propagate-types (fn)
   "Forward dataflow type & sound integer-interval inference until fixed point."
   ;; Seed constant ranges once
@@ -1270,21 +1221,6 @@
        (let ((bound (double-absolute-bound (first args) (1+ depth))))
          (and bound (/ bound (abs (ir-val-const-val (second args))))))))))
 
-(defun double-near-one-p (v)
-  ;; A base in [1/4, 4] and an exponent in [-500, 500] give a normal result.
-  (flet ((margin (v)
-           (when (and (ir-val-const-p v) (realp (ir-val-const-val v))
-                      (<= 0.25d0 (ir-val-const-val v) 4d0))
-             (min (- (ir-val-const-val v) 0.25d0) (- 4d0 (ir-val-const-val v))))))
-    (let ((def (ir-val-def v)))
-      (or (margin v)
-          (and def (eq (ir-insn-op def) :add-generic)
-               (destructuring-bind (a b) (ir-insn-args def)
-                 (or (let ((m (margin a)) (bound (double-absolute-bound b)))
-                       (and m bound (<= bound m)))
-                     (let ((m (margin b)) (bound (double-absolute-bound a)))
-                       (and m bound (<= bound m))))))))))
-
 (defun exact-dyadic-division (v)
   (let* ((div (ir-val-def v)) (args (and div (ir-insn-args div)))
          (convert (and args (ir-val-def (first args)))))
@@ -1361,27 +1297,12 @@
                    (b (positive-double-lower-exponent (second args) (1+ depth))))
                (and a b (>= (+ a b) -1022) (+ a b))))))))
 
-(defun ir-bound-double-products (fn)
+(defun ir-prove-nonzero-divisors (fn)
   (loop for bb across (ir-func-blocks fn) do
-    (let ((squared nil) (bounded nil))
-      (loop for i across (ir-block-insns bb)
-            for args = (ir-insn-args i) for a = (first args) for b = (second args) do
-        (case (ir-insn-op i)
-          (:div-generic
-           (when (and (ir-val-const-p a) (typep (ir-val-const-val a) 'double-float))
-             (let ((e (positive-double-lower-exponent b)))
-               (when e
-                 (setf (ir-insn-aux i) :nonzero-divisor)
-                 ;; A finite quotient in this range can multiply a previously
-                 ;; squared operand without overflowing (512 + 511 <= 1023).
-                 (when (and (>= e -256) (<= (abs (ir-val-const-val a)) (ash 1 255)))
-                   (push (ir-insn-dst i) bounded))))))
-          (:mul-generic
-           (cond ((and (eq a b) (eq (ir-val-type a) :double-float))
-                  (push a squared))
-                 ((or (and (member a squared) (member b bounded))
-                      (and (member b squared) (member a bounded)))
-                  (setf (ir-insn-aux i) :bounded-product)))))))))
+    (loop for i across (ir-block-insns bb)
+          when (and (eq (ir-insn-op i) :div-generic)
+                    (positive-double-lower-exponent (second (ir-insn-args i))))
+          do (setf (ir-insn-aux i) :nonzero-divisor))))
 
 (defun integer-complex-parts (fn v)
   (let* ((def (ir-val-def v))
@@ -1479,16 +1400,7 @@
                                (eq (ir-insn-aux (ir-val-def v)) :fexp))
                       :flog))
                    (cl:expt
-                    (or (when (and (= (length args) 2) (eq (ir-val-type v) :double-float))
-                          (let* ((p (ir-val-def (second args)))
-                                 (literal (and p (eq (ir-insn-op p) :const-pool)
-                                               (aref (ir-func-consts fn) (ir-insn-aux p)))))
-                            (when (and (typep literal 'ratio)
-                                       (typep (numerator literal) 'fixnum)
-                                       (typep (denominator literal) 'fixnum)
-                                       (<= -500 literal 500) (double-near-one-p v))
-                              (cons :fpow (float literal 1d0)))))
-                        (when (and (= (length args) 2) (ir-val-const-p v)
+                    (when (and (= (length args) 2) (ir-val-const-p v)
                                (typep (ir-val-const-val v) 'double-float)
                                (<= 0.5d0 (ir-val-const-val v) 2d0)
                                (member (ir-val-type (second args)) '(:double-float :fixnum))
@@ -1499,7 +1411,7 @@
                       ;; |log(b)| <= 2 |b-1| on [1/2,2].
                       (let ((bound (double-absolute-bound (second args))))
                         (when (and bound (< (* bound (abs (- (ir-val-const-val v) 1d0))) 340d0))
-                          :fpow))))))))
+                          :fpow)))))))
           (when op
             (setf (ir-insn-op insn) :bounded-math (ir-insn-aux insn) op
                   (ir-insn-args insn) args (ir-val-type (ir-insn-dst insn)) :double-float
@@ -2039,14 +1951,9 @@
                        (push-i :box-f64 dst (list raw) nil)))
                     (:bounded-math
                      (let ((raw (ir-new-val fn :rep :f64 :type :double-float)))
-                       (cond ((consp aux)
-                              (let ((power (ir-new-val fn :rep :f64 :type :double-float)))
-                                (push-i :const-f64 power nil (cdr aux))
-                                (push-i (car aux) raw (list (ensure-f64 (first args)) power) nil)))
-                             ((eq aux :fscale-normal)
-                              (push-i aux raw
-                                      (list (ensure-f64 (first args)) (ensure-i64 (second args))) nil))
-                             (t (push-i aux raw (mapcar #'ensure-f64 args) nil)))
+                       (if (eq aux :fscale-normal)
+                           (push-i aux raw (list (ensure-f64 (first args)) (ensure-i64 (second args))) nil)
+                           (push-i aux raw (mapcar #'ensure-f64 args) nil))
                        (push-i :box-f64 dst (list raw) nil)))
                     (:call-c-f64
                      (let ((op (direct-f64-libm-op aux)))
@@ -2083,11 +1990,10 @@
                                         (:add-generic :fadd)
                                         (:sub-generic :fsub)
                                         (:mul-generic
-                                         (if (or (eq aux :bounded-product)
-                                                 (some (lambda (v)
+                                         (if (some (lambda (v)
                                                      (and (ir-val-const-p v)
                                                           (<= -1 (ir-val-const-val v) 1)))
-                                                   args))
+                                                   args)
                                              :fmul-rounded :fmul-checked))
                                         (:div-generic
                                          (if (or (eq aux :nonzero-divisor)
@@ -3911,7 +3817,6 @@
   (ir-split-double-complex fn)
   (ir-fold-exact-literals fn)
   (ir-propagate-types fn)
-  (when (ir-refine-matrix-arithmetic fn) (ir-propagate-types fn))
   (when (ir-specialize-truncate-pair fn) (ir-propagate-types fn))
   (when (ir-project-integer-products fn) (ir-propagate-types fn))
   (when (ir-specialize-number-projections fn) (ir-propagate-types fn))
@@ -3919,7 +3824,7 @@
   (ir-lower-masked-arithmetic fn)
   (ir-split-complex-phis fn)
   (ir-expand-complex-doubles fn)
-  (ir-bound-double-products fn)
+  (ir-prove-nonzero-divisors fn)
   (ir-mark-bounded-u32-accesses fn)
   (ir-specialize-ops fn)
   (ir-unbox-phis fn)
