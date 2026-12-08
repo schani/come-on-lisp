@@ -1990,6 +1990,23 @@
             (check= (t-cache-kind (make-instance 't-cache-empty)) :empty))
         (remove-method #'t-cache-kind m)))))
 
+(defclass t-migration-source () ((common :initarg :common)))
+(defclass t-migration-target () ((common) (added :initarg :added :initform 7)))
+(defmethod update-instance-for-different-class :before
+    ((previous t-migration-source) (current t-migration-target) &key prefill)
+  (when (or prefill (eql (slot-value previous 'common) :hook))
+    (setf (slot-value current 'added) (slot-value previous 'common))))
+
+(deftest change-class-initialization
+  (let ((old (make-instance 't-migration-source :common :hook)))
+    (change-class old 't-migration-target)
+    (check= (slot-value old 'added) :hook))
+  (dolist (args '(() (:prefill t) (:added 11)))
+    (let ((x (make-instance 't-migration-source :common 5)))
+      (check (eq (apply #'change-class x 't-migration-target args) x))
+      (check= (slot-value x 'common) 5)
+      (check= (slot-value x 'added) (cond ((null args) 7) ((getf args :prefill) 5) (t 11))))))
+
 (defclass t-shared-cache ()
   ((state :allocation :class :initform 2 :accessor t-shared-state)
    (x :initarg :x :initform 1)))
