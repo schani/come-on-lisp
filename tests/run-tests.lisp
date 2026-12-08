@@ -2545,6 +2545,49 @@
                           (make-list 10 :initial-element 1.5f0)) #x3fc00000)
       (check= (stack-word 320 (ints 50) (loop for i below 50 collect i) 9) 48))))
 
+#+col
+(deftest ffi-displaced-array-storage
+  (let* ((type '(unsigned-byte 32))
+         (data (make-array 4 :element-type type :initial-contents '(10 20 30 40)))
+         (a (make-array 3 :element-type type :displaced-to data :displaced-index-offset 1))
+         (b (make-array 2 :element-type type :displaced-to a :displaced-index-offset 1))
+         (dst (col:foreign-alloc 4)))
+    (unwind-protect
+         (progn
+           (check= (col:mem-ref (col:vector-sap b) :uint32) 30)
+           (col::copy-array-to-sap dst b 4 4)
+           (check= (col:mem-ref dst :uint32) 40)
+           (let ((bits (make-array 3 :element-type 'bit :displaced-to #*01101111
+                                     :displaced-index-offset 1)))
+             (col::copy-array-to-sap dst bits 0 1)
+             (check= (col:mem-ref dst :uint8) 3)
+             (check (handler-case (progn (col:vector-sap bits) nil) (error () t))))
+           (check (handler-case (progn (col::copy-array-to-sap dst b 5 4) nil) (error () t))))
+      (col:foreign-free dst))))
+
+#+col
+(deftest blocking-pipe-write
+  (multiple-value-bind (r w) (col:pipe)
+    (let* ((size (* 1024 1024))
+           (out (make-array (+ size 1) :element-type '(unsigned-byte 8) :initial-element 73))
+           (reader (col:make-thread
+                    (lambda ()
+                      (sleep 0.01)
+                      (col:gc)
+                      (let ((buf (make-array 4096 :element-type '(unsigned-byte 8))))
+                        (loop for n = (col:fd-read r buf 0 4096) while (plusp n)
+                              sum (count 73 buf :end n)))))))
+      (unwind-protect
+           (progn
+             (loop for pos = 0 then (+ pos n) while (< pos size)
+                   for n = (col:fd-write w out (1+ pos) (- size pos))
+                   do (check (plusp n)))
+             (col:fd-close w)
+             (setq w nil)
+             (check= (col:join-thread reader) size))
+        (when w (col:fd-close w))
+        (col:fd-close r)))))
+
 (deftest buffered-composite-string-streams
   (let ((in (make-concatenated-stream
              (make-string-input-stream "")

@@ -108,8 +108,30 @@
 (defun col::fd-read (fd buf start count)
   (%rt-call 39 fd buf start count))
 
+(defun %array-byte-storage (array &optional copy-bits)
+  (let ((size (array-total-size array)))
+    (multiple-value-bind (data start) (%array-span-storage array 0 size)
+      (let ((width (%simple-vector-element-width data)))
+        (cond (width (values data (* start width) (* size width)))
+              ((simple-bit-vector-p data)
+               (when (and copy-bits (logtest 7 (logior start size)))
+                 (return-from %array-byte-storage
+                   (values (%rt-call 392 data start size) 0 (ceiling size 8))))
+               (unless (zerop (mod start 8))
+                 (error "A bit-array SAP requires a byte-aligned displacement."))
+               (values data (floor start 8) (ceiling size 8)))
+              (t (error "Unsupported foreign array storage: ~S" array)))))))
+
+(defun %array-byte-range (array offset length)
+  (multiple-value-bind (data start size) (%array-byte-storage array t)
+    (unless (and (typep offset 'unsigned-byte) (typep length 'unsigned-byte)
+                 (<= (+ offset length) size))
+      (error "Byte range exceeds the array's storage."))
+    (values data (+ start offset))))
+
 (defun col::fd-write (fd buf start count)
-  (%rt-call 40 fd buf start count))
+  (multiple-value-bind (data offset) (%array-byte-range buf start count)
+    (%rt-call 40 fd data offset count)))
 
 (defun col::fd-lseek (fd offset whence)
   (%rt-call 41 fd offset whence))
@@ -142,9 +164,13 @@
 (defun col::null-sap-p (sap) (and (%sap-p sap) (= (%rt-call 88 sap) 0)))
 (defun col::sap+ (sap offset) (%rt-call 87 (+ (%rt-call 88 sap) offset)))
 (defun col::sap= (a b) (and (%sap-p a) (%sap-p b) (= (%rt-call 88 a) (%rt-call 88 b))))
-(defun col::vector-sap (vec) (%rt-call 108 vec))
+(defun col::vector-sap (vec)
+  (multiple-value-bind (data offset) (%array-byte-storage vec)
+    (%rt-call 108 data offset)))
+
 (defun col::copy-array-to-sap (dst-sap array byte-offset byte-length)
-  (%rt-call 109 dst-sap array byte-offset byte-length))
+  (multiple-value-bind (data offset) (%array-byte-range array byte-offset byte-length)
+    (%rt-call 109 dst-sap data offset byte-length)))
 
 (defun col::dlopen (path &optional (flags 2)) ; RTLD_NOW = 2 on macOS
   (%rt-call 81 (when path (namestring path)) flags))
