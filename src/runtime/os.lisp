@@ -2615,14 +2615,15 @@
     (set-u64 th col-abi::+th-stack-limit+ (+ guard +gc-page-size+))
     (call gc-protect guard +gc-page-size+ 0)))
 
-(defsysfun init-aux-stack (th base-slot bytes)
+(defsysfun init-aux-stack (th base-slot bytes base)
   ;; Base, cursor and end are consecutive thread fields. A second guard bounds
   ;; the reserve used by condition handlers while the first guard is open.
-  (let ((base (call mmap-space (+ bytes (+ +aux-reserve+ +gc-page-size+)))))
-    (set-u64 th base-slot base)
-    (set-u64 th (+ base-slot 8) base)
-    (set-u64 th (+ base-slot 16) (+ base bytes))
-    (call gc-protect (+ base bytes) (+ +aux-reserve+ +gc-page-size+) 0)))
+  (unless base
+    (setq base (call mmap-space (+ bytes (+ +aux-reserve+ +gc-page-size+))))
+    (call gc-protect (+ base bytes) (+ +aux-reserve+ +gc-page-size+) 0))
+  (set-u64 th base-slot base)
+  (set-u64 th (+ base-slot 8) base)
+  (set-u64 th (+ base-slot 16) (+ base bytes)))
 
 (defsysfun init-thread (th heap-size)
   (got-call "_memset" th 0 col-abi::+th-size+)
@@ -2631,8 +2632,8 @@
   (call init-stack-limit th)
   (call col-gc-init th heap-size)
   (call col-jit-init th (* 256 1024 1024))
-  (call init-aux-stack th +th-bind-base+ (* 65536 8))
-  (call init-aux-stack th +th-unwind-base+ (* 16384 +unwind-entry-size+))
+  (call init-aux-stack th +th-bind-base+ (* 65536 8) 0)
+  (call init-aux-stack th +th-unwind-base+ (* 16384 +unwind-entry-size+) 0)
   (set-u64 th +th-mv-buf+ (got-call "_calloc" +mv-limit+ 8))
   (let ((cr (got-call "_calloc" 4096 8)))
     (set-u64 th +th-c-root-base+ cr)

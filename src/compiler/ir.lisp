@@ -5,13 +5,14 @@
 ;; Thread ABI shared by compiled polls and the native runtime.
 (defconstant col-abi::+th-safepoint+ 256)
 (defconstant col-abi::+th-safepoint-tramp+ 264)
-(defconstant col-abi::+th-wait-cv+ 272)
+(defconstant col-abi::+th-waiter+ 272)
 (defconstant col-abi::+th-stack-limit+ 280)
 (defconstant col-abi::+th-stack-state+ 288) ; 0 armed, 1 deferred native fault, 2 signaling
 (defconstant col-abi::+th-altstack+ 296)
 (defconstant col-abi::+th-stack-guard+ 304)
 (defconstant col-abi::+stack-page+ 16384)
-(defconstant col-abi::+th-size+ 320)
+(defconstant col-abi::+th-wake-semaphore+ 320)
+(defconstant col-abi::+th-size+ 328)
 
 (defconstant +col-fixnum-min+ (- (ash 1 62)))
 (defconstant +col-fixnum-max+ (1- (ash 1 62)))

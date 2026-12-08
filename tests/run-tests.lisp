@@ -294,6 +294,29 @@
           '(:local :global))
   (check= *thread-binding-test* :global))
 
+#+col
+(deftest condition-wait-wakeups
+  (let ((cv (col::make-condition-variable)) (m (col::make-mutex))
+        (ready 0) (interrupted nil))
+    (flet ((waiter ()
+             (col::with-mutex (m)
+               (incf ready)
+               (col::condition-wait cv m :timeout 5))))
+      (let ((a (col::make-thread #'waiter)) (b (col::make-thread #'waiter)))
+        (loop until (col::with-mutex (m)
+                      (when (= ready 2) (col::condition-broadcast cv) t))
+              do (col::thread-yield))
+        (check (col::join-thread a))
+        (check (col::join-thread b)))
+      (let ((worker (col::make-thread #'waiter)))
+        (loop until (col::with-mutex (m) (= ready 3)) do (col::thread-yield))
+        (col::interrupt-thread worker (lambda () (setq interrupted t)))
+        (check (col::join-thread worker))
+        (check interrupted))
+      (col::with-mutex (m)
+        (col::condition-notify cv)
+        (check (null (col::condition-wait cv m :timeout 0)))))))
+
 (deftest keyword-binding-validation
   (dolist (fn (list (lambda (args) (destructuring-bind (&key x) args x))
                     (lambda (args) (apply (#+col %interp-eval #-col eval
