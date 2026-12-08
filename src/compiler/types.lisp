@@ -10,7 +10,7 @@
 ;;;   :fixnum         - 63-bit signed fixnum
 ;;;   :integer        - fixnum or bignum
 ;;;   :s64 / :u64     - signed / unsigned 64-bit integer
-;;;   (:matrix vector-type columns) - simple rank-two array with known stride
+;;;   (:matrix vector-type columns &optional rows) - simple rank-two array
 ;;;   :double-float   - IEEE-754 double-float
 ;;;   :single-float   - IEEE-754 single-float
 ;;;   :float          - single-float or double-float
@@ -24,6 +24,7 @@
 ;;;   :simple-vector  - (simple-array t (*))
 ;;;   :vec-f64        - (simple-array double-float (*))
 ;;;   :vec-f32        - (simple-array single-float (*))
+;;;   :checked-i64-vector - signed 64-bit storage inferred from construction, with checked indices
 ;;;   :vec-i64        - (simple-array fixnum (*)) or (simple-array (signed-byte 64) (*))
 ;;;   :vec-u64        - (simple-array (unsigned-byte 64) (*))
 ;;;   :vec-i32        - (simple-array (signed-byte 32) (*))
@@ -214,7 +215,7 @@
         (:string (member a '(:simple-bstring :simple-string)))
         (:vector (member a '(:simple-vector :vec-f64 :vec-f32 :vec-i64 :vec-u64
                              :vec-i32 :vec-u32 :vec-i8 :vec-u8
-                             :simple-bstring :simple-string :string :simple-bit-vec)))
+                             :simple-bstring :simple-string :string :simple-bit-vec :checked-i64-vector)))
         (:array (or (type-subtypep a :vector) (and (consp a) (eq (car a) :matrix)) (eq a :array)))
         (t nil))))
 
@@ -255,7 +256,7 @@
     (:simple-vector :top)
     (:vec-f64 :double-float)
     (:vec-f32 :single-float)
-    (:vec-i64 :s64)
+    ((:vec-i64 :checked-i64-vector) :s64)
     (:vec-u64 :integer)
     (:vec-i32 :fixnum)
     ((:vec-u31-header :vec-u32) :fixnum)

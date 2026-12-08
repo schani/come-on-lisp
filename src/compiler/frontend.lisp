@@ -2807,6 +2807,28 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                   (setf has-fp t fp-form v))
                  (t (setf ok nil)))))
            (when ok
+             (let* ((dim (first args))
+                    (dims (and (consp dim)
+                               (cond ((eq (car dim) 'quote) (and (listp (second dim)) (second dim)))
+                                     ((and (eq (car dim) 'cl:list) (not (env-find-fn env 'cl:list))
+                                           (not (env-notinline-p env 'cl:list))
+                                           (not (assoc 'cl:list (comp-env-macros env))))
+                                      (cdr dim))))))
+               (when (and (consp dims) (consp (cdr dims)) (null (cddr dims)) (not adj-val) (not has-fp)
+                          (member et-kind '(:t :bit :f64 :u8 :i64 :u32)))
+                 (let* ((et (ecase et-kind (:t :simple-vector) (:bit :simple-bit-vec) (:f64 :vec-f64)
+                                           (:u8 :vec-u8) (:i64 :vec-i64) (:u32 :vec-u32)))
+                        (wt (ecase et-kind (:t 8) (:bit 11) (:f64 12) (:u8 19) (:i64 14) (:u32 17)))
+                        (cols (second dims)) (rows (first dims)))
+                   (when (or (eq (car dim) 'cl:list) (every #'integerp dims))
+                     (multiple-value-bind (vs bb)
+                         (compile-args-list (list rows cols wt (if has-ie ie-form nil) has-ie) env)
+                       (let ((callee (emit-const-literal fn bb 'col::%make-matrix)))
+                         (return-from try-compile-builtin
+                           (values t (ir-emit fn bb (if tail-p :tail-call-sym :call-sym)
+                                              :args (cons callee vs) :aux 'col::%make-matrix
+                                              :type (list :matrix et (if (integerp cols) cols '*)
+                                                          (if (integerp rows) rows '*))) bb))))))))
              (cond
                ((and (not adj-val) (not has-fp) (member et-kind '(:t :u8 :u32 :i64 :f64)))
                 (let* ((helper (ecase et-kind
@@ -2831,14 +2853,17 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                            (call-op (if tail-p :tail-call-sym :call-sym)))
                       (values t (ir-emit fn bb call-op
                                          :args (list sym-v (first vs) (second vs))
-                                         :aux helper :rep :tagged :type :vector)
+                                         :aux helper :rep :tagged
+                                         :type (if (and (eq et-kind :i64)
+                                                        (type-subtypep (ir-val-type (first vs)) :number))
+                                                   :checked-i64-vector :vector))
                               bb)))))
                ((and (eq et-kind :bit) (not adj-val) (not has-fp))
                 (multiple-value-bind (vs bb) (compile-args-list args env)
                   (let ((callee (emit-const-literal fn bb op-sym)))
                     (values t (ir-emit fn bb (if tail-p :tail-call-sym :call-sym)
                                        :args (cons callee vs) :aux op-sym
-                                       :type (if (type-subtypep (ir-val-type (first vs)) :integer)
+                                       :type (if (type-subtypep (ir-val-type (first vs)) :number)
                                                  :simple-bit-vec :array)) bb))))
                ((and adj-val (not has-ie) (not (eq et-kind :bit)))
                 (let ((wt (ecase et-kind (:t 8) (:bchar 9) (:char 10) (:f64 12) (:i64 14) (:u32 17) (:u8 19)))
