@@ -277,6 +277,20 @@
        (emit-ld-fp (cg-ctx-buf ctx) scratch (spill-fp-offset ctx loc))
        scratch))))
 
+(defun emit-base-char-guard (buf val reg scratch slow)
+  (unless (or (and (ir-val-const-p val)
+                   (let ((c (ir-val-const-val val)))
+                     (and (characterp c) (< (char-code c) 256))))
+              (let ((def (ir-val-def val)))
+                (and def (eq (ir-insn-op def) :aref-bchar-raw))))
+    (if (eq (ir-val-type val) :character)
+        (emit-tst-imm buf reg (lognot #xffff))
+        (progn
+          ;; After removing the tag, only the byte at bits 8–15 may be nonzero.
+          (emit-sub-imm buf scratch reg +subtag-char+)
+          (emit-tst-imm buf scratch (lognot #xff00))))
+    (emit-b-cond buf +cc-ne+ slow)))
+
 (defun val-fp-reg (ctx val scratch)
   "Return FP reg holding VAL; if spilled, load into SCRATCH and return SCRATCH."
   (declare (optimize (speed 3) (safety 0)))
@@ -3301,11 +3315,9 @@ must materialize (x0=val, x6=1) before branching."
          (emit-cmp-imm buf +reg-tmp1+ #x09D)          ; WT_SIMPLE_BSTRING
          (emit-b-cond buf +cc-ne+ slow-lbl)
          (emit-add-shifted buf +reg-tmp0+ +reg-tmp0+ rb 2 1)
-         (let ((rc (val-gp-reg ctx c +reg-tmp1+)))
-           (emit-sub-imm buf +reg-tmp1+ rc +subtag-char+)
-           (emit-tst-imm buf +reg-tmp1+ #xFF)
-           (emit-b-cond buf +cc-ne+ slow-lbl)
-           (emit-lsr-imm buf +reg-tmp1+ +reg-tmp1+ 8)
+         (let ((rc (val-gp-reg ctx c 14)))
+           (emit-base-char-guard buf c rc +reg-tmp1+ slow-lbl)
+           (emit-lsr-imm buf +reg-tmp1+ rc 8)
            (emit-sturb buf +reg-tmp1+ +reg-tmp0+ -3))
          (emit-b buf done-lbl)
          (asm-bind-label buf wide-lbl)
@@ -3541,9 +3553,7 @@ must materialize (x0=val, x6=1) before branching."
          (emit-cmp-imm buf +reg-tmp1+ #x09D)          ; WT_SIMPLE_BSTRING
          (emit-b-cond buf +cc-ne+ slow-lbl)
          ;; Base-string fast path
-         (emit-sub-imm buf +reg-tmp1+ ra +subtag-char+)
-         (emit-tst-imm buf +reg-tmp1+ #xFF)
-         (emit-b-cond buf +cc-ne+ slow-lbl)
+         (emit-base-char-guard buf a ra +reg-tmp1+ slow-lbl)
          (emit-ldur buf +reg-tmp1+ rb 5)
          (emit-add-shifted buf +reg-tmp0+ +reg-tmp0+ +reg-tmp1+ 2 1)
          (emit-lsr-imm buf +reg-tmp1+ ra 8)

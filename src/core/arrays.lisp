@@ -1031,7 +1031,7 @@
               ((= dwt 8)  (%svset data fp new-element))
               ((= dwt 17) (%raw-u32-set data fp new-element))
               ((= dwt 19) (%raw-u8-set data fp new-element))
-              ((= dwt 9)  (%raw-u8-set data fp (%unbox-char new-element)))
+              ((= dwt 9)  (%raw-u8-set data fp (%array-char-code new-element t)))
               ((= dwt 10) (%raw-u32-set data fp (%checked-char-code new-element)))
               (t (%simple-vec-set data fp new-element))))
           (col::%aset-slow vector fp new-element))

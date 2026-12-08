@@ -151,6 +151,11 @@
                           (t (%type-error data 'simple-string))))))
                (t (%hash-string-codes get-code nil))))))))
 
+(defmacro %hash-simple-string (name)
+  (let ((s (gensym)))
+    `(let ((,s ,name))
+       (if (%otherp-wt ,s 9) (%hash-bstring ,s) (%hash-string ,s nil)))))
+
 (defmacro %mix-hash (h)
   (let ((x (gensym)))
     `(let ((,x ,h))
@@ -173,7 +178,7 @@
   `(cond
      ((%fixnump ,element) ,element)
      ((null ,element) 17)
-     ((symbolp ,element) (%hash-bstring (%sym-name ,element)))
+     ((symbolp ,element) (%hash-simple-string (%sym-name ,element)))
      ((%otherp ,element)
       (let ((tag (%widetag-of ,element)))
         (declare (fixnum tag))
@@ -209,7 +214,7 @@
                 (return-from %sxhash-depth
                   (%mix-hash (+ (%fixnum-mul h 2654435761) ht))))))))
     ((null obj) 17)
-    ((symbolp obj) (%hash-bstring (%sym-name obj)))
+    ((symbolp obj) (%hash-simple-string (%sym-name obj)))
     ((characterp obj) (%mix-hash (+ (%unbox-char obj) 1000003)))
     ((simple-base-string-p obj) (%hash-bstring obj))
     ((stringp obj) (%hash-string obj nil))
@@ -229,8 +234,8 @@
                       (cond
                         ((eq tag :%clos-class)
                          (let ((nm (and (> (%hdr-data lay) 1) (%svref lay 1))))
-                           (if (symbolp nm) (%hash-bstring (%sym-name nm)) 131)))
-                        ((symbolp tag) (%hash-bstring (%sym-name tag)))
+                           (if (symbolp nm) (%hash-simple-string (%sym-name nm)) 131)))
+                        ((symbolp tag) (%hash-simple-string (%sym-name tag)))
                         (t 97)))
                     97)))
        (%mix-hash (logxor lh (%hdr-data obj)))))
@@ -258,7 +263,9 @@
                                           (5 (return-from ,done (%rt-call 132 ,obj)))
                                           (9 ,obj)))
                                        ((and ,obj (symbolp ,obj)) (%sym-name ,obj)))))
-                          (if ,string (%hash-base-bytes ,string) (%sxhash-depth ,obj 6)))))))
+                          (cond ((null ,string) (%sxhash-depth ,obj 6))
+                                ((%otherp-wt ,string 9) (%hash-base-bytes ,string))
+                                (t (%hash-string ,string nil))))))))
             form)))
 
 (defun %hash-character-vector (v)
