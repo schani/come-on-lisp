@@ -1064,6 +1064,11 @@
     (check= (read-from-string "#*001") #*00)))
 
 (deftest specialized-array-views
+  (let* ((base (make-array 16 :initial-element nil))
+         (v (make-array 4 :displaced-to base :displaced-index-offset 3)))
+    (setf (aref base 5) :changed)
+    (check= (aref v 2) :changed)
+    (check (handler-case (progn (aref v (length v)) nil) (type-error () t))))
   (dolist (size '(0 1 7 8 15 16 17 31 32 33 511 512 513))
     (dolist (v (list (make-array size :element-type '(unsigned-byte 7) :initial-element 117)
                      (make-array size :element-type '(unsigned-byte 31) :initial-element #x45678901)
