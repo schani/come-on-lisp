@@ -4052,8 +4052,9 @@ must materialize (x0=val, x6=1) before branching."
          (emit-mov-reg buf 0 +reg-thread+)
          (emit-ldr-imm buf +reg-tmp0+ +reg-thread+ +th-rt-table+)
          (emit-ldr-imm buf +reg-tmp0+ +reg-tmp0+ (* 8 aux))
-         (if (= aux col-abi::+rt-os-universal-time+)
-             ;; This AAPCS64 runtime call cannot allocate or enter Lisp.
+         (if (or (= aux col-abi::+rt-os-universal-time+)
+                 (= aux col-abi::+rt-equalp-bstring-lookup+))
+             ;; These AAPCS64 runtime calls cannot allocate or enter Lisp.
              (progn
                (emit-blr buf +reg-tmp0+)
                (emit-movz buf 6 1 0))

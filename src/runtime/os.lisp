@@ -781,8 +781,8 @@
                              (set-u64 scan 16 (call reloc-val (u64 scan 16) hdr from-base new-nil)))
                             ((= wt +wt-hash-table+)
                              (call reloc-range (+ scan 8) (+ scan 8 (shl data 3)) hdr from-base new-nil)
-                             (when (u>= data 8)
-                               (set-u64 scan 64 -2)) ; box_fixnum(-1): force rehash after core load
+                             (when (and (u>= data 8) (/= (u64 scan 64) -2))
+                               (set-u64 scan 64 -4)) ; box_fixnum(-2): stale address hashes
                              (when (u>= data 12)
                                (set-u64 scan 96 -2)))
                             ((or (= wt +wt-simple-vector+)
@@ -1003,6 +1003,7 @@
     (set-u64 rt (* 8 +rt-put-radix-field+) (func-addr rt-put-radix-field))
     (set-u64 rt (* 8 +rt-intersection-count+) (func-addr rt-intersection-count))
     (set-u64 rt (* 8 +rt-bignum-hash+) (func-addr rt-bignum-hash))
+    (set-u64 rt (* 8 col-abi::+rt-equalp-bstring-lookup+) (func-addr rt-equalp-bstring-lookup))
     (set-u64 rt (* 8 +rt-bignum-lookup+) (func-addr rt-bignum-lookup))
     (set-u64 rt (* 8 +rt-bignum-isqrt+) (func-addr rt-bignum-isqrt))
     (set-u64 rt (* 8 +rt-fixnum-power+)        (func-addr rt-fixnum-power))
