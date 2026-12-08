@@ -4656,6 +4656,14 @@
   (check= (compiler-shadow-test::car '(1)) 72)
   (check (shadow-type-negative-p -1/2)))
 
+(defun global-descend (n) (+ n 10))
+(defun local-descender ()
+  (flet ((global-descend (n) (if (zerop n) 77 (global-descend (1- n)))))
+    #'global-descend))
+(deftest local-function-binding-identity
+  (check= (let ((x 11)) (flet ((read-x () x)) (let ((x 22)) (declare (ignore x)) (read-x)))) 11)
+  (check= (funcall (local-descender) 1) 10))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

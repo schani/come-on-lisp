@@ -207,6 +207,7 @@
   var-id        ; integer var-id (for :local) or env index (for :env/:env-cell)
   val           ; ir-val (for :cell holder or immutable)
   type          ; declared compiler type keyword
+  origin        ; definition-site binding of a lifted capture
   expansion     ; for :symbol-macro
   owner-fn)     ; owning ir-func
 
@@ -217,7 +218,7 @@
   var-binding   ; var-binding holding closure value (for :closure)
   min-args
   max-args
-  cap-names)    ; list of outer var symbols passed as extra args for :local
+  cap-bindings) ; definition-site variables passed as extra args for :local
 
 (defstruct block-binding
   name
@@ -4529,10 +4530,11 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                       ((eq (fn-binding-kind ofb) :local)
                                        (when in-closure
                                          (return-from analyze-local-fdefs nil))
-                                       (dolist (cn (fn-binding-cap-names ofb))
-                                         (when (member cn bound :test #'eq)
-                                           (return-from analyze-local-fdefs nil))
-                                         (record-cap cur-fd cn)))
+                                       (dolist (binding (fn-binding-cap-bindings ofb))
+                                         (let ((cn (var-binding-name binding)))
+                                           (when (member cn bound :test #'eq)
+                                             (return-from analyze-local-fdefs nil))
+                                           (record-cap cur-fd cn))))
                                       ((eq (fn-binding-kind ofb) :closure)
                                        (record-cap cur-fd (var-binding-name (fn-binding-var-binding ofb)))))))))))))))))))
       ;; Walk each fdef body
@@ -4626,12 +4628,12 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                (ovb (cadr ce))
                (pv (cddr ce)))
           (if (and ovb (member (var-binding-kind ovb) '(:cell :env-cell)))
-              (let ((vb (make-var-binding :name cn :kind :cell :val pv
+              (let ((vb (make-var-binding :name cn :kind :cell :val pv :origin (or (var-binding-origin ovb) ovb)
                                           :type (var-binding-type ovb) :owner-fn lf)))
                 (setf cur-env (env-with-var cur-env vb)))
               (let* ((vid (new-local-var-id lf))
                      (ty (if ovb (var-binding-type ovb) :top))
-                     (vb (make-var-binding :name cn :kind :local :var-id vid
+                     (vb (make-var-binding :name cn :kind :local :var-id vid :origin (or (var-binding-origin ovb) ovb)
                                            :type ty :owner-fn lf)))
                 (ir-emit lf cur-bb :var-set :args (list pv) :aux vid :has-dst nil)
                 (setf cur-env (env-with-var cur-env vb))))))
@@ -4981,7 +4983,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                               (push lf (ir-func-local-funcs fn))
                               (let ((fb (make-fn-binding :name fname :kind :local :ir-fn lf
                                                          :min-args (if restp (1- arity) arity)
-                                                         :max-args (unless restp arity) :cap-names caps)))
+                                                         :max-args (unless restp arity)
+                                                         :cap-bindings (mapcar (lambda (c) (env-find-var env c)) caps))))
                                 (push fb new-fbs)
                                 (push (list fd lf caps) lf-entries))))
                           (let ((lifted-env (copy-env body-env
@@ -5045,7 +5048,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                       (let ((wbody `(,@(when fd-decls `((declare ,@fd-decls)))
                                                      (block ,bname ,@fd-forms))))
                                         (multiple-value-bind (cf caps)
-                                            (compile-lambda fname (second fd) wbody env)
+                                            (compile-lambda (list :flet fname) (second fd) wbody env)
                                           (let* ((clos (emit-closure-allocation env cf caps))
                                                  (vid (new-local-var-id fn))
                                                  (vb (make-var-binding :name gname :kind :local :var-id vid
@@ -5546,8 +5549,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                (dolist (v (reverse (nthcdr required arg-vals)))
                                  (setf rest (ir-emit fn cur-bb :cons :args (list v rest) :type :cons)))
                                (setq arg-vals (append (subseq arg-vals 0 required) (list rest)))))
-                           (dolist (cname (fn-binding-cap-names local-fb))
-                             (let ((vb (env-find-var env cname)))
+                           (dolist (binding (fn-binding-cap-bindings local-fb))
+                             (let ((vb (if (eq (var-binding-owner-fn binding) fn) binding
+                                           (find (or (var-binding-origin binding) binding)
+                                                 (comp-env-vars env) :key #'var-binding-origin))))
                                (push (ecase (var-binding-kind vb)
                                        (:local
                                         (ir-emit fn cur-bb :var-get :aux (var-binding-var-id vb)
