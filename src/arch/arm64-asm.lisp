@@ -856,6 +856,7 @@
 (defun emit-scvtf-s     (buf sd xn) (%emit-fp-1op buf #x9E220000 sd xn))
 (defun emit-scvtf-d     (buf dd xn) (%emit-fp-1op buf #x9E620000 dd xn))
 (defun emit-ucvtf-d     (buf dd xn) (%emit-fp-1op buf #x9E630000 dd xn))
+(defun emit-fcvtns-d    (buf xd dn) (%emit-fp-1op buf #x9E600000 xd dn))
 (defun emit-fcvtms-d    (buf xd dn) (%emit-fp-1op buf #x9E700000 xd dn))
 (defun emit-fcvtzs-d    (buf xd dn) (%emit-fp-1op buf #x9E780000 xd dn))
 (defun emit-fcvtzu-d    (buf xd dn) (%emit-fp-1op buf #x9E790000 xd dn))

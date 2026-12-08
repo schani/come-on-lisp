@@ -1647,9 +1647,10 @@ must materialize (x0=val, x6=1) before branching."
       (:f64->i64
        (let ((da (val-fp-reg ctx (first args) +fp-tmp0+))
              (rd (dst-gp-reg dst +reg-tmp0+)))
-         (if (eq aux :floor)
-             (emit-fcvtms-d buf rd da)
-             (emit-fcvtzs-d buf rd da))
+         (case aux
+           (:floor (emit-fcvtms-d buf rd da))
+           (:round (emit-fcvtns-d buf rd da))
+           (t (emit-fcvtzs-d buf rd da)))
          (store-gp-dst ctx dst rd)))
       (:sfloat->dfloat
        (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
@@ -1999,11 +2000,12 @@ must materialize (x0=val, x6=1) before branching."
            (:fabs  (emit-fabs-d buf dd da))
            (:fsqrt (emit-fsqrt-d buf dd da)))
          (store-fp-dst ctx dst dd)))
-      ((:fsin :fcos :fatan2 :fexp :flog :fpow :fsinf :fcosf)
+      ((:fsin :fcos :fatan2 :fexp :flog :fpow :fsinf :fcosf :fsinh :flog1p)
        (let ((da (val-fp-reg ctx (first args) +fp-tmp0+))
              (rt-idx (ecase op (:fsin +rt-math-sin+) (:fcos +rt-math-cos+)
                                (:fatan2 +rt-math-atan2+) (:fexp +rt-math-exp+)
                                (:flog +rt-math-log+) (:fpow +rt-math-pow+)
+                               (:fsinh +rt-math-sinh+) (:flog1p col-abi::+rt-math-log1p+)
                                (:fsinf col-abi::+rt-math-sinf+) (:fcosf col-abi::+rt-math-cosf+))))
          (when (second args)
            (emit-fmov-d buf +fp-tmp0+ da)

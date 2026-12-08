@@ -1387,6 +1387,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                (env-notinline-p env name))))
                     '(cl:round cl:/)))
     (return-from primary-value-form (cons 'cl-user::%round-quotient-primary (cdr (second form)))))
+  (when (and *jit-runtime-mode* (consp form) (eq (car form) 'cl:round)
+             (= (length form) 2) (not (env-find-fn env 'cl:round))
+             (not (assoc 'cl:round (comp-env-macros env))) (not (env-notinline-p env 'cl:round)))
+    (return-from primary-value-form (cons 'cl-user::%round-unit-primary (cdr form))))
   (if (and *jit-runtime-mode* (consp form) (eq (car form) 'cl:floor)
            (consp (cdr form))
            (or (null (cddr form))
@@ -2070,10 +2074,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (:%dfloat-from-fixnum
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :fixnum->dfloat :args vs :rep :tagged :type :double-float) bb)))
-      ((:%dfloat-trunc-fixnum :%dfloat-floor-fixnum)
+      ((:%dfloat-trunc-fixnum :%dfloat-floor-fixnum :%dfloat-round-fixnum)
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :dfloat->fixnum :args vs :rep :tagged :type :fixnum
-                           :aux (when (eq kw :%dfloat-floor-fixnum) :floor)) bb)))
+                           :aux (case kw (:%dfloat-floor-fixnum :floor) (:%dfloat-round-fixnum :round))) bb)))
       (:%sfloat-to-dfloat
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :sfloat->dfloat :args vs :rep :tagged :type :double-float) bb)))
