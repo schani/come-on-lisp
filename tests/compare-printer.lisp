@@ -46,3 +46,13 @@
 (let ((*print-right-margin* 18) (*print-miser-width* 16))
   (print-example '(foo (alpha beta gamma) delta epsilon))
   (print-example '(when condition (action one two))))
+
+(pprint-logical-block (*standard-output* nil :per-line-prefix "| " :suffix ".")
+  (pprint-indent :block 2)
+  (write-string "a  ")
+  (pprint-newline :mandatory)
+  (write-string "λz")
+  (pprint-newline :mandatory)
+  (pprint-newline :mandatory)
+  (write-char #\b))
+(terpri)

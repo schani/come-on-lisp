@@ -480,8 +480,7 @@
 
 (defvar *print-pprint-dispatch* (make-%pprint-dispatch-table))
 (defmacro %default-atom-printer-p ()
-  '(or (not *print-pretty*)
-       (null (%pprint-dispatch-table-entries *print-pprint-dispatch*))))
+  '(or (not *print-pretty*) (null (%pprint-dispatch-table-entries *print-pprint-dispatch*))))
 
 (defvar *%pprint-checked-object* nil)
 (defvar *%print-circle-table* nil) ; hash-table when inside *print-circle* pass
@@ -611,15 +610,21 @@
                  (and (symbolp obj) (null (symbol-package obj)))))
     (when (eq (%circle-check obj stream) :ref)
       (return-from %write-object-inner obj)))
-  (cond ((%default-atom-printer-p)
-         (%write-object-default obj stream level *print-pretty*))
-        (t
-         (multiple-value-bind (printer found) (pprint-dispatch obj)
-           (if found
-               (let ((*%pprint-checked-object* obj)
-                     (*print-level* (and *print-level* (- *print-level* level))))
-                 (funcall printer stream obj))
-               (%write-object-default obj stream level nil))))))
+  (let ((rules (and *print-pretty* (%pprint-dispatch-table-entries *print-pprint-dispatch*))))
+    (when rules
+      (let* ((suppressed (cdr rules))
+             (printer (or (%pprint-user-printer obj (car rules))
+                          (when suppressed
+                            (multiple-value-bind (standard found) (%pprint-standard-dispatch obj suppressed)
+                              (when found standard))))))
+        (cond (printer
+               (return-from %write-object-inner
+                 (let ((*%pprint-checked-object* obj)
+                       (*print-level* (and *print-level* (- *print-level* level))))
+                   (funcall printer stream obj))))
+              (suppressed
+               (return-from %write-object-inner (%write-object-default obj stream level nil)))))))
+  (%write-object-default obj stream level *print-pretty*))
 
 (defun %write-object-default (obj stream level pretty)
   (cond
@@ -844,7 +849,7 @@
        (write-char #\> ,str-v)
        nil)))
 
-(defun %pprint-table-entries (table)
+(defun %pprint-table-rules (table)
   (unless (%pprint-dispatch-table-p table) (%type-error table '%pprint-dispatch-table))
   (%pprint-dispatch-table-entries table))
 
@@ -872,56 +877,80 @@
         (setf (gethash op styles) (car group))))))
 
 (defvar *initial-pprint-entries*
-  (let ((entries (make-hash-table :test 'equal)))
-    (setf (gethash 'cons entries) (list 'pprint-fill nil 0)
-          (gethash '(cons (and symbol (satisfies fboundp))) entries)
-          (list '%standard-pprint-call nil 1)
-          (gethash '(and array (not (or string bit-vector))) entries)
-          (list '%standard-pprint-array nil 0))
-    (dolist (group *standard-pprint-forms* entries)
-      (setf (gethash (list 'cons (cons 'member (cdr group))) entries)
-            (list '%standard-pprint-cons nil 2)))))
+  (append
+   (mapcar (lambda (group) (cons (list 'cons (cons 'member (cdr group))) '%standard-pprint-cons))
+           *standard-pprint-forms*)
+   '(((cons (and symbol (satisfies fboundp))) . %standard-pprint-call)
+     (cons . pprint-fill)
+     ((and array (not (or string bit-vector))) . %standard-pprint-array))))
 
-(defun %copy-pprint-entries (source)
-  (let ((entries (make-hash-table :test 'equal)))
-    (maphash (lambda (key entry) (setf (gethash key entries) entry)) source)
-    entries))
-
+;; Copies share immutable rules: priority-ordered user entries and suppressed
+;; standard types. Updating a table only replaces its own rules.
 (defun copy-pprint-dispatch (&optional (table *print-pprint-dispatch*))
-  (let ((entries (and table (%pprint-table-entries table))))
-    (make-%pprint-dispatch-table :entries (and entries (%copy-pprint-entries entries)))))
+  (make-%pprint-dispatch-table :entries (and table (%pprint-table-rules table))))
+
+(defun %pprint-remove-entry (type entries)
+  (cond ((null entries) nil)
+        ((equal type (caar entries)) (cdr entries))
+        (t (let ((tail (%pprint-remove-entry type (cdr entries))))
+             (if (eq tail (cdr entries)) entries (cons (car entries) tail))))))
+
+(defun %pprint-insert-entry (entry entries)
+  (if (or (null entries) (>= (third entry) (third (car entries))))
+      (cons entry entries)
+      (cons (car entries) (%pprint-insert-entry entry (cdr entries)))))
 
 (defun set-pprint-dispatch (type-specifier function &optional (priority 0) (table *print-pprint-dispatch*))
   (unless (realp priority) (%type-error priority 'real))
-  (let ((entries (or (%pprint-table-entries table)
-                     (setf (%pprint-dispatch-table-entries table)
-                           (%copy-pprint-entries *initial-pprint-entries*)))))
-    (if function
-        (setf (gethash type-specifier entries) (list function t priority))
-        (remhash type-specifier entries)))
+  (let* ((rules (%pprint-table-rules table))
+         (entries (%pprint-remove-entry type-specifier (car rules)))
+         (suppressed (cdr rules))
+         (head (and (consp type-specifier) (eq (car type-specifier) 'cons)
+                    (consp (cdr type-specifier)) (cadr type-specifier)))
+         (eql-car (and (consp head) (eq (car head) 'eql)
+                       (consp (cdr head)) (null (cddr head))
+                       (or (null (cddr type-specifier)) (equal (cddr type-specifier) '(*))))))
+    (when function
+      (setq entries (%pprint-insert-entry
+                     (list type-specifier function priority eql-car (and eql-car (cadr head))) entries)))
+    (when (and (not eql-car)
+               (assoc type-specifier *initial-pprint-entries* :test #'equal)
+               (not (member type-specifier suppressed :test #'equal)))
+      (push type-specifier suppressed))
+    (setf (%pprint-dispatch-table-entries table)
+          (and (or entries suppressed) (cons entries suppressed))))
   nil)
+
+(defun %pprint-user-printer (object entries)
+  (dolist (entry entries)
+    (when (if (fourth entry)
+              (and (consp object) (eql (car object) (fifth entry)))
+              (typep object (first entry)))
+      (return (second entry)))))
 
 (defun %pprint-fallback (s o) (%write-object-default o s 0 nil))
 
+(defun %pprint-standard-dispatch (object suppressed)
+  (cond (suppressed
+         (dolist (entry *initial-pprint-entries* (values #'%pprint-fallback nil))
+           (when (and (not (member (car entry) suppressed :test #'equal))
+                      (typep object (car entry)))
+             (return (values (symbol-function (cdr entry)) t)))))
+        ((consp object)
+         (values (case (%pretty-list-style object)
+                   (:fill #'pprint-fill)
+                   ((:call 1 2 3) #'%standard-pprint-call)
+                   (otherwise #'%standard-pprint-cons)) t))
+        ((and (arrayp object) (not (or (stringp object) (bit-vector-p object))))
+         (values #'%standard-pprint-array t))
+        (t (values #'%pprint-fallback nil))))
+
 (defun pprint-dispatch (object &optional (table *print-pprint-dispatch*))
-  (let ((entries (and table (%pprint-table-entries table))))
-    (if entries
-        (let ((best nil))
-          (maphash (lambda (type entry)
-                     (when (and (or (null best) (and (second entry) (null (second best)))
-                                    (and (eq (second entry) (second best)) (> (third entry) (third best))))
-                                (typep object type))
-                       (setq best entry)))
-                   entries)
-          (values (if best (first best) #'%pprint-fallback) (not (null best))))
-        (cond ((consp object)
-               (values (case (%pretty-list-style object)
-                         (:fill #'pprint-fill)
-                         ((:call 1 2 3) #'%standard-pprint-call)
-                         (otherwise #'%standard-pprint-cons)) t))
-              ((and (arrayp object) (not (or (stringp object) (bit-vector-p object))))
-               (values #'%standard-pprint-array t))
-              (t (values #'%pprint-fallback nil))))))
+  (let* ((rules (and table (%pprint-table-rules table)))
+         (printer (and rules (%pprint-user-printer object (car rules)))))
+    (if printer
+        (values (if (symbolp printer) (symbol-function printer) printer) t)
+        (%pprint-standard-dispatch object (cdr rules)))))
 
 (defvar *pprint-stream-bindings* nil)
 
@@ -936,12 +965,16 @@
 (defvar *pprint-events* nil)
 (defvar *pprint-forced* nil)
 
-;; Fill breaks only need an offset. Other events carry a kind and argument.
+;; Fill and mandatory breaks encode their offsets as nonnegative and
+;; negative fixnums respectively. Other events carry a kind and argument.
 (defun %pprint-event (stream kind argument)
   (when (and *print-pretty* (eq stream *pprint-block-stream*))
     (let ((pos (%stream-pos stream)))
-      (push (if (eq kind :fill) pos (list pos kind argument)) *pprint-events*)
-      (when (eq kind :mandatory) (setq *pprint-forced* t))))
+      (push (case kind
+              (:fill pos)
+              (:mandatory (setq *pprint-forced* t) (- -1 (the fixnum pos)))
+              (otherwise (list pos kind argument)))
+            *pprint-events*)))
   nil)
 
 (defun pprint-newline (kind &optional stream)
@@ -956,16 +989,29 @@
 
 (defun %pprint-section-end (events end)
   (dolist (event events end)
-    (cond ((fixnump event) (return event))
+    (cond ((fixnump event) (return (if (< (the fixnum event) 0) (- -1 (the fixnum event)) event)))
           ((eq (second event) :block-start)
            (when (fourth event) (return most-positive-fixnum)))
           ((eq (second event) :literal) (return (1- (first event))))
           ((member (second event) '(:linear :miser :mandatory)) (return (first event))))))
 
+(defun %write-repeated-char (char count stream)
+  (declare (optimize (speed 3) (safety 0)) (fixnum count))
+  (when (> count 0)
+    (let ((code (%unbox-char char)))
+      (declare (fixnum code))
+      (unless (and (< code 256) (/= code 10)
+                   (%with-string-out-base-space (buf pos stream count)
+                     (if (< count 8)
+                         (dotimes (i count) (%raw-u8-set buf (+ pos (the fixnum i)) code))
+                         (%rt-call 64 buf pos code count))))
+        (dotimes (i count) (write-char char stream)))))
+  nil)
+
 ;; Positions refer to one flat text buffer, including all nested blocks.
 ;; A section extends to the next break at the same or a shallower depth.
 (defun %render-pprint (out text events end margin column)
-  (let ((origin (- column)) (pending 0) (line 0))
+  (let ((origin (- column)) (pending 0) (line 0) (base-text (simple-base-string-p text)))
     (declare (fixnum origin pending line end margin))
     (labels ((limit-line (suffixes)
                (when (and *print-lines* (>= (1+ line) *print-lines*))
@@ -976,14 +1022,17 @@
                (declare (fixnum pos indent))
                (let ((stop pos))
                  (declare (fixnum stop))
-                 (do () ((or (= stop pending) (char/= (char text (1- stop)) #\Space)
+                 (do () ((or (= stop pending)
+                             (if base-text
+                                 (/= (the fixnum (%raw-u8-ref text (1- stop))) 32)
+                                 (char/= (char text (1- stop)) #\Space))
                              (and *pprint-significant-spaces* (gethash stop *pprint-significant-spaces*))))
                    (decf stop))
-                 (when (< pending stop) (write-string text out :start pending :end stop)))
+                 (when (< pending stop) (%write-string-resolved text out pending stop)))
                (limit-line suffixes)
                (terpri out)
                (when prefix (write-string prefix out))
-               (dotimes (i (- indent (if prefix (length prefix) 0))) (write-char #\Space out))
+               (%write-repeated-char #\Space (- indent (if prefix (length prefix) 0)) out)
                (setq origin (- pos indent) pending pos)
                (incf line))
              (render (events start limit prefix suffixes)
@@ -993,13 +1042,14 @@
                  (declare (fixnum indent start))
                  (do ((tail events (cdr tail))) ((null tail))
                    (let* ((event (car tail))
-                          (fill (fixnump event))
-                          (kind (if fill :fill (second event)))
-                          (pos (if fill event (first event)))
+                          (immediate (fixnump event))
+                          (mandatory (and immediate (< (the fixnum event) 0)))
+                          (kind (cond (mandatory :mandatory) (immediate :fill) (t (second event))))
+                          (pos (cond (mandatory (- -1 (the fixnum event))) (immediate event) (t (first event))))
                           (col (- (the fixnum pos) origin)))
                      (case kind
                        (:literal
-                        (write-string text out :start pending :end (1- pos))
+                        (%write-string-resolved text out pending (1- (the fixnum pos)))
                         (limit-line suffixes)
                         (terpri out)
                         (when prefix (write-string prefix out))
@@ -1023,16 +1073,16 @@
                                             (round (+ (third event) (if (eq kind :block) start col)))))))
                        (otherwise
                         (when (or (eq kind :mandatory) (eq kind :linear) miser
-                                  (and fill (or (/= last-line line)
+                                  (and immediate (or (/= last-line line)
                                                 (> (the fixnum (%pprint-section-end (cdr tail) limit))
                                                    (+ margin origin)))))
-                          (if (and (consp (cadr tail)) (eql pos (first (cadr tail)))
-                                   (eq :mandatory (second (cadr tail))))
-                              (emit pos 0 nil suffixes)
+                          (if (eql (cadr tail) (- -1 (the fixnum pos)))
+                              (let ((trimmed (and prefix (string-right-trim '(#\Space) prefix))))
+                                (emit pos (if trimmed (length trimmed) 0) trimmed suffixes))
                               (emit pos indent prefix suffixes)))
                         (setq last-line line))))))))
       (render events column end nil nil)
-      (when (< pending end) (write-string text out :start pending :end end)))))
+      (when (< pending end) (%write-string-resolved text out pending end)))))
 
 (defun %pprint-literal-events (text events start end)
   (let ((result nil) (forced nil))
@@ -1043,7 +1093,9 @@
                (setq start (1+ i) forced t)
                (push (list start :literal) result))))
       (dolist (event events)
-        (let ((pos (if (fixnump event) event (first event))))
+        (let ((pos (if (fixnump event)
+                       (if (< (the fixnum event) 0) (- -1 (the fixnum event)) event)
+                       (first event))))
           (literals pos)
           (setq start pos)
           (when (and (consp event) (eq (second event) :block-start))
