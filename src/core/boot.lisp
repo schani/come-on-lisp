@@ -709,9 +709,18 @@
     (when removed (setf (symbol-plist sym) new-pl))
     removed))
 
+(defun %simple-symbol-name (name)
+  (let* ((len (length name))
+         (base (%alloc-vec 9 len 1)))
+    (dotimes (i len base)
+      (let ((code (%unbox-char (char name i))))
+        (when (>= (the fixnum code) 256)
+          (return (if (simple-string-p name) name (%string-to-wide name))))
+        (%raw-u8-set base i code)))))
+
 (defun make-symbol (name)
   (unless (stringp name) (%type-error name 'string))
-  (%alloc-symbol (if (simple-base-string-p name) name (coerce name 'simple-base-string))))
+  (%alloc-symbol (if (simple-base-string-p name) name (%simple-symbol-name name))))
 
 (defun copy-symbol (sym &optional copy-props)
   (let ((ns (make-symbol (symbol-name sym))))
@@ -762,6 +771,12 @@
     (dotimes (i lb) (%raw-u8-set res (+ la i) (%raw-u8-ref b i)))
     res))
 
+(defun %symbol-name-with-counter (prefix counter)
+  (let ((suffix (%int-to-bstring counter)))
+    (if (simple-base-string-p prefix)
+        (%concat-bstrings prefix suffix)
+        (concatenate 'string prefix suffix))))
+
 (defun gensym (&optional (x "G"))
   (cond
     ((and (integerp x) (>= x 0))
@@ -771,8 +786,7 @@
        (unless (and (integerp c) (>= c 0))
          (%type-error c '(integer 0)))
        (setq *gensym-counter* (+ c 1))
-       (let ((pstr (if (simple-base-string-p x) x (coerce x 'simple-base-string))))
-         (make-symbol (%concat-bstrings pstr (%int-to-bstring c))))))
+       (make-symbol (%symbol-name-with-counter x c))))
     (t (%type-error x '(or string (integer 0))))))
 
 (defvar *gentemp-counter* 0)
@@ -785,17 +799,16 @@
                 (or (find-package package)
                     (error 'package-error :package package)))
                (t (%type-error package '(or package string symbol character))))))
-    (let ((pstr (if (simple-base-string-p prefix) prefix (coerce prefix 'simple-base-string))))
-      (tagbody
-       lp
-         (let* ((c *gentemp-counter*)
-                (name (%concat-bstrings pstr (%int-to-bstring c))))
-           (setq *gentemp-counter* (+ c 1))
-           (multiple-value-bind (sym status) (find-symbol name pkg)
-             (declare (ignore sym))
-             (when (null status)
-               (return-from gentemp (intern name pkg)))))
-         (go lp)))))
+    (tagbody
+     lp
+       (let* ((c *gentemp-counter*)
+              (name (%symbol-name-with-counter prefix c)))
+         (setq *gentemp-counter* (+ c 1))
+         (multiple-value-bind (sym status) (find-symbol name pkg)
+           (declare (ignore sym))
+           (when (null status)
+             (return-from gentemp (intern name pkg)))))
+       (go lp))))
 
 ;;; ============================================================================
 ;;; Functional Utilities, VALUES, FUNCALL, APPLY

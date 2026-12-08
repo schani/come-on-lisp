@@ -62,7 +62,7 @@
   (global-roots 0 :type (unsigned-byte 64))
   ;; Maps host symbol -> target tagged symbol col_val
   (sym-map (make-hash-table :test 'eq))
-  ;; Maps string -> target tagged base-string col_val (interned constant strings)
+  ;; Maps string -> target tagged string col_val (interned constant strings)
   (str-map (make-hash-table :test 'equal))
   ;; Maps package name string -> target tagged package col_val
   (pkg-map (make-hash-table :test 'equal))
@@ -83,7 +83,7 @@
             (aref sn 7) (box-fixnum 3)))
     (setf (genesis-image-global-roots img) +genesis-nil-val+)
     ;; Create NIL string & T symbol
-    (let ((nil-str (genesis-alloc-bstring img "NIL")))
+    (let ((nil-str (genesis-alloc-string img "NIL")))
       (setf (aref (genesis-image-static-nil img) 4) nil-str))
     (setf (gethash nil (genesis-image-sym-map img)) +genesis-nil-val+)
     (let ((t-sym (genesis-intern-symbol img t)))
@@ -128,17 +128,22 @@
     (dotimes (i (- padded len)) (vector-push-extend 0 code))
     addr))
 
-(defun genesis-alloc-bstring (img str)
-  "Allocate (or reuse) a WT_SIMPLE_BASE_STRING in genesis heap."
+(defun genesis-alloc-string (img str)
+  "Allocate (or reuse) a simple string in the genesis heap."
   (or (gethash str (genesis-image-str-map img))
       (let* ((len (length str))
-             (raw (genesis-alloc-heap img (+ 8 len 1)))
+             (wide (some (lambda (c) (>= (char-code c) 256)) str))
+             (raw (genesis-alloc-heap img (+ 8 (if wide (* 4 len) (1+ len)))))
              (off (- raw +genesis-heap-base+))
              (heap (genesis-image-heap img)))
-        (genesis-write-u64-at heap off (make-hdr +wt-simple-base-string+ len))
-        (dotimes (i len)
-          (setf (aref heap (+ off 8 i)) (logand (char-code (char str i)) #xFF)))
-        (setf (aref heap (+ off 8 len)) 0)
+        (genesis-write-u64-at heap off (make-hdr (if wide +wt-simple-string+ +wt-simple-base-string+) len))
+        (if wide
+            (dotimes (i len)
+              (let ((code (char-code (char str i))) (pos (+ off 8 (* 4 i))))
+                (dotimes (byte 4)
+                  (setf (aref heap (+ pos byte)) (ldb (byte 8 (* 8 byte)) code)))))
+            (dotimes (i len)
+              (setf (aref heap (+ off 8 i)) (char-code (char str i)))))
         (let ((val (logior raw +tag-other+)))
           (setf (gethash str (genesis-image-str-map img)) val)
           val))))
@@ -220,7 +225,7 @@
 (defun genesis-intern-symbol (img sym)
   "Ensure target WT_SYMBOL exists for host symbol SYM."
   (or (gethash sym (genesis-image-sym-map img))
-      (let* ((name-str (genesis-alloc-bstring img (symbol-name sym)))
+      (let* ((name-str (genesis-alloc-string img (symbol-name sym)))
              (pkg (symbol-package sym))
              (pkg-name (cond
                          ((keywordp sym) "KEYWORD")
@@ -232,7 +237,7 @@
                           "COMMON-LISP-USER")
                          (t (package-name pkg))))
              (pkg-str (if pkg-name
-                          (genesis-alloc-bstring img pkg-name)
+                          (genesis-alloc-string img pkg-name)
                           +genesis-nil-val+))
              (raw (genesis-alloc-heap img +sym-size+))
              (off (- raw +genesis-heap-base+))
@@ -319,7 +324,7 @@
     ((typep obj 'single-float) (box-sfloat (single-to-ieee32 obj)))
     ((typep obj 'double-float) (genesis-alloc-dfloat img obj))
     ((symbolp obj) (genesis-intern-symbol img obj))
-    ((stringp obj) (genesis-alloc-bstring img obj))
+    ((stringp obj) (genesis-alloc-string img obj))
     ((consp obj)
      (let ((a (genesis-dump-literal img (car obj)))
            (d (genesis-dump-literal img (cdr obj))))

@@ -1494,7 +1494,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (let ((k (car tail)))
         (unless (gethash k seen)
           (setf (gethash k seen) t)
-          (let ((b0 (char-code (char (symbol-name k) 0))))
+          (let ((b0 (logand (char-code (char (symbol-name k) 0)) #xff)))
             (push (cons k tail) (gethash b0 by-byte))))))
     (maphash (lambda (b0 entries)
                (push (cons b0 (nreverse entries)) groups))
@@ -1515,7 +1515,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
              (sym-bb (ir-new-block fn :mem-sym))
              (b0-bb (ir-new-block fn :mem-b0)))
         (ir-emit fn cur-bb :cond-br :args (list symp) :aux (cons sym-bb miss-bb) :has-dst nil)
-        (let* ((sname (ir-emit fn sym-bb :sym-name :args (list xv) :rep :tagged :type :simple-bstring))
+        (let* ((sname (ir-emit fn sym-bb :sym-name :args (list xv) :rep :tagged :type :string))
                (slen (ir-emit fn sym-bb :vlen :args (list sname) :rep :i64 :type :fixnum))
                (z0 (ir-emit fn sym-bb :const-i64 :aux 0 :rep :i64 :type :fixnum)))
           (setf (ir-val-const-p z0) t (ir-val-const-val z0) 0)
@@ -1946,7 +1946,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
          (values t (second vs) bb)))
       (:%sym-name
        (multiple-value-bind (vs bb) (compile-args-list args env)
-         (values t (ir-emit fn bb :sym-name :args vs :rep :tagged :type :simple-bstring) bb)))
+         (values t (ir-emit fn bb :sym-name :args vs :rep :tagged :type :string) bb)))
       (:%sym-pkg
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :sym-pkg :args vs :rep :tagged :type :top) bb)))
@@ -2150,7 +2150,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (:symbol-name
        (when (and (= n 1) (= (comp-env-safety env) 0) (eq op-sym 'cl:symbol-name) (not (eq (ir-func-name fn) 'cl:symbol-name)))
          (multiple-value-bind (vs bb) (compile-args-list args env)
-           (values t (ir-emit fn bb :sym-name :args vs :rep :tagged :type :simple-bstring) bb))))
+           (values t (ir-emit fn bb :sym-name :args vs :rep :tagged :type :string) bb))))
       ((:schar :char)
        (when (and (= n 2) (member op-sym '(cl:schar cl:char))
                   (not (eq (ir-func-name fn) op-sym)))
