@@ -2553,6 +2553,11 @@
     (let ((first (text)))
       (setf (char first 0) #\z)
       (check= (text) (concatenate 'string "abc~ " (string #\Newline)))))
+  (let ((s (make-concatenated-stream (make-string-input-stream "λ")
+                                     (make-string-input-stream (format nil "β~%γ~%δ")))))
+    (check= (multiple-value-list (read-line s)) '("λβ" nil))
+    (check= (multiple-value-list (read-line s)) '("γ" nil))
+    (check= (multiple-value-list (read-line s)) '("δ" t)))
   (with-input-from-string (in (concatenate 'base-string "a" (string #\Return) "b"))
     (let ((a (read-char in)))
       (unread-char a in)
@@ -5415,6 +5420,168 @@
 (deftest subst-special-hygiene
   (check= (subst-if :new (lambda (x) (and (eql x 2) (eq a :outer))) '(1 . 2))
           '(1 . :new)))
+
+(deftest reader-macro-file-refill
+  (let ((path "build/test-reader-macro-refill.txt")
+        (padding (make-string 81926 :initial-element #\x))
+        (*readtable* (copy-readtable)))
+    (set-macro-character #\! (lambda (s c) (declare (ignore c))
+                               (check= (read-sequence padding s) (length padding))
+                               (values)))
+    (unwind-protect
+        (progn
+          (with-open-file (s path :direction :output :if-exists :supersede)
+            (format s "!~A17 (!~A29)" padding padding))
+          (with-open-file (s path)
+            (check= (read s) 17)
+            (check= (read s) '(29))))
+      (delete-file path))))
+
+(deftest file-stream-io-errors
+  (check (handler-case
+             (with-open-file (s "." :element-type '(unsigned-byte 8))
+               (read-byte s nil nil) nil)
+           (error () t)))
+  (check (handler-case
+             (with-open-file (s "." :element-type '(unsigned-byte 8))
+               (read-sequence (make-array 8 :element-type '(unsigned-byte 8)) s) nil)
+           (error () t)))
+  #+col
+  (with-open-file (in "Makefile")
+    (let ((s (%make-fd-stream (%stream-fd in) :output)))
+      (write-string "pending" s)
+      (dotimes (i 2)
+        (check (handler-case (progn (finish-output s) nil)
+                 (stream-error (e) (eq (stream-error-stream e) s)))))
+      (check= (%stream-pos s) 7))))
+
+(defclass nested-reader-input (#+col col-gray:fundamental-character-input-stream
+                              #+sbcl sb-gray:fundamental-character-input-stream)
+  ((chars :initarg :chars :accessor nested-reader-chars)))
+
+(defmethod #+col col-gray:stream-read-char #+sbcl sb-gray:stream-read-char ((s nested-reader-input))
+  (let ((ch (pop (nested-reader-chars s))))
+    (when (eql ch #\B)
+      (read-from-string "(ZZZ \"nested\")"))
+    (or ch :eof)))
+
+(deftest reentrant-reader-scratch
+  (dolist (text '("AB" "\"AB\""))
+    (let ((value (read (make-instance 'nested-reader-input :chars (coerce text 'list)))))
+      (check= (if (symbolp value) (symbol-name value) value) "AB"))))
+
+(deftest format-wide-case-join
+  (let ((x (make-string 2 :element-type #+col 'base-char #-col 'character
+                        :initial-element (code-char 255))))
+    (check= (map 'list #'char-code (format nil "~:@(~A~)!" x)) '(376 376 33))))
+
+(defclass circle-print-pair () ((item :initarg :item :reader circle-print-item)))
+(defmethod print-object ((x circle-print-pair) s)
+  (check= (write-to-string (circle-print-item x) :circle nil) "(1)")
+  (write-char #\( s)
+  (prin1 (circle-print-item x) s)
+  (write-char #\Space s)
+  (write (circle-print-item x) :stream s)
+  (write-char #\) s))
+
+(deftest circle-print-object-sharing
+  (dolist (pretty '(nil t))
+    (check= (write-to-string (make-instance 'circle-print-pair :item (list 1))
+                             :circle t :pretty pretty)
+            "(#1=(1) #1#)")))
+
+(deftest character-stream-io-checks
+  (check (handler-case (progn (funcall (symbol-function 'write-string) #()
+                                       (make-string-output-stream)) nil)
+           (type-error () t)))
+  (with-open-file (s "Makefile")
+    (check (handler-case (progn (write-string "x" s) nil) (error () t))))
+  (with-open-file (s "Makefile" :element-type '(unsigned-byte 8))
+    (read-byte s)
+    (check (handler-case (progn (read-char s) nil) (error () t)))))
+
+(deftest printer-active-readtable
+  (let ((*readtable* (copy-readtable))
+        (sym (intern "AXB")))
+    (set-macro-character #\A (lambda (s c) (declare (ignore s c)) 9))
+    (check= (prin1-to-string sym) "|AXB|")
+    (check (eq (read-from-string (write-to-string sym)) sym))))
+
+(deftest file-read-line-embedded-return
+  (let ((path "build/test-embedded-return.txt")
+        (line (format nil "a~Cb" #\Return)))
+    (unwind-protect
+        (progn
+          (with-open-file (s path :direction :output :if-exists :supersede)
+            (write-line line s))
+          (with-open-file (s path)
+            (check= (multiple-value-list (read-line s)) (list line nil))))
+      (delete-file path))))
+
+(deftest string-output-element-type
+  (let ((out (make-string-output-stream)))
+    (dolist (ch '(#\a #\λ #\b))
+      (write-char ch out)
+      (let ((s (get-output-stream-string out)))
+        (setf (char s 0) #\λ)
+        (check= (char s 0) #\λ))))
+  (let* ((out (make-string-output-stream))
+         (src (coerce (list #\x #\A #\Newline #\λ #\B #\z) '(vector character))))
+    (write-string "prefix" out)
+    (write-string src out :start 1 :end 5)
+    (format out "~3T!")
+    (check= (get-output-stream-string out) (format nil "prefixA~%λB !")))
+  (let ((out (make-string-output-stream :element-type 'base-char)))
+    (write-char #\a out)
+    (check (typep (get-output-stream-string out) 'base-string))))
+
+(deftest reader-extended-syntax-and-case
+  (let ((*readtable* (copy-readtable)))
+    (set-macro-character #\λ (lambda (s c) (declare (ignore s c)) 17))
+    (let ((*readtable* (copy-readtable)))
+      (check= (read-from-string "(aλé)") (list 'a 17 (intern "É")))
+      (setf (readtable-case *readtable*) :invert)
+      (check= (symbol-name (read-from-string "ÿ")) "Ÿ")
+      (set-syntax-from-char #\λ #\Space)
+      (check= (read-from-string "λ7") 7))
+    (check= (read-from-string "λ") 17)))
+
+(deftest sliced-stream-seek
+  (let ((s (make-string-input-stream "abc" 1 3)))
+    (read-char s)
+    (check (file-position s :start))
+    (check= (read-char s) #\b)
+    (check (funcall (symbol-function 'file-position) s :start))
+    (check= (read-char s) #\b)))
+
+(deftest reader-eof-value-position
+  (with-input-from-string (s "10 ")
+    (check= (read s nil 10) 10)
+    (check= (file-position s) 3))
+  (dolist (input '("#xA " "(1) " "nil "))
+    (let ((value (read-from-string input)))
+      (check= (multiple-value-list (read-from-string input nil value))
+              (list value (length input)))))
+  (check= (multiple-value-list (read-from-string " " nil :end)) '(:end 1)))
+
+(deftest escaped-character-name
+  (dolist (text '("#\\S\\pace" "#\\S|pa|ce"))
+    (check= (multiple-value-list (read-from-string text)) (list #\Space (length text)))))
+
+(deftest format-case-output-column
+  (check= (format nil "X~(~3T~A~)" "Y") "X  y")
+  (check= (format nil (copy-seq "X~(~3T~A~)") "Y") "X  y")
+  (let ((s (make-string-output-stream)))
+    (write-char #\X s)
+    (funcall (formatter "~(~3T~A~)") s "Y")
+    (check= (get-output-stream-string s) "X  y")))
+
+#+col
+(deftest readable-nonfinite-floats
+  (dolist (bits '(#x7ff0000000000000 #xfff0000000000000 #x7ff8000000000001))
+    (let ((x (%float-from-bits bits 1 t)))
+      (check (handler-case (progn (write-to-string x :readably t) nil)
+               (print-not-readable (e) (eq (print-not-readable-object e) x)))))))
 
 ;;; Summary
 ;;; ----------------------------------------------------------------------------

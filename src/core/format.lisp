@@ -1053,6 +1053,7 @@
                            (got-up nil))
                       (setq captured
                             (with-output-to-string (tmp)
+                              (%set-stream-col tmp (or (%output-column stream) 0))
                               (multiple-value-bind (ni up)
                                   (%fmt-run tmp ctrl i sub-end args-vec idx)
                                 (setq idx ni got-up up))))
@@ -1407,6 +1408,12 @@
   (let ((len 0))
     (declare (fixnum len))
     (dolist (piece pieces)
+      (unless (or (%fixnump piece) (%otherp-wt piece 9))
+        (return-from %fmt-join-base-pieces
+          (with-output-to-string (s)
+            (dolist (part pieces)
+              (if (fixnump part) (dotimes (i part) (write-char #\Space s))
+                  (write-string part s))))))
       (incf len (the fixnum (if (%fixnump piece) piece (%hdr-data piece)))))
     (let ((result (if (<= len 4096) (%alloc-base-string-for-overwrite len)
                       (%alloc-vec 9 len 1)))
@@ -1433,7 +1440,7 @@
       (let ((n (the fixnum (%hdr-data piece))))
         (do ((i (1- n) (1- i))) ((< i 0) (+ n column))
           (declare (fixnum i))
-          (when (= (%raw-u8-ref piece i) 10) (return (- n i 1)))))))
+          (when (char= (char piece i) #\Newline) (return (- n i 1)))))))
 
 (defvar *fmt-flat-cache* (make-array 64))
 
@@ -2060,7 +2067,7 @@
                                (when (and col (not at)) (bail))
                                (when (and at (not col)) (bail))
                                (multiple-value-bind (body next)
-                                   (capture i (second ranges) idx 0
+                                   (capture i (second ranges) idx (funcall column)
                                             (if at '%string-upcase-full '%string-downcase-full))
                                  (funcall emit body)
                                  (setq idx next)))
@@ -2328,6 +2335,7 @@
                                                             ,colon ,at))))
                              `(let* ((,got-up nil)
                                      (,text (,capture (,tmp)
+                                              (%set-stream-col ,tmp (or (%output-column ,out) 0))
                                               (setq ,got-up (block ,done ,@ops nil)))))
                                 (write-string (%fmt-case-string ,text ,colon ,at) ,out)
                                 (when ,got-up (return-from ,up t)))))

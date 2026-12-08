@@ -288,6 +288,12 @@
   (let ((r (got-call "_close" (asr fd-fix 1))))
     (shl (asr (shl r 32) 32) 1)))
 
+(defsysfun read-retrying-eintr (fd buffer count)
+  (let ((n (got-call "_read" fd buffer count)))
+    (while (and (< n 0) (= (u32 (got-call "___error") 0) 4))
+      (setq n (got-call "_read" fd buffer count)))
+    n))
+
 (defsysfun rt-os-read (th fd-fix buf-vec start-fix count-fix)
   (let ((fd (asr fd-fix 1))
         (start (asr start-fix 1))
@@ -295,7 +301,7 @@
     (if (u<= (gref g-num-threads) 1)
         (let ((base (+ (logand buf-vec +untag-mask+) 8)))
           (call gc-writable-buffer (+ base start) count 0)
-          (shl (got-call "_read" fd (+ base start) count) 1))
+          (shl (call read-retrying-eintr fd (+ base start) count) 1))
         (let ((rp (u64 th +th-c-root-ptr+)))
           (set-u64 rp 0 buf-vec)
           (set-u64 th +th-c-root-ptr+ (+ rp 8))
@@ -303,7 +309,7 @@
             (stack-buf sbuf 4096
               (let ((tmp (if use-malloc (got-call "_malloc" count) sbuf)))
                 (call col-gil-release th)
-                (let ((n (got-call "_read" fd tmp count)))
+                (let ((n (call read-retrying-eintr fd tmp count)))
                   (call col-gil-acquire th)
                   (let ((rp2 (- (u64 th +th-c-root-ptr+) 8)))
                     (set-u64 th +th-c-root-ptr+ rp2)
@@ -318,7 +324,10 @@
         (start (asr start-fix 1))
         (count (asr count-fix 1))
         (base (+ (logand buf-vec +untag-mask+) 8)))
-    (shl (got-call "_write" fd (+ base start) count) 1)))
+    (let ((n (got-call "_write" fd (+ base start) count)))
+      (while (and (< n 0) (= (u32 (got-call "___error") 0) 4))
+        (setq n (got-call "_write" fd (+ base start) count)))
+      (shl n 1))))
 
 (defsysfun rt-os-lseek (th fd-fix off-fix whence-fix)
   (let ((fd (asr fd-fix 1))

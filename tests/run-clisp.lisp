@@ -108,17 +108,17 @@
               *features*)))
     (read-case-object in name)))
 
-(defun read-case-form (in name offset eof)
-  (when (and (string= name "macro8") (member offset '(10754 10862 10974 11124)))
+(defun read-case-form (in name index eof)
+  (when (and (string= name "macro8") (<= 123 index 126))
     ;; Four CLISP-only forms have unguarded T oracles. Read each pair
     ;; intact, but do not run the CLISP continuable-error probes.
     (let ((*features* (cons :clisp *features*)))
       (return-from read-case-form (values (read-case-object in name nil eof) :clisp))))
   (let ((mop-symbols
           (cond
-            ((and (string= name "iofkts") (= offset 17811))
+            ((and (string= name "iofkts") (= index 216))
              '(col-mop:class-slots col-mop:slot-definition-name))
-            ((and (string= name "mop") (member offset '(16801 18865)))
+            ((and (string= name "mop") (member index '(28 55)))
              '(col-mop:class-direct-superclasses)))))
     (if mop-symbols
         ;; Read these fixture definitions with the COL equivalents of the
@@ -654,7 +654,7 @@
             (let ((sections (when (string= name "number") (number-oracle-sections in))))
               (loop
                 (setf offset (file-position in))
-                (multiple-value-bind (form form-package) (read-case-form in name offset eof)
+                (multiple-value-bind (form form-package) (read-case-form in name (1+ index) eof)
                   (when (eq form eof) (return))
                   (let ((form-end (file-position in)))
                     (multiple-value-bind (expected expected-package)
