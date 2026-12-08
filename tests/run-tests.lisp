@@ -4620,6 +4620,15 @@
       (check (eq (lookup (parse-integer "1237940039285380274899124224") (list pair)) pair)))
     (check (handler-case (progn (lookup :x '(nil 42)) nil) (type-error () t)))))
 
+(deftest eql-fixnum-hash-probe
+  (let ((ht (make-hash-table :test 'eql :size 4)) (calls 0))
+    (setf (gethash 1 ht) t (gethash 9 ht) nil)
+    (check= (multiple-value-list (gethash 9 ht (incf calls))) '(nil t))
+    (remhash 1 ht)
+    (check= (multiple-value-list (gethash 9 ht (incf calls))) '(nil t))
+    (check= (multiple-value-list (gethash 17 ht (incf calls))) '(3 nil))
+    (check= (multiple-value-list (gethash -7 ht (incf calls))) '(4 nil))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
