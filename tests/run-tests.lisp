@@ -2864,6 +2864,14 @@
   (check (handler-case (progn (coerce (cons #\a 1) 'string) nil)
            (type-error () t))))
 
+(deftest coerce-to-base-string
+  (let ((wide (make-string 3 :element-type 'character :initial-element #\a)))
+    (dolist (src (list wide (list #\a #\b) (vector #\a #\b)))
+      (dolist (type '(base-string simple-base-string))
+        (let ((s (coerce src type)))
+          (check (typep s 'simple-base-string))
+          (check (string= s (coerce src 'string))))))))
+
 (deftest full-string-order
   (let ((wide (make-string 2 :element-type 'character :initial-element #\a))
         (displaced (make-array 2 :element-type 'base-char :displaced-to
