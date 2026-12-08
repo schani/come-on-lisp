@@ -2348,6 +2348,17 @@
     (check= (funcall f 0) '(0.5d0 1.5d0))
     (check= (funcall f 7) '(7 8d0))))
 
+(deftest product-overflow-through-sqrt
+  (let ((f (compile nil '(lambda (x)
+                           (declare (double-float x))
+                           (let ((p (* x x))) (* p (sqrt p)))))))
+    (check= (funcall f -2d0) 8d0)
+    (dolist (x (list most-positive-double-float 1d120))
+      (check (handler-case (progn (funcall f x) nil)
+               (floating-point-overflow (c)
+                 (equal (arithmetic-error-operands c)
+                        (if (= x 1d120) (list (* x x) x) (list x x)))))))))
+
 (deftest full-string-order
   (let ((wide (make-string 2 :element-type 'character :initial-element #\a))
         (displaced (make-array 2 :element-type 'base-char :displaced-to
