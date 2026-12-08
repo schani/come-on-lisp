@@ -5052,7 +5052,7 @@ must materialize (x0=val, x6=1) before branching."
                  (unless (eq else-bb nxt)
                    (emit-b buf (ir-block-asm-label else-bb))))))))
 
-      (:br-cmp
+      ((:br-cmp :br-mask)
        (let* ((cc-op (first aux))
               (then-bb (second aux))
               (else-bb (third aux))
@@ -5067,7 +5067,7 @@ must materialize (x0=val, x6=1) before branching."
               (has-then-phi (fn-phi-moves fn bb then-bb))
               (has-else-phi (fn-phi-moves fn bb else-bb))
               (cc (cmp-op-to-arm64-cc cc-op)))
-         (when (and (eql b-imm 0) (or (= cc +cc-eq+) (= cc +cc-ne+))
+         (when (and (eq op :br-cmp) (eql b-imm 0) (or (= cc +cc-eq+) (= cc +cc-ne+))
                     (not has-then-phi) (not has-else-phi))
            (let* ((fall-then (eq then-bb nxt))
                   (target (ir-block-asm-label (if fall-then else-bb then-bb))))
@@ -5077,9 +5077,12 @@ must materialize (x0=val, x6=1) before branching."
              (unless (or fall-then (eq else-bb nxt))
                (emit-b buf (ir-block-asm-label else-bb))))
            (return-from emit-insn nil))
-         (if b-imm
-             (emit-cmp-imm buf ra b-imm)
-             (emit-cmp-reg buf ra (val-gp-reg ctx b +reg-tmp1+)))
+         (cond ((eq op :br-mask)
+                (if (insn-skip-second-arg-p op args)
+                    (emit-tst-imm buf ra (ir-val-const-val b))
+                    (emit-tst-reg buf ra (val-gp-reg ctx b +reg-tmp1+))))
+               (b-imm (emit-cmp-imm buf ra b-imm))
+               (t (emit-cmp-reg buf ra (val-gp-reg ctx b +reg-tmp1+))))
          (if (and (null has-then-phi) (null has-else-phi))
              (cond
                ((eq then-bb nxt)
@@ -5142,6 +5145,10 @@ must materialize (x0=val, x6=1) before branching."
                (:widetag
                 (emit-other-widetag-test buf ra (fourth aux))
                 (emit-b-cond buf +cc-eq+ then-lbl))
+               (:subtag
+                (emit-and-imm buf +reg-tmp0+ ra #xff)
+                (emit-cmp-imm buf +reg-tmp0+ (fourth aux))
+                (emit-b-cond buf +cc-eq+ then-lbl))
                (:fixnum
                 (if big-fn
                     (progn (emit-tst-imm buf ra 1) (emit-b-cond buf +cc-eq+ then-lbl))
@@ -5164,6 +5171,10 @@ must materialize (x0=val, x6=1) before branching."
                (ecase kind
                  (:widetag
                   (emit-other-widetag-test buf ra (fourth aux))
+                  (emit-b-cond buf +cc-ne+ else-lbl))
+                 (:subtag
+                  (emit-and-imm buf +reg-tmp0+ ra #xff)
+                  (emit-cmp-imm buf +reg-tmp0+ (fourth aux))
                   (emit-b-cond buf +cc-ne+ else-lbl))
                  (:fixnum
                   (if big-fn

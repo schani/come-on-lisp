@@ -2517,6 +2517,15 @@
                      (when (and def (eq (ir-insn-op def) :alloc-complex))
                        (setf (svref repl (ir-val-id dst)) (nth (ir-insn-aux insn) (ir-insn-args def))
                              (ir-insn-dead-p insn) t has-repl t changed t))))
+                  (:fixnump
+                   ;; Flow-local declarations may also annotate the shared SSA
+                   ;; input. A fixnum box or literal guarantees the tag at its definition.
+                   (let* ((val (first args)) (def (ir-val-def val)))
+                     (when (and def (or (eq (ir-insn-op def) :box-fixnum)
+                                        (and (eq (ir-insn-op def) :const-tagged)
+                                             (integerp (ir-val-const-val val)))))
+                       (setf (ir-insn-op insn) :const-t (ir-insn-args insn) nil
+                             (ir-val-const-p dst) t (ir-val-const-val dst) t))))
                   (:unbox-char
                    (let ((def (ir-val-def (first args))))
                      (when (and def (eq (ir-insn-op def) :box-char))
@@ -2595,6 +2604,67 @@
              (typep (ir-val-const-val value) '(integer 3 #x7fffffffffffffff)))
     (power-of-two-shift (1- (ir-val-const-val value)))))
 
+(defun ir-block-last (bb)
+  (let ((insns (ir-block-insns bb)))
+    (when (plusp (length insns)) (aref insns (1- (length insns))))))
+
+(defun branch-on-value (term value yes no &optional pred)
+  (let* ((def (ir-val-def value))
+         (parent (and pred (null (cdr (ir-block-preds pred))) (car (ir-block-preds pred))))
+         (test (and parent (ir-block-last parent)))
+         (target
+           (cond ((and def (eq (ir-insn-op def) :const-t)) yes)
+                 ((and def (eq (ir-insn-op def) :const-nil)) no)
+                 ;; OR can forward the value just tested on its true edge.
+                 ((and test (eq (ir-insn-op test) :cond-br)
+                       (eq value (first (ir-insn-args test)))
+                       (= (length (ir-block-succs parent)) 2)
+                       (not (find :unwind-push (ir-block-insns parent) :key #'ir-insn-op)))
+                  (cond ((eq pred (car (ir-insn-aux test))) yes)
+                        ((eq pred (cdr (ir-insn-aux test))) no))))))
+    (if target
+        (setf (ir-insn-op term) :br (ir-insn-args term) nil (ir-insn-aux term) target)
+        (setf (ir-insn-op term) :cond-br
+              (ir-insn-args term) (list value)
+              (ir-insn-aux term) (cons yes no)))))
+
+(defun thread-boolean-branches (fn use-counts)
+  (let ((changed nil))
+    ;; A join containing only a single-use phi and its branch can dispatch on
+    ;; each incoming value in its predecessor, after any side effects there.
+    (loop for index downfrom (1- (length (ir-func-blocks fn))) to 0
+          for bb = (aref (ir-func-blocks fn) index)
+          for insns = (ir-block-insns bb)
+          for term = (ir-block-last bb)
+          when (and term (eq (ir-insn-op term) :cond-br)) do
+      (let* ((value (first (ir-insn-args term))) (def (ir-val-def value))
+             (yes (car (ir-insn-aux term))) (no (cdr (ir-insn-aux term)))
+             (pos (- (length insns) 2)))
+        (loop while (and (>= pos 0) (eq def (aref insns pos)) (eq (ir-insn-op def) :nullp)
+                         (= (aref use-counts (ir-val-id value)) 1)) do
+          (setf value (first (ir-insn-args def)) def (ir-val-def value))
+          (rotatef yes no)
+          (decf pos))
+        (cond ((and def (member (ir-insn-op def) '(:const-t :const-nil)))
+               (branch-on-value term value yes no)
+               (setf changed t))
+              ((and (= pos 0) (eq def (aref insns 0))
+                    (eq (ir-insn-op def) :phi) (= (aref use-counts (ir-val-id value)) 1)
+                    (not (eq (ir-insn-op (aref (ir-block-insns yes) 0)) :phi))
+                    (not (eq (ir-insn-op (aref (ir-block-insns no) 0)) :phi)))
+               (dolist (pair (ir-insn-aux def))
+                 (let ((pred (car pair)))
+                   (when (and (block-ends-with-br-to-p pred bb)
+                              (not (find :unwind-push (ir-block-insns pred) :key #'ir-insn-op)))
+                     (branch-on-value (ir-block-last pred) (cdr pair) yes no pred)
+                     (setf changed t))))))))
+    (when changed
+      (ir-compute-dominators fn)
+      (loop for bb across (ir-func-blocks fn) do
+        (loop for phi across (ir-block-insns bb) while (eq (ir-insn-op phi) :phi) do
+          (setf (ir-insn-aux phi)
+                (delete-if-not (lambda (p) (member (car p) (ir-block-preds bb))) (ir-insn-aux phi))))))))
+
 (defun ir-const-fold-and-peephole (fn)
   (let* ((nvals (ir-func-next-val-id fn))
          (use-counts (make-array nvals :element-type '(signed-byte 64) :initial-element 0))
@@ -2612,6 +2682,7 @@
               (dolist (a (ir-insn-args insn))
                 (let ((id (ir-val-id a)))
                   (incf (aref use-counts id))))))))
+    (thread-boolean-branches fn use-counts)
     (loop for bb across (ir-func-blocks fn) do
       (loop for insn across (ir-block-insns bb) do
         (unless (ir-insn-dead-p insn)
@@ -2743,9 +2814,22 @@
                    (when (and def (not (ir-insn-dead-p def)))
                      (case (ir-insn-op def)
                        ((:icmp-bool :icmp)
-                        (setf (ir-insn-op insn) :br-cmp
-                              (ir-insn-args insn) (ir-insn-args def)
-                              (ir-insn-aux insn) (list (ir-insn-aux def) then-bb else-bb)))
+                        (let* ((operands (ir-insn-args def))
+                               (a (first operands)) (b (second operands))
+                               (bits (cond ((and (ir-val-const-p b) (eql (ir-val-const-val b) 0)) a)
+                                           ((and (ir-val-const-p a) (eql (ir-val-const-val a) 0)) b)))
+                               (mask (and bits (ir-val-def bits)))
+                               (test (ir-insn-aux def))
+                               (masked (and mask (eq (ir-insn-op mask) :iand)
+                                            (= (aref use-counts (ir-val-id bits)) 1)
+                                            (member test '(:= :/=)))))
+                          (when masked
+                            (setf operands (ir-insn-args mask))
+                            (when (ir-val-const-p (first operands))
+                              (setf operands (reverse operands))))
+                          (setf (ir-insn-op insn) (if masked :br-mask :br-cmp)
+                                (ir-insn-args insn) operands
+                                (ir-insn-aux insn) (list test then-bb else-bb))))
                        (:fcmp-bool
                         (setf (ir-insn-op insn) :br-fcmp
                               (ir-insn-args insn) (ir-insn-args def)
@@ -2778,11 +2862,15 @@
                                                          (:instancep :instance)
                                                          (:otherp :other))
                                                        then-bb else-bb)))
-                       (:other-widetag-p
+                       ((:subtag-eq :other-widetag-p)
                         (setf (ir-insn-op insn) :br-tag (ir-insn-args insn) (ir-insn-args def)
-                              (ir-insn-aux insn) (list :widetag then-bb else-bb (ir-insn-aux def))))
+                              (ir-insn-aux insn) (list (if (eq (ir-insn-op def) :subtag-eq) :subtag :widetag)
+                                                       then-bb else-bb (ir-insn-aux def))))
                        (:cmp-generic
-                        (when (and can-kill (= (aref use-counts (ir-val-id cond-v)) 1))
+                        (when (and can-kill (= (aref use-counts (ir-val-id cond-v)) 1)
+                                   (eq (ir-insn-block def) bb)
+                                   (let ((pos (- (length (ir-block-insns bb)) (length nullp-chain) 2)))
+                                     (and (>= pos 0) (eq (aref (ir-block-insns bb) pos) def))))
                           (setf (ir-insn-op insn) :br-cmp-generic
                                 (ir-insn-args insn) (ir-insn-args def)
                                 (ir-insn-aux insn) (list (ir-insn-aux def) then-bb else-bb)
@@ -2808,7 +2896,7 @@
         (cond
           ((eq op :br)
            (when (eq aux old-tgt) (setf (ir-insn-aux term) new-tgt)))
-          ((member op '(:cond-br :br-cmp :br-cmp-generic :br-fcmp :br-tag))
+          ((member op '(:cond-br :br-cmp :br-cmp-generic :br-fcmp :br-tag :br-mask))
            (cond
              ((and (consp aux) (ir-block-p (car aux)))
               (when (eq (car aux) old-tgt) (setf (car aux) new-tgt))
@@ -3333,10 +3421,6 @@
           (dolist (insn (cdr group))
             (setf (ir-insn-args insn) (list* (first (ir-insn-args insn)) offset (cddr (ir-insn-args insn)))
                   (ir-insn-op insn) (if (ir-insn-dst insn) :word-ref-indexed :word-set-indexed))))))))
-
-(defun ir-block-last (bb)
-  (let ((insns (ir-block-insns bb)))
-    (when (plusp (length insns)) (aref insns (1- (length insns))))))
 
 (defun ir-select-integer-diamonds (fn)
   (loop for bb across (ir-func-blocks fn) for term = (ir-block-last bb)

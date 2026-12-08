@@ -186,7 +186,7 @@
   (case op
     ((:br :cond-br :br-cmp :br-cmp-generic :br-fcmp :br-tag :ret :ret-mv
       :tail-call :tail-call-sym :tail-call-self :tail-call-local
-      :tail-apply-vec :throw :unreachable)
+      :tail-apply-vec :throw :unreachable :br-mask)
      t)))
 
 (defun ir-emit (fn bb op &key dst args aux (rep :tagged) (type :top) (has-dst t))
@@ -201,7 +201,7 @@
     (case op
       ((:br :cond-br :br-cmp :br-cmp-generic :br-fcmp :br-tag :ret :ret-mv
         :tail-call :tail-call-sym :tail-call-self :tail-call-local
-        :tail-apply-vec :throw :unreachable)
+        :tail-apply-vec :throw :unreachable :br-mask)
        (setf (ir-block-terminated-p bb) t)))
     (or d insn)))
 
@@ -276,7 +276,7 @@
                    (aux (ir-insn-aux term)))
               (case op
                 (:br (add-edge bb aux))
-                ((:cond-br :br-cmp :br-cmp-generic :br-fcmp :br-tag)
+                ((:cond-br :br-cmp :br-cmp-generic :br-fcmp :br-tag :br-mask)
                  (when (consp aux)
                    (if (ir-block-p (car aux))
                        (progn

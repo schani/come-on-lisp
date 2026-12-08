@@ -403,7 +403,7 @@
                                              (or (= tag 8)
                                                  (and (= tag 20) (= (%hdr-data ,value) 1)
                                                       (eq (array-element-type ,value) t)))))
-                                     `(vectorp ,value))
+                                     `(%vectorp-test ,value))
                                 ,(if (integerp size) `(= (array-dimension ,value 0) ,size) t))))
                        (otherwise (return-from %typep-compiler-macro form))))
                    (case spec
@@ -414,7 +414,7 @@
                               (cdr (assoc spec '((integer . integerp) (single-float . single-float-p)
                                                  (number . numberp)
                                                  (symbol . symbolp) (character . characterp)
-                                                 (cons . consp) (list . listp) (vector . vectorp)
+                                                 (cons . consp) (list . listp) (vector . %vectorp-test)
                                                  (simple-vector . simple-vector-p) (array . arrayp))))))
                         (cond ((eq spec 'double-float) `(%otherp-wt ,value 4))
                               ((eq spec 'fixnum) `(%fixnump ,value))

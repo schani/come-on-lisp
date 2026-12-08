@@ -72,6 +72,7 @@
                 ((:aref-u8-raw :aref-bchar-raw :aset-u8-raw) (<= 0 cv 258))
                 ((:iadd :isub :icmp :icmp-bool) (<= 0 cv 4095))
                 (:imul (shifted-add-multiply-shift b))
+                (:br-mask (col-asm::encode-logical-imm64 cv))
                 ((:br-cmp :inc-if-i64)
                  (let ((v (if (eq (ir-val-rep b) :i64) cv (* 2 cv))))
                    (<= 0 v 4095)))
@@ -109,7 +110,7 @@
         (declare (type fixnum ni))
         (when (and term
                    (case (ir-insn-op term)
-                     ((:cond-br :br-cmp :br-cmp-generic :br-fcmp :br-tag) t)
+                     ((:cond-br :br-cmp :br-cmp-generic :br-fcmp :br-tag :br-mask) t)
                      (otherwise nil)))
           (let* ((aux (ir-insn-aux term))
                  (pair-p (and (consp aux) (ir-block-p (car aux))))
