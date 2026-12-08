@@ -167,9 +167,9 @@
   (cdr (%stream-extra s)))
 
 (defun make-two-way-stream (input-stream output-stream)
-  (unless (and (streamp input-stream) (input-stream-p input-stream))
+  (unless (%component-stream-p input-stream :input input-stream-p)
     (%type-error input-stream '(and stream (satisfies input-stream-p))))
-  (unless (and (streamp output-stream) (output-stream-p output-stream))
+  (unless (%component-stream-p output-stream :output output-stream-p)
     (%type-error output-stream '(and stream (satisfies output-stream-p))))
   (%alloc-stream :two-way :io 't nil nil 0 0 nil (cons input-stream output-stream)))
 

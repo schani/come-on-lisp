@@ -3949,6 +3949,24 @@
       (check (handler-case (progn (read s) nil)
                (reader-error (c) (eq s (stream-error-stream c))))))))
 
+(deftest two-way-reader
+  (let* ((input (make-string-input-stream " 10 +11 0/2 1a 12"))
+         (out (make-string-output-stream))
+         (s (make-two-way-stream input out)))
+    (check= (read-preserving-whitespace s) 10)
+    (check= (read-char s) #\Space)
+    (let ((*read-base* 16))
+      (check= (read s) 17)
+      (check= (read s) 0)
+      (check= (read s) 26))
+    (unread-char (read-char s) s)
+    (check= (read s) 12)
+    (check= (read s nil :end) :end)
+    (check= (get-output-stream-string out) ""))
+  (check (handler-case (progn (make-two-way-stream (make-string-output-stream)
+                                                    (make-string-output-stream)) nil)
+           (type-error () t))))
+
 (deftest constant-trim-bags
   (check= (string-trim #(#\a #\b #\c #\b) "abccbab") "")
   (check= (string-left-trim '#(#\a #\b #\c) "abcCab") "Cab")

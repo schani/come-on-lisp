@@ -1097,11 +1097,14 @@
          (when (and (%otherp ,rt) (= (%widetag-of ,rt) 24)
                     (%fixnump ,base) (<= 2 (the fixnum ,base)) (<= (the fixnum ,base) 36))
            (%rt-call 428 ,s (%svref ,rt 1) #(:constituent :whitespace :terminating)
-                     (%fixnum-logior (%fixnum-ash ,base 1) ,(if preserve-whitespace 1 0))
+                     (%fixnum-logior (%fixnum-ash ,base 1) (if ,preserve-whitespace 1 0))
                      ,eof-value))))))
 
 (defun %read-stream (input-stream eof-error-p eof-value recursive-p preserve-whitespace)
   (let ((s (%resolve-in-stream input-stream)))
+    (when (and (not recursive-p) (not (eq s input-stream)))
+      (let ((value (%read-buffered-small-integer s preserve-whitespace eof-value)))
+        (when value (return-from %read-stream value))))
     (if recursive-p
         (progn
           (unless *%reader-stream* (error 'reader-error :stream s))
