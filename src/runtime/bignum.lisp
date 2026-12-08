@@ -200,10 +200,9 @@
 (defsysconst +rt-parse-small-integer+ 124)
 (defsysconst +rt-fixnum-radix-string+ 125)
 
-;; Complete simple base-string slice, with NIL on invalid or oversized input.
+;; Complete simple string slice, with NIL on invalid or oversized input.
 ;; x0 = thread, x1 = string, x2/x3 = boxed bounds, x4 = boxed radix.
-(defsysasm rt-parse-small-integer (buf ctx)
-  (declare (ignore ctx))
+(defun emit-parse-small-integer (buf load-code)
   (let ((sign-done (asm-make-label buf))
         (sign-skip (asm-make-label buf))
         (general (asm-make-label buf))
@@ -220,7 +219,7 @@
     (emit-mov-imm buf 5 #x3FFFFFFFFFFFFFFF)
     (emit-cmp-reg buf 2 3)
     (emit-b-cond buf +cc-hs+ fail)
-    (emit-ldrb-reg buf 6 1 2)
+    (funcall load-code buf 6 1 2)
     (emit-cmp-imm buf 6 45)
     (emit-cset buf 7 +cc-eq+)
     (emit-b-cond buf +cc-eq+ sign-skip)
@@ -239,7 +238,7 @@
     (emit-cmp-imm buf 8 18)
     (emit-b-cond buf +cc-hi+ general)
     (asm-bind-label buf short-digit)
-    (emit-ldrb-reg buf 6 1 2)
+    (funcall load-code buf 6 1 2)
     (emit-sub-imm buf 10 6 48)
     (emit-cmp-reg buf 10 4)
     (emit-b-cond buf +cc-hs+ fail)
@@ -252,7 +251,7 @@
     (emit-add-reg buf 5 5 7)
     (emit-udiv buf 8 5 4)
     (asm-bind-label buf next)
-    (emit-ldrb-reg buf 6 1 2)
+    (funcall load-code buf 6 1 2)
     (emit-sub-imm buf 10 6 48)
     (emit-cmp-imm buf 10 9)
     (emit-b-cond buf +cc-ls+ accumulate)
@@ -281,6 +280,16 @@
     (asm-bind-label buf fail)
     (emit-ldr-imm buf 0 0 +th-nil+)
     (emit-ret buf)))
+
+(defsysasm rt-parse-small-integer (buf ctx)
+  (declare (ignore ctx))
+  (let ((wide (asm-make-label buf)))
+    (emit-ldurb buf 5 1 (- +tag-other+))
+    (emit-cmp-imm buf 5 (make-hdr +wt-simple-string+ 0))
+    (emit-b-cond buf +cc-eq+ wide)
+    (emit-parse-small-integer buf #'emit-ldrb-reg)
+    (asm-bind-label buf wide)
+    (emit-parse-small-integer buf #'emit-ldr-w-reg-lsl2)))
 
 (defsysconst +rt-parse-decimal-128+ 321)
 

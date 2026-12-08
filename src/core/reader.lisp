@@ -346,7 +346,7 @@
 
 (defun %parse-decimal-range (str start end)
   (declare (optimize (speed 3) (safety 0)) (notinline parse-integer))
-  (when (and (%otherp-wt str 9) (%fixnump start) (%fixnump end)
+  (when (and (or (%otherp-wt str 9) (%otherp-wt str 10)) (%fixnump start) (%fixnump end)
              (<= 0 (the fixnum start))
              (< (the fixnum start) (the fixnum end))
              (<= (the fixnum end) (the fixnum (%hdr-data str))))

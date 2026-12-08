@@ -6011,6 +6011,24 @@
     (check= (multiple-value-list (gethash 17 ht (incf calls))) '(3 nil))
     (check= (multiple-value-list (gethash -7 ht (incf calls))) '(4 nil))))
 
+(deftest wide-parse-integer-ranges
+  (flet ((wide (text) (coerce text '(simple-array character (*)))))
+    (dolist (n (list 0 -1 most-negative-fixnum most-positive-fixnum
+                     (1- most-negative-fixnum) (1+ most-positive-fixnum) (ash 1 100)))
+      (dolist (radix '(2 10 16 36))
+        (let* ((digits (format nil "~VR" radix n))
+               (text (wide (concatenate 'string "λ" digits "λ")))
+               (end (1- (length text))))
+          (check= (multiple-value-list (parse-integer text :radix radix :start 1 :end end))
+                  (list n end)))))
+    (let ((text (wide (concatenate 'string " +17" (string (code-char #x131))))))
+      (check= (multiple-value-list (parse-integer text :start 1 :end 4)) '(17 4))
+      (check= (multiple-value-list (parse-integer text :junk-allowed t)) '(17 4))
+      (check (handler-case (progn (parse-integer text :start 1 :end 5) nil)
+               (parse-error () t)))
+      (check (handler-case (progn (parse-integer text :start 1 :end 6) nil)
+               (type-error () t))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
