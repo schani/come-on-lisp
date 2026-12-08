@@ -5352,6 +5352,22 @@
     (check= (funcall fn v items) (coerce items 'list))
     (check-equalp v #(nil :value))))
 
+(deftest checked-s64-store-with-live-spills
+  (let* ((vars (loop repeat 96 collect (gensym)))
+         (fn (compile nil `(lambda (v items)
+                             (declare (type (simple-array (signed-byte 64) (*)) v))
+                             (let ,(loop for var in vars for i from 0
+                                         collect `(,var (aref items ,i)))
+                               (setf (aref v ,(nth 73 vars)) ,(nth 80 vars))
+                               (list ,@vars)))))
+         (v (make-array 2 :element-type '(signed-byte 64) :initial-element 0))
+         (items (make-array 96 :initial-element :filler)))
+    (setf (aref items 73) 1)
+    (dolist (x (list 77 (- (ash 1 63))))
+      (setf (aref items 80) x)
+      (check= (funcall fn v items) (coerce items 'list))
+      (check= (aref v 1) x))))
+
 #+col
 (deftest fasl-truncation
   (flet ((reader (bytes)
