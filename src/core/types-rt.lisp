@@ -1612,6 +1612,9 @@
   (when (and (or (eq result-type 'string) (eq result-type 'simple-string))
              (listp obj))
     (return-from coerce (%coerce-to-string obj result-type)))
+  (when (and (or (eq result-type 'string) (eq result-type 'simple-string))
+             (simple-vector-p obj))
+    (return-from coerce (%simple-vector-to-string obj)))
   (let* ((rt (%expand-deftype result-type))
          (head (if (consp rt) (car rt) rt)))
     (cond

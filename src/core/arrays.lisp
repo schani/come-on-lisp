@@ -349,7 +349,7 @@
   (let ((total (* rows cols)))
     (unless (< total array-total-size-limit) (%type-error total '(integer 0 (1073741824))))
     (let* ((data (if (= wt 8) (%rt-call 113 total init)
-                     (%alloc-vec wt total (case wt ((11 19) 1) (17 4) (t 8)))))
+                     (%alloc-vec wt total (case wt ((9 11 19) 1) ((10 17) 4) (t 8)))))
            (hdr (%alloc-vec 20 2 8)))
       (when (and init-p (/= wt 8)) (%fill-simple-vec data wt total init))
       (%obj-set hdr 0 data)
@@ -371,23 +371,14 @@
 
 (defun col::%make-u8-init (n init)
   (declare (optimize (speed 3) (safety 0)))
-  (unless (and (fixnump n) (fixnump init))
+  (unless (fixnump n)
     (return-from col::%make-u8-init
       (make-array n :element-type '(unsigned-byte 8) :initial-element init)))
-  (let ((len n) (iv init))
-    (declare (type fixnum len iv))
-    (let ((v (%alloc-vec 19 len 1)))
-      (unless (= iv 0)
-        (let ((i 0))
-          (declare (type fixnum i))
-          (tagbody
-           lp
-             (when (>= i len) (go dn))
-             (%raw-u8-set v i iv)
-             (setq i (+ i 1))
-             (go lp)
-           dn)))
-      v)))
+  (unless (and (<= 0 (the fixnum n)) (< (the fixnum n) array-dimension-limit))
+    (%type-error n `(integer 0 (,array-dimension-limit))))
+  (unless (and (fixnump init) (<= 0 (the fixnum init) 255))
+    (%type-error init '(unsigned-byte 8)))
+  (%rt-call 371 n init))
 
 (defun col::%make-u32-init (n init)
   (declare (optimize (speed 3) (safety 0)))
@@ -491,6 +482,15 @@
   (if (and (fixnump n) (>= n 0) (listp contents))
       (%make-simple-vector-from-list n contents)
       (make-array n :initial-contents contents)))
+
+(defun col::%make-displaced-vector (length vec offset)
+  (declare (optimize (speed 3) (safety 0)))
+  (if (and (fixnump length) (fixnump offset) (simple-vector-p vec)
+           (<= 0 (the fixnum length)) (<= 0 (the fixnum offset))
+           (<= (the fixnum offset) (the fixnum (%hdr-data vec)))
+           (<= (the fixnum length) (- (the fixnum (%hdr-data vec)) (the fixnum offset))))
+      (%rt-call 374 vec length offset)
+      (make-array length :displaced-to vec :displaced-index-offset offset)))
 
 (defun make-array (dimensions &key (element-type t)
                                    (initial-element nil ie-p)
@@ -740,10 +740,22 @@
   (and (= (%widetag-of array) 20)
        (not (null (%obj-ref array 1)))))
 
+(defun %fill-pointer-type-error (vector)
+  (%type-error vector '(and vector (satisfies array-has-fill-pointer-p))))
+
+(defmacro %checked-fill-pointer (vector)
+  (let ((v (gensym)))
+    `(let ((,v ,vector))
+       (or (and (%otherp-wt ,v 20) (eql (%hdr-data ,v) 1) (%obj-ref ,v 1))
+           (%fill-pointer-type-error ,v)))))
+
 (defun fill-pointer (vector)
-  (unless (and (vectorp vector) (= (%widetag-of vector) 20) (%obj-ref vector 1))
-    (%type-error vector '(and vector (satisfies array-has-fill-pointer-p))))
-  (%obj-ref vector 1))
+  (%checked-fill-pointer vector))
+
+(setf (compiler-macro-function 'fill-pointer)
+      (lambda (form env)
+        (declare (ignore env))
+        (if (= (length form) 2) (cons '%checked-fill-pointer (cdr form)) form)))
 
 (defun (setf fill-pointer) (val vector)
   (unless (and (vectorp vector) (= (%widetag-of vector) 20) (%obj-ref vector 1))
