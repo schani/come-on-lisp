@@ -3648,6 +3648,15 @@
     (check= (catch 'out (unwind-protect (values (throw 'out :exit)) (setq ran t))) :exit)
     (check ran)))
 
+(deftest bitwise-reduction
+  (check= (reduce #'logand nil) -1)
+  (check= (reduce #'logxor '(unused)) 'unused)
+  (let ((big (ash 1 100)))
+    (check= (reduce #'logior (list big 1 2)) (+ big 3))
+    (check= (reduce #'logxor (list big -1 big)) -1)
+    (check= (reduce #'logand (vector -1 big)) big))
+  (check (handler-case (progn (reduce #'logxor (list 1 :bad)) nil) (type-error () t))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

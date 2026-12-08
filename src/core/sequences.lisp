@@ -808,6 +808,18 @@
   (if (and (consp seq) (double-float-p (car seq))) (%max-double-list (cdr seq) (car seq))
       (locally (declare (notinline reduce)) (reduce #'max seq))))
 
+(defmacro %define-bitwise-reduction (name operator)
+  `(defun ,name (seq)
+     (if (consp seq)
+         (do ((acc (car seq) (,operator acc (car (the cons tail))))
+              (tail (cdr seq) (cdr (the cons tail))))
+             ((not (consp tail)) (if tail (%type-error tail 'list) acc)))
+         (locally (declare (notinline reduce)) (reduce #',operator seq)))))
+
+(%define-bitwise-reduction %reduce-xor logxor)
+(%define-bitwise-reduction %reduce-and logand)
+(%define-bitwise-reduction %reduce-or logior)
+
 (defmacro %reduce-step (f from-end acc x)
   `(if (and (eq ,f #'+) (fixnump ,acc) (fixnump ,x))
        (locally (declare (optimize (safety 1))) (+ ,acc ,x))
