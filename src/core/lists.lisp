@@ -194,8 +194,7 @@
         length)))
 
 (defun nthcdr (n list)
-  (unless (and (integerp n) (>= n 0)) (%type-error n '(integer 0)))
-  (if (fixnump n)
+  (if (and (%fixnump n) (>= (the fixnum n) 0))
       (locally
           (declare (optimize (speed 3) (safety 0))
                    (type fixnum n))
@@ -216,6 +215,7 @@
              (go lp))))
       ;; Bignum n > 0: walk until end of list
       (let ((cur list))
+        (unless (and (integerp n) (>= n 0)) (%type-error n '(integer 0)))
         (tagbody
          lp
            (when (null cur) (return-from nthcdr nil))
@@ -225,6 +225,11 @@
 
 (defun nth (n list)
   (car (nthcdr n list)))
+
+(setf (compiler-macro-function 'nth)
+      (lambda (form env)
+        (declare (ignore env))
+        (if (= (length form) 3) `(car (nthcdr ,@(cdr form))) form)))
 
 (defun (setf nth) (val n list)
   (let ((cell (nthcdr n list)))

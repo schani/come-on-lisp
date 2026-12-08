@@ -2094,9 +2094,10 @@
                      (let* ((a (first args)) (b (second args))
                             (ta (ir-val-type a)) (tb (ir-val-type b)))
                        (cond
-                         ((and (or (eq ta :double-float) (eq tb :double-float))
+                         ((and (or (member ta '(:single-float :double-float))
+                                   (member tb '(:single-float :double-float)))
                                (every (lambda (v)
-                                        (or (eq (ir-val-type v) :double-float)
+                                        (or (member (ir-val-type v) '(:single-float :double-float))
                                             (and (eq (ir-val-type v) :fixnum)
                                                  (ir-val-lo v) (ir-val-hi v)
                                                  (<= (- (ash 1 53)) (ir-val-lo v)
