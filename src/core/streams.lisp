@@ -432,6 +432,13 @@
                        (get-output-stream-string ,var))
              (close ,var))))))
 
+(defmacro %with-owned-string-output ((stream) &body body)
+  `(let ((,stream (%alloc-stream :string-out :output 'character nil (%alloc-vec 9 32 1)
+                                 0 32 nil :narrow-output)))
+     (unwind-protect
+          (progn ,@body (values (get-output-stream-string ,stream)))
+       (%set-stream-open-p ,stream nil))))
+
 ;;; ============================================================================
 ;;; Low-Level Buffered FD Flush & Refill
 ;;; ============================================================================
