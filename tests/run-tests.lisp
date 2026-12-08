@@ -92,7 +92,16 @@
            (if (zerop (logand x mask)) :zero :bits)))
     (check= (masked most-negative-fixnum -256) :bits)
     (check= (masked 255 -256) :zero)
-    (check= (masked -1 0) :zero)))
+    (check= (masked -1 0) :zero))
+  (flet ((count-down (n)
+           (let ((count -3))
+             (dotimes (i n count) (when (oddp i) (decf count 2)))))
+         (count-up (flag)
+           (let ((count most-positive-fixnum))
+             (dotimes (i 2 count) (when flag (incf count))))))
+    (check= (count-down 0) -3)
+    (check= (count-down 8) -11)
+    (check= (count-up t) (+ most-positive-fixnum 2))))
 
 (deftest control-let-and-places
   (let ((x 1) (y 2))

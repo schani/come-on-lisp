@@ -567,7 +567,7 @@
                                                                    :fadd :fsub :fmul :fdiv :fmadd :fmsub
                                                                    :fneg :fabs :fsqrt
                                                                    :f32-add :f32-sub :f32-mul :f32-div
-                                                                   :call :call-sym :call-self))))
+                                                                   :call :call-sym :call-self :inc-if-i64 :select-i64))))
                                             ;; Check v is not live-in to any succ, not used by any other phi on pred->succ,
                                             ;; and pdst is not used in pred strictly after def!
                                             (let ((ok t)

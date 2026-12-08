@@ -582,6 +582,41 @@
                                 (ir-val-lo x) (ir-val-hi x)
                                 (<= (- (ash 1 53)) (ir-val-lo x) (ir-val-hi x) (ash 1 53)))) args))))
 
+(defun conditional-counter-range (bb phi)
+  ;; If a loop adds either zero or K to an accumulator per iteration,
+  ;; bound its growth by a monotonically increasing index on the same edges.
+  (let* ((pairs (ir-insn-aux phi))
+         (dst (ir-insn-dst phi))
+         (back (find-if (lambda (p) (>= (ir-block-rpo-num (car p)) (ir-block-rpo-num bb))) pairs))
+         (join (and back (ir-val-def (cdr back)))))
+    (when (and (= (length pairs) 2) join (eq (ir-insn-op join) :phi)
+               (eq (ir-insn-block join) (car back)) (rassoc dst (ir-insn-aux join)))
+      (let* ((init (cdr (if (eq back (first pairs)) (second pairs) (first pairs))))
+             (lo 0) (hi 0))
+        (unless (and (ir-val-const-p init) (integerp (ir-val-const-val init)))
+          (return-from conditional-counter-range nil))
+        (dolist (p (ir-insn-aux join))
+          (unless (eq (cdr p) dst)
+            (let* ((op (ir-val-def (cdr p))) (args (and op (ir-insn-args op)))
+                   (step (and (eq (first args) dst) (second args) (ir-val-const-p (second args))
+                              (ir-val-const-val (second args)))))
+              (unless (and (integerp step) (member (ir-insn-op op) '(:add-generic :sub-generic)))
+                (return-from conditional-counter-range nil))
+              (when (eq (ir-insn-op op) :sub-generic) (setf step (- step)))
+              (setf lo (min lo step) hi (max hi step)))))
+        (loop for iv across (ir-block-insns bb) while (eq (ir-insn-op iv) :phi) do
+          (let* ((incoming (cdr (assoc (car back) (ir-insn-aux iv))))
+                 (step (and incoming (ir-val-def incoming)))
+                 (args (and step (ir-insn-args step))))
+            (when (and step (eq (ir-insn-op step) :add-generic)
+                       (eq (first args) (ir-insn-dst iv))
+                       (ir-val-const-p (second args)) (eql (ir-val-const-val (second args)) 1))
+              (multiple-value-bind (a b) (ir-phi-induction-range bb iv)
+                (when (and a b)
+                  (let ((seed (ir-val-const-val init)) (trips (- b a)))
+                    (return-from conditional-counter-range
+                      (values (+ seed (* lo trips)) (+ seed (* hi trips))))))))))))))
+
 (defun numeric-recurrence-type (phi)
   ;; Prove a loop invariant by substituting the entry type on the back edge.
   (let* ((dst (ir-insn-dst phi))
@@ -829,6 +864,8 @@
                           (setf new-lo plo new-hi phi))
                          (t
                           (multiple-value-bind (ilo ihi) (ir-phi-induction-range bb insn)
+                            (unless (or ilo all-forward)
+                              (multiple-value-setq (ilo ihi) (conditional-counter-range bb insn)))
                             (when (and ilo ihi)
                               (setf new-lo ilo new-hi ihi)))))
                        (when (and (not all-forward) (member j '(:top :real :number)))
@@ -3383,7 +3420,7 @@
                    (setf (aref uses id) :multiple)))))))
     (loop for bb across (ir-func-blocks fn) do
       (loop for insn across (ir-block-insns bb)
-            when (member (ir-insn-op insn) '(:box-f64 :box-f32 :box-s64 :box-u64)) do
+            when (member (ir-insn-op insn) '(:box-f64 :box-f32 :box-s64 :box-u64 :box-fixnum)) do
               (let* ((dst (ir-insn-dst insn)) (use (aref uses (ir-val-id dst))))
                 (when (and use (not (eq use :multiple))
                            (< (ir-block-loop-depth (ir-insn-block use)) (ir-block-loop-depth bb)))
@@ -3423,7 +3460,7 @@
                   (ir-insn-op insn) (if (ir-insn-dst insn) :word-ref-indexed :word-set-indexed))))))))
 
 (defun ir-select-integer-diamonds (fn)
-  (loop for bb across (ir-func-blocks fn) for term = (ir-block-last bb)
+  (loop with changed = nil for bb across (ir-func-blocks fn) for term = (ir-block-last bb)
         when (and term (eq (ir-insn-op term) :br-cmp)) do
     (destructuring-bind (test yes no) (ir-insn-aux term)
       (let* ((end (ir-block-last yes)) (join (and end (ir-insn-aux end))))
@@ -3454,15 +3491,14 @@
                                  (eq b (first (ir-insn-args def)))
                                  (let ((step (second (ir-insn-args def))))
                                    (and (ir-val-const-p step) (eql (ir-val-const-val step) 1)))))
-                     (args (append (ir-insn-args term) (if inc-p (list b) (list a b))))
-                     (select (%make-ir-insn (if inc-p :inc-if-i64 :select-i64)
-                                            (ir-insn-dst phi) args test bb)))
-                (setf (ir-val-def (ir-insn-dst phi)) select (ir-insn-dead-p phi) t)
-                (ir-insert-before-term bb select))
+                     (args (append (ir-insn-args term) (if inc-p (list b) (list a b)))))
+                (setf (ir-insn-op phi) (if inc-p :inc-if-i64 :select-i64)
+                      (ir-insn-args phi) args (ir-insn-aux phi) test))
               (setf (ir-insn-op term) :br (ir-insn-args term) nil (ir-insn-aux term) join
                     (ir-block-succs bb) (list join) (ir-block-preds join) (list bb)
                     (ir-block-succs yes) nil (ir-block-preds yes) nil
-                    (ir-block-succs no) nil (ir-block-preds no) nil))))))))
+                    (ir-block-succs no) nil (ir-block-preds no) nil changed t))))))
+        finally (when changed (ir-compute-rpo fn))))
 
 (defun group-product-checks (bb)
   ;; A nonfinite operand stays nonfinite through IEEE add, subtract, multiply and square root.
