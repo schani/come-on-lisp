@@ -1347,7 +1347,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (case (ir-insn-op def)
         ((:add-generic :sub-generic :mul-generic :div-generic :sqrt-generic
           :logand-generic :logior-generic :logxor-generic :ash-generic :aref-generic :aref2-generic
-          :checked-svset :alloc-small-string :alloc-sized-sv) t)
+          :checked-svset :alloc-small-string :alloc-sized-sv :alloc-sized-f64) t)
         (:call-sym (member (ir-insn-aux def) '(cl:sbit cl:float cl:sin cl:cos)))
         (:checked-vector-ref t)
         (:call (let ((callee (ir-val-def (first (ir-insn-args def)))))
@@ -2970,6 +2970,11 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                       (return-from try-compile-builtin
                         (values t (ir-emit fn bb :alloc-sized-sv :args vs
                                            :aux col-abi::+rt-alloc-filled-sv+ :type :simple-vector) bb)))
+                    (when (and (eq et-kind :f64) (typep (first args) '(integer 0 #x3fffffff))
+                               (eq (ir-val-type (second vs)) :double-float))
+                      (return-from try-compile-builtin
+                        (values t (ir-emit fn bb :alloc-sized-f64 :args vs
+                                           :aux col-abi::+rt-alloc-filled-f64+ :type :vector) bb)))
                     (let* ((sym-v (emit-const-literal fn bb helper))
                            (call-op (if tail-p :tail-call-sym :call-sym)))
                       (values t (ir-emit fn bb call-op

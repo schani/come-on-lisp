@@ -5,6 +5,14 @@
 
 (in-package #:col-comp)
 
+(defun possible-double-operands-p (args)
+  (every (lambda (v) (type-subtypep :double-float (ir-val-type v))) args))
+
+(defun possible-double-dividend-p (args)
+  (and (type-subtypep :double-float (ir-val-type (first args)))
+       (or (type-subtypep :double-float (ir-val-type (second args)))
+           (type-subtypep :fixnum (ir-val-type (second args))))))
+
 (defun insn-clobbers-caller-saved-p (op &optional args)
   "Does OP invoke a Lisp/C call or slow-path that clobbers caller-saved x0..x15, d0..d7, d16..d29?"
   (declare (optimize (speed 3) (safety 0)))
@@ -12,10 +20,12 @@
     ((:call :call-sym :call-self :call-local :call-c :call-c-f64
       :fsin :fcos :fatan2 :fexp :flog :fpow
       :apply-vec :tail-apply-vec :mv-call :mv-save-all :mv-restore-all
-      :div-generic :sqrt-generic :float-df-generic :rem-generic
+      :float-df-generic :rem-generic
       :alloc-sized-sv :alloc-vec :rest-list :key-lookup :values :upcase-ascii-blocks :case-base-blocks :copy-base-to-wide
-      :progv-bind :unwind-push :throw)
+      :progv-bind :unwind-push :throw :fsinf :fcosf :alloc-sized-f64)
      t)
+    (:div-generic (not (possible-double-dividend-p args)))
+    (:sqrt-generic (not (possible-double-operands-p args)))
     (:alloc-instance
      (let ((nslots-v (and args (second args))))
        (not (and nslots-v
@@ -33,7 +43,8 @@
       :ash-imm-generic :ash-generic :checked-vector-ref :check-list
       :logand-generic :logior-generic :logxor-generic
       :aref-generic :aref2-generic :aset-generic :checked-char :checked-unbox-char :checked-svset :length-generic
-      :vector-push-extend :vector-push :vector-pop :checked-sym-val :check-array-axis :generic-minmax :mod-generic :require-matrix-number :abs-generic)
+      :vector-push-extend :vector-push :vector-pop :checked-sym-val :check-array-axis :generic-minmax :mod-generic :require-matrix-number :abs-generic
+      :div-generic :sqrt-generic)
      t)
     (otherwise nil)))
 
@@ -52,7 +63,10 @@
       :alloc-wide-string-for-overwrite
       :rest-list :call-c-f64 :alloc-small-array)
      t)
-    ((:add-generic :sub-generic) (integer-offset-p op args))
+    ((:add-generic :sub-generic)
+     (or (integer-offset-p op args) (possible-double-operands-p args)))
+    ((:mul-generic :sqrt-generic) (possible-double-operands-p args))
+    (:div-generic (possible-double-dividend-p args))
     (otherwise nil)))
 
 (defun insn-skip-second-arg-p (op args)

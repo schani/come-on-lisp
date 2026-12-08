@@ -755,6 +755,20 @@
       (set-u64 th +th-c-root-ptr+ rp)
       (logior p +tag-other+))))
 
+(defsysfun rt-fill-f64 (th vector start end value)
+  (got-call "_memset_pattern8" (+ (logand vector +untag-mask+) 8 (shl start 2))
+            (+ (logand value +untag-mask+) 8) (shl (- end start) 2))
+  vector)
+
+(defsysfun col-alloc-filled-f64 (th len-fix value)
+  (let ((len (asr len-fix 1)))
+    (stack-buf pattern 8
+      (set-u64 pattern 0 (u64 (logand value +untag-mask+) 8))
+      (let ((p (call col-alloc-raw th (+ 8 (shl len 3)))))
+        (set-u64 p 0 (logior (shl len 12) (shl +wt-vec-f64+ 4) +tag-header+))
+        (got-call "_memset_pattern8" (+ p 8) pattern (shl len 3))
+        (logior p +tag-other+)))))
+
 (defsysasm fill-words (buf ctx)
   (declare (ignore ctx))
   (let ((pairs (asm-make-label buf))

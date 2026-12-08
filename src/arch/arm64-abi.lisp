@@ -323,3 +323,8 @@
 (defconstant +rt-equalp-bstring-lookup+ 305)
 (defconstant +rt-bignum-double-bits+ 200)
 (defconstant +rt-equalp-double-vectors+ 245)
+(defconstant +rt-math-sinf+ 344)
+(defconstant +rt-math-cosf+ 345)
+(defconstant +rt-fill-f64+ 346)
+(defconstant +rt-alloc-filled-f64+ 347)
+(defconstant +rt-eql+ 348)
