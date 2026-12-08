@@ -218,7 +218,7 @@
                         (when (> rx2 dirty-x2) (setf dirty-x2 rx2))
                         (when (> ry2 dirty-y2) (setf dirty-y2 ry2))))
                (return-from %cocoa-fast-fill-rect nil))))
-          ((typep d 'standard-flipping-ink)
+          ((typep d 'climi::standard-flipping-ink)
            (let ((mask (logxor (climi::%rgba-value (flipping-ink-design1 d))
                                (climi::%rgba-value (flipping-ink-design2 d)))))
              (unless (%map-rectangular-clip
