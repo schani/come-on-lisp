@@ -6048,6 +6048,17 @@
       (check= (put #\λ view 1) #\λ)
       (check= s "xxλx"))))
 
+(deftest wide-string-output-ranges
+  (let ((s (make-string-output-stream))
+        (src (coerce (list #\x #\a #\Newline #\b #\x) '(simple-array character (*)))))
+    (check (eq src (write-string src s :start 1 :end 4)))
+    (write-string src s :start 2 :end 2)
+    (format s "~3T!")
+    (check= (get-output-stream-string s) (format nil "a~%b  !"))
+    (setf (schar src 3) #\λ)
+    (write-string src s :start 1 :end 4)
+    (check= (get-output-stream-string s) (format nil "a~%λ"))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
