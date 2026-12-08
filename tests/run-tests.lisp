@@ -2523,6 +2523,21 @@
              (check (handler-case (progn (read-line in) nil) (stream-error () t)))))
       (when (probe-file tmp) (delete-file tmp)))))
 
+(deftest read-object-equal-to-eof-value
+  (dolist (pair '(("12 x" 12) ("NIL x" nil) ("#xC x" 12)))
+    (with-input-from-string (s (first pair))
+      (check= (read s nil (second pair)) (second pair))
+      (check= (read-char s) #\x))
+    (check= (nth-value 1 (read-from-string (first pair) nil (second pair)))
+            (position #\x (first pair) :from-end t))))
+
+(deftest print-symbol-macro-character
+  (let ((*readtable* (copy-readtable)))
+    (set-macro-character #\Z (lambda (s c) (declare (ignore s c)) :macro))
+    (dolist (symbol '(:azz azz))
+      (check (eq symbol (read-from-string (prin1-to-string symbol))))
+      (check (eq symbol (read-from-string (write-to-string symbol)))))))
+
 #+col
 (deftest ffi-stack-arguments
   ;; A native leaf reads a word from the caller's stack and returns it.

@@ -972,13 +972,13 @@
                 eof-hit
                   (if eof-error-p
                       (error 'end-of-file :stream stream)
-                      (return-from %read-object eof-value))
+                      (return-from %read-object (values eof-value t)))
                 got-code))
              (let ((ch (%read-char-raw stream)))
                (when (null ch)
                  (if eof-error-p
                      (error 'end-of-file :stream stream)
-                     (return-from %read-object eof-value)))
+                     (return-from %read-object (values eof-value t))))
                (setq code (%unbox-char ch))))
          (let ((syn (if (< code 128) (%svref syn-vec code) :constituent)))
            (cond
@@ -1017,7 +1017,7 @@
               (multiple-value-bind (buf len esc cols) (%read-token-buf stream code syn-vec case-mode)
                 (when *read-suppress*
                   (return-from %read-object nil))
-                (return-from %read-object (%interpret-token-buf buf len esc cols))))))))))
+                (return-from %read-object (values (%interpret-token-buf buf len esc cols)))))))))))
 
 ;;; ============================================================================
 ;;; Circular Reader Placeholder Resolution (#= / ##)
@@ -1088,7 +1088,7 @@
         (unless (eq (%char-syntax ch rt) :whitespace)
           (unread-char ch s))))))
 
-(defmacro %read-buffered-small-integer (s preserve-whitespace eof-value)
+(defmacro %read-buffered-small-integer (s preserve-whitespace)
   (let ((rt (gensym)) (base (gensym)))
     `(when (and (%otherp ,s) (= (%widetag-of ,s) 23) (eq (%svref ,s 0) :string-in)
                 (not (%svref ,s 8)) (= (%widetag-of (%svref ,s 5)) 9)
@@ -1097,34 +1097,34 @@
          (when (and (%otherp ,rt) (= (%widetag-of ,rt) 24)
                     (%fixnump ,base) (<= 2 (the fixnum ,base)) (<= (the fixnum ,base) 36))
            (%rt-call 428 ,s (%svref ,rt 1) #(:constituent :whitespace :terminating)
-                     (%fixnum-logior (%fixnum-ash ,base 1) (if ,preserve-whitespace 1 0))
-                     ,eof-value))))))
+                     (%fixnum-logior (%fixnum-ash ,base 1) (if ,preserve-whitespace 1 0))))))))
 
 (defun %read-stream (input-stream eof-error-p eof-value recursive-p preserve-whitespace)
   (let ((s (%resolve-in-stream input-stream)))
     (when (and (not recursive-p) (not (eq s input-stream)))
-      (let ((value (%read-buffered-small-integer s preserve-whitespace eof-value)))
+      (let ((value (%read-buffered-small-integer s preserve-whitespace)))
         (when value (return-from %read-stream value))))
     (if recursive-p
         (progn
           (unless *%reader-stream* (error 'reader-error :stream s))
-          (%read-object s eof-error-p eof-value))
+          (values (%read-object s eof-error-p eof-value)))
         (let ((*%reader-stream* s)
               (*%read-labels* nil)
               (*%read-placeholders-used* nil))
-          (let ((obj (%read-object s eof-error-p eof-value)))
+          (multiple-value-bind (obj eof) (%read-object s eof-error-p eof-value)
+            (when eof (return-from %read-stream eof-value))
             (when (and *%read-placeholders-used* *%read-labels*)
               (setq obj (%patch-read-placeholders obj)))
-            (unless (or preserve-whitespace (eq obj eof-value))
+            (unless preserve-whitespace
               (%maybe-consume-trailing-ws s))
             obj)))))
 
 (defun read (&optional input-stream (eof-error-p t) eof-value recursive-p)
-  (or (unless recursive-p (%read-buffered-small-integer input-stream nil eof-value))
+  (or (unless recursive-p (%read-buffered-small-integer input-stream nil))
       (%read-stream input-stream eof-error-p eof-value recursive-p nil)))
 
 (defun read-preserving-whitespace (&optional input-stream (eof-error-p t) eof-value recursive-p)
-  (or (unless recursive-p (%read-buffered-small-integer input-stream t eof-value))
+  (or (unless recursive-p (%read-buffered-small-integer input-stream t))
       (%read-stream input-stream eof-error-p eof-value recursive-p t)))
 
 (defun %read-compiler-macro (form env)
@@ -1134,7 +1134,7 @@
         (let ((s (gensym)) (err (gensym)) (eof (gensym))
               (preserve (eq op 'read-preserving-whitespace)))
           `(let ((,s ,stream) (,err ,eof-error-p) (,eof ,eof-value))
-             (or (%read-buffered-small-integer ,s ,preserve ,eof)
+             (or (%read-buffered-small-integer ,s ,preserve)
                  (%read-stream ,s ,err ,eof nil ,preserve)))))
       form))
 
@@ -1255,7 +1255,7 @@
                     (%read-base-string-literal string (+ (the fixnum start) 1) stop code syntax)
                   (when out
                     (return-from read-from-string
-                      (values out (if (or preserve-whitespace (eq out eof-value) (eq next stop)
+                      (values out (if (or preserve-whitespace (eq next stop)
                                           (let ((c (the fixnum (%raw-u8-ref string next))))
                                             (or (>= c 128) (not (eq (%svref syntax c) :whitespace)))))
                                       next (+ (the fixnum next) 1)))))))
@@ -1267,7 +1267,7 @@
                                                (%svref (%rt-macros rt) (+ code 128)) syntax)
                   (when out
                     (return-from read-from-string
-                      (values out (if (or preserve-whitespace (eq out eof-value) (eq next stop)
+                      (values out (if (or preserve-whitespace (eq next stop)
                                           (let ((c (the fixnum (%raw-u8-ref string next))))
                                             (or (>= c 128) (not (eq (%svref syntax c) :whitespace)))))
                                       next (+ (the fixnum next) 1)))))))
