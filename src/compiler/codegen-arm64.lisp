@@ -1840,6 +1840,12 @@ must materialize (x0=val, x6=1) before branching."
                    (rd (dst-gp-reg dst +reg-tmp0+)))
                (unless (= rd ra) (emit-mov-reg buf rd ra))
                (store-gp-dst ctx dst rd)))))
+      ((:tagged-add :tagged-sub)
+       (let ((a (val-gp-reg ctx (first args) +reg-tmp0+))
+             (b (val-gp-reg ctx (second args) +reg-tmp1+))
+             (rd (dst-gp-reg dst +reg-tmp0+)))
+         (if (eq op :tagged-add) (emit-add-reg buf rd a b) (emit-sub-reg buf rd a b))
+         (store-gp-dst ctx dst rd)))
       (:iadd-shifted
        (let ((a (val-gp-reg ctx (first args) +reg-tmp0+))
              (b (val-gp-reg ctx (second args) +reg-tmp1+))

@@ -6411,6 +6411,23 @@
     (check= (%raw-u64-ref words -1)
             (funcall (compile nil '(lambda (w i) (%raw-u64-ref w i))) words -1))))
 
+(deftest checked-index-arithmetic
+  (let ((v (make-array 3 :element-type 'bit :initial-element 0))
+        (f (compile nil '(lambda (v x y check)
+                           (declare (simple-bit-vector v))
+                           (if check
+                               (progn (setf (sbit v x) 0 (sbit v y) 1)
+                                      (list (+ x y) (- x y)))
+                               (list (+ x y) (- x y)))))))
+    (check= (funcall f v 0 2 t) '(2 -2))
+    (check= (funcall f v most-positive-fixnum 1 nil)
+            (list (1+ most-positive-fixnum) (1- most-positive-fixnum)))
+    (check (handler-case (progn (funcall f v 3 0 t) nil) (error () t))))
+  (let ((f (compile nil '(lambda (n) (aref (make-array (1+ n) :element-type 'fixnum
+                                                         :initial-element 7) 0)))))
+    (check= (funcall f 1) 7)
+    (check (handler-case (progn (funcall f 1.5) nil) (error () t)))))
+
 #+col
 (deftest consecutive-quiet-libm-calls
   (let ((f (compile nil '(lambda (x y)

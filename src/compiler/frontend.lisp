@@ -3012,7 +3012,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                       (values t (ir-emit fn bb call-op
                                          :args (list sym-v (first vs) (second vs))
                                          :aux helper :rep :tagged
-                                         :type (if (type-subtypep (ir-val-type (first vs)) :integer)
+                                         :type (if (type-subtypep (ir-val-type (first vs)) :number)
                                                    (case et-kind
                                                      (:i64 :checked-i64-vector)
                                                      (:u8 :checked-u8-vector)

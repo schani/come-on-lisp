@@ -79,7 +79,7 @@
       :fixnum->dfloat
       :df-abs :df-neg
       :fx-mul :fx-and :fx-ior :fx-xor :fx-not :fx-ash :obj-bits :fixnum-field :integer-range-p :matrix-rows :alloc-small-array :other-widetag-p
-      :fsinf :fcosf :alloc-sized-f64 :fsinh :flog1p :mv-save-all :mv-restore-all :structure-match :imadd :iadd-shifted :fmul-masked :fdiv-masked)
+      :fsinf :fcosf :alloc-sized-f64 :fsinh :flog1p :mv-save-all :mv-restore-all :structure-match :imadd :iadd-shifted :fmul-masked :fdiv-masked :tagged-add :tagged-sub)
      t)
     (otherwise nil)))
 
@@ -3568,7 +3568,7 @@
                    (:fsub (pack2 22 (canon-id (car args)) (canon-id (cadr args))))
                    (:fdiv (pack2 23 (canon-id (car args)) (canon-id (cadr args))))
                    (t nil))))
-             (walk (bb mem-in known-lists)
+             (walk (bb mem-in known-lists indices)
                (let ((added nil)
                      (f64-added nil)
                      (local-cp nil)
@@ -3595,6 +3595,21 @@
                              :div-generic :sqrt-generic :float-df-generic :rem-generic
                              :key-lookup :progv-bind :unwind-push :checked-char-set :checked-i64-set)
                             (setf mem-alist nil))))
+                       ;; A successful array access proves its index is nonnegative
+                       ;; and below the array size limit on every dominated path.
+                       (case op
+                         ((:sbit-ref :sbit-set :checked-char :checked-i64-set :aref-generic :aset-generic)
+                          (pushnew (second (ir-insn-args insn)) indices))
+                         (:checked-char-set (pushnew (third (ir-insn-args insn)) indices))
+                         ((:add-generic :sub-generic)
+                          (when (and indices
+                                     (every (lambda (v)
+                                              (or (member v indices)
+                                                  (and (ir-val-const-p v)
+                                                       (typep (ir-val-const-val v) '(signed-byte 61)))))
+                                            (ir-insn-args insn)))
+                            (setf (ir-insn-op insn) (if (eq op :add-generic) :tagged-add :tagged-sub)
+                                  (ir-val-type dst) :fixnum))))
                        (when (eq op :check-array-axis)
                          (let* ((args (ir-insn-args insn))
                                 (raw (eq (ir-insn-aux insn) :raw))
@@ -3675,14 +3690,14 @@
                              (if (and term (eq (ir-insn-op term) :br-tag)
                                       (member (first aux) '(:list :cons)) (eq child (second aux)))
                                  (cons (canon-id (car (ir-insn-args term))) known-lists)
-                                 known-lists)))))
+                                 known-lists) indices))))
                  (when added
                    (dolist (key added)
                      (remhash key table)))
                  (when f64-added
                    (dolist (key f64-added)
                      (remhash key f64-table))))))
-      (walk (ir-func-entry-block fn) nil nil))
+      (walk (ir-func-entry-block fn) nil nil nil))
     (when has-repl
       (ir-apply-replacements fn repl)
       (loop for bb across (ir-func-blocks fn) do (ir-compact-block bb)))))
