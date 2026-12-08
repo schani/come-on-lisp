@@ -1203,6 +1203,8 @@
         (check= (gethash displaced table) i)))))
 
 (deftest short-string-hash-keys
+  (dolist (key (list nil :short-name (make-symbol "Ab") "a" (ash 1 90) '(1 . 2)))
+    (check= (sxhash key) (funcall (symbol-function 'sxhash) key)))
   (let ((table (make-hash-table :test 'equal))
         (buf (make-string 11 :element-type 'base-char)))
     (dotimes (i (length buf))
