@@ -4360,6 +4360,23 @@
     (check= (mismatch base wide :end1 3 :start2 2 :test #'char-equal :from-end t) 1)
     (check (handler-case (progn (string-not-greaterp base wide :start1 5) nil) (type-error () t)))))
 
+(deftest displaced-view-construction
+  (flet ((view (base offset)
+           (make-array '(2 2) :element-type '(unsigned-byte 16)
+                       :displaced-to base :displaced-index-offset offset)))
+    (let* ((base (make-array 6 :element-type '(unsigned-byte 16)
+                             :initial-contents '(1 2 3 4 5 6) :fill-pointer 1))
+           (matrix (view base 2)))
+      (check= (multiple-value-list (array-displacement matrix)) (list base 2))
+      (check= (aref matrix 1 1) 6)
+      (check= (aref (view matrix 0) 1 0) 5)
+      (check= (array-dimensions (make-array '(2 2) :displaced-to nil)) '(2 2))
+      #+col
+      (dolist (args (list (list base 3) (list base -1) (list base 1/2)
+                          (list base most-positive-fixnum) (list 17 0)
+                          (list (make-array 6 :element-type '(unsigned-byte 32)) 0)))
+        (check (handler-case (progn (apply #'view args) nil) (error () t)))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
