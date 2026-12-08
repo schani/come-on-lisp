@@ -379,12 +379,11 @@
     ht))
 
 (defmacro %ht-fixnum-hash (key)
-  (let ((x (gensym)))
-    `(let ((,x ,key))
-       (declare (fixnum ,x))
-       (%fixnum-logxor
-        (%fixnum-logxor ,x (%fixnum-ash ,x -16))
-        (%fixnum-logxor (%fixnum-ash ,x -32) (%fixnum-ash ,x -48))))))
+  (let ((x (gensym)) (fold (gensym)))
+    `(let* ((,x ,key)
+            (,fold (%fixnum-logxor ,x (%fixnum-ash ,x -32))))
+       (declare (fixnum ,x ,fold))
+       (%fixnum-logxor ,fold (%fixnum-ash ,fold -16)))))
 
 (defmacro %ht-cons-hash (key)
   (let ((a (gensym)) (d (gensym)))
