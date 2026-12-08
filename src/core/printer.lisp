@@ -308,6 +308,7 @@
          (infinity (if doublep #x7ff00000 #x7f800000)))
     (declare (fixnum magnitude infinity))
     (when (>= magnitude infinity)
+      (when *print-readably* (error 'print-not-readable :object f))
       (return-from %float-string
         (copy-seq
          (if (and (= magnitude infinity) (or (not doublep) (= (%raw-u32-ref f 0) 0)))
@@ -375,11 +376,10 @@
       (let ((c (char name i)))
         (when (or (and (eq rt-case :upcase) (lower-case-p c))
                   (and (eq rt-case :downcase) (upper-case-p c))
-                  (char= c #\Space) (char= c #\Tab) (char= c #\Newline)
-                  (char= c #\Return) (char= c #\Page)
-                  (char= c #\() (char= c #\)) (char= c #\") (char= c #\')
-                  (char= c #\`) (char= c #\,) (char= c #\;) (char= c #\\)
-                  (char= c #\|) (char= c #\:) (char= c #\#))
+                  (char= c #\:)
+                  (and rt (let ((syntax (%char-syntax c rt)))
+                            (unless (eq syntax :constituent)
+                              (or (zerop i) (not (eq syntax :non-terminating)))))))
           (return-from %symbol-needs-escape-p t))))
     nil))
 
@@ -489,6 +489,8 @@
 (defvar *%pprint-checked-object* nil)
 (defvar *%print-circle-table* nil) ; hash-table when inside *print-circle* pass
 (defvar *%print-circle-next* 0)
+(defvar *%print-circle-stream* nil)
+(defvar *%circle-scan-table* nil)
 
 (defun %circle-scan (obj table &optional (level 0))
   "Count occurrences of potentially shared/circular objects."
@@ -534,10 +536,10 @@
                       (dotimes (i (array-total-size obj))
                         (%circle-scan (row-major-aref obj i) table element-level)))))))
            ((%instancep obj)
-            (let ((lay (%inst-layout obj)))
-              (when (and (simple-vector-p lay) (not (eq (svref lay 0) :%clos-class)))
-                (dotimes (i (min (%hdr-data obj) (or *print-length* most-positive-fixnum)))
-                  (%circle-scan (%inst-ref obj i) table (1+ level))))))))))))
+            (let* ((sink (make-string-output-stream))
+                   (*%print-circle-stream* sink)
+                   (*%circle-scan-table* table))
+              (%write-object-default obj sink level *print-pretty*)))))))))
 
 (defun %circle-check (obj stream)
   "Returns :REF if already printed as #n#, :DEF if just printed #n=, or NIL."
@@ -609,6 +611,8 @@
        (write-char #\) stream)))))
 
 (defun %write-object-inner (obj stream level)
+  (when (and *%circle-scan-table* (eq stream *%print-circle-stream*))
+    (return-from %write-object-inner (%circle-scan obj *%circle-scan-table* level)))
   (when (and *%print-circle-table*
              (or (consp obj) (arrayp obj) (%instancep obj)
                  (and (symbolp obj) (null (symbol-package obj)))))
@@ -803,28 +807,31 @@
      (write-string "#<READTABLE>" stream))
     (t (write-string "#<OBJECT>" stream))))
 
+(defun %write-object-with-circle (obj stream level)
+  (cond ((and *%circle-scan-table* (eq stream *%print-circle-stream*))
+         (%circle-scan obj *%circle-scan-table* level))
+        ((and *print-circle* (zerop level)
+              (or (null *%print-circle-table*)
+                  (and *%print-circle-stream* (not (eq stream *%print-circle-stream*)))))
+         (let ((table (make-hash-table :test 'eq))
+               (*%print-circle-stream* stream)
+               (*%print-circle-next* 0)
+               (*%circle-scan-table* nil))
+           (%circle-scan obj table)
+           (let ((*%print-circle-table* table))
+             (%write-object-inner obj stream level))))
+        ((and *%print-circle-stream* (not (eq stream *%print-circle-stream*)))
+         (let ((*%print-circle-table* nil) (*%circle-scan-table* nil)
+               (*%print-circle-stream* nil))
+           (%write-object-inner obj stream level)))
+        (t (%write-object-inner obj stream level))))
+
 (defun %write-object (obj stream level)
   (if *print-readably*
-      (let ((*print-escape* t)
-            (*print-array* t)
-            (*print-gensym* t)
-            (*print-level* nil)
-            (*print-length* nil)
-            (*print-lines* nil))
-        (if (and *print-circle* (null *%print-circle-table*) (= level 0))
-            (let ((tbl (make-hash-table :test 'eq))
-                  (*%print-circle-next* 0))
-              (%circle-scan obj tbl)
-              (let ((*%print-circle-table* tbl))
-                (%write-object-inner obj stream level)))
-            (%write-object-inner obj stream level)))
-      (if (and *print-circle* (null *%print-circle-table*) (= level 0))
-          (let ((tbl (make-hash-table :test 'eq))
-                (*%print-circle-next* 0))
-            (%circle-scan obj tbl)
-            (let ((*%print-circle-table* tbl))
-              (%write-object-inner obj stream level)))
-          (%write-object-inner obj stream level))))
+      (let ((*print-escape* t) (*print-array* t) (*print-gensym* t)
+            (*print-level* nil) (*print-length* nil) (*print-lines* nil))
+        (%write-object-with-circle obj stream level))
+      (%write-object-with-circle obj stream level)))
 
 ;;; ============================================================================
 ;;; PRINT-UNREADABLE-OBJECT & Pretty Printer API
@@ -1114,6 +1121,7 @@
 
 (defun %pprint-document (out body)
   (let* ((buffer (make-string-output-stream))
+         (*%print-circle-stream* (if (eq out *%print-circle-stream*) buffer *%print-circle-stream*))
          (*pprint-stream-bindings* (acons out buffer *pprint-stream-bindings*))
          (*pprint-block-stream* buffer)
          (*pprint-significant-spaces* nil)
@@ -1373,7 +1381,8 @@
 
 (defun %call-pprint-block (out items prefix per-line suffix body)
   (when (and *print-circle* (null *%print-circle-table*))
-    (let ((*%print-circle-table* (%pprint-circle-table items)) (*%print-circle-next* 0))
+    (let ((*%print-circle-table* (%pprint-circle-table items)) (*%print-circle-next* 0)
+          (*%print-circle-stream* out))
       (return-from %call-pprint-block (%call-pprint-block out items prefix per-line suffix body))))
   (unless (eq out *pprint-block-stream*)
     (return-from %call-pprint-block
@@ -1599,7 +1608,8 @@
              (not (eq *package* *keyword-package*)) (package-name *package*)
              (eq *print-base* 10) (eq *print-case* :upcase)
              (%default-atom-printer-p) (not *%print-circle-table*)
-             (readtablep *readtable*) (eq (readtable-case *readtable*) :upcase))
+             (readtablep *readtable*) (eq (readtable-case *readtable*) :upcase)
+             (not (%svref (%rt-syntax *readtable*) 129)))
     (let ((name (symbol-name symbol)))
       (when (simple-base-string-p name)
         (let ((len (the fixnum (%hdr-data name))))
@@ -1620,7 +1630,8 @@
   (when (and (eq *print-base* 10) (eq *print-case* :upcase)
              (%default-atom-printer-p) (not *%print-circle-table*)
              (%otherp *readtable*) (= (%widetag-of *readtable*) 24)
-             (eq (%obj-ref *readtable* 0) :upcase))
+             (eq (%obj-ref *readtable* 0) :upcase)
+             (not (%svref (%rt-syntax *readtable*) 129)))
     (let* ((name (if symbol (%sym-name symbol) "NIL"))
            (pkg (if symbol (symbol-package symbol) *cl-package*)))
       (when (simple-base-string-p name)

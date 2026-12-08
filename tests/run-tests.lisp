@@ -4639,6 +4639,26 @@
     (let ((value (read (make-instance 'nested-reader-input :chars (coerce text 'list)))))
       (check= (if (symbolp value) (symbol-name value) value) "AB"))))
 
+(deftest format-wide-case-join
+  (let ((x (make-string 2 :element-type #+col 'base-char #-col 'character
+                        :initial-element (code-char 255))))
+    (check= (map 'list #'char-code (format nil "~:@(~A~)!" x)) '(376 376 33))))
+
+(defclass circle-print-pair () ((item :initarg :item :reader circle-print-item)))
+(defmethod print-object ((x circle-print-pair) s)
+  (check= (write-to-string (circle-print-item x) :circle nil) "(1)")
+  (write-char #\( s)
+  (prin1 (circle-print-item x) s)
+  (write-char #\Space s)
+  (write (circle-print-item x) :stream s)
+  (write-char #\) s))
+
+(deftest circle-print-object-sharing
+  (dolist (pretty '(nil t))
+    (check= (write-to-string (make-instance 'circle-print-pair :item (list 1))
+                             :circle t :pretty pretty)
+            "(#1=(1) #1#)")))
+
 (deftest character-stream-io-checks
   (check (handler-case (progn (funcall (symbol-function 'write-string) #()
                                        (make-string-output-stream)) nil)
@@ -4648,6 +4668,13 @@
   (with-open-file (s "Makefile" :element-type '(unsigned-byte 8))
     (read-byte s)
     (check (handler-case (progn (read-char s) nil) (error () t)))))
+
+(deftest printer-active-readtable
+  (let ((*readtable* (copy-readtable))
+        (sym (intern "AXB")))
+    (set-macro-character #\A (lambda (s c) (declare (ignore s c)) 9))
+    (check= (prin1-to-string sym) "|AXB|")
+    (check (eq (read-from-string (write-to-string sym)) sym))))
 
 (deftest file-read-line-embedded-return
   (let ((path "build/test-embedded-return.txt")
@@ -4703,6 +4730,21 @@
 (deftest escaped-character-name
   (dolist (text '("#\\S\\pace" "#\\S|pa|ce"))
     (check= (multiple-value-list (read-from-string text)) (list #\Space (length text)))))
+
+(deftest format-case-output-column
+  (check= (format nil "X~(~3T~A~)" "Y") "X  y")
+  (check= (format nil (copy-seq "X~(~3T~A~)") "Y") "X  y")
+  (let ((s (make-string-output-stream)))
+    (write-char #\X s)
+    (funcall (formatter "~(~3T~A~)") s "Y")
+    (check= (get-output-stream-string s) "X  y")))
+
+#+col
+(deftest readable-nonfinite-floats
+  (dolist (bits '(#x7ff0000000000000 #xfff0000000000000 #x7ff8000000000001))
+    (let ((x (%float-from-bits bits 1 t)))
+      (check (handler-case (progn (write-to-string x :readably t) nil)
+               (print-not-readable (e) (eq (print-not-readable-object e) x)))))))
 
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
