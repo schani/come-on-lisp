@@ -432,7 +432,7 @@
 (defbench "arr3/ub32-ldb-vector" (let ((v (make-array 100000 :element-type '(unsigned-byte 32))) (s 0)) (dotimes (k 50 s) (dotimes (i 100000) (setf (aref v i) (ldb (byte 32 0) (* i 2654435761)))) (incf s (aref v 99999)))))
 (defbench "arr3/array-row-major-aref-3d" (let ((a (make-array '(50 50 50) :initial-element 1)) (s 0)) (dotimes (k 20 s) (dotimes (i (array-total-size a)) (incf s (row-major-aref a i))))))
 (defbench "arr3/adjust-array-2d" (let ((a (make-array '(10 10) :adjustable t :initial-element 0))) (dotimes (i 300 (array-total-size a)) (setq a (adjust-array a (list (+ 10 i) 10))))))
-(defbench "arr3/displaced-string-search" (let* ((s 0) (d (make-array 50000 :element-type 'character :displaced-to *text* :displaced-index-offset 1000))) (dotimes (k 50 s) (incf s (or (position #\; d) 0)) (incf s (count #\w d)))))
+(defbench "arr3/displaced-string-search" (let* ((s 0) (d (make-array 50000 :element-type (array-element-type *text*) :displaced-to *text* :displaced-index-offset 1000))) (dotimes (k 50 s) (incf s (or (position #\; d) 0)) (incf s (count #\w d)))))
 (defbench "arr3/bit-and-ior-big" (let ((a (make-array 1000000 :element-type 'bit :initial-element 1)) (b (make-array 1000000 :element-type 'bit :initial-element 0)) (s 0)) (dotimes (k 100 s) (incf s (count 1 (bit-ior (bit-and a b) b))))))
 (defbench "arr3/bit-2d-aref" (let ((a (make-array '(300 300) :element-type 'bit :initial-element 1)) (s 0)) (dotimes (k 20 s) (dotimes (i 300) (dotimes (j 300) (incf s (bit a i j)))))))
 (defbench "arr3/array-dimensions-rank-10M" (let ((a (make-array '(3 4 5))) (s 0)) (dotimes (i 10000000 s) (incf s (+ (array-rank a) (array-dimension a 2))))))

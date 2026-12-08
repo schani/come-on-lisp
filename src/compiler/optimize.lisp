@@ -837,35 +837,6 @@
                              (eq (ir-val-type (second (ir-insn-args idef))) :fixnum))
                     (setf (ir-val-type idx) :fixnum
                           changed t))))
-              ;; Values stored into integer specialized vectors fit in fixnum!
-              (when (and (eq op :aset-generic)
-                         (member (ir-val-type (first args))
-                                 '(:vec-u8 :vec-i8 :vec-i32 :vec-u32)))
-                (let* ((val (third args))
-                       (vdef (and val (ir-val-def val))))
-                  (when (and vdef
-                             (not (eq (ir-val-type val) :fixnum))
-                             (eq (ir-insn-block vdef) bb))
-                    (cond
-                      ((and (member (ir-insn-op vdef) '(:add-generic :sub-generic :mul-generic))
-                            (eq (ir-val-type (first (ir-insn-args vdef))) :fixnum)
-                            (eq (ir-val-type (second (ir-insn-args vdef))) :fixnum))
-                       (setf (ir-val-type val) :fixnum changed t))
-                      ((and (eq (ir-insn-op vdef) :call-sym)
-                            (eq (ir-insn-aux vdef) 'cl:ash)
-                            (= (length (cdr (ir-insn-args vdef))) 2))
-                       (let* ((cargs (cdr (ir-insn-args vdef)))
-                              (s (second cargs))
-                              (sdef (and s (ir-val-def s))))
-                         (when (and sdef (not (eq (ir-val-type s) :fixnum))
-                                    (eq (ir-insn-block sdef) bb)
-                                    (member (ir-insn-op sdef) '(:add-generic :sub-generic))
-                                    (eq (ir-val-type (first (ir-insn-args sdef))) :fixnum)
-                                    (eq (ir-val-type (second (ir-insn-args sdef))) :fixnum))
-                           (setf (ir-val-type s) :fixnum changed t))
-                         (when (and (eq (ir-val-type (first cargs)) :fixnum)
-                                    (eq (ir-val-type s) :fixnum))
-                           (setf (ir-val-type val) :fixnum changed t))))))))
               (when dst
                 (let ((old-ty (ir-val-type dst))
                       (new-ty (ir-val-type dst))
@@ -1798,6 +1769,18 @@
     (#.+rt-math-exp+ :fexp) (#.+rt-math-log+ :flog) (#.+rt-math-pow+ :fpow) (#.+rt-math-sinh+ :fsinh)
     (#.col-abi::+rt-math-log1p+ :flog1p)))
 
+(defun array-store-type-proven-p (array-type value)
+  (flet ((within (low high)
+           (and (ir-val-lo value) (ir-val-hi value)
+                (<= low (ir-val-lo value) (ir-val-hi value) high))))
+    (case array-type
+      (:vec-f64 (eq (ir-val-type value) :double-float))
+      (:vec-i64 (eq (ir-val-type value) :fixnum))
+      ((:checked-u8-vector :vec-u8) (within 0 255))
+      (:vec-i32 (within -2147483648 2147483647))
+      (:vec-u32 (within 0 4294967295))
+      (otherwise t))))
+
 (defun ir-specialize-ops (fn)
   "Lower generic arithmetic/array ops into unboxed i64/f64 ops whenever types allow!"
   (declare (optimize (speed 3) (safety 0)))
@@ -2662,12 +2645,14 @@
                     (:aset-generic
                      (let* ((arr (first args)) (idx (second args)) (val (third args))
                             (at (ir-val-type arr)))
-                       (case (if (eq aux :bounded-u32) :vec-u32 at)
+                       (case (cond ((eq aux :bounded-u32) :vec-u32)
+                                   ((or (eq aux :unchecked) (eq at :checked-u8-vector)
+                                        (array-store-type-proven-p at val)) at))
                          (:checked-u8-vector
                           (let ((n (ir-new-val fn :rep :i64 :type :fixnum)))
                             (push-i :vlen n (list arr) nil)
                             (push-i :check-array-axis nil (list idx n) nil)
-                            (if (eq (ir-val-type val) :fixnum)
+                            (if (array-store-type-proven-p at val)
                                 (push-i :aset-u8-raw nil (list arr (ensure-i64 idx) (ensure-i64 val)) nil)
                                 (vector-push-extend insn new))))
                          (:checked-i64-vector

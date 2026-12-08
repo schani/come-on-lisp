@@ -2541,7 +2541,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (:%aset
        (when (= n 3)
          (multiple-value-bind (vs bb) (compile-args-list args env)
-           (ir-emit fn bb :aset-generic :args vs :has-dst nil)
+           (ir-emit fn bb :aset-generic :args vs :has-dst nil
+                    :aux (when (zerop (comp-env-safety env)) :unchecked))
            (values t (third vs) bb))))
       ((:vector-push :vector-pop)
        (when (and (member op-sym '(cl:vector-push cl:vector-pop))

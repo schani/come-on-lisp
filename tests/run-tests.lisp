@@ -4590,6 +4590,51 @@
     (check= (quotient -7/3 1/2) -5)
     (check (handler-case (progn (quotient 17 0) nil) (division-by-zero () t)))))
 
+(defmacro check-signals (type form)
+  `(let ((returned (handler-case (list ,form) (,type () nil))))
+     (when returned
+       (error "~S returned ~S, expected ~S" ',form (car returned) ',type))))
+
+(deftest displaced-row-major-store-bounds
+  (let* ((backing (vector 11 22 33))
+         (view (make-array 1 :displaced-to backing)))
+    (check-signals type-error (funcall #'(setf row-major-aref) 44 view 1))
+    (check-equalp backing #(11 22 33))))
+
+(deftest adjustable-vector-construction
+  (flet ((build (dims fp)
+           (make-array dims :element-type 'double-float :adjustable t :fill-pointer fp)))
+    (check= (array-element-type (build '(2) 0)) 'double-float)
+    (check-signals error (build 2 3))
+    (check-signals error (build '(3 -1 0) nil))))
+
+(deftest displaced-array-retarget-validates-before-writing
+  (let ((v (make-array 3 :adjustable t :fill-pointer 3 :initial-element :old)))
+    (check-signals error (adjust-array v 2 :displaced-to #(1 2)))
+    (check-signals error (adjust-array v 3 :displaced-to "abc"))
+    (check= (array-dimensions v) '(3))
+    (check= (fill-pointer v) 3)
+    (check= (aref v 2) :old)
+    (check (null (array-displacement v))))
+  (let ((wide (make-string 2 :element-type 'character :initial-element (code-char 900))))
+    (check-signals error (make-array 1 :element-type 'base-char :displaced-to wide))))
+
+(deftest specialized-vector-store-range
+  (flet ((store (v x) (setf (aref v 0) x))
+         (push-one (v x) (vector-push-extend x v))
+         (fill-u32 (x) (make-array 2 :element-type '(unsigned-byte 32) :initial-element x)))
+    (check-signals type-error (fill-u32 -1))
+    (let ((octets (make-array 2 :element-type '(unsigned-byte 8))))
+      (check-signals type-error (fill octets 256))
+      (check-signals type-error (replace octets '(256))))
+    (dolist (et '(bit (unsigned-byte 7) (unsigned-byte 8) (unsigned-byte 32)))
+      (let* ((bad (if (eq et 'bit) 2 (ash 1 (second (upgraded-array-element-type et)))))
+             (v (make-array 2 :element-type et :adjustable t :fill-pointer 0 :initial-element 0)))
+        (check-signals type-error (store v bad))
+        (check-signals type-error (push-one v bad))
+        #+col (check= (fill-pointer v) 0)
+        (check= (aref v 0) 0)))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
