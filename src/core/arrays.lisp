@@ -1788,6 +1788,9 @@
         (return-from parse-integer (%parse-small-integer-prefix string radix)))
       (when (and (%fixnump e) (< (the fixnum start) (the fixnum e))
                  (<= (the fixnum e) (the fixnum (%hdr-data string))))
+        (when junk-allowed
+          (let ((pair (%rt-call 378 string start e radix)))
+            (when pair (return-from parse-integer (values (car pair) (cdr pair))))))
         (let ((result (%rt-call 124 string start e radix)))
           (when result (return-from parse-integer (values result e)))
           (when (and (eq radix 10) (<= 19 (- e start) 38))
