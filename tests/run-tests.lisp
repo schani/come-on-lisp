@@ -4622,7 +4622,9 @@
     (check= (aref v 2) :old)
     (check (null (array-displacement v))))
   (let ((wide (make-string 2 :element-type 'character :initial-element (code-char 900))))
-    (check-signals error (make-array 1 :element-type 'base-char :displaced-to wide))))
+    (check-signals error (make-array 1 :element-type 'base-char :displaced-to wide)))
+  (let ((base (make-string 2 :element-type 'base-char :initial-element #\a)))
+    (check-signals error (aref (make-array 1 :element-type 'character :displaced-to base) 0))))
 
 (deftest specialized-vector-store-range
   (flet ((store (v x) (setf (aref v 0) x))
@@ -4682,7 +4684,9 @@
     (check (eql (add 16777217 -16777216f0) 0f0)))
   #+col
   (let ((m most-positive-double-float))
-    (check= (/ (complex m m) #c(1d0 1d0)) (complex m 0d0))))
+    (check= (/ (complex m m) #c(1d0 1d0)) (complex m 0d0))
+    (let ((z (complex m least-positive-double-float)))
+      (check= (/ z #c(1d0 0d0)) z))))
 
 #+col
 (deftest shifted-intersection-respects-ash-limit
@@ -4705,6 +4709,15 @@
   (check-signals type-error (array-in-bounds-p (make-array '(2 3)) -1 nil))
   (check-signals type-error (conjugate :foo))
   (check-signals type-error (byte -1 0)))
+
+(deftest rational-complex-parts
+  (flet ((parts (n)
+           (declare (type (integer 0 20) n))
+           (let ((im (1+ n)))
+             (list (complex n im) (complex n 0) (complex n 1/2))))
+         (mixed (re im) (complex re im)))
+    (check= (parts 4) (list #c(4 5) 4 #c(4 1/2)))
+    (check (eql (mixed 2d0 0) #c(2d0 0d0)))))
 
 (deftest random-computed-bound-and-state
   (let ((order nil) (limit (ash 1 100)) (*random-state* (make-random-state nil)))

@@ -152,17 +152,6 @@
      (if (eql imagpart 0) realpart (%alloc-complex realpart imagpart)))
     (t (error "COMPLEX: invalid arguments ~S ~S" realpart imagpart))))
 
-(setf (compiler-macro-function 'complex)
-      (lambda (form env)
-        (declare (ignore env))
-        (if (= (length form) 3)
-            (let ((re (gensym)) (im (gensym)))
-              `(let ((,re ,(second form)) (,im ,(third form)))
-                 (if (and (rationalp ,re) (rationalp ,im) (not (eql ,im 0)))
-                     (%alloc-complex ,re ,im)
-                     (locally (declare (notinline complex)) (complex ,re ,im)))))
-            form)))
-
 (defun %make-canonical-ratio (num den)
   (when (and (%fixnump num) (%fixnump den) (> (the fixnum den) 0))
     (locally
@@ -431,8 +420,9 @@
          (x (if largep (%dfloat-div ar scale) ar))
          (y (if largep (%dfloat-div ai scale) ai)))
     ;; Halve both numerator and denominator before either sum can overflow.
-    (when (or (> (abs x) #.(/ most-positive-double-float 2))
-              (> (abs y) #.(/ most-positive-double-float 2)))
+    (when (and (not (zerop r)) (not (zerop i))
+               (or (> (abs x) #.(/ most-positive-double-float 2))
+                   (> (abs y) #.(/ most-positive-double-float 2))))
       (setq x (%dfloat-mul x 0.5d0) y (%dfloat-mul y 0.5d0) d (%dfloat-mul d 0.5d0)))
     (let ((re (%dfloat-div (+ (* x r) (* y i)) d))
           (im (%dfloat-div (- (* y r) (* x i)) d)))
