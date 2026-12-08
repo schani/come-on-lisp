@@ -415,6 +415,11 @@
        (declare (fixnum ,x ,fold))
        (%fixnum-logxor ,fold (%fixnum-ash ,fold -16)))))
 
+(defmacro %ht-eql-fixnum-hash (key)
+  ;; Spread successive integers over the probe vector so deleted neighbors
+  ;; do not form one long cluster under repeated misses and insertions.
+  `(%fixnum-mul (%ht-fixnum-hash ,key) 2654435761))
+
 (defun %ht-fixnum-list-hash (key h tail)
   (declare (optimize (speed 3) (safety 0)) (fixnum h))
   ;; Bound the walk like SXHASH, including for circular keys.
@@ -727,7 +732,7 @@
             (unless (or (eq k unused) (eq k deleted))
               (cond
                 ((and not-equalp (%fixnump k))
-                 (place-entry (%fixnum-logand (%ht-fixnum-hash k) mask)))
+                 (place-entry (%fixnum-logand (if (eq test 'eql) (%ht-eql-fixnum-hash k) (%ht-fixnum-hash k)) mask)))
                 ((and (eq test 'equal) (%otherp-wt k 9))
                  (place-entry (%fixnum-logand (%hash-base-bytes k) mask)))
                 ((not (and address-hashed (%ht-identity-key-p test k)))
@@ -860,7 +865,7 @@
      ;; Fast path: EQL hash table with fixnum key (no GC-epoch check, no vals load on miss)
      (when (and (eq test 'eql) (%fixnump key))
        (let* ((mask (- cap 1))
-              (h (%ht-fixnum-hash key))
+              (h (%ht-eql-fixnum-hash key))
               (idx (%fixnum-logand h mask)))
          (declare (type fixnum mask h idx))
          (tagbody
@@ -1026,7 +1031,7 @@
   (if (and (%fixnump key) (eq (%obj-ref ht 0) 'eql) (not (%obj-ref ht 10)))
       (let* ((keys (%obj-ref ht 3))
              (mask (%obj-ref ht 8))
-             (idx (%fixnum-logand (%ht-fixnum-hash key) mask))
+             (idx (%fixnum-logand (%ht-eql-fixnum-hash key) mask))
              (unused (%make-unused))
              (deleted (%make-deleted))
              (first-del -1))
@@ -1213,7 +1218,7 @@
   (if (and (%fixnump key) (eq (%obj-ref ht 0) 'eql) (not (%obj-ref ht 10)))
       (let* ((keys (%obj-ref ht 3))
              (mask (%obj-ref ht 8))
-             (idx (%fixnum-logand (%ht-fixnum-hash key) mask)))
+             (idx (%fixnum-logand (%ht-eql-fixnum-hash key) mask)))
         (declare (fixnum mask idx))
         (tagbody
          probe

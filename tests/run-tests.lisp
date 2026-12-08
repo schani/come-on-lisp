@@ -2529,6 +2529,17 @@
       (check (null (gethash (cons i i) ht))))
     (check= (hash-table-count ht) 1000)))
 
+(deftest eql-hash-churn
+  (let ((h (make-hash-table)) (marker (list :live)))
+    (setf (gethash marker h) :marker)
+    (loop for i from -500 to 500 do (setf (gethash i h) i))
+    (loop for i from -500 to 500 by 2 do (check (remhash i h)))
+    (loop for i from 501 to 1500 do (setf (gethash i h) i))
+    (loop for i from -499 to 499 by 2 do (check= (gethash i h) i))
+    (loop for i from -500 to 500 by 2 do (check (not (nth-value 1 (gethash i h)))))
+    (check= (gethash marker h) :marker)
+    (check= (hash-table-count h) 1501)))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
