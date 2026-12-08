@@ -4646,6 +4646,16 @@
     (when (= i 8) (return (* i (ash 1 59))))))
 (deftest varying-induction-bound (check= (changing-exit-bound) (ash 1 62)))
 
+(defpackage #:compiler-shadow-test (:use #:cl) (:shadow #:car #:fixnum))
+(defun compiler-shadow-test::car (x) (declare (ignore x)) 72)
+(deftype compiler-shadow-test::fixnum () 'rational)
+(defun shadow-type-negative-p (x)
+  (declare (type compiler-shadow-test::fixnum x))
+  (< x 0))
+(deftest package-sensitive-dispatch
+  (check= (compiler-shadow-test::car '(1)) 72)
+  (check (shadow-type-negative-p -1/2)))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
