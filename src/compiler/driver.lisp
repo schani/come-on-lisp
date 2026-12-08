@@ -4,7 +4,6 @@
 (in-package #:col-comp)
 
 (defvar *compile-ftypes* (make-hash-table :test 'eq))
-(defvar *compile-inline-fns* (make-hash-table :test 'eq))
 
 ;;; ============================================================================
 ;;; Built-in Bootstrap Macros (available before src/core/control.lisp loads!)
@@ -236,14 +235,14 @@
                      (case (sym-kw (car place))
                        (:car `(progn (rplaca ,(second place) ,val) ,val))
                        (:cdr `(progn (rplacd ,(second place) ,val) ,val))
-                       (:svref `(%svset ,(second place) ,(third place) ,val))
-                       (:aref `(%aset ,(second place) ,(third place) ,val))
-                       (:char `(%aset ,(second place) ,(third place) ,val))
-                       (:schar `(%aset ,(second place) ,(third place) ,val))
-                       (:symbol-value `(%sym-set-val ,(second place) ,val))
-                       (:symbol-function `(%sym-set-fn ,(second place) ,val))
-                       (:symbol-plist `(%sym-set-plist ,(second place) ,val))
-                       (:fdefinition `(%sym-set-fn ,(second place) ,val))
+                       (:svref `(cl-user::%svset ,(second place) ,(third place) ,val))
+                       (:aref `(cl-user::%aset ,(second place) ,(third place) ,val))
+                       (:char `(cl-user::%aset ,(second place) ,(third place) ,val))
+                       (:schar `(cl-user::%aset ,(second place) ,(third place) ,val))
+                       (:symbol-value `(cl-user::%sym-set-val ,(second place) ,val))
+                       (:symbol-function `(cl-user::%sym-set-fn ,(second place) ,val))
+                       (:symbol-plist `(cl-user::%sym-set-plist ,(second place) ,val))
+                       (:fdefinition `(cl-user::%sym-set-fn ,(second place) ,val))
                        (otherwise
                         ;; Fall back to (funcall #'(setf op) val args...)
                         `(funcall #'(setf ,(car place)) ,val ,@(cdr place)))))
@@ -314,9 +313,13 @@
        (let ((ft (second spec)))
          (dolist (fn-name (cddr spec))
            (setf (gethash fn-name *compile-ftypes*) ft))))
-      (:inline
-       (dolist (fn-name (cdr spec))
-         (setf (gethash fn-name *compile-inline-fns*) t))))))
+      ((:inline :notinline)
+       (let ((names (gethash :notinline-names *compile-inline-fns*)))
+         (dolist (name (cdr spec))
+           (if (eq (first spec) 'notinline)
+               (pushnew name names :test #'equal)
+               (setf names (remove name names :test #'equal))))
+         (setf (gethash :notinline-names *compile-inline-fns*) names))))))
 
 (defun check-defun-name (name)
   (when (and (symbolp name) (special-operator-p name)) (error 'program-error)))
@@ -328,29 +331,6 @@
     (let ((bname (if (consp name) (second name) name)))
       `(,@(when doc (list doc)) ,@(when decls `((declare ,@decls)))
         (block ,bname ,@forms)))))
-
-(defun key-fast-wrapper-body (body worker args)
-  (let ((doc (nth-value 1 (split-declarations-and-body body t))))
-    `(,@(when doc (list doc))
-      (declare (optimize (speed 3) (safety 1)))
-      (,worker ,@args))))
-
-(defun wrap-key-fast-worker-body (fname raw-body prelude)
-  "Wrap a %KF- positional worker body, applying lazy non-constant default bindings when PRELUDE is non-nil."
-  (if (null prelude)
-      (wrap-defun-body fname raw-body)
-      (multiple-value-bind (decls doc forms)
-          (split-declarations-and-body raw-body t)
-        (declare (ignore doc))
-        (let ((opt-decls nil)
-              (bname (if (consp fname) (second fname) fname)))
-          (dolist (d decls)
-            (when (and (consp d) (eq (sym-kw (car d)) :optimize))
-              (push d opt-decls)))
-          `(,@(when opt-decls `((declare ,@(nreverse opt-decls))))
-            (let* ,prelude
-              ,@(when decls `((declare ,@decls)))
-              (block ,bname ,@forms)))))))
 
 (defun cold-compile-toplevel-form (state form)
   "Compile one top-level form into cold-build-state STATE."
@@ -397,18 +377,17 @@
                 (raw-body (cddr args)))
            (when (symbolp fname) (remhash fname *compile-key-fast-fns*))
            (register-defun-inline-info fname ll raw-body)
-           (multiple-value-bind (wsym wll kf-info wargs prelude)
-               (unless (and (symbolp fname) (gethash fname *compile-struct-constructors*))
-                 (analyze-key-fast-defun fname ll))
+           (multiple-value-bind (wsym wll kf-info public-ll wbody public-body)
+               (analyze-key-fast-defun fname ll raw-body)
              (if wsym
                  (progn
                    (setf (gethash fname *compile-key-fast-fns*) kf-info)
-                   (let* ((wbody (wrap-key-fast-worker-body fname raw-body prelude))
-                          (wunit (compile-lambda-to-unit wsym wll wbody))
-                          (wrap-body (key-fast-wrapper-body raw-body wsym wargs))
-                          (unit (compile-lambda-to-unit fname ll wrap-body)))
+                   (let* ((wunit (compile-lambda-to-unit wsym wll wbody))
+                          (unit (compile-lambda-to-unit fname public-ll public-body)))
                      (genesis-install-defun (cold-build-state-img state) wsym wunit)
-                     (genesis-install-defun (cold-build-state-img state) fname unit)
+                     (let ((img (cold-build-state-img state)))
+                       (genesis-set-word img (- (genesis-intern-symbol img wsym) +tag-symbol+)
+                                         +sym-value+ (genesis-install-defun img fname unit)))
                      (incf (cold-build-state-defuns-count state))))
                  (let* ((body (wrap-defun-body fname raw-body))
                         (unit (compile-lambda-to-unit fname ll body)))
@@ -426,8 +405,8 @@
              (genesis-set-word (cold-build-state-img state)
                                (- sval +tag-symbol+) +sym-flags+ (box-fixnum 1)))
            (when has-init
-             (push `(when (%unboundp (%sym-val ',sym))
-                      (%sym-set-val ',sym ,init))
+             (push `(when (cl-user::%unboundp (cl-user::%sym-val ',sym))
+                      (cl-user::%sym-set-val ',sym ,init))
                    (cold-build-state-init-forms state))))
          (return-from cold-compile-toplevel-form))
 
@@ -438,7 +417,7 @@
            (let ((sval (genesis-intern-symbol (cold-build-state-img state) sym)))
              (genesis-set-word (cold-build-state-img state)
                                (- sval +tag-symbol+) +sym-flags+ (box-fixnum 1)))
-           (push `(%sym-set-val ',sym ,init)
+           (push `(cl-user::%sym-set-val ',sym ,init)
                  (cold-build-state-init-forms state)))
          (return-from cold-compile-toplevel-form))
 
@@ -453,7 +432,7 @@
            (let ((sval (genesis-intern-symbol (cold-build-state-img state) sym)))
              (genesis-set-word (cold-build-state-img state)
                                (- sval +tag-symbol+) +sym-flags+ (box-fixnum 3)))
-           (push `(%sym-set-val ',sym ,val-form)
+           (push `(cl-user::%sym-set-val ',sym ,val-form)
                  (cold-build-state-init-forms state)))
          (return-from cold-compile-toplevel-form)))))
 

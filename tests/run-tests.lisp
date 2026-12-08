@@ -4590,6 +4590,241 @@
     (check= (quotient -7/3 1/2) -5)
     (check (handler-case (progn (quotient 17 0) nil) (division-by-zero () t)))))
 
+(defun checked-simple-vector-read (a i)
+  (declare (type simple-vector a))
+  (aref a i))
+
+(defun checked-byte-write (i v)
+  (declare (type fixnum v))
+  (let ((a (make-array 1 :element-type '(unsigned-byte 8) :initial-element 0)))
+    (setf (aref a i) v)
+    (aref a i)))
+
+(defun checked-byte-store (a i value)
+  (declare (type (simple-array (unsigned-byte 8) (*)) a))
+  (setf (aref a i) value))
+
+(deftest specialized-vector-checks
+  (check (handler-case (progn (checked-simple-vector-read (vector 1) 1) nil) (type-error () t)))
+  (check (handler-case (progn (checked-byte-write 0 256) nil) (type-error () t)))
+  (check= (checked-byte-write 0 255) 255)
+  (let ((a (make-array 2 :element-type '(unsigned-byte 8) :initial-element 17)))
+    (dolist (args '((-1 1) (2 1) (1/2 1) (0 -1) (0 256) (0 3/2)))
+      (check (handler-case (progn (apply #'checked-byte-store a args) nil) (type-error () t))))
+    (check= (coerce a 'list) '(17 17))))
+
+(defun product-before-store (x y a observe)
+  (declare (fixnum x y) (type (simple-array (unsigned-byte 8) (*)) a))
+  (let ((v (* x y)))
+    (funcall observe v)
+    (setf (aref a 0) v)))
+
+(defun sum-before-index (x y a observe)
+  (declare (fixnum x y) (simple-vector a))
+  (let ((i (+ x y)))
+    (funcall observe i)
+    (aref a i)))
+
+(deftest product-before-byte-store
+  (check= (catch 'observed
+            (product-before-store (ash 1 40) (ash 1 25) (make-array 1 :element-type '(unsigned-byte 8))
+                                  (lambda (v) (throw 'observed v))))
+          (ash 1 65))
+  (check= (catch 'observed
+            (sum-before-index most-positive-fixnum 1 #() (lambda (i) (throw 'observed i))))
+          (1+ most-positive-fixnum)))
+
+(defstruct checked-left (a 0 :type fixnum))
+(defstruct (checked-child (:include checked-left (a 1)) (:conc-name checked-left-)) b)
+(defstruct checked-right b)
+(defun checked-left-write (x v) (setf (checked-left-a x) v))
+(defun checked-left-new (x) (make-checked-left :a x))
+(deftest structure-receiver-and-slot-types
+  (let ((r (make-checked-right :b 64)) (l (make-checked-left)))
+    (check (handler-case (progn (checked-left-a r) nil) (type-error () t)))
+    (check (handler-case (progn (checked-left-write r 7) nil) (type-error () t)))
+    (check (handler-case (progn (checked-left-write l :oops) nil) (type-error () t)))
+    (check (handler-case (progn (checked-left-new :oops) nil) (type-error () t)))
+    (check= (checked-left-a l) 0)
+    (check= (checked-left-a (make-checked-child)) 1)))
+
+(defun add-to-remainders (x) (list (+ 1 (rem x 2)) (+ 1 (mod x 2))))
+(deftest fractional-remainders (check= (add-to-remainders -3/2) '(-1/2 3/2)))
+
+(defun scoped-negative-p (x flag)
+  (if flag (locally (declare (fixnum x)) (< x 0)) (< x 0)))
+(deftest scoped-variable-type (check (scoped-negative-p -1/2 nil)))
+
+(defun changing-exit-bound ()
+  (do ((i 0 (1+ i))) ((= i (- 3 (logand i 1))) :early)
+    (when (= i 8) (return (* i (ash 1 59))))))
+(deftest varying-induction-bound (check= (changing-exit-bound) (ash 1 62)))
+
+(defpackage #:compiler-shadow-test (:use #:cl) (:shadow #:car #:fixnum))
+(defun compiler-shadow-test::car (x) (declare (ignore x)) 72)
+(deftype compiler-shadow-test::fixnum () 'rational)
+(defun shadow-type-negative-p (x)
+  (declare (type compiler-shadow-test::fixnum x))
+  (< x 0))
+(deftest package-sensitive-dispatch
+  (check= (compiler-shadow-test::car '(1)) 72)
+  (check (shadow-type-negative-p -1/2)))
+
+(defun global-descend (n) (+ n 10))
+(defun local-descender ()
+  (flet ((global-descend (n) (if (zerop n) 77 (global-descend (1- n)))))
+    #'global-descend))
+(deftest local-function-binding-identity
+  (check= (let ((x 11)) (flet ((read-x () x)) (let ((x 22)) (declare (ignore x)) (read-x)))) 11)
+  (check= (funcall (local-descender) 1) 10))
+
+(defstruct replaceable-struct value)
+(defun read-replaceable (x) (declare (notinline replaceable-struct-value)) (replaceable-struct-value x))
+(defun replaceable-key (&key x) x)
+(defun call-replaceable () (declare (notinline replaceable-key)) (replaceable-key :x 3))
+(defun call-replaceable-key () (replaceable-key :x 3))
+(deftest redefined-global-calls
+  (let ((reader #'replaceable-struct-value) (key #'replaceable-key))
+    (unwind-protect
+         (progn
+           (setf (symbol-function 'replaceable-struct-value) (lambda (x) (declare (ignore x)) 80)
+                 (symbol-function 'replaceable-key) (lambda (&key x) (+ x 10)))
+           (check= (read-replaceable (make-replaceable-struct :value 4)) 80)
+           (check= (call-replaceable) 13)
+           (check= (call-replaceable-key) 13))
+      (setf (symbol-function 'replaceable-struct-value) reader
+            (symbol-function 'replaceable-key) key))))
+
+(defun guarded-key (&key (x 1 xp)) (values x xp))
+(defun call-guarded-key (change)
+  (guarded-key :x (funcall change) :x 99))
+(defvar *key-default* 41)
+(defun ordered-key (&key (x *key-default*) (*key-default* 72))
+  (list x *key-default*))
+
+(defun shared-key-default (&key (x 1) (read-x (lambda () x)))
+  (setq x 17)
+  (funcall read-x))
+
+(deftest guarded-keyword-entry
+  (let ((old #'guarded-key))
+    (unwind-protect
+         (progn
+           (check= (multiple-value-list (call-guarded-key (lambda () 7))) '(7 t))
+           (check= (multiple-value-list
+                    (call-guarded-key
+                     (lambda ()
+                       (setf (symbol-function 'guarded-key) (lambda (&rest args) (values :new args)))
+                       8)))
+                   '(:new (:x 8 :x 99))))
+      (setf (symbol-function 'guarded-key) old)))
+  (check= (ordered-key) '(41 72))
+  (check= (shared-key-default) 17)
+  (check= (funcall (symbol-function 'shared-key-default)) 17))
+
+#+col
+(deftest compiled-keyword-caller
+  (let* ((source (format nil "/tmp/col-keyword-caller-~D.lisp" (col::getpid)))
+         (fasl (compile-file-pathname source)))
+    (unwind-protect
+         (progn
+           (eval '(defun file-key (&key (x 1) (y 2)) (list x y)))
+           (with-open-file (out source :direction :output :if-exists :supersede)
+             (write-line "(defun file-key-caller () (file-key :y 8))" out))
+           (compile-file source :output-file fasl)
+           (eval '(defun file-key (&key (x 1) (y 2)) (list :second x y)))
+           (load fasl)
+           (check= (file-key-caller) '(:second 1 8))
+           (eval '(defun file-key (&key (y 3) (x 4)) (list y x)))
+           (check= (file-key-caller) '(8 4))
+           (load fasl)
+           (check= (file-key-caller) '(8 4)))
+      (when (probe-file source) (delete-file source))
+      (when (probe-file fasl) (delete-file fasl)))))
+
+(defun read-two-receivers (x other)
+  (let ((a (checked-left-a x)))
+    (setq x other)
+    (+ a (checked-left-a x))))
+
+(deftest dominated-structure-checks
+  (let ((child (make-checked-child)) (wrong (make-checked-right)))
+    (check= (read-two-receivers child child) 2)
+    (check (handler-case (progn (read-two-receivers child wrong) nil) (type-error () t)))
+    (check (handler-case (progn (read-two-receivers wrong child) nil) (type-error () t)))))
+
+(defstruct scalar-pair (a 0d0 :type double-float) b)
+(defun update-local-pair (n)
+  (let ((p (make-scalar-pair)))
+    (dotimes (i n) (incf (scalar-pair-a p) 0.5d0))
+    (values (scalar-pair-a p) (scalar-pair-b p))))
+(defun read-local-value (f)
+  (let ((p (make-scalar-pair :b (funcall f)))) (scalar-pair-b p)))
+(deftest local-structure-slots
+  (check= (multiple-value-list (update-local-pair 0)) '(0d0 nil))
+  (check= (multiple-value-list (update-local-pair 5)) '(2.5d0 nil))
+  (check= (multiple-value-list (read-local-value (lambda () (values :a :b)))) '(:a))
+  (let ((saved (loop for i below 3 collect (make-scalar-pair :b i))))
+    (check= (mapcar #'scalar-pair-b saved) '(0 1 2))))
+
+(defstruct raw-point (x 0d0 :type double-float))
+(defun update-point-list (count)
+  (let ((points (loop repeat count collect (make-raw-point :x -0d0))))
+    (dolist (p points) (setf (raw-point-x p) (- (raw-point-x p))))
+    (raw-point-x (first points))))
+(defun escape-point-tail (callback)
+  (let ((points (list (make-raw-point) (make-raw-point :x 2d0))))
+    (funcall callback (cdr points))
+    (raw-point-x (second points))))
+(defun replace-point (other)
+  (let ((points (list (make-raw-point))))
+    (when other (rplaca points other))
+    (raw-point-x (first points))))
+(defun expose-point (expose)
+  (let* ((points (list (make-raw-point :x 4d0))) (p (car points)))
+    (if expose p (raw-point-x p))))
+(deftest private-structure-lists
+  (check= (float-sign (update-point-list 3)) 1d0)
+  (check (handler-case (progn (update-point-list 0) nil) (type-error () t)))
+  (check= (escape-point-tail (lambda (tail) (setf (raw-point-x (car tail)) 5d0))) 5d0)
+  (check (handler-case (progn (escape-point-tail (lambda (tail) (rplaca tail :wrong))) nil)
+           (type-error (e) (eq (type-error-datum e) :wrong))))
+  (check (handler-case (progn (replace-point (make-checked-right)) nil) (type-error () t)))
+  (check= (replace-point nil) 0d0)
+  (check= (raw-point-x (expose-point t)) 4d0)
+  (check= (expose-point nil) 4d0))
+
+(defun guarded-array-index (array i switch)
+  (declare (type (simple-array double-float (*)) array) (type (integer 0 10) i))
+  (when (< i (length array))
+    (when switch (setq array (make-array 0 :element-type 'double-float)))
+    (aref array i)))
+(deftest array-bound-dominance
+  (let ((a (make-array 2 :element-type 'double-float :initial-element 3d0)))
+    (check= (guarded-array-index a 1 nil) 3d0)
+    (check (null (guarded-array-index a 2 nil)))
+    (check (handler-case (progn (guarded-array-index a 1 t) nil) (type-error () t)))))
+
+(declaim (notinline declared-reader))
+(defstruct (declared (:conc-name declared-)) reader)
+(defun call-declared-reader (x) (declared-reader x))
+(deftest proclaimed-notinline
+  (let ((old #'declared-reader) (obj (make-declared :reader 4)))
+    (unwind-protect
+         (progn (check= (call-declared-reader obj) 4)
+                (setf (symbol-function 'declared-reader) (lambda (x) (declare (ignore x)) 8))
+                (check= (call-declared-reader obj) 8))
+      (setf (symbol-function 'declared-reader) old))))
+
+(defun signed-array-product (a b)
+  (declare (type (simple-array (signed-byte 32) (*)) a b))
+  (* (aref a 0) (aref b 0)))
+(deftest signed-array-product-boundaries
+  (let ((a (make-array 1 :element-type '(signed-byte 32) :initial-element (- (ash 1 31)))))
+    (check= (signed-array-product a a) (ash 1 62))
+    (let ((b (make-array 1 :element-type '(signed-byte 32) :initial-element (1- (ash 1 31)))))
+      (check= (signed-array-product a b) (- (ash 1 31) (ash 1 62))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
