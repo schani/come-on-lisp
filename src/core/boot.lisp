@@ -367,31 +367,7 @@
 ;;; ============================================================================
 
 (defun eql (x y)
-  (locally
-      (declare (optimize (speed 3) (safety 0)))
-    (cond
-      ((eq x y) t)
-      ;; Fixnums, chars, single-floats are immediate -> eq handles them (including -0.0 vs +0.0 sfloat!)
-      ((and (%otherp x) (%otherp y))
-       (let ((wx (%widetag-of x))
-             (wy (%widetag-of y)))
-         (declare (type fixnum wx wy))
-         (when (= wx wy)
-           (cond
-             ;; Double-float: all 64 IEEE bits (two u32 halves, preserving sign bit & -0.0d0 vs +0.0d0!)
-             ((= wx +wt-double-float+)
-              (and (= (%raw-u32-ref x 0) (%raw-u32-ref y 0))
-                   (= (%raw-u32-ref x 1) (%raw-u32-ref y 1))))
-             ;; Bignum: rt_bignum_cmp == 0
-             ((= wx +wt-bignum+) (= (%rt-call 6 x y) 0))
-             ;; Ratio: equal num and den
-             ((= wx +wt-ratio+) (and (eql (%obj-ref x 0) (%obj-ref y 0))
-                                     (eql (%obj-ref x 1) (%obj-ref y 1))))
-             ;; Complex: eql real and imag
-             ((= wx +wt-complex+) (and (eql (%obj-ref x 0) (%obj-ref y 0))
-                                       (eql (%obj-ref x 1) (%obj-ref y 1))))
-             (t nil)))))
-      (t nil))))
+  (%rt-call 348 x y))
 
 (defun equal (x y)
   (declare (optimize (speed 3) (safety 1)))

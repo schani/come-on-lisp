@@ -338,17 +338,7 @@
        (declare (type (simple-array fixnum (*)) data) (fixnum element))
        (dotimes (i total v) (setf (aref data i) element))))
     ((= wt 12)
-     (let ((dv (%to-double val))
-           (i 0))
-       (declare (type double-float dv)
-                (type fixnum i))
-       (tagbody
-        lp (when (>= i total) (go dn))
-           (%raw-f64-set v i dv)
-           (setq i (+ i 1))
-           (go lp)
-        dn))
-     v)
+     (%rt-call 346 v 0 total (%to-double val)))
     (t
      (dotimes (i total v)
        (%simple-vec-set v i val)))))
@@ -444,20 +434,9 @@
   (unless (and (fixnump n) (double-float-p init))
     (return-from col::%make-f64-init
       (make-array n :element-type 'double-float :initial-element init)))
-  (let ((len n) (fv init))
-    (declare (type fixnum len) (type double-float fv))
-    (let ((v (%alloc-vec 12 len 8)))
-      (unless (and (= fv 0.0d0) (not (%float-neg-bit-p fv)))
-        (let ((i 0))
-          (declare (type fixnum i))
-          (tagbody
-           lp
-             (when (>= i len) (go dn))
-             (%raw-f64-set v i fv)
-             (setq i (+ i 1))
-             (go lp)
-           dn)))
-      v)))
+  (unless (and (<= 0 (the fixnum n)) (< (the fixnum n) array-dimension-limit))
+    (%type-error n `(integer 0 (,array-dimension-limit))))
+  (%rt-call 347 n init))
 
 (defun col::%make-adj-vec (wt esz cap fp)
   (declare (optimize (speed 3) (safety 0))

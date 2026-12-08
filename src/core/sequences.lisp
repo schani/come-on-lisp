@@ -437,6 +437,8 @@
         ((and (< start e) (%otherp seq) (= (%widetag-of seq) 10))
          (%rt-call 157 seq start (%array-char-code item nil) (- e start))
          seq)
+        ((and (< start e) (%otherp seq) (= (%widetag-of seq) 12))
+         (%rt-call 346 seq start e (%to-double item)))
         ((and (< start e) (fixnump item)
               (let ((wt (%widetag-of seq)))
                 (or (= wt 18) (= wt 19))))
