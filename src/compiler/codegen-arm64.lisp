@@ -1296,6 +1296,26 @@ must materialize (x0=val, x6=1) before branching."
     (asm-bind-label buf done)
     (store-gp-dst ctx (ir-insn-dst insn) 0)))
 
+(defun emit-libm-call (ctx insn)
+  (let* ((buf (cg-ctx-buf ctx)) (op (ir-insn-op insn))
+         (args (ir-insn-args insn)) (dst (ir-insn-dst insn))
+         (da (val-fp-reg ctx (first args) +fp-tmp0+))
+         (rt-idx (ecase op (:fsin +rt-math-sin+) (:fcos +rt-math-cos+)
+                           (:fatan2 +rt-math-atan2+) (:fexp +rt-math-exp+)
+                           (:flog +rt-math-log+) (:fpow +rt-math-pow+)
+                           (:fsinh +rt-math-sinh+) (:flog1p col-abi::+rt-math-log1p+)
+                           (:fsinf col-abi::+rt-math-sinf+) (:fcosf col-abi::+rt-math-cosf+))))
+    (when (second args)
+      (emit-fmov-d buf +fp-tmp0+ da)
+      (setf da +fp-tmp0+)
+      (emit-fmov-d buf 1 (val-fp-reg ctx (second args) +fp-tmp1+)))
+    (emit-fmov-d buf 0 da)
+    (emit-ldr-imm buf +reg-tmp0+ +reg-thread+ +th-rt-table+)
+    (emit-ldr-imm buf +reg-tmp0+ +reg-tmp0+ (* 8 rt-idx))
+    (emit-blr buf +reg-tmp0+)
+    (emit-movz buf 6 1 0)
+    (store-fp-dst ctx dst 0)))
+
 (defun emit-insn (ctx bb insn)
   (declare (optimize (speed 3) (safety 0)))
   (let* ((fn (cg-ctx-fn ctx))
@@ -1820,6 +1840,12 @@ must materialize (x0=val, x6=1) before branching."
                    (rd (dst-gp-reg dst +reg-tmp0+)))
                (unless (= rd ra) (emit-mov-reg buf rd ra))
                (store-gp-dst ctx dst rd)))))
+      ((:tagged-add :tagged-sub)
+       (let ((a (val-gp-reg ctx (first args) +reg-tmp0+))
+             (b (val-gp-reg ctx (second args) +reg-tmp1+))
+             (rd (dst-gp-reg dst +reg-tmp0+)))
+         (if (eq op :tagged-add) (emit-add-reg buf rd a b) (emit-sub-reg buf rd a b))
+         (store-gp-dst ctx dst rd)))
       (:iadd-shifted
        (let ((a (val-gp-reg ctx (first args) +reg-tmp0+))
              (b (val-gp-reg ctx (second args) +reg-tmp1+))
@@ -2061,22 +2087,7 @@ must materialize (x0=val, x6=1) before branching."
            (:fsqrt (emit-fsqrt-d buf dd da)))
          (store-fp-dst ctx dst dd)))
       ((:fsin :fcos :fatan2 :fexp :flog :fpow :fsinf :fcosf :fsinh :flog1p)
-       (let ((da (val-fp-reg ctx (first args) +fp-tmp0+))
-             (rt-idx (ecase op (:fsin +rt-math-sin+) (:fcos +rt-math-cos+)
-                               (:fatan2 +rt-math-atan2+) (:fexp +rt-math-exp+)
-                               (:flog +rt-math-log+) (:fpow +rt-math-pow+)
-                               (:fsinh +rt-math-sinh+) (:flog1p col-abi::+rt-math-log1p+)
-                               (:fsinf col-abi::+rt-math-sinf+) (:fcosf col-abi::+rt-math-cosf+))))
-         (when (second args)
-           (emit-fmov-d buf +fp-tmp0+ da)
-           (setf da +fp-tmp0+)
-           (emit-fmov-d buf 1 (val-fp-reg ctx (second args) +fp-tmp1+)))
-         (emit-fmov-d buf 0 da)
-         (emit-ldr-imm buf +reg-tmp0+ +reg-thread+ +th-rt-table+)
-         (emit-ldr-imm buf +reg-tmp0+ +reg-tmp0+ (* 8 rt-idx))
-         (emit-quiet-fp buf (lambda () (emit-blr buf +reg-tmp0+)))
-         (emit-movz buf 6 1 0)
-         (store-fp-dst ctx dst 0)))
+       (emit-quiet-fp buf (lambda () (emit-libm-call ctx insn))))
       (:fsqrt-imag
        (let ((a (val-fp-reg ctx (first args) +fp-tmp0+))
              (rd (dst-fp-reg dst +fp-tmp0+)))
@@ -3876,38 +3887,24 @@ must materialize (x0=val, x6=1) before branching."
                (cg-ctx-cold-stubs ctx))))
 
       ;; Low-level untagged memory access intrinsics (for core CL library!)
-      (:obj-ref
-       (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
-             (rb (val-gp-reg ctx (second args) +reg-tmp1+))
-             (rd (dst-gp-reg dst +reg-tmp0+)))
-         (emit-and-imm buf +reg-tmp0+ ra (lognot 15))
-         (emit-add-shifted buf +reg-tmp0+ +reg-tmp0+ rb 0 2) ; tagged idx * 4 = unboxed idx * 8
-         (emit-ldr-imm buf rd +reg-tmp0+ 8)
-         (store-gp-dst ctx dst rd)))
-      (:obj-set
-       (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
-             (rb (val-gp-reg ctx (second args) +reg-tmp1+))
-             (rc (val-gp-reg ctx (third args) 14)))
-         (emit-and-imm buf +reg-tmp0+ ra (lognot 15))
-         (emit-add-shifted buf +reg-tmp0+ +reg-tmp0+ rb 0 2)
-         (emit-str-imm buf rc +reg-tmp0+ 8)))
-      (:raw-u64-ref
-       (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
-             (rb (val-gp-reg ctx (second args) +reg-tmp1+))
-             (rd (dst-gp-reg dst +reg-tmp0+)))
-         (emit-and-imm buf +reg-tmp0+ ra (lognot 15))
-         (emit-add-shifted buf +reg-tmp0+ +reg-tmp0+ rb 0 2)
-         (emit-ldr-imm buf rd +reg-tmp0+ 8)
-         (emit-lsl-imm buf rd rd 1)
-         (store-gp-dst ctx dst rd)))
-      (:raw-u64-set
-       (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
-             (rb (val-gp-reg ctx (second args) +reg-tmp1+))
-             (rc (val-gp-reg ctx (third args) 14)))
-         (emit-and-imm buf +reg-tmp0+ ra (lognot 15))
-         (emit-add-shifted buf +reg-tmp0+ +reg-tmp0+ rb 0 2)
-         (emit-asr-imm buf +reg-tmp1+ rc 1)
-         (emit-str-imm buf +reg-tmp1+ +reg-tmp0+ 8)))
+      ((:obj-ref :obj-set :raw-u64-ref :raw-u64-set)
+       (let* ((array (val-gp-reg ctx (first args) +reg-tmp0+))
+              (index (second args))
+              (immediate (insn-skip-second-arg-p op args))
+              (offset (if immediate (* 8 (1+ (ir-val-const-val index))) 8)))
+         (emit-and-imm buf +reg-tmp0+ array (lognot 15))
+         (unless immediate
+           (emit-add-shifted buf +reg-tmp0+ +reg-tmp0+ (val-gp-reg ctx index +reg-tmp1+) 0 2))
+         (if (member op '(:obj-ref :raw-u64-ref))
+             (let ((rd (dst-gp-reg dst +reg-tmp0+)))
+               (emit-ldr-imm buf rd +reg-tmp0+ offset)
+               (when (eq op :raw-u64-ref) (emit-lsl-imm buf rd rd 1))
+               (store-gp-dst ctx dst rd))
+             (let ((rc (val-gp-reg ctx (third args) 14)))
+               (when (eq op :raw-u64-set)
+                 (emit-asr-imm buf +reg-tmp1+ rc 1)
+                 (setf rc +reg-tmp1+))
+               (emit-str-imm buf rc +reg-tmp0+ offset)))))
       (:hash-string-codes
        ;; Four parallel AES rounds over UTF-32 lanes. The last 16 characters
        ;; may overlap the previous block. All loads stay within the slice.
@@ -6108,6 +6105,28 @@ must materialize (x0=val, x6=1) before branching."
   (dolist (x lst nil)
     (when (eq x insn) (return t))))
 
+(defun libm-op-p (op)
+  (member op '(:fsin :fcos :fatan2 :fexp :flog :fpow :fsinf :fcosf :fsinh :flog1p)))
+
+(defun quiet-fp-preparation-p (insn)
+  ;; Converting a machine integer is finite in both formats. Multiplying
+  ;; that result by a finite constant of magnitude <= 1 cannot raise
+  ;; invalid, division by zero or overflow, the traps masked by a quiet region.
+  (let ((op (ir-insn-op insn)))
+    (case op
+      ((:i64->f32 :i64->f64 :const-f32 :const-f64) t)
+      ((:f32-mul :fmul)
+       (let* ((args (ir-insn-args insn))
+              (a (ir-val-def (first args))) (b (ir-val-def (second args)))
+              (single (eq op :f32-mul)) (convert (if single :i64->f32 :i64->f64)))
+         (when (and a b)
+           (when (eq (ir-insn-op b) convert) (rotatef a b))
+           (and (eq (ir-insn-op a) convert)
+                (eq (ir-insn-op b) (if single :const-f32 :const-f64))
+                (if single
+                    (<= (ldb (byte 31 0) (single-to-ieee32 (ir-insn-aux b))) #x3f800000)
+                    (<= (ldb (byte 63 0) (double-to-ieee64 (ir-insn-aux b))) #x3ff0000000000000)))))))))
+
 (defun emit-block-insns (ctx bb handled-entry-args)
   "Emit all instructions in basic block BB, batching consecutive :cons and :bind-special clusters."
   (declare (optimize (speed 3) (safety 0)))
@@ -6122,6 +6141,17 @@ must materialize (x0=val, x6=1) before branching."
         (cond
           ((or (ir-insn-dead-p insn) (and handled-entry-args (%insn-in-list-p insn handled-entry-args)))
            (incf ii))
+          ((libm-op-p (ir-insn-op insn))
+           (let ((end ii))
+             (loop for j from (1+ ii) below ninsns for next = (aref insns j) do
+               (cond ((libm-op-p (ir-insn-op next)) (setf end j))
+                     ((not (quiet-fp-preparation-p next)) (return))))
+             (emit-quiet-fp buf
+               (lambda ()
+                 (loop for j from ii to end for next = (aref insns j) do
+                   (if (libm-op-p (ir-insn-op next)) (emit-libm-call ctx next)
+                       (emit-insn ctx bb next)))))
+             (setf ii (1+ end))))
           ((member (ir-insn-op insn) '(:cons :box-f64 :make-closure))
            (let ((j ii)
                  (last-alloc ii)
@@ -6335,6 +6365,54 @@ must materialize (x0=val, x6=1) before branching."
                    (:> (if (> a b) yes no)) (:<= (if (<= a b) yes no))
                    (:= (if (= a b) yes no)) (:/= (if (/= a b) yes no))))))))
 
+(defun emit-counted-loop-chunk (ctx header term)
+  ;; Four straight-line iterations share a bound check and a safepoint.
+  ;; Keep the original loop for the final zero to three iterations.
+  (let* ((args (ir-insn-args term)) (i (first args)) (limit (second args))
+         (phi (ir-val-def i)) (test (ir-insn-aux term)))
+    (when (and phi (eq (ir-insn-op phi) :phi) (eq (ir-insn-block phi) header)
+               (eq (ir-val-rep i) :i64) (eq (ir-val-rep limit) :i64)
+               (eq (ir-val-type i) :fixnum) (eq (ir-val-type limit) :fixnum)
+               (null (cg-ctx-mv-edge-mat ctx)) (not (ir-val-const-p limit)) (member (first test) '(:< :>=))
+               (ir-val-def limit)
+               (< (ir-block-rpo-num (ir-insn-block (ir-val-def limit))) (ir-block-rpo-num header))
+               (every (lambda (insn) (or (eq insn term) (eq (ir-insn-op insn) :phi)))
+                      (ir-block-insns header)))
+      (let ((body nil) (budget 24))
+        (loop for bb = (if (eq (first test) :<) (second test) (third test)) then (ir-insn-aux end)
+              for end = (ir-block-last bb) until (eq bb header) do
+          (unless (and (= (length (ir-block-preds bb)) 1)
+                       (eq (ir-insn-op end) :br) (not (member bb body))
+                       (not (minusp (decf budget (length (ir-block-insns bb)))))
+                       (every (lambda (insn)
+                                (member (ir-insn-op insn)
+                                        '(:br :iadd :isub :imul :const-i64 :iand :ior :ixor
+                                          :aref-f64-raw :aset-f64-raw :aref-i64-raw :aset-i64-raw
+                                          :aref-f32-raw :aset-f32-raw :word-ref-indexed :word-set-indexed
+                                          :vector-data-address :vector-word-offset
+                                          :fadd :fsub :fmul :fdiv :f32-add :f32-sub :f32-mul :f32-div)))
+                              (ir-block-insns bb)))
+            (return-from emit-counted-loop-chunk))
+          (push bb body))
+        (let* ((update (cdr (assoc (first body) (ir-insn-aux phi))))
+               (step (and update (ir-val-def update))))
+          (when (and step (eq (ir-insn-op step) :iadd) (eq (first (ir-insn-args step)) i)
+                     (ir-val-const-p (second (ir-insn-args step)))
+                     (eql 1 (ir-val-const-val (second (ir-insn-args step)))))
+            (let* ((buf (cg-ctx-buf ctx)) (scalar (asm-make-label buf))
+                   (back (car body)) (blocks (nreverse body)))
+              ;; Both operands fit signed 63 bits, so their difference fits 64.
+              (emit-sub-reg buf 14 (val-gp-reg ctx limit 14) (val-gp-reg ctx i 17))
+              (emit-cmp-imm buf 14 4)
+              (emit-b-cond buf +cc-lt+ scalar)
+              (dotimes (lane 4)
+                (dolist (bb blocks)
+                  (loop for insn across (ir-block-insns bb) unless (eq (ir-insn-op insn) :br)
+                        do (emit-insn ctx bb insn)))
+                (emit-phi-moves-for-edge ctx back header))
+              (emit-b buf (ir-block-asm-label header))
+              (asm-bind-label buf scalar))))))))
+
 (defun emit-func-into-buf (fn buf)
   "Emit FN, its cold stubs, and all its lifted local functions into shared asm-buf BUF."
   (declare (optimize (speed 3) (safety 0)))
@@ -6407,7 +6485,9 @@ must materialize (x0=val, x6=1) before branching."
                 (when arg-pairs
                   (emit-parallel-moves ctx arg-pairs nil))))
             (when (and (ir-block-safepoint-p bb) (not latch))
-              (emit-loop-safepoint ctx bb))
+              (emit-loop-safepoint ctx bb)
+              (when (eq (ir-insn-op (ir-block-last bb)) :br-cmp)
+                (emit-counted-loop-chunk ctx bb (ir-block-last bb))))
             (cond (entry-edge
                    (emit-phi-moves-for-edge ctx bb entry-edge)
                    (unless (eq entry-edge (cg-ctx-next-bb ctx))

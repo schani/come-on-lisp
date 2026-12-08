@@ -6452,6 +6452,80 @@
                   #(28 101 121 35 110 217 175 68 136 233 141 163 66 134 102 171
                     83 177 22 4 56 218 240 24 88 133 155 82 23 3 151 118))))
 
+#+col
+(deftest sha256-padding-boundaries
+  (let ((bytes (make-array 64 :element-type '(unsigned-byte 8) :initial-element 0)))
+    (dolist (case '((0 #(227 176 196 66 152 252 28 20 154 251 244 200 153 111 185 36
+                         39 174 65 228 100 155 147 76 164 149 153 27 120 82 184 85))
+                    (55 #(2 119 148 102 205 236 22 56 17 208 120 129 92 99 63 33
+                         144 20 19 8 20 73 0 47 36 170 62 128 240 184 142 247))
+                    (56 #(212 129 122 165 73 118 40 231 199 126 107 96 97 7 4 43
+                         187 163 19 8 136 197 244 122 55 94 97 121 190 120 159 187))
+                    (64 #(245 165 253 66 209 106 32 48 39 152 239 110 211 9 151 155
+                         67 0 61 35 32 217 240 232 234 152 49 169 39 89 251 75))))
+      (check-equalp (col-comp::sha256-slice bytes 0 (first case)) (second case)))))
+
+#+col
+(deftest constant-object-displacements
+  (let ((objects (make-array 4097))
+        (words (make-array 4097 :element-type 'fixnum :initial-element 0)))
+    (dolist (index '(0 17 4094 4095))
+      (let ((access (compile nil `(lambda (v w i)
+                                    (%obj-set v ,index :written)
+                                    (%raw-u64-set w ,index -37)
+                                    (list (%obj-ref v i) (%obj-ref v ,index)
+                                          (%raw-u64-ref w i) (%raw-u64-ref w ,index))))))
+        (check= (funcall access objects words index) '(:written :written -37 -37))))
+    (check= (%raw-u64-ref words -1)
+            (funcall (compile nil '(lambda (w i) (%raw-u64-ref w i))) words -1))))
+
+(deftest counted-loop-results
+  (let ((sum (compile nil '(lambda (v n)
+                             (declare (type (simple-array double-float (*)) v) (fixnum n)
+                                      (optimize (speed 3) (safety 0)))
+                             (let ((s 0d0))
+                               (dotimes (i n s) (incf s (aref v i)))))))
+        (v (make-array 12 :element-type 'double-float :initial-element 1.5d0)))
+    (loop for n from -1 to 12 do (check= (funcall sum v n) (* 1.5d0 (max 0 n)))))
+  (let ((f (compile nil '(lambda (k)
+                           (declare (fixnum k) (optimize (speed 3) (safety 0)))
+                           (let ((a (make-array 4 :element-type 'double-float :initial-element 0d0)))
+                             (dotimes (i 4)
+                               (setf (aref a i) (float i 1d0))
+                               (incf (aref a k) (aref a i)))
+                             a)))))
+    (check-equalp (funcall f 1) #(0d0 7d0 2d0 3d0))))
+
+(deftest checked-index-arithmetic
+  (let ((v (make-array 3 :element-type 'bit :initial-element 0))
+        (f (compile nil '(lambda (v x y check)
+                           (declare (simple-bit-vector v))
+                           (if check
+                               (progn (setf (sbit v x) 0 (sbit v y) 1)
+                                      (list (+ x y) (- x y)))
+                               (list (+ x y) (- x y)))))))
+    (check= (funcall f v 0 2 t) '(2 -2))
+    (check= (funcall f v most-positive-fixnum 1 nil)
+            (list (1+ most-positive-fixnum) (1- most-positive-fixnum)))
+    (check (handler-case (progn (funcall f v 3 0 t) nil) (error () t))))
+  (let ((f (compile nil '(lambda (n) (aref (make-array (1+ n) :element-type 'fixnum
+                                                         :initial-element 7) 0)))))
+    (check= (funcall f 1) 7)
+    (check (handler-case (progn (funcall f 1.5) nil) (error () t)))))
+
+#+col
+(deftest consecutive-quiet-libm-calls
+  (let ((f (compile nil '(lambda (x y)
+                           (declare (double-float x y))
+                           (+ (%rt-call-f64 28 x) (%rt-call-f64 28 y) (/ x y)))))
+        (g (compile nil '(lambda (x y)
+                           (declare (double-float x y))
+                           (+ (%rt-call-f64 28 x) (%rt-call-f64 28 (/ x y)))))))
+    (check= (funcall f 0d0 1d0) (+ 1d0 (exp 1d0)))
+    (dolist (fun (list f g))
+      (check (handler-case (progn (funcall fun 1000d0 0d0) nil)
+               (division-by-zero () t))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

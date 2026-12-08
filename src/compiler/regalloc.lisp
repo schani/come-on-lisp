@@ -93,6 +93,7 @@
                 ((:iadd :isub :icmp :icmp-bool) (<= 0 cv 4095))
                 (:imul (shifted-add-multiply-shift b))
                 (:br-mask (col-asm::encode-logical-imm64 cv))
+                ((:obj-ref :obj-set :raw-u64-ref :raw-u64-set) (<= -1 cv 4094))
                 ((:br-cmp :inc-if-i64)
                  (let ((v (if (eq (ir-val-rep b) :i64) cv (* 2 cv))))
                    (<= 0 v 4095)))
