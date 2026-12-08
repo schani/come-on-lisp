@@ -1634,6 +1634,41 @@
 ;;; ----------------------------------------------------------------------------
 ;;; 10. Packages & Symbols
 ;;; ----------------------------------------------------------------------------
+(deftest inherited-package-iteration
+  (let* ((origin (make-package (symbol-name (gensym "ORIGIN")) :use nil))
+         (client (make-package (symbol-name (gensym "CLIENT")) :use (list origin)))
+         (sym (intern "NAME" origin)))
+    (unwind-protect
+         (progn
+           (import (list nil) origin)
+           (export (list nil sym) origin)
+           (check= (multiple-value-list (find-symbol "NIL" client)) '(nil :inherited))
+           (let ((evaluations 0) (seen nil))
+             (with-package-iterator (next (progn (incf evaluations) (list client)) :inherited)
+               (loop
+                 (multiple-value-bind (more symbol status package) (next)
+                   (unless more (return))
+                   (check (eq package client))
+                   (check (eq status :inherited))
+                   (push symbol seen))))
+             (check= evaluations 1)
+             (check= (length seen) 2)
+             (check (member nil seen))
+             (check (member sym seen)))
+           (shadow "NAME" client)
+           (check (eq (nth-value 1 (find-symbol "NAME" client)) :internal))
+           (with-package-iterator (next client :inherited)
+             (check= (multiple-value-list (next)) (list t nil :inherited client))
+             (check (not (next))))
+           (import (list nil) client)
+           (with-package-iterator (next client :inherited)
+             (check (not (next))))
+           (unintern nil client)
+           (unuse-package origin client)
+           (check (not (nth-value 1 (find-symbol "NIL" client)))))
+      (delete-package client)
+      (delete-package origin))))
+
 (deftest packages-and-symbols
   (let ((p (or (find-package "COL-TEST-PKG")
                (make-package "COL-TEST-PKG" :use '("CL")))))
