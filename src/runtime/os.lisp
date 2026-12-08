@@ -1443,6 +1443,44 @@
     (when (logand count 2) (set-u32 d (shl pairs 3) c))
     dst))
 
+(defsysasm rt-sha256-blocks (buf ctx)
+  (declare (ignore ctx))
+  ;; x1 is a padded octet vector, x2 the round constants, x3 the initial
+  ;; state, x4 the digest. Apple Silicon implements the ARM SHA-256 extension.
+  (let ((block (asm-make-label buf)))
+    (emit-ldur buf 5 1 (- +tag-other+))
+    (emit-lsr-imm buf 5 5 12)
+    (dolist (reg '(1 2 3 4)) (emit-sub-imm buf reg reg (- +tag-other+ 8)))
+    (asm-emit32 buf #xad400460) ; ldp q0,q1,[x3]
+    (asm-bind-label buf block)
+    (asm-emit32 buf #x4ea01c02) ; mov v2.16b,v0.16b
+    (asm-emit32 buf #x4ea11c23) ; mov v3.16b,v1.16b
+    (asm-emit32 buf #xad401424) ; ldp q4,q5,[x1]
+    (asm-emit32 buf #xad411c26) ; ldp q6,q7,[x1,#32]
+    (loop for r from 4 to 7 do
+      (asm-emit32 buf (+ #x6e200800 (* 33 r)))) ; rev32 vR.16b,vR.16b
+    (dotimes (i 16)
+      (let* ((r (+ 4 (mod i 4))) (s (+ 4 (mod (1+ i) 4)))
+             (t2 (+ 4 (mod (+ i 2) 4))) (u (+ 4 (mod (+ i 3) 4))))
+        (asm-emit32 buf (+ #x3dc00050 (ash i 10))) ; ldr q16,[x2,#16*i]
+        (asm-emit32 buf (+ #x4ea08612 (ash r 16))) ; add v18.4s,v16.4s,vR.4s
+        (asm-emit32 buf #x4ea01c13) ; mov v19.16b,v0.16b
+        (asm-emit32 buf #x5e124020) ; sha256h q0,q1,v18.4s
+        (asm-emit32 buf #x5e125261) ; sha256h2 q1,q19,v18.4s
+        (when (< i 12)
+          (asm-emit32 buf (+ #x5e282800 r (ash s 5))) ; sha256su0 R,S
+          (asm-emit32 buf (+ #x5e006000 r (ash t2 5) (ash u 16)))))) ; sha256su1 R,T,U
+    (asm-emit32 buf #x4ea28400) ; add v0.4s,v0.4s,v2.4s
+    (asm-emit32 buf #x4ea38421) ; add v1.4s,v1.4s,v3.4s
+    (emit-add-imm buf 1 1 64)
+    (emit-sub-imm buf 5 5 64)
+    (emit-cbnz buf 5 block)
+    (asm-emit32 buf #x6e200800) ; rev32 v0.16b,v0.16b
+    (asm-emit32 buf #x6e200821) ; rev32 v1.16b,v1.16b
+    (asm-emit32 buf #xad000480) ; stp q0,q1,[x4]
+    (emit-ldr-imm buf 0 0 +th-nil+)
+    (emit-ret buf)))
+
 (defsysasm rt-position-eq (buf ctx)
   (declare (ignore ctx))
   ;; x1 = simple vector, x2/x3 = checked tagged bounds, x4 = object.
@@ -2512,6 +2550,7 @@
     (set-u64 rt (* 8 156) (func-addr rt-assoc-fixnum))
     (set-u64 rt (* 8 155) (func-addr rt-rassoc-eq))
     (set-u64 rt (* 8 col-abi::+rt-position-eq+) (func-addr rt-position-eq))
+    (set-u64 rt (* 8 col-abi::+rt-sha256-blocks+) (func-addr rt-sha256-blocks))
     (set-u64 rt (* 8 368) (func-addr rt-position-bits))
     (set-u64 rt (* 8 369) (func-addr rt-copy-vector-range))
     (set-u64 rt (* 8 370) (func-addr rt-nreverse-vector-range))

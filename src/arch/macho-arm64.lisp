@@ -10,14 +10,15 @@
 ;;; ============================================================================
 
 (defparameter *sha256-k*
-  #(#x428a2f98 #x71374491 #xb5c0fbcf #xe9b5dba5 #x3956c25b #x59f111f1 #x923f82a4 #xab1c5ed5
+  (make-array 64 :element-type '(unsigned-byte 32) :initial-contents
+    '(#x428a2f98 #x71374491 #xb5c0fbcf #xe9b5dba5 #x3956c25b #x59f111f1 #x923f82a4 #xab1c5ed5
     #xd807aa98 #x12835b01 #x243185be #x550c7dc3 #x72be5d74 #x80deb1fe #x9bdc06a7 #xc19bf174
     #xe49b69c1 #xefbe4786 #x0fc19dc6 #x240ca1cc #x2de92c6f #x4a7484aa #x5cb0a9dc #x76f988da
     #x983e5152 #xa831c66d #xb00327c8 #xbf597fc7 #xc6e00bf3 #xd5a79147 #x06ca6351 #x14292967
     #x27b70a85 #x2e1b2138 #x4d2c6dfc #x53380d13 #x650a7354 #x766a0abb #x81c2c92e #x92722c85
     #xa2bfe8a1 #xa81a664b #xc24b8b70 #xc76c51a3 #xd192e819 #xd6990624 #xf40e3585 #x106aa070
     #x19a4c116 #x1e376c08 #x2748774c #x34b0bcb5 #x391c0cb3 #x4ed8aa4a #x5b9cca4f #x682e6ff3
-    #x748f82ee #x78a5636f #x84c87814 #x8cc70208 #x90befffa #xa4506ceb #xbef9a3f7 #xc67178f2))
+    #x748f82ee #x78a5636f #x84c87814 #x8cc70208 #x90befffa #xa4506ceb #xbef9a3f7 #xc67178f2)))
 
 (defun u32 (x)
   (declare (optimize (speed 3) (safety 0)) (type fixnum x))
@@ -48,19 +49,26 @@
          ;; Padded length: multiple of 64 with room for 0x80 and 8-byte BE length
          (pad-len (* 64 (ceiling (+ len 9) 64)))
          (buf (make-array pad-len :element-type '(unsigned-byte 8) :initial-element 0))
-         (w (make-array 64 :element-type '(unsigned-byte 32) :initial-element 0))
+         #-col (w (make-array 64 :element-type '(unsigned-byte 32) :initial-element 0))
          (h0 #x6a09e667) (h1 #xbb67ae85) (h2 #x3c6ef372) (h3 #xa54ff53a)
          (h4 #x510e527f) (h5 #x9b05688c) (h6 #x1f83d9ab) (h7 #x5be0cd19)
          (k *sha256-k*))
     (declare (type fixnum len bit-len pad-len h0 h1 h2 h3 h4 h5 h6 h7)
              (type (simple-array (unsigned-byte 8) (*)) buf)
-             (type (simple-array (unsigned-byte 32) (*)) w))
+             (type (simple-array (unsigned-byte 32) (*)) k #-col w))
     (replace buf bytes :start2 start :end2 end)
     (setf (aref buf len) #x80)
     ;; 64-bit big-endian bit length at end of buf
     (dotimes (j 8)
       (setf (aref buf (the fixnum (- pad-len 1 j)))
             (logand (ash bit-len (the fixnum (* -8 j))) #xFF)))
+    #+col
+    (let ((state (make-array 8 :element-type '(unsigned-byte 32)
+                             :initial-contents (list h0 h1 h2 h3 h4 h5 h6 h7)))
+          (out (make-array 32 :element-type '(unsigned-byte 8))))
+      (cl-user::%rt-call #.col-abi::+rt-sha256-blocks+ buf k state out)
+      out)
+    #-col
     ;; Process each 64-byte block
     (let ((off 0))
       (declare (type fixnum off))
@@ -94,7 +102,7 @@
           (loop while (< i 64) do
             (let* ((s1 (logxor (rotr32 e 6) (rotr32 e 11) (rotr32 e 25)))
                    (ch (logxor g (logand e (logxor f g))))
-                   (ki (the fixnum (svref k i)))
+                   (ki (the fixnum (aref k i)))
                    (t1 (u32 (the fixnum (+ h s1 ch ki (aref w i)))))
                    (s0 (logxor (rotr32 a 2) (rotr32 a 13) (rotr32 a 22)))
                    (maj (logior (logand a b) (logand c (logxor a b))))
@@ -118,6 +126,7 @@
                 h6 (u32 (the fixnum (+ h6 g)))
                 h7 (u32 (the fixnum (+ h7 h)))))
         (setq off (the fixnum (+ off 64)))))
+    #-col
     (let ((out (make-array 32 :element-type '(unsigned-byte 8) :initial-element 0))
           (hs (vector h0 h1 h2 h3 h4 h5 h6 h7)))
       (dotimes (i 8 out)
