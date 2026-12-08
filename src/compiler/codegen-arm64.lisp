@@ -805,21 +805,12 @@ must materialize (x0=val, x6=1) before branching."
                 (unless (ir-insn-dead-p in)
                   (let ((op (ir-insn-op in)))
                     (cond
-                      ((member op '(:ret :mv-save-all :mv-count))
+                      ((member op '(:ret :mv-ref :mv-save-all :mv-count))
                        (when (ir-insn-args in)
                          (collect-from (first (ir-insn-args in)) bb (1- i) nil)))
                       ((eq op :throw)
                        (when (second (ir-insn-args in))
-                         (collect-from (second (ir-insn-args in)) bb (1- i) nil)))
-                      ((eq op :mv-ref)
-                       (loop for k fixnum from (1- i) downto 0
-                             for prev = (aref insns k)
-                             do (unless (or (ir-insn-dead-p prev)
-                                            (eq (ir-insn-op prev) :mv-ref)
-                                            (mv-preserving-op-p (ir-insn-op prev)))
-                                  (when (ir-insn-dst prev)
-                                    (collect-from (ir-insn-dst prev) bb k nil))
-                                  (return))))))))))))
+                         (collect-from (second (ir-insn-args in)) bb (1- i) nil)))))))))))
       (when cand-list
         (let ((mv-phis (make-hash-table :test 'eq))
               (changed t))
