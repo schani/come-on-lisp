@@ -23,11 +23,11 @@
     ;; A leaf with a single definition can be tested by layout identity.
     ;; Invalidate that shortcut for existing code on inclusion or redefinition.
     (let ((old (gethash name *struct-type-cells*)))
-      (if old (setf (car old) nil)
-          (setf (gethash name *struct-type-cells*) (cons lay nil))))
+      (if old (setf (cdr old) nil)
+          (setf (gethash name *struct-type-cells*) (cons nil lay))))
     (dolist (parent ancestors)
       (let ((cell (gethash parent *struct-type-cells*)))
-        (when cell (setf (car cell) nil))))
+        (when cell (setf (cdr cell) nil))))
     (setf (gethash name *struct-layouts*) lay)
     (setf (get name '%struct-layout) lay)
     (when *register-struct-class-hook*

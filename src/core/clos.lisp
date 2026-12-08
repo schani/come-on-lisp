@@ -1285,27 +1285,27 @@
                         (progn (slot-missing lay inst slot-name 'slot-makunbound) inst))))))
              (error "SLOT-MAKUNBOUND: ~S is not a CLOS instance" inst)))))))
 
-(defun %refresh-slot-site (cls name site)
+(defun %refresh-slot-site (cls name site &optional inline-structure)
   (unless (%clos-class-p cls)
     (return-from %refresh-slot-site
-      (when (and (simple-vector-p cls) (= (%hdr-data cls) 7))
+      (when (and inline-structure (simple-vector-p cls) (= (%hdr-data cls) 7))
         (let ((index (position name (%svref cls 2) :test #'eq)))
           (when index
             ;; Negative locations refer to inline structure storage.
             (setf (car site) (vector cls (%svref cls 5) (lognot index))))))))
   (let* ((table (cdr site)) (bucket (%fixnum-logand (%cls-id cls) 31))
-           (entry (and table (%svref table bucket))) (layout (%cls-eslots cls)))
-      (when (and entry (eq (%svref entry 0) cls) (eq (%svref entry 1) layout))
-        (return-from %refresh-slot-site entry))
-      (let ((idx (gethash name (%cls-slot-map cls))))
-        (when idx
-          (setq entry (vector cls layout idx))
-          (if (or (null (car site)) (eq (%svref (car site) 0) cls))
-              (setf (car site) entry)
-              (progn
-                (unless table (setq table (make-array 32 :initial-element nil)) (setf (cdr site) table))
-                (%svset table bucket entry)))
-          entry))))
+         (entry (and table (%svref table bucket))) (layout (%cls-eslots cls)))
+    (when (and entry (eq (%svref entry 0) cls) (eq (%svref entry 1) layout))
+      (return-from %refresh-slot-site entry))
+    (let ((idx (gethash name (%cls-slot-map cls))))
+      (when idx
+        (setq entry (vector cls layout idx))
+        (if (or (null (car site)) (eq (%svref (car site) 0) cls))
+            (setf (car site) entry)
+            (progn
+              (unless table (setq table (make-array 32 :initial-element nil)) (setf (cdr site) table))
+              (%svset table bucket entry)))
+        entry))))
 
 (defmacro %cached-slot-access (instance name site operation &optional new-value)
   (let ((obj (gensym)) (entry (gensym)) (cache (gensym)) (value (gensym))
@@ -1331,11 +1331,11 @@
              (let ((,cls (%inst-layout ,obj)) (,entry (car ,cache)))
                (unless (and ,entry (eq ,cls (%svref ,entry 0))
                             (eq (%svref ,cls 5) (%svref ,entry 1)))
-                 (setq ,entry (%refresh-slot-site ,cls ,name ,cache)))
+                 (setq ,entry (%refresh-slot-site ,cls ,name ,cache t)))
                (when ,entry
                  (let ((,layout (%svref ,entry 1)) (,index (%svref ,entry 2)))
-                   (cond ((minusp (the fixnum ,index)) ,@(unless (eq operation :makunbound)
-                                              `((return-from ,done ,(access t)))))
+                   (cond ((minusp (the fixnum ,index))
+                          ,@(unless (eq operation :makunbound) `((return-from ,done ,(access t)))))
                          ((eq (%inst-ref ,obj 1) ,layout)
                           (return-from ,done ,(access nil))))))))
            (locally (declare (notinline slot-value slot-boundp slot-exists-p slot-makunbound))
@@ -1401,8 +1401,8 @@
 (defun %allocate-method (class slots)
   ;; Slots 0 and 1 have the standard instance layout. The remaining
   ;; slots hold qualifiers, specializers, dispatch function, lambda list,
-  ;; generic function, accessor slot definition, AMOP function, fast entry factory,
-  ;; and an optional singleton list containing the constant primary method result.
+  ;; generic function, slot access metadata, AMOP function, fast entry factory,
+  ;; and an optional singleton list containing a constant method result.
   (let ((method (%alloc-instance class 11)))
     (%inst-set method 0 (or slots #()))
     (%inst-set method 1 (%cls-eslots class))
