@@ -1221,6 +1221,10 @@
     (check (eq (map-into v #'+ v w) v))
     (check-equalp v #(5 7 3))
     (check (not (every #'< v w))))
+  (check-equalp (merge 'vector (list '(1 a) '(3 b)) #((1 c) (2 d)) #'< :key #'first)
+                #((1 a) (1 c) (2 d) (3 b)))
+  (check-equalp (merge 'simple-vector #(2 4) (list 1 3 5) #'<) #(1 2 3 4 5))
+  (check-equalp (merge 'vector nil #(1 2) #'<) #(1 2))
   (check-equalp (merge 'vector #((1 a) (2 b)) #((1 c)) #'< :key #'first)
                 #((1 a) (1 c) (2 b))))
 
@@ -6001,6 +6005,16 @@
     (let ((x (%float-from-bits bits 1 t)))
       (check (handler-case (progn (write-to-string x :readably t) nil)
                (print-not-readable (e) (eq (print-not-readable-object e) x)))))))
+
+(deftest position-vector-ranges
+  (let* ((x (list :x)) (v (make-array 25 :initial-element nil)))
+    (dolist (i '(0 7 8 15 16 24))
+      (setf (aref v i) x))
+    (dotimes (start 26)
+      (do ((end start (1+ end))) ((> end 25))
+        (check= (position x v :start start :end end :test #'eq)
+                (loop for i from start below end when (eq x (aref v i)) return i))))
+    (check-type-error (position x v :end 26))))
 
 (deftest bounded-position
   (let ((events nil))
