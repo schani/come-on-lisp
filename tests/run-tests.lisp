@@ -4666,6 +4666,17 @@
       (check (not (boundp '*test-bind-a*)))
       (check (not (boundp '*test-bind-b*))))))
 
+(deftest global-notinline-compiler-macro
+  (let ((name (gensym)))
+    (setf (symbol-function name) (lambda () :function)
+          (compiler-macro-function name) (lambda (form env) (declare (ignore form env)) :macro))
+    (unwind-protect
+         (progn
+           (eval `(declaim (notinline ,name)))
+           (check= (funcall (compile nil `(lambda () (,name)))) :function))
+      (setf (compiler-macro-function name) nil)
+      (fmakunbound name))))
+
 #+col
 (deftest genesis-compound-literals
   (let* ((img (col-comp::make-genesis-image))
@@ -4708,6 +4719,18 @@
       (col-rt::emit-load-mem-off buf 0 1 (first entry) nil 2 :u16)
       (check= (col-asm:asm-pos buf) 4)
       (check= (aref (col-asm::asm-buf-words buf) 0) (second entry)))))
+
+#+col
+(deftest bootstrap-place-semantics
+  (let ((col-comp::*compile-macros* (make-hash-table)))
+    (col-comp::install-bootstrap-macros)
+    (flet ((expand (form) (funcall (gethash (car form) col-comp::*compile-macros*) form nil)))
+      (check (eval (expand '(cond (t)))))
+      (check= (eval `(let ((v (vector 10 20)) (i -1))
+                       ,(expand '(incf (aref v (incf i))))
+                       (list (aref v 0) (aref v 1) i))) '(11 20 0))
+      (check= (eval `(let ((q (list nil)) (n 0))
+                       (list ,(expand '(setf (car q) (incf n))) q n))) '(1 (1) 1)))))
 
 #+col
 (deftest macho-multipage-imports

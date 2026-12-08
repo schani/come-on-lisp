@@ -10,6 +10,7 @@
 (defvar *compile-symbol-macros* (make-hash-table :test 'eq))
 (defvar *compile-specials* (make-hash-table :test 'eq))
 (defvar *compile-constants* (make-hash-table :test 'eq))
+(defvar *compile-notinline* (list nil)) ; shared cell holding proclaimed function names
 (defvar *compile-inlines* (make-hash-table :test 'eq))      ; sym -> lambda-expr
 (defvar *compile-known-fns* (make-hash-table :test 'eq))    ; sym -> (min-args . max-args)
 (defvar *compile-setf-expanders* (make-hash-table :test 'eq))
@@ -255,7 +256,7 @@
   (tagbodies nil)   ; list of tagbody-binding
   (specials nil)    ; list of symbols declared special in scope
   (types nil)       ; alist (sym . compiler-type)
-  (notinline nil)   ; list of function names declared notinline in scope
+  (notinline (car *compile-notinline*))   ; list of function names declared notinline in scope
   (speed 2)
   (safety 1)
   (debug 1)
@@ -4589,6 +4590,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                       :tagbodies (comp-env-tagbodies outer-env)
                       :specials (comp-env-specials outer-env)
                       :types (comp-env-types outer-env)
+                      :notinline (comp-env-notinline outer-env)
                       :speed (comp-env-speed outer-env)
                       :safety (comp-env-safety outer-env)
                       :debug (comp-env-debug outer-env)
@@ -5572,6 +5574,12 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                            (values (ir-emit fn cur-bb call-op :args (cons fn-val arg-vals)
                                             :rep :tagged :type :top)
                                    cur-bb)))))
+                  ((env-notinline-p env op)
+                   (multiple-value-bind (vals call-bb) (compile-args-list args env)
+                     (let ((sym (emit-const-literal fn call-bb op)))
+                       (values (ir-emit fn call-bb (if tail-p :tail-call-sym :call-sym)
+                                        :args (cons sym vals) :aux op :rep :tagged :type :top)
+                               call-bb))))
                   ;; 2. Compiler macro expansion, Builtins/Intrinsics, Self-recursion, Global call
                   (t
                    (multiple-value-bind (cm-exp cm-p) (try-compiler-macroexpand exp env)
