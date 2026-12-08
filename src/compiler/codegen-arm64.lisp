@@ -1999,7 +1999,7 @@ must materialize (x0=val, x6=1) before branching."
               (rd (dst-gp-reg dst +reg-tmp0+))
               (slow-lbl (asm-make-label buf))
               (done-lbl (asm-make-label buf))
-              (sym (if (eq op :add-generic) 'cl-user::%add2 'cl:-))
+              (sym (if (eq op :add-generic) 'cl-user::%add2 'cl-user::%sub2))
               (b-const (and (ir-val-const-p b) (integerp (ir-val-const-val b))
                             (<= 0 (* 2 (ir-val-const-val b)) 4095)
                             (* 2 (ir-val-const-val b)))))

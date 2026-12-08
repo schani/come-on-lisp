@@ -5440,6 +5440,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                            (compile-form cm-exp env tail-p))
                          (multiple-value-bind (handled res-v next-bb)
                              (if (and (eq op (ir-func-name fn))
+                                      (not (and (eq op 'cl:-) (= (length args) 2)))
                                       (member (sym-kw op) '(:+ :- :* :/ := :< :> :<= :>= :sqrt :aref)))
                                  (values nil nil nil)
                                  (try-compile-builtin op args env tail-p))

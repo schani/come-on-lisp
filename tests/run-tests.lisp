@@ -2564,6 +2564,15 @@
             :done)
           :odd))
 
+(deftest arithmetic-function-arguments
+  (let ((sub (symbol-function '-)) (lt (symbol-function '<)))
+    (check= (funcall sub most-negative-fixnum) (1+ most-positive-fixnum))
+    (check= (funcall sub most-negative-fixnum 1) (1- most-negative-fixnum))
+    (check= (funcall sub 20 3 2 1/2) 29/2)
+    (check (minusp (float-sign (funcall sub 0d0))))
+    (check (not (funcall lt most-positive-fixnum most-negative-fixnum)))
+    (check (handler-case (progn (funcall lt 2 1 :bad) nil) (type-error () t)))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

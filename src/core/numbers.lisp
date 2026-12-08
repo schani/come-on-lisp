@@ -451,12 +451,11 @@
 (defun + (&optional (first 0) &rest more)
   (%sum-list first more))
 
-(defun - (number &rest more)
-  (if (null more)
-      (if (%fixnump number) (- 0 (the fixnum number)) (%sub2 0 number))
-      (let ((acc number))
-        (dolist (n more acc)
-          (setq acc (%sub2 acc n))))))
+(defun - (number &optional (second nil supplied) &rest more)
+  (if supplied
+      (let ((acc (- number second)))
+        (dolist (n more acc) (setq acc (- acc n))))
+      (if (%fixnump number) (- 0 (the fixnum number)) (%sub2 0 number))))
 
 (defun * (&rest numbers)
   (let ((acc (if numbers (car numbers) 1)))
@@ -558,6 +557,8 @@
   (dolist (x more) (unless (realp x) (%type-error x 'real))))
 
 (defun < (n &rest more)
+  (when (and (consp more) (null (cdr more)) (%fixnump n) (%fixnump (car more)))
+    (return-from < (> (the fixnum (car more)) (the fixnum n))))
   (%check-real-arguments n more)
   (let ((prev n))
     (dolist (x more t)
