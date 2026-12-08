@@ -1308,7 +1308,12 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
 (defun primary-value-form (form env)
   ;; Argument and binding positions consume only FLOOR's quotient.
   (if (and *jit-runtime-mode* (consp form) (eq (car form) 'cl:floor)
-           (consp (cdr form)) (null (cddr form))
+           (consp (cdr form))
+           (or (null (cddr form))
+               (and (consp (cddr form)) (null (cdddr form))
+                    (rationalp (third form))
+                    (consp (second form)) (eq (car (second form)) 'cl:/)
+                    (not (env-notinline-p env 'cl:/))))
            (not (env-find-fn env 'cl:floor))
            (not (assoc 'cl:floor (comp-env-macros env)))
            (not (env-notinline-p env 'cl:floor)))
@@ -1884,6 +1889,16 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
          (multiple-value-bind (vs bb)
              (compile-args-list (mapcar (lambda (arg) `(the fixnum ,arg)) args) env)
            (values t (ir-emit fn bb op :args vs :rep :tagged :type :fixnum) bb))))
+      (:%fixnum-integer-length
+       (multiple-value-bind (vs bb) (compile-args-list args env)
+         (values t (ir-emit fn bb :fixnum-length :args vs :type :fixnum) bb)))
+      (:%fixnum-field
+       (multiple-value-bind (vs bb) (compile-args-list args env)
+         (values t (ir-emit fn bb :fixnum-field :args vs :type :fixnum) bb)))
+      (:%integer-in-range-p
+       (destructuring-bind (x lo hi) args
+         (multiple-value-bind (vs bb) (compile-args-list (list x) env)
+           (values t (ir-emit fn bb :integer-range-p :args vs :aux (list lo hi) :type :symbol) bb))))
       (:%gc-count
        (values t (ir-emit fn (comp-env-cur-bb env) :gc-count :rep :tagged :type :fixnum)
                (comp-env-cur-bb env)))
