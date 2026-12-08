@@ -2989,7 +2989,17 @@
 (deftest wild-pathname-matching
   (check (pathname-match-p #p"ab" #p"a*"))
   (check (not (pathname-match-p #p"cb" #p"a*")))
-  (check (equal (namestring (translate-pathname #p"ab" #p"a*" #p"b*")) "bb")))
+  (check (equal (namestring (translate-pathname #p"ab" #p"a*" #p"b*")) "bb"))
+  (check (pathname-match-p #p"/a/end/xx-bb.lisp" #p"/a/**/end/*-*.lisp"))
+  (check (not (pathname-match-p #p"/a/end/xx-bb.txt" #p"/a/**/end/*-*.lisp")))
+  (check= (namestring (translate-pathname #p"/a/x/y/end/abc-de-f.lisp"
+                                         #p"/a/**/end/a*-*.lisp" #p"/z/**/first-*-*.tmp"))
+          "/z/x/y/first-bc-de-f.tmp")
+  (check= (namestring (translate-pathname #p"/a/end/a-a.txt" #p"/a/**/end/a*-*.txt"
+                                         #p"/z/**/k*-*.out"))
+          "/z/k-a.out")
+  (check= (namestring (translate-pathname #p"abλc.txt" #p"a*c.txt" #p"p-*.out"))
+          "p-bλ.out"))
 
 (deftest print-functions-defined-later
   (check (string= (prin1-to-string (make-t-late-printer :x 1)) "#<LATE 1>"))
