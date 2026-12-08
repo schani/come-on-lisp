@@ -4676,6 +4676,16 @@
   (let ((v (make-array 2 :element-type '(unsigned-byte 8))))
     (check-type-error (fill v 256))))
 
+(defgeneric t-vector-method (x))
+(defmethod t-vector-method ((x vector)) :vector)
+(defmethod t-vector-method (x) :other)
+(deftest vector-metaobject-dispatch
+  (dolist (v (list (vector :%clos-eql-spec 42)
+                   (make-array 12 :initial-element :%clos-slot-def)
+                   (make-array 19 :initial-element :%clos-class)))
+    (check (eq (t-vector-method v) :vector))
+    (check-equalp (read-from-string (write-to-string v :circle t)) v)))
+
 (deftest sequence-keyword-types
   (let ((v (make-array 4 :initial-contents '(1 2 3 4) :fill-pointer t)))
     (check-type-error (find 1 v :start (identity 0.0)))
@@ -4701,6 +4711,16 @@
   (check-equalp (map-into (vector nil nil) #'list '(1 2 3) #(4 5)) #((1 4) (2 5)))
   (check-equalp (map-into (vector nil nil) #'+ '(1 2) #(3 4) '(5) #(6 7)) #(15 nil)))
 
+(defgeneric t-optional-next (x &optional y))
+(defmethod t-optional-next ((x integer) &optional y) (declare (ignore y)) (call-next-method))
+(defmethod no-next-method ((gf (eql #'t-optional-next)) method &rest args)
+  (list method args))
+(deftest optional-no-next-method
+  (let* ((method (find-method #'t-optional-next nil (list (find-class 'integer))))
+         (expected (list method '(3 4))))
+    (check= (t-optional-next 3 4) expected)
+    #+col (check= (funcall (col-mop:method-function method) '(3 4) nil) expected)))
+
 #+col
 (deftest nested-notinline-concatenate
   (let* ((expression '(length (concatenate 'string "a" "b")))
@@ -4712,6 +4732,12 @@
          (progn (setf (symbol-function 'concatenate) (lambda (&rest args) (declare (ignore args)) "abc"))
                 (check= (funcall fn) '(2 3)))
       (setf (symbol-function 'concatenate) original))))
+
+(defvar obj :outside)
+(defclass t-special-initform () ((x :initform obj)))
+(defun t-special-construct () (make-instance 't-special-initform))
+(deftest constructor-special-hygiene
+  (dotimes (i 5) (check (eq (slot-value (t-special-construct) 'x) :outside))))
 
 (defvar a :outer)
 (deftest subst-special-hygiene
