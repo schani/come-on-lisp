@@ -1875,6 +1875,13 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (ir-emit fn bb :raw-u32-set :args vs :has-dst nil)
          (values t (third vs) bb)))
+      (:%raw-u16-ref
+       (multiple-value-bind (vs bb) (compile-args-list args env)
+         (values t (ir-emit fn bb :raw-u16-ref :args vs :rep :tagged :type :fixnum) bb)))
+      (:%raw-u16-set
+       (multiple-value-bind (vs bb) (compile-args-list args env)
+         (ir-emit fn bb :raw-u16-set :args vs :has-dst nil)
+         (values t (third vs) bb)))
       (:%raw-f64-ref
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :aref-f64 :args vs :rep :tagged :type :double-float) bb)))
