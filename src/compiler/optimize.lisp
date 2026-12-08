@@ -2097,7 +2097,7 @@
                                (every (lambda (v) (eq (ir-val-type v) :fixnum)) cargs))
                           (push-i :fixnum-minmax dst cargs sym))
                          ((and (member sym '(cl:min cl:max)) (= (length cargs) 2)
-                               (not (eq sym (ir-func-name fn))))
+                               (not (mixed-extremum-p dst)) (not (eq sym (ir-func-name fn))))
                           (push-i :generic-minmax dst cargs sym))
                          ((and (eq sym 'cl:signum) (= (length cargs) 1)
                                (eq (ir-val-type (first cargs)) :fixnum))
@@ -2230,6 +2230,8 @@
                                  (fres (ir-new-val fn :rep :f64 :type :double-float)))
                             (push-i (if (eq sym 'cl:-) :fneg :fabs) fres (list fa) nil)
                             (push-i :box-f64 dst (list fres) nil)))
+                         ((and (eq sym 'cl:abs) (= (length cargs) 1) (not (eq sym (ir-func-name fn))))
+                          (push-i :abs-generic dst cargs nil))
                          ((and (member sym '(cl:mod cl:rem)) (= (length cargs) 2)
                                (eq (ir-val-type (first cargs)) :fixnum)
                                (ir-val-lo (first cargs)) (>= (ir-val-lo (first cargs)) 0)
@@ -3379,7 +3381,7 @@
                     (ir-block-succs no) nil (ir-block-preds no) nil))))))))
 
 (defun group-product-checks (bb)
-  ;; A nonfinite operand stays nonfinite through IEEE add, subtract and multiply.
+  ;; A nonfinite operand stays nonfinite through IEEE add, subtract, multiply and square root.
   ;; One finite result can therefore certify several preceding products.
   (let ((insns (ir-block-insns bb)) (output nil) (i 0))
     (loop while (< i (length insns)) do
@@ -3388,7 +3390,7 @@
           (let ((deps nil) (products nil))
             (loop for j from i below (length insns)
                   for insn = (aref insns j) for op = (ir-insn-op insn)
-                  while (member op '(:fmul-checked :fmul-rounded :fadd :fsub :fmul
+                  while (member op '(:fmul-checked :fmul-rounded :fadd :fsub :fmul :fsqrt
                                      :const-f64)) do
                     (let ((mask 0))
                       (dolist (v (ir-insn-args insn))

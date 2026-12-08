@@ -2747,10 +2747,12 @@
            (fn (gensym "FN")) (exit (gensym "CALL"))
            (value (gensym "VALUE")) (table (gensym "TABLE"))
            (checks (loop for a in args for mode in modes for i from 2
-                         when (eq mode :layout) collect
-                         `(and (%instancep ,a) (eq (%inst-layout ,a) (%svref ,entry ,i)))))
+                         when (eq mode :layout) append
+                         (list `(%instancep ,a) `(eq (%inst-layout ,a) (%svref ,entry ,i)))))
            (current `(and (eq (%svref ,entry 0) *clos-dispatch-generation*) (eq (%svref ,entry 1) ,fn)))
-           (match `(and ,current ,@checks))
+           (tests (append (cdr current) checks))
+           (match `(and ,@tests))
+           (first-miss (gensym)) (matched (gensym))
            (miss `(if (and ,@(loop for a in args for mode in modes when (eq mode :layout)
                                     collect `(%instancep ,a)))
                       (%call-site-miss ,site ,fn ',modes ',role (list ,@args) ,shared)
@@ -2778,7 +2780,10 @@
                (,site (load-time-value (let ((empty (vector nil nil nil nil nil nil))) (cons empty empty))))
                (,entry (car ,site)))
          (block ,exit
-           (unless ,match
+           (tagbody
+             ,@(loop for test in tests collect `(unless ,test (go ,first-miss)))
+             (go ,matched)
+             ,first-miss
              ,@(when checks `((setq ,entry (cdr ,site))))
              ,(if checks
                   `(unless ,match
@@ -2793,7 +2798,8 @@
                                  (unless ,match (return-from ,exit (if ,current (funcall ,fn ,@args) ,miss))))
                                (return-from ,exit ,miss))
                           `(return-from ,exit (if ,current (funcall ,fn ,@args) ,miss))))
-                  `(return-from ,exit ,miss)))
+                  `(return-from ,exit ,miss))
+             ,matched)
            ,(if role
                 `(if (eq (%inst-ref ,object 1) (%svref ,entry 5))
                      ,hit (funcall ,fn ,@args))

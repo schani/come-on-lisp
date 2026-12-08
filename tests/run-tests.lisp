@@ -1525,6 +1525,12 @@
         (setf (t-shared-state old) 17)
         (check= (read-state new) 11)))))
 
+(deftest clos-polymorphic-writer
+  (let ((a (make-instance 't-left)) (b (make-instance 't-right)))
+    (loop for object in (list a b b a)
+          for value from 1 do (check= (setf (t-id object) value) value))
+    (check= (list (slot-value a 'id) (slot-value b 'id)) '(4 3))))
+
 (defgeneric t-cache-builtin (object))
 (defmethod t-cache-builtin ((object vector)) :vector)
 (defmethod t-cache-builtin (object) :other)
@@ -2368,6 +2374,89 @@
   (check= (let ((x :outside))
             (macrolet ((twice (form) `(list ,form ,form)))
               (twice x))) '(:outside :outside)))
+
+(defvar *t-bound-number* 0)
+(defun t-change-bound-number () (setq *t-bound-number* 7))
+
+(deftest nested-special-reads
+  (let ((*t-bound-number* 4))
+    (check= (let ((*print-base* 10)) *t-bound-number*) 4)
+    (check= (let ((*t-bound-number* 5)) *t-bound-number*) 5)
+    (t-change-bound-number)
+    (check= *t-bound-number* 7)
+    (setq *t-bound-number* 8)
+    (check= *t-bound-number* 8))
+  (check= *t-bound-number* 0))
+
+(deftest abs-and-mixed-extrema
+  (let ((f (compile nil '(lambda (x y) (list (abs x) y)))))
+    (dolist (x (list most-negative-fixnum most-positive-fixnum -3/2 -0d0 #c(3d0 4d0)))
+      (check= (funcall f x :live) (list (funcall (symbol-function 'abs) x) :live)))
+    (check (handler-case (progn (funcall f :bad nil) nil) (type-error () t))))
+  (let ((f (compile nil '(lambda (x) (declare (type (integer 0 100) x))
+                          (let ((v (max 0.5d0 x))) (list v (+ 1d0 v)))))))
+    (check= (funcall f 0) '(0.5d0 1.5d0))
+    (check= (funcall f 7) '(7 8d0))))
+
+(deftest product-overflow-through-sqrt
+  (let ((f (compile nil '(lambda (x)
+                           (declare (double-float x))
+                           (let ((p (* x x))) (* p (sqrt p)))))))
+    (check= (funcall f -2d0) 8d0)
+    (dolist (x (list most-positive-double-float 1d120))
+      (check (handler-case (progn (funcall f x) nil)
+               (floating-point-overflow (c)
+                 (equal (arithmetic-error-operands c)
+                        (if (= x 1d120) (list (* x x) x) (list x x)))))))))
+
+(deftest general-float-format-digits
+  (check= (mapcar (lambda (x) (format nil "~G" x)) '(0d0 9.5d0 10d0 999.5d0 1d-10))
+          '("0.    " "9.5    " "10.    " "999.5    " "1.0000000000d-10")))
+
+(deftest coerce-character-list
+  (dolist (n '(0 1 64 65 4096 4097))
+    (let* ((ch (code-char #x3a9)) (string (coerce (make-list n :initial-element ch) 'simple-string)))
+      (check= (length string) n)
+      (when (plusp n) (check= (char string (1- n)) ch))))
+  (dolist (bad (list nil "string" '(#\a)))
+    (check (handler-case (progn (coerce (list #\a bad #\z) 'string) nil)
+             (type-error (c) (eq (type-error-datum c) bad)))))
+  (check (handler-case (progn (coerce (cons #\a 1) 'string) nil)
+           (type-error () t))))
+
+(deftest full-string-order
+  (let ((wide (make-string 2 :element-type 'character :initial-element #\a))
+        (displaced (make-array 2 :element-type 'base-char :displaced-to
+                               (coerce "cab" 'simple-base-string) :displaced-index-offset 1)))
+    (setf (char wide 1) #\z)
+    (check= (string< "ab" wide) 1)
+    (check= (string> wide displaced) 1)
+    (check= (string<= "" "") 0)
+    (check= (string>= displaced "ab") 2)
+    (check= (string/= :ab "A") 1)
+    (check (null (string-not-equal "aZ" wide)))
+    (check= (string-lessp "Ab" wide) 1)
+    (check= (string-not-greaterp wide "AZ") 2)
+    (check= (string-greaterp wide #\a) 1)
+    (check (null (string-not-lessp "ab" wide)))))
+
+(deftest alist-scan-boundaries
+  (let* ((hit (cons 1 :target))
+         (alist (list* nil '(2 . 3) hit :invalid)))
+    (check (eq (rassoc :target alist) hit))
+    (check (handler-case (progn (rassoc :absent alist) nil) (type-error () t)))
+    (check (null (rassoc nil '(nil nil nil nil nil))))))
+
+(deftest equal-cons-hash-growth
+  (let ((ht (make-hash-table :test 'equal)))
+    (dolist (i (list most-negative-fixnum -1 0 most-positive-fixnum))
+      (setf (gethash (cons i i) ht) i))
+    (dotimes (i 1000) (setf (gethash (list i) ht) i))
+    (dolist (i (list most-negative-fixnum -1 0 most-positive-fixnum))
+      (check= (gethash (cons i i) ht) i)
+      (check (remhash (cons i i) ht))
+      (check (null (gethash (cons i i) ht))))
+    (check= (hash-table-count ht) 1000)))
 
 ;;; Summary
 ;;; ----------------------------------------------------------------------------

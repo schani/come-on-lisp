@@ -264,7 +264,7 @@
 (defun %fmt-general-float (x params at-p)
   (let ((f (if (floatp x) x (float x))))
     (multiple-value-bind (coefficient place) (%float-decimal f)
-      (let* ((q (length (with-output-to-string (s) (%write-integer coefficient s 10 nil))))
+      (let* ((q (%fixnum-digit-count coefficient 10))
              (n (if (zerop coefficient) 0 (+ q place)))
              (d (or (second params) (max n (- place) (if (zerop coefficient) 0 q))))
              (dd (- d n))
