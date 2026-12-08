@@ -5333,7 +5333,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                           (single (single-valued-numeric-result-p v0)))
                       (loop for i from 1 below (length vars) do
                         (push (if single (emit-const-literal fn cur-bb nil)
-                                  (ir-emit fn cur-bb :mv-ref :aux i :rep :tagged :type :top))
+                                  (ir-emit fn cur-bb :mv-ref :args (list v0) :aux i :rep :tagged :type :top))
                               vals))
                       (setf vals (nreverse vals))
                       (let ((body-env (apply-declarations (env-with-bb env cur-bb) decls))

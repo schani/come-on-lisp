@@ -265,6 +265,26 @@
     (check= (funcall fn #'list 1 2 3 4 5 6 7)
             '(1 3 (1 2 3 4 5 6 7 3 7 11)))))
 
+(deftest block-secondary-values
+  (let ((receive (compile nil '(lambda (fn early)
+                                 (multiple-value-bind (a b)
+                                     (block out
+                                       (when early (return-from out (funcall fn)))
+                                       (funcall fn))
+                                   (declare (ignore a))
+                                   b))))
+        (give (lambda () (values :first :second))))
+    (check= (funcall receive give t) :second)
+    (check= (funcall receive give nil) :second))
+  (let ((receive (compile nil '(lambda (early n fn)
+                                 (multiple-value-bind (a b)
+                                     (block out
+                                       (when early (return-from out (funcall fn n)))
+                                       99)
+                                   (declare (ignore a))
+                                   b)))))
+    (check= (funcall receive nil 7 #'values) nil)))
+
 ;;; ----------------------------------------------------------------------------
 ;;; 4. Dynamic Bindings, CATCH/THROW, UNWIND-PROTECT & Non-Local Exits
 ;;; ----------------------------------------------------------------------------
