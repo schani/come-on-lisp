@@ -1303,6 +1303,19 @@
                           (setq idx (%fixnum-logand (+ idx 1) mask))
                           (go lp))))))))))
 
+(defmacro %gethash-fixnum (key ht default)
+  (let ((k (gensym)) (table (gensym)) (d (gensym)) (slot (gensym)) (entry (gensym)))
+    `(let ((,k ,key) (,table ,ht) (,d ,default))
+       (block %lookup
+         (when (and (eq (%obj-ref ,table 0) 'eql) (null (%obj-ref ,table 10)))
+           (let* ((,slot (%fixnum-logand (%ht-fixnum-hash ,k) (%obj-ref ,table 8)))
+                  (,entry (%svref (%obj-ref ,table 3) ,slot)))
+             (when (eq ,entry ,k)
+               (return-from %lookup (values (%svref (%obj-ref ,table 4) ,slot) t)))
+             (when (eq ,entry (%make-unused))
+               (return-from %lookup (values ,d nil)))))
+         (locally (declare (notinline col::%gethash3)) (col::%gethash3 ,k ,table ,d))))))
+
  (defun gethash (key ht &optional default)
    (unless (hash-table-p ht) (%type-error ht 'hash-table))
    (col::%gethash3 key ht default))

@@ -5972,6 +5972,45 @@
       (check (handler-case (progn (write-to-string x :readably t) nil)
                (print-not-readable (e) (eq (print-not-readable-object e) x)))))))
 
+(deftest bounded-position
+  (let ((events nil))
+    (flet ((mark (tag value) (push tag events) value))
+      (check= (position (mark 1 #\a) (mark 2 "abaca")
+                        :end (mark 3 4) :start (mark 4 1)) 2)
+      (check= (reverse events) '(1 2 3 4))))
+  (flet ((scan (s start end) (position #\a s :start start :end end)))
+    (check= (scan "aλa" 1 nil) 2)
+    (check (null (scan "aaa" 2 2)))
+    (check= (scan '(#\b #\a) 0 2) 1)
+    (dolist (bounds '((-1 1) (2 1) (0 4) (0 1/2)))
+      (check (handler-case (progn (scan "abc" (car bounds) (cadr bounds)) nil)
+               (type-error () t))))))
+
+(deftest checked-literal-string-index
+  (flet ((lookup (i) (schar "abc" i)))
+    (check= (lookup 2) #\c)
+    (dolist (bad (list -1 3 (ash 1 80) :x))
+      (check (handler-case (progn (lookup bad) nil) (type-error () t)))))
+  (check= (char "λa" 0) #\λ))
+
+(deftest assoc-default-equality
+  (flet ((lookup (key alist) (assoc key alist)))
+    (let* ((pair (cons nil 1)) (alist (list nil pair (cons nil 2))))
+      (check (eq (lookup nil alist) pair))
+      (check (null (lookup :absent alist))))
+    (let ((pair (cons (ash 1 90) :large)))
+      (check (eq (lookup (parse-integer "1237940039285380274899124224") (list pair)) pair)))
+    (check (handler-case (progn (lookup :x '(nil 42)) nil) (type-error () t)))))
+
+(deftest eql-fixnum-hash-probe
+  (let ((ht (make-hash-table :test 'eql :size 4)) (calls 0))
+    (setf (gethash 1 ht) t (gethash 9 ht) nil)
+    (check= (multiple-value-list (gethash 9 ht (incf calls))) '(nil t))
+    (remhash 1 ht)
+    (check= (multiple-value-list (gethash 9 ht (incf calls))) '(nil t))
+    (check= (multiple-value-list (gethash 17 ht (incf calls))) '(3 nil))
+    (check= (multiple-value-list (gethash -7 ht (incf calls))) '(4 nil))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

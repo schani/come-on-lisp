@@ -3036,6 +3036,14 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                          :args (list sym-v wt-v esz-v (first vs) (second vs))
                                          :aux 'col::%make-adj-vec :rep :tagged :type :vector)
                               bb))))))))))
+      (:%gethash3
+       (when (and *jit-runtime-mode* (eq op-sym 'col::%gethash3) (= n 3)
+                  (not (env-notinline-p env op-sym)))
+         (let ((binding (and (symbolp (first args)) (env-find-var env (first args)))))
+           (when (and binding (eq (var-binding-type binding) :fixnum))
+             (multiple-value-bind (v bb)
+                 (compile-form (cons 'cl-user::%gethash-fixnum args) env tail-p)
+               (values t v bb))))))
       (:gethash
        (when (and (eq op-sym 'cl:gethash) (or (= n 2) (= n 3)))
          (multiple-value-bind (vs bb) (compile-args-list args env)
