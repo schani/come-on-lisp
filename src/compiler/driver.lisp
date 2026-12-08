@@ -14,6 +14,8 @@
   "Install essential minimal macros in *compile-macros* for early tests and bootstrap."
   (flet ((reg (name fn)
            (setf (gethash name *compile-macros*) fn)))
+    #+col
+    (reg 'cl-user::%quasiquote (macro-function 'cl-user::%quasiquote))
     (reg 'cl:when
          (lambda (form env)
            (declare (ignore env))

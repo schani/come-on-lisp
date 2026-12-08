@@ -731,11 +731,11 @@
                  ((and (not params) (not colon-p) (or (eq dc #\A) (eq dc #\S)))
                   (let ((obj (next-arg)))
                     (cond ((eq dc #\S) (prin1 obj stream))
-                          ((and (not *print-pretty*) (not *%print-circle-table*)
+                          ((and (%default-atom-printer-p) (not *%print-circle-table*)
                                 (and (%otherp stream) (= (%widetag-of stream) 23)) (eq (%stream-kind stream) :string-out)
                                 (stringp obj))
                            (write-string obj stream))
-                          ((and (%fixnump obj) (not *print-pretty*) (not *print-radix*)
+                          ((and (%fixnump obj) (%default-atom-printer-p) (not *print-radix*)
                                 (and (%otherp stream) (= (%widetag-of stream) 23)) (eq (%obj-ref stream 0) :string-out)
                                 (eql *print-base* 10))
                            (%fmt-write-fixnum obj stream))
@@ -749,7 +749,7 @@
                       (if params
                           (%fmt-write-padded
                            (or (and (eq dc #\A) (%owned-string-out-p stream)
-                                    (not *print-pretty*) (not *print-circle*)
+                                    (%default-atom-printer-p) (not *print-circle*)
                                     (not *%print-circle-table*)
                                     (cond ((stringp obj) obj)
                                           ((and (%fixnump obj) (not *print-radix*)
@@ -1324,7 +1324,7 @@
 
 (defun %fmt-a-base-piece (obj)
   (declare (optimize (speed 3) (safety 0)))
-  (unless *print-pretty*
+  (when (%default-atom-printer-p)
     (cond ((and (%otherp obj) (= (%widetag-of obj) 9) (not *%print-circle-table*)) obj)
           ((and (%fixnump obj) (not *print-radix*) (eql *print-base* 10))
            (%rt-call 125 obj 10))
@@ -1342,7 +1342,7 @@
   (when (%fixnump obj) (%integer-string obj base)))
 
 (defun %fmt-s-base-piece (obj)
-  (when (and (not *print-pretty*) (not *print-circle*) (not *%print-circle-table*))
+  (when (and (%default-atom-printer-p) (not *print-circle*) (not *%print-circle-table*))
     (cond ((symbolp obj) (%simple-symbol-string obj))
           ((simple-base-string-p obj) (%quoted-base-string obj))
           ((numberp obj) (%number-string obj)))))
@@ -1413,7 +1413,7 @@
 (defun %fmt-flat-string (control args)
   (declare (optimize (speed 3) (safety 0)))
   (when (and (simple-base-string-p control) (<= (the fixnum (%hdr-data control)) 128)
-             (not *print-pretty*)
+             (%default-atom-printer-p)
              (not *print-circle*) (not *%print-circle-table*))
     (let ((pieces nil) (plan (%fmt-flat-plan control)))
       (when plan
@@ -1481,7 +1481,7 @@
     (let ((arg (gensym)))
       (return-from %fmt-expand-single-piece
         `(let ((,arg ,(car args)))
-           (if (and (not *print-pretty*) (floatp ,arg))
+           (if (and (%default-atom-printer-p) (floatp ,arg))
                (%float-string ,arg)
                (or (let ((piece (%fmt-a-base-piece ,arg)))
                      (when piece (%fmt-join-base-pieces (list piece))))
@@ -1511,7 +1511,7 @@
         (let ((arg (gensym)) (a-p (char-equal (char control next) #\A)))
           `(let ((,arg ,(car args)))
              (if (and (%fixnump ,arg) (not (eq ,arg most-negative-fixnum))
-                      ,@(when a-p '((not *print-pretty*) (not *print-radix*) (eq *print-base* 10))))
+                      ,@(when a-p '((%default-atom-printer-p) (not *print-radix*) (eq *print-base* 10))))
                  (%fmt-plain-decimal ,arg ,(subseq control 0 tilde)
                                      ,(subseq control (+ next 1)))
                  ,(or (and a-p (%fmt-expand-base-pieces control (list arg)))
@@ -1674,11 +1674,11 @@
                                         (#\S `(prin1 ,value ,out))
                                         (#\A
                                          `(cond
-                                            ((and (%fixnump ,value) (not *print-pretty*)
+                                            ((and (%fixnump ,value) (%default-atom-printer-p)
                                                   (not *print-radix*) (eq *print-base* 10))
                                              (%fmt-write-fixnum ,value ,out))
                                             ((and (simple-base-string-p ,value)
-                                                  (not *print-pretty*) (not *%print-circle-table*))
+                                                  (%default-atom-printer-p) (not *%print-circle-table*))
                                              (%fmt-write-base ,value ,out))
                                             (t (princ ,value ,out))))
                                         (#\{
@@ -1764,7 +1764,7 @@
                  (case (char-upcase (char control i))
                    (#\A
                     (setq aesthetic t)
-                    (push `(and (not *print-pretty*) (not *print-circle*)
+                    (push `(and (%default-atom-printer-p) (not *print-circle*)
                                 (not *%print-circle-table*) (simple-base-string-p ,arg)) tests)
                     (push `(%fmt-write-base ,arg ,stream) writes))
                    (#\D
