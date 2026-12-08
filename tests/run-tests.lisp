@@ -6025,6 +6025,37 @@
     (check= (multiple-value-list (gethash 17 ht (incf calls))) '(3 nil))
     (check= (multiple-value-list (gethash -7 ht (incf calls))) '(4 nil))))
 
+#+col
+(deftest assembler-word-bytes
+  (let ((buf (col-asm:make-asm-buf)))
+    (check= (length (col-asm:asm-finalize buf)) 0)
+    (dotimes (i 300) (col-asm:asm-emit32 buf (+ #xfedc0000 i)))
+    (let ((bytes (col-asm:asm-finalize buf)))
+      (check= (length bytes) 1200)
+      (dotimes (i 300)
+        (dotimes (j 4)
+          (check= (aref bytes (+ (* i 4) j)) (ldb (byte 8 (* j 8)) (+ #xfedc0000 i)))))))
+  (let ((words (make-array 1 :element-type '(unsigned-byte 32)))
+        (octets (make-array 5 :element-type '(unsigned-byte 8) :initial-element 7)))
+    (check (handler-case (progn (%copy-u32-octets words octets) nil) (error () t)))
+    (check-equalp octets #(7 7 7 7 7))))
+
+#+col
+(deftest constant-word-rotation
+  (dolist (n '(0 1 17 32))
+    (let ((rotate (compile nil `(lambda (x) (col-comp::rotr32 x ,n)))))
+      (dolist (x (list -1 most-negative-fixnum most-positive-fixnum #x87654321))
+        (check= (funcall rotate x)
+                (ldb (byte 32 0) (logior (ash x (- n)) (ash x (- 32 n)))))))))
+
+#+col
+(deftest sha256-padded-slice
+  (let ((bytes (make-array 70 :element-type '(unsigned-byte 8))))
+    (dotimes (i 70) (setf (aref bytes i) i))
+    (check-equalp (col-comp::sha256-slice bytes 5 65)
+                  #(28 101 121 35 110 217 175 68 136 233 141 163 66 134 102 171
+                    83 177 22 4 56 218 240 24 88 133 155 82 23 3 151 118))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

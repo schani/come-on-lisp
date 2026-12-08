@@ -118,6 +118,14 @@
     (19 '(unsigned-byte 8))
     (otherwise 't)))
 
+(defun %copy-u32-octets (words octets)
+  (unless (%otherp-wt words 17) (%type-error words '(simple-array (unsigned-byte 32) (*))))
+  (unless (%otherp-wt octets 19) (%type-error octets '(simple-array (unsigned-byte 8) (*))))
+  (let ((size (%hdr-data octets)))
+    (unless (<= size (* 4 (%hdr-data words)))
+      (error "Octet buffer exceeds source storage"))
+    (%rt-call 63 octets 0 words 0 size)))
+
 (defun %raw-int64-ref (vec idx signedp)
   (let* ((i (%fixnum-ash idx 1))
          (lo (%raw-u32-ref vec i))
