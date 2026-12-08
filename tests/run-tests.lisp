@@ -2511,6 +2511,29 @@
     (check= idx 1)
     (check (not (open-stream-p stream)))))
 
+(deftest stream-close-and-unwind-values
+  (flet ((first-value (fn ignored)
+           (let ((v (funcall fn)))
+             (multiple-value-prog1 ignored)
+             v)))
+    (check= (multiple-value-list (first-value (lambda () (values 1 2)) nil)) '(1)))
+  (let ((saved nil) (cleanups 0))
+    (flet ((use (escape)
+             (let ((s (make-string-input-stream "abc")))
+               (setf saved s)
+               (unwind-protect
+                    (multiple-value-prog1 (values (read-char s) :second)
+                      (when escape (throw 'done :escaped)))
+                 (close s)
+                 (incf cleanups)))))
+      (check= (multiple-value-list (use nil)) '(#\a :second))
+      (check (not (open-stream-p saved)))
+      (use nil)
+      (check= (catch 'done (use t)) :escaped)
+      (check (not (open-stream-p saved)))
+      (check= cleanups 3)))
+  (check (handler-case (progn (close 42) nil) (type-error () t))))
+
 (defvar *test-synonym-buffer*)
 
 (deftest string-stream-buffer-composition
@@ -4264,6 +4287,20 @@
           (progn (check= (t-key-method-count) 3) (check= (t-key-next-values b 7) '(8 :second)))
         (remove-method #'t-key-next m)))
     (check= (t-key-method-count) 2)))
+
+(defgeneric t-stream-kind (s &key))
+(defmethod t-stream-kind ((s stream) &key) :stream)
+(defmethod t-stream-kind ((s string-stream) &key) :string)
+(deftest builtin-keyword-method-dispatch
+  (let ((call (compile nil '(lambda (s) (t-stream-kind s))))
+        (in (make-string-input-stream "")) (out (make-broadcast-stream)))
+    (check= (funcall call in) :string)
+    (check= (funcall call out) :stream)
+    (let ((m (eval '(defmethod t-stream-kind :around ((s string-stream) &key)
+                     (list (call-next-method))))))
+      (unwind-protect (check= (funcall call in) '(:string))
+        (remove-method #'t-stream-kind m)))
+    (check= (funcall call in) :string)))
 
 (define-method-combination t-combination () ((primary () :required t))
   `(values (list ,@(loop for m in primary collect `(call-method ,m)))

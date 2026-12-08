@@ -5193,6 +5193,9 @@ must materialize (x0=val, x6=1) before branching."
              (emit-mov-imm buf rd 2))
          (store-gp-dst ctx dst rd)))
 
+      (:discard-values
+       (emit-mov-imm buf +reg-nargs+ 1))
+
       (:mv-save-all
        (when (eq aux :list)
          (emit-multiple-value-list ctx insn)
