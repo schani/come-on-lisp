@@ -1900,6 +1900,43 @@
 ;;; ----------------------------------------------------------------------------
 ;;; 10. Packages & Symbols
 ;;; ----------------------------------------------------------------------------
+(deftest mixed-package-iteration
+  (let* ((a (make-package (gensym) :use nil)) (b (make-package (gensym) :use nil))
+         (client (make-package (gensym) :use (list a b)))
+         (shared (intern "SHARED" a)) (hidden (intern "HIDDEN" a))
+         (local (intern "LOCAL" client)))
+    (unwind-protect
+         (progn
+           (shadow "HIDDEN" client)
+           (import shared b)
+           (export (list shared hidden) a)
+           (export shared b)
+           (export local client)
+           (let ((entries nil))
+             (with-package-iterator (next (list client b) :internal :external :inherited)
+               (loop (multiple-value-bind (more s status pkg) (next)
+                       (unless more (return))
+                       (push (list s status pkg) entries))))
+             #+col (check= (length entries) 4)
+             (check= (length (remove-duplicates entries :test #'equal)) 4)
+             (dolist (expected (list (list shared :inherited client) (list shared :external b)
+                                     (list local :external client)
+                                     (list (find-symbol "HIDDEN" client) :internal client)))
+               (check (member expected entries :test #'equal)))))
+      (delete-package client)
+      (delete-package b)
+      (delete-package a))))
+
+(deftest reader-adjustable-package-name
+  (let* ((name (make-array 10 :element-type 'character :adjustable t :initial-contents "FLEX-NAMED"))
+         (nick (make-array 6 :element-type 'character :adjustable t :initial-contents "F-NICK"))
+         (p (make-package name :nicknames (list nick) :use nil)))
+    (unwind-protect
+         (let ((s (intern "TOKEN" p)))
+           (check (eq s (read-from-string "FLEX-NAMED::TOKEN")))
+           (check (eq s (read-from-string "F-NICK::TOKEN"))))
+      (delete-package p))))
+
 (deftest inherited-package-iteration
   (let* ((origin (make-package (symbol-name (gensym "ORIGIN")) :use nil))
          (client (make-package (symbol-name (gensym "CLIENT")) :use (list origin)))
