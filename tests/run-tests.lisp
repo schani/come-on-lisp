@@ -4691,6 +4691,11 @@
   (check (handler-case (progn (make-hash-table :size most-positive-fixnum) nil)
            (storage-condition () t))))
 
+(deftest bignum-nthcdr
+  (let* ((cycle (list 1 2 3)) (list (cons 0 cycle)) (n (1+ most-positive-fixnum)))
+    (setf (cdr (last cycle)) cycle)
+    (check (eq (nthcdr n list) (nthcdr (mod (1- n) 3) cycle)))))
+
 (deftest map-into-arities
   (check-equalp (map-into (vector nil nil) #'list) #(() ()))
   (check-equalp (map-into (vector nil nil) #'list '(1 2 3) #(4 5)) #((1 4) (2 5)))
@@ -4707,6 +4712,11 @@
          (progn (setf (symbol-function 'concatenate) (lambda (&rest args) (declare (ignore args)) "abc"))
                 (check= (funcall fn) '(2 3)))
       (setf (symbol-function 'concatenate) original))))
+
+(defvar a :outer)
+(deftest subst-special-hygiene
+  (check= (subst-if :new (lambda (x) (and (eql x 2) (eq a :outer))) '(1 . 2))
+          '(1 . :new)))
 
 ;;; Summary
 ;;; ----------------------------------------------------------------------------

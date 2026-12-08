@@ -213,15 +213,16 @@
              (setq cur (cdr cur))
              (setq i (- i 1))
              (go lp))))
-      ;; Bignum n > 0: walk until end of list
-      (let ((cur list))
+      (progn
         (unless (and (integerp n) (>= n 0)) (%type-error n '(integer 0)))
-        (tagbody
-         lp
-           (when (null cur) (return-from nthcdr nil))
-           (unless (consp cur) (%type-error cur 'list))
-           (setq cur (cdr cur))
-           (go lp)))))
+        (do ((cur list) (slow list) (i 0 (1+ i))) ((or (null cur) (= i n)) cur)
+          (unless (consp cur) (%type-error cur 'list))
+          (setq cur (cdr cur))
+          (when (oddp i)
+            (setq slow (cdr slow))
+            (when (and cur (eq cur slow))
+              (let ((period (do ((p (cdr cur) (cdr p)) (k 1 (1+ k))) ((eq p cur) k))))
+                (return (nthcdr (mod (- n i 1) period) cur)))))))))
 
 (defun nth (n list)
   (car (nthcdr n list)))
@@ -742,15 +743,15 @@
     (rec tree)))
 
 (defmacro %subst-tree (new tree node matches)
-  (let ((walk (gensym)))
+  (let ((walk (gensym)) (a (gensym)) (d (gensym)))
     `(labels ((,walk (,node)
                 (declare (optimize (speed 3)))
                 (cond
                   (,matches ,new)
                   ((consp ,node)
-                   (let* ((a (,walk (%car ,node)))
-                          (d (,walk (%cdr ,node))))
-                     (if (and (eq a (%car ,node)) (eq d (%cdr ,node))) ,node (cons a d))))
+                   (let* ((,a (,walk (%car ,node)))
+                          (,d (,walk (%cdr ,node))))
+                     (if (and (eq ,a (%car ,node)) (eq ,d (%cdr ,node))) ,node (cons ,a ,d))))
                   (t ,node))))
        (,walk ,tree))))
 
