@@ -1697,6 +1697,24 @@
 
 (setf (compiler-macro-function 'subtypep) #'%subtypep-compiler-macro)
 
+(defun %coerce-complex (obj type)
+  (let* ((requested (if (and (consp type) (cdr type)) (second type) '*))
+         (part (if (eq requested '*) 'real (upgraded-complex-part-type requested)))
+         (z (%otherp-wt obj 7))
+         (re (if z (%obj-ref obj 0) obj))
+         (im (if z (%obj-ref obj 1) 0)))
+    (unless (or z (realp obj)) (%type-error obj type))
+    (case part
+      (real (if z obj (complex re)))
+      (rational (if (rationalp re) obj (%type-error obj type)))
+      (otherwise
+       (cond ((null part) (%type-error obj type))
+             ((or (eq part 'double-float) (and (eq part 'float) (double-float-p re)))
+              (if (and z (double-float-p re)) obj
+                  (%alloc-complex (%to-double re) (%to-double im))))
+             ((and z (single-float-p re)) obj)
+             (t (%alloc-complex (%to-single re) (%to-single im))))))))
+
 (defun coerce (obj result-type)
   (when (eq result-type 'double-float)
     (unless (realp obj) (%type-error obj result-type))
@@ -1714,6 +1732,7 @@
          (head (if (consp rt) (car rt) rt)))
     (cond
       ((eq rt t) obj)
+      ((eq head 'complex) (%coerce-complex obj rt))
       ((typep obj rt) obj)
       ((and (fboundp '%clos-class-p) (%clos-class-p rt)
             (member (class-name rt) '(list cons null vector simple-vector string simple-string
@@ -1778,20 +1797,12 @@
                       (float obj 1.0d0)
                       (float obj 1.0f0))))
          (if (typep res rt) res (%type-error obj result-type))))
-      ((eq rt 'complex)
-       (if (numberp obj) (complex obj) (%type-error obj result-type)))
-      ((and (consp rt) (eq (car rt) 'complex))
-       (unless (numberp obj) (%type-error obj result-type))
-       (let ((pt (cadr rt)))
-         (if (or (eq pt 'double-float) (eq pt 'long-float))
-             (complex (%to-double (realpart obj)) (%to-double (imagpart obj)))
-             (complex (%to-single (realpart obj)) (%to-single (imagpart obj))))))
       ((eq rt 'function)
        (cond
          ((functionp obj) obj)
          ((symbolp obj) (if (and (fboundp obj) (not (macro-function obj)) (not (special-operator-p obj)))
                             (symbol-function obj)
                             (%type-error obj 'function)))
-         ((and (consp obj) (eq (car obj) 'lambda)) (compile nil obj))
+         ((and (consp obj) (eq (car obj) 'lambda)) (values (compile nil obj)))
          (t (%type-error obj result-type))))
       (t (%type-error obj result-type)))))

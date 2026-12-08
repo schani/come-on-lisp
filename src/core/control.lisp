@@ -29,6 +29,9 @@
        dn)
       (values (nreverse decls) doc rest)))
 
+  (defun %destructuring-car (tail)
+    (if (consp tail) (car tail) (error 'program-error)))
+
   (defun %destructure-bindings (ll expr)
     "Compile a destructuring lambda list LL against EXPR into nested LET* bindings.
      Supports nested lists, dotted tails, &whole, &optional, &rest, &body, &key, &allow-other-keys, &aux."
@@ -71,8 +74,7 @@
                    (setq cur (cdr cur))
                    (go lp))
                   ((eq mode :req)
-                   (let ((elt-expr `(if (consp ,tail-var) (car ,tail-var)
-                                        (error 'program-error))))
+                   (let ((elt-expr `(%destructuring-car ,tail-var)))
                      (setq bindings (append bindings (%destructure-bindings item elt-expr))))
                    (let ((nt (gensym "DST-")))
                      (setq bindings (append bindings (list (list nt `(cdr ,tail-var)))))
@@ -109,26 +111,18 @@
                                   (intern (symbol-name var) "KEYWORD")))
                           (found-v (gensym "KF-"))
                           (cell-v (gensym "KC-")))
-                     (setq bindings
-                           (append bindings
-                                   (list
-                                    (list cell-v
-                                          `(let ((%p ,tail-var) (%res nil))
-                                             (tagbody
-                                              %klp
-                                                (when (null %p) (go %kdn))
-                                                (when (eq (car %p) ',kw)
-                                                  (setq %res %p)
-                                                  (go %kdn))
-                                                (setq %p (cdr (cdr %p)))
-                                                (go %klp)
-                                              %kdn)
-                                             %res))
-                                    (list found-v `(not (null ,cell-v))))))
-                     (let ((val-expr `(if ,found-v (car (cdr ,cell-v)) ,init)))
-                       (setq bindings (append bindings (%destructure-bindings var val-expr))))
-                     (when supp
-                       (setq bindings (append bindings (list (list supp found-v))))))
+                     (if (and (null init) (null supp))
+                         (setq bindings (append bindings (%destructure-bindings var `(getf ,tail-var ',kw))))
+                         (progn
+                           (setq bindings
+                                 (append bindings
+                                         (list (list cell-v `(nth-value 2 (get-properties ,tail-var '(,kw))))
+                                               (list found-v `(not (null ,cell-v))))))
+                           (setq bindings
+                                 (append bindings
+                                         (%destructure-bindings var `(if ,found-v (cadr ,cell-v) ,init))))
+                           (when supp
+                             (setq bindings (append bindings (list (list supp found-v))))))))
                    (setq cur (cdr cur))
                    (go lp))
                   ((eq mode :aux)
