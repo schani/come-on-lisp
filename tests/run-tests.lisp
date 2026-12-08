@@ -4666,6 +4666,32 @@
       (check (not (boundp '*test-bind-a*)))
       (check (not (boundp '*test-bind-b*))))))
 
+#+col
+(deftest sys-halfword-load-width
+  (dolist (entry '((0 #x79400020) (2 #x79400420) (-1 #x785ff020)))
+    (let ((buf (col-asm:make-asm-buf)))
+      (col-rt::emit-load-mem-off buf 0 1 (first entry) nil 2 :u16)
+      (check= (col-asm:asm-pos buf) 4)
+      (check= (aref (col-asm::asm-buf-words buf) 0) (second entry)))))
+
+#+col
+(deftest macho-multipage-imports
+  (let* ((imports (make-list 2049 :initial-element "_exit"))
+         (fixups (col-comp::build-chained-fixups imports 16384)))
+    (check= (aref fixups 56) 26)
+    (check= (aref fixups 76) 2)
+    (check= (subseq (coerce fixups 'list) 78 82) '(0 0 0 0))
+    (let ((path "/tmp/col-test-multipage-imports"))
+      (unwind-protect
+           (let ((layout (col-comp::write-macho-executable path #() #() imports 0)))
+             (with-open-file (in path :element-type '(unsigned-byte 8))
+               (file-position in (+ (getf layout :got-off) (* 2046 8)))
+               (dotimes (i 3)
+                 (let ((word 0))
+                   (dotimes (b 8) (incf word (ash (read-byte in) (* b 8))))
+                   (check= (ldb (byte 12 51) word) (if (zerop i) 2 0))))))
+        (when (probe-file path) (delete-file path))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
