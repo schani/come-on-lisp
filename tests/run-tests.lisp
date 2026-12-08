@@ -3579,6 +3579,30 @@
     (setf (char view 67) #\B (gethash view ht) 2 (char base 67) #\b)
     (check= (gethash base ht) 2)))
 
+(deftest standard-pretty-printer
+  (check *print-pretty*)
+  (check (with-standard-io-syntax (null *print-pretty*)))
+  (check= (prin1-to-string ''x) "'X")
+  (check= (prin1-to-string '#'car) "#'CAR")
+  (check= (prin1-to-string (read-from-string "`(a ,b)")) "`(A ,B)")
+  (check= (prin1-to-string '(if x y z)) "(IF X
+    Y
+    Z)")
+  (let ((*print-right-margin* 6) (*print-lines* 1))
+    (check= (prin1-to-string '(a b c d e f)) "(A B ..)"))
+  (let ((*print-right-margin* 5))
+    (let ((printed (prin1-to-string '(#\Space 123))))
+      (check= (read-from-string printed) '(#\Space 123))))
+  (let ((*print-right-margin* 10))
+    (check= (prin1-to-string '(123 456 789)) "(123 456
+ 789)")
+    (check= (prin1-to-string #(123 456 789)) "#(123 456
+  789)"))
+  (let ((*print-pprint-dispatch* (copy-pprint-dispatch nil)))
+    (set-pprint-dispatch 'integer (lambda (s n) (declare (ignore n)) (write-char #\! s)))
+    (check= (format nil "~A ~S" 1 2) "! !")
+    (check= (prin1-to-string '(1 2)) "(! !)")))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

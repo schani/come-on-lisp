@@ -17,6 +17,7 @@
 
 ;; Internal dynamic state for reader
 (defvar *%read-backquote-depth* 0)
+(defvar *%read-backquote-splice* nil)
 (defvar *%reader-stream* nil)
 (defvar *%read-labels* nil) ; hash-table or nil for #= / ##
 (defvar *%read-placeholders-used* nil) ; t if ## hit an unresolved #= placeholder
@@ -164,9 +165,9 @@
 ;;; ============================================================================
 
 ;; Internal marker tags for unquote / splice / nconc during read
-(defvar *%bq-comma-tag*    (make-symbol "%BQ-COMMA"))
-(defvar *%bq-splice-tag*   (make-symbol "%BQ-SPLICE"))
-(defvar *%bq-nconc-tag*    (make-symbol "%BQ-NCONC"))
+(defvar *%bq-comma-tag*    '%bq-comma)
+(defvar *%bq-splice-tag*   '%bq-splice)
+(defvar *%bq-nconc-tag*    '%bq-nconc)
 (defvar *%bq-quote-tag*    (make-symbol "%BQ-QUOTE"))
 (defvar *%bq-list-tag*     (make-symbol "%BQ-LIST"))
 (defvar *%bq-list*-tag*    (make-symbol "%BQ-LIST*"))
@@ -190,6 +191,7 @@
                  (list *%bq-quote-tag* x)
                  (list *%bq-vector-tag* list-form))))
          (list *%bq-quote-tag* x)))
+    ((eq (car x) '%quasiquote) (%bq-process (%bq-expand (second x))))
     ((%bq-comma-p x) (cdr x))
     ((or (%bq-splice-p x) (%bq-nconc-p x))
      (error "Comma-at / comma-dot not inside list: ~S" x))
@@ -1361,11 +1363,16 @@
   (let ((obj (%read-object stream t nil)))
     (if *read-suppress* nil (list 'quote obj))))
 
+(defmacro %quasiquote (template) (%bq-expand template))
+
 (defun %read-backquote (stream ch)
   (declare (ignore ch))
-  (let ((*%read-backquote-depth* (+ *%read-backquote-depth* 1)))
+  (let ((*%read-backquote-depth* (+ *%read-backquote-depth* 1))
+        (*%read-backquote-splice* nil))
     (let ((form (%read-object stream t nil)))
-      (if *read-suppress* nil (%bq-expand form)))))
+      (unless *read-suppress*
+        (when *%read-backquote-splice* (%bq-process form))
+        (list '%quasiquote form)))))
 
 (defun %read-comma (stream ch)
   (declare (ignore ch))
@@ -1380,6 +1387,7 @@
                    *%bq-comma-tag*)))
          (*%read-backquote-depth* (- *%read-backquote-depth* 1))
          (form (%read-object stream t nil)))
+    (unless (eq tag *%bq-comma-tag*) (setq *%read-backquote-splice* t))
     (if *read-suppress* nil (cons tag form))))
 
 (defun %read-comment (stream ch)
