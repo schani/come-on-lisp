@@ -6398,6 +6398,20 @@
       (check-equalp (col-comp::sha256-slice bytes 0 (first case)) (second case)))))
 
 #+col
+(deftest constant-object-displacements
+  (let ((objects (make-array 4097))
+        (words (make-array 4097 :element-type 'fixnum :initial-element 0)))
+    (dolist (index '(0 17 4094 4095))
+      (let ((access (compile nil `(lambda (v w i)
+                                    (%obj-set v ,index :written)
+                                    (%raw-u64-set w ,index -37)
+                                    (list (%obj-ref v i) (%obj-ref v ,index)
+                                          (%raw-u64-ref w i) (%raw-u64-ref w ,index))))))
+        (check= (funcall access objects words index) '(:written :written -37 -37))))
+    (check= (%raw-u64-ref words -1)
+            (funcall (compile nil '(lambda (w i) (%raw-u64-ref w i))) words -1))))
+
+#+col
 (deftest consecutive-quiet-libm-calls
   (let ((f (compile nil '(lambda (x y)
                            (declare (double-float x y))

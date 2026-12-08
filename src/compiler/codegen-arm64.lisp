@@ -3881,38 +3881,24 @@ must materialize (x0=val, x6=1) before branching."
                (cg-ctx-cold-stubs ctx))))
 
       ;; Low-level untagged memory access intrinsics (for core CL library!)
-      (:obj-ref
-       (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
-             (rb (val-gp-reg ctx (second args) +reg-tmp1+))
-             (rd (dst-gp-reg dst +reg-tmp0+)))
-         (emit-and-imm buf +reg-tmp0+ ra (lognot 15))
-         (emit-add-shifted buf +reg-tmp0+ +reg-tmp0+ rb 0 2) ; tagged idx * 4 = unboxed idx * 8
-         (emit-ldr-imm buf rd +reg-tmp0+ 8)
-         (store-gp-dst ctx dst rd)))
-      (:obj-set
-       (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
-             (rb (val-gp-reg ctx (second args) +reg-tmp1+))
-             (rc (val-gp-reg ctx (third args) 14)))
-         (emit-and-imm buf +reg-tmp0+ ra (lognot 15))
-         (emit-add-shifted buf +reg-tmp0+ +reg-tmp0+ rb 0 2)
-         (emit-str-imm buf rc +reg-tmp0+ 8)))
-      (:raw-u64-ref
-       (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
-             (rb (val-gp-reg ctx (second args) +reg-tmp1+))
-             (rd (dst-gp-reg dst +reg-tmp0+)))
-         (emit-and-imm buf +reg-tmp0+ ra (lognot 15))
-         (emit-add-shifted buf +reg-tmp0+ +reg-tmp0+ rb 0 2)
-         (emit-ldr-imm buf rd +reg-tmp0+ 8)
-         (emit-lsl-imm buf rd rd 1)
-         (store-gp-dst ctx dst rd)))
-      (:raw-u64-set
-       (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
-             (rb (val-gp-reg ctx (second args) +reg-tmp1+))
-             (rc (val-gp-reg ctx (third args) 14)))
-         (emit-and-imm buf +reg-tmp0+ ra (lognot 15))
-         (emit-add-shifted buf +reg-tmp0+ +reg-tmp0+ rb 0 2)
-         (emit-asr-imm buf +reg-tmp1+ rc 1)
-         (emit-str-imm buf +reg-tmp1+ +reg-tmp0+ 8)))
+      ((:obj-ref :obj-set :raw-u64-ref :raw-u64-set)
+       (let* ((array (val-gp-reg ctx (first args) +reg-tmp0+))
+              (index (second args))
+              (immediate (insn-skip-second-arg-p op args))
+              (offset (if immediate (* 8 (1+ (ir-val-const-val index))) 8)))
+         (emit-and-imm buf +reg-tmp0+ array (lognot 15))
+         (unless immediate
+           (emit-add-shifted buf +reg-tmp0+ +reg-tmp0+ (val-gp-reg ctx index +reg-tmp1+) 0 2))
+         (if (member op '(:obj-ref :raw-u64-ref))
+             (let ((rd (dst-gp-reg dst +reg-tmp0+)))
+               (emit-ldr-imm buf rd +reg-tmp0+ offset)
+               (when (eq op :raw-u64-ref) (emit-lsl-imm buf rd rd 1))
+               (store-gp-dst ctx dst rd))
+             (let ((rc (val-gp-reg ctx (third args) 14)))
+               (when (eq op :raw-u64-set)
+                 (emit-asr-imm buf +reg-tmp1+ rc 1)
+                 (setf rc +reg-tmp1+))
+               (emit-str-imm buf rc +reg-tmp0+ offset)))))
       (:hash-string-codes
        ;; Four parallel AES rounds over UTF-32 lanes. The last 16 characters
        ;; may overlap the previous block. All loads stay within the slice.
