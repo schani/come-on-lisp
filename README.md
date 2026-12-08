@@ -31,11 +31,11 @@ Each figure is the geometric mean of COL's speed relative to SBCL, so 100% means
 | `make bench` (classic programs) | 13 | 139% | 89% (nbody) |
 | `benchmarks/cl-bench.lisp` (Gabriel benchmarks) | 14 | 149% | 106% (puzzle) |
 | `benchmarks/adversarial.lisp` | 29 | 184% | 94% (apply-list) |
-| Adversarial rounds 1–5 (not in this repo) | 969 | 213–239% | ≥ 85%⁴ |
+| `benchmarks/adversarial-rounds/` (rounds 1–5) | 969 | 213–239% | ≥ 85%⁴ |
 
 ⁴ One allocation-heavy benchmark (`gc3/closure-list-retained`) sometimes measures below 80% in the full suite, because SBCL's time for it swings between about 1.5 ms and 24 ms. Run on its own, COL is about 3× faster.
 
-The adversarial rounds are micro-benchmarks written specifically to find operations where COL loses to SBCL; each round's losses were then fixed.
+The adversarial rounds are micro-benchmarks written specifically to find operations where COL loses to SBCL; each round's losses were then fixed. Run one with `--load benchmarks/adversarial-rounds/round3.lisp`; `--eval '(defvar *adv-only* "hash3/")'` before it selects benchmarks by name.
 
 ## Building
 
