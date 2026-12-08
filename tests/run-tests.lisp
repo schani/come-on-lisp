@@ -1692,6 +1692,55 @@
     (check= (gethash 16 table) :sixteen)
     (check= (hash-table-count table) 2)))
 
+(deftest sparse-hash-iteration
+  (let ((table (make-hash-table :size 512)))
+    (check (null (loop for k being the hash-keys of table collect k)))
+    (dotimes (i 120) (setf (gethash (* 67 i) table) i))
+    (dotimes (i 90) (remhash (* 67 i) table))
+    (check= (loop for k being the hash-keys of table using (hash-value v)
+                  sum (progn (check= k (* 67 v)) (remhash k table) v))
+            3135)
+    (check= (hash-table-count table) 0)))
+
+(deftest equalp-array-hash-keys
+  (let* ((table (make-hash-table :test 'equalp))
+         (bits (make-array '(2 3) :element-type 'bit :initial-contents '((1 0 1) (0 1 0))))
+         (store (vector :ignored 1f0 0d0 1 0 1f0 0 :ignored))
+         (view (make-array '(2 3) :displaced-to store :displaced-index-offset 1))
+         (shape (make-array '(3 2) :displaced-to store :displaced-index-offset 1))
+         (scalar (make-array nil :initial-element -0f0)))
+    (setf (gethash bits table) :bits
+          (gethash scalar table) :scalar)
+    (dotimes (i 55) (setf (gethash (make-array '(1 3) :initial-element i) table) i))
+    (check= (gethash view table) :bits)
+    (check (not (nth-value 1 (gethash shape table))))
+    (check= (gethash (make-array nil :initial-element 0) table) :scalar)
+    (setf (gethash view table) :updated)
+    (check= (gethash bits table) :updated)
+    (check= (hash-table-count table) 57)
+    (check (remhash bits table))
+    (check (not (nth-value 1 (gethash view table))))
+    (setf (gethash (make-array '(0 2) :element-type nil) table) :empty)
+    (check= (gethash (make-array '(0 2)) table) :empty)))
+
+(deftest nested-equalp-and-eql-number-hash-keys
+  (check= (float most-positive-fixnum) (float most-positive-fixnum 1f0))
+  (check= (float most-negative-fixnum) (float most-negative-fixnum 1f0))
+  (let ((table (make-hash-table :test 'equalp)))
+    (setf (gethash (vector (cons 1/2 "Ab") most-negative-fixnum) table) :nested
+          (gethash (vector -0f0 16777217) table) :exact
+          (gethash (vector least-positive-single-float) table) :subnormal)
+    (check= (gethash (vector (cons 0.5f0 "aB") (float most-negative-fixnum 1f0)) table) :nested)
+    (check (not (nth-value 1 (gethash (vector 0 16777216f0) table))))
+    (check= (gethash (vector 0 16777217) table) :exact)
+    (check= (gethash (vector (rational least-positive-single-float)) table) :subnormal))
+  (let ((table (make-hash-table)))
+    (dotimes (i 48)
+      (setf (gethash (complex i (/ 2 (+ (* i 2) 3))) table) i))
+    (check= (gethash (complex 31 (/ 4 130)) table) 31)
+    (check (remhash (complex 31 (/ 6 195)) table))
+    (check (not (nth-value 1 (gethash #c(31 2/65) table))))))
+
 (deftest maphash-inline-callback
   (let ((table (make-hash-table)) (visited nil))
     (setf (gethash 1 table) :one (gethash 2 table) nil)
@@ -1755,6 +1804,41 @@
 ;;; ----------------------------------------------------------------------------
 ;;; 10. Packages & Symbols
 ;;; ----------------------------------------------------------------------------
+(deftest inherited-package-iteration
+  (let* ((origin (make-package (symbol-name (gensym "ORIGIN")) :use nil))
+         (client (make-package (symbol-name (gensym "CLIENT")) :use (list origin)))
+         (sym (intern "NAME" origin)))
+    (unwind-protect
+         (progn
+           (import (list nil) origin)
+           (export (list nil sym) origin)
+           (check= (multiple-value-list (find-symbol "NIL" client)) '(nil :inherited))
+           (let ((evaluations 0) (seen nil))
+             (with-package-iterator (next (progn (incf evaluations) (list client)) :inherited)
+               (loop
+                 (multiple-value-bind (more symbol status package) (next)
+                   (unless more (return))
+                   (check (eq package client))
+                   (check (eq status :inherited))
+                   (push symbol seen))))
+             (check= evaluations 1)
+             (check= (length seen) 2)
+             (check (member nil seen))
+             (check (member sym seen)))
+           (shadow "NAME" client)
+           (check (eq (nth-value 1 (find-symbol "NAME" client)) :internal))
+           (with-package-iterator (next client :inherited)
+             (check= (multiple-value-list (next)) (list t nil :inherited client))
+             (check (not (next))))
+           (import (list nil) client)
+           (with-package-iterator (next client :inherited)
+             (check (not (next))))
+           (unintern nil client)
+           (unuse-package origin client)
+           (check (not (nth-value 1 (find-symbol "NIL" client)))))
+      (delete-package client)
+      (delete-package origin))))
+
 (deftest packages-and-symbols
   (let ((p (or (find-package "COL-TEST-PKG")
                (make-package "COL-TEST-PKG" :use '("CL")))))
@@ -3248,11 +3332,44 @@
 (deftest wild-pathname-matching
   (check (pathname-match-p #p"ab" #p"a*"))
   (check (not (pathname-match-p #p"cb" #p"a*")))
-  (check (equal (namestring (translate-pathname #p"ab" #p"a*" #p"b*")) "bb")))
+  (check (equal (namestring (translate-pathname #p"ab" #p"a*" #p"b*")) "bb"))
+  (check (pathname-match-p #p"/a/end/xx-bb.lisp" #p"/a/**/end/*-*.lisp"))
+  (check (not (pathname-match-p #p"/a/end/xx-bb.txt" #p"/a/**/end/*-*.lisp")))
+  (check= (namestring (translate-pathname #p"/a/x/y/end/abc-de-f.lisp"
+                                         #p"/a/**/end/a*-*.lisp" #p"/z/**/first-*-*.tmp"))
+          "/z/x/y/first-bc-de-f.tmp")
+  (check= (namestring (translate-pathname #p"/a/end/a-a.txt" #p"/a/**/end/a*-*.txt"
+                                         #p"/z/**/k*-*.out"))
+          "/z/k-a.out")
+  (check= (namestring (translate-pathname #p"abλc.txt" #p"a*c.txt" #p"p-*.out"))
+          "p-bλ.out"))
 
 (deftest print-functions-defined-later
   (check (string= (prin1-to-string (make-t-late-printer :x 1)) "#<LATE 1>"))
   (check (string= (princ-to-string (make-condition 't-late-report)) "late report")))
+
+(deftest push-onto-equal-hash-entries
+  (let ((table (make-hash-table :test 'equal :size 1)) (order nil))
+    (dolist (n '(0 1 2 3 4 5 6 7 8 9 15 16 17 127 128))
+      (let* ((wide (make-string n :element-type 'character :initial-element #\a))
+             (base (make-string n :element-type 'base-char :initial-element #\a)))
+        (check (equal (push :first (gethash wide table)) '(:first)))
+        (check (equal (push :second (gethash (copy-seq wide) table)) '(:second :first)))
+        (check (equal (gethash base table) '(:second :first)))
+        (when (plusp n)
+          (let ((other (copy-seq wide)))
+            (setf (char other (1- n)) #\λ)
+            (push :other (gethash other table))
+            (check (equal (gethash other table) '(:other)))))))
+    (check (remhash "a" table))
+    (check (equal (push (progn (push :item order) :new)
+                        (gethash (progn (push :key order) "a")
+                                 (progn (push :table order) table)))
+                  '(:new)))
+    (check (equal (reverse order) '(:item :key :table))))
+  (let ((table (make-hash-table :test 'eql)))
+    (check (equal (push :item (gethash 1 table :default)) '(:item . :default)))
+    (check (equal (push :next (gethash 1 table)) '(:next :item . :default)))))
 
 #+col
 (defmacro check-base-char-error (datum form)

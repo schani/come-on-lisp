@@ -4918,6 +4918,8 @@ must materialize (x0=val, x6=1) before branching."
          (if (or (= aux col-abi::+rt-os-universal-time+)
                  (= aux col-abi::+rt-equalp-bstring-lookup+)
                  (= aux col-abi::+rt-eql+)
+                 (= aux col-abi::+rt-next-live-hash-index+)
+                 (= aux col-abi::+rt-integral-single-float+)
                  (= aux col-abi::+rt-find-stream-byte+)
                  (= aux col-abi::+rt-copy-stream-bytes+)
                  (= aux col-abi::+rt-read-stream-small-integer+)

@@ -2348,6 +2348,8 @@
     (set-u64 rt (* 8 443) (func-addr rt-encode-utf8))
     (set-u64 rt (* 8 444) (func-addr rt-escape-ascii-string))
     (set-u64 rt (* 8 445) (func-addr rt-os-regular-file-p))
+    (set-u64 rt (* 8 col-abi::+rt-next-live-hash-index+) (func-addr rt-next-live-hash-index))
+    (set-u64 rt (* 8 col-abi::+rt-integral-single-float+) (func-addr rt-integral-single-float))
     (set-u64 rt (* 8 175)                     (func-addr rt-ascii-tail))
     (set-u64 rt (* 8 174)                     (func-addr rt-copy-ascii-wide))
     (set-u64 rt (* 8 +rt-memcpy-raw+)         (func-addr rt-memcpy-raw))

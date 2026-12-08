@@ -977,10 +977,14 @@
       (let ((ig (gensym "ITEM-")))
         (multiple-value-bind (vars vals store-vars writer reader)
             (%col-get-setf-expansion place env)
-          `(let* ,(append (list (list ig item))
-                          (mapcar #'list vars vals)
-                          (list (list (car store-vars) `(cons ,ig ,reader))))
-             ,writer)))))
+          (let ((bindings (cons (list ig item) (mapcar #'list vars vals))))
+            (if (and (= (length vars) 2)
+                     (equal reader `(gethash ,@vars))
+                     (equal writer `(funcall #'(setf gethash) ,(car store-vars) ,@vars)))
+                `(let* ,bindings
+                   (funcall #'(setf gethash) (cons ,ig ,reader) ,@vars))
+                `(let* (,@bindings (,(car store-vars) (cons ,ig ,reader)))
+                   ,writer)))))))
 
 (defmacro pop (place &environment env)
   (if (symbolp place)

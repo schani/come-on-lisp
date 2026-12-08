@@ -334,3 +334,5 @@
 (defconstant +rt-copy-stream-bytes+ 427)
 (defconstant +rt-read-stream-small-integer+ 428)
 (defconstant +rt-parse-stream-integer+ 429)
+(defconstant +rt-next-live-hash-index+ 446)
+(defconstant +rt-integral-single-float+ 447)
