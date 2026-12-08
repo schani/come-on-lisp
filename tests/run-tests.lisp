@@ -6029,6 +6029,25 @@
       (check (handler-case (progn (parse-integer text :start 1 :end 6) nil)
                (type-error () t))))))
 
+(deftest checked-string-stores
+  (flet ((put (c s i) (setf (char s i) c))
+         (simple-put (c s i) (setf (schar s i) c)))
+    (dolist (type '(base-char character))
+      (let ((s (make-string 2 :element-type type :initial-element #\a)))
+        (check= (multiple-value-list (simple-put #\b s 1)) '(#\b))
+        (check= (put #\c s 0) #\c)
+        (dolist (i (list -1 2 (ash 1 90) 1/2))
+          (check (handler-case (progn (put #\x s i) nil) (type-error () t))))
+        (check (handler-case (progn (simple-put 7 s 0) nil) (type-error () t)))
+        (when (eq type 'base-char)
+          (check (handler-case (progn (put #\λ s 1) nil) (type-error () t))))
+        (check= s "cb")))
+    (let* ((s (make-string 4 :initial-element #\x))
+           (view (make-array 2 :element-type 'character :displaced-to s
+                               :displaced-index-offset 1 :fill-pointer 0)))
+      (check= (put #\λ view 1) #\λ)
+      (check= s "xxλx"))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

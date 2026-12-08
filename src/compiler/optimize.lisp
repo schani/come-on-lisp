@@ -3480,7 +3480,7 @@
                              :call :call-sym :call-self :call-local :call-c :call-c-f64
                              :apply-vec :tail-apply-vec :mv-call :mv-save-all :mv-restore-all
                              :div-generic :sqrt-generic :float-df-generic :rem-generic
-                             :key-lookup :progv-bind :unwind-push)
+                             :key-lookup :progv-bind :unwind-push :checked-char-set)
                             (setf mem-alist nil))))
                        (when (eq op :check-array-axis)
                          (let* ((args (ir-insn-args insn))

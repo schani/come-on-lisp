@@ -1311,7 +1311,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (case (ir-insn-op def)
         ((:lexical-get :add-generic :sub-generic :mul-generic :div-generic :sqrt-generic
           :logand-generic :logior-generic :logxor-generic :ash-generic :aref-generic :aref2-generic
-          :checked-svset :alloc-small-string :alloc-sized-sv :alloc-sized-f64) t)
+          :checked-svset :alloc-small-string :alloc-sized-sv :alloc-sized-f64 :checked-char-set) t)
         (:call-sym (member (ir-insn-aux def) '(cl:sbit cl:float cl:sin cl:cos)))
         (:checked-vector-ref t)
         (:call (let ((callee (ir-val-def (first (ir-insn-args def)))))
@@ -3354,12 +3354,17 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                  (compile-form `(col::%ht-push ,(second value) ,key ,table) env tail-p)
                (return-from try-compile-builtin (values t r bb))))))
        (when (and (= n 4) (eq op-sym 'cl:funcall)
-                  (equal (first args) '(function (setf svref)))
-                  (not (env-find-fn env '(setf svref)))
-                  (not (env-notinline-p env '(setf svref))))
+                  (member (first args) '((function (setf svref)) (function (setf char))
+                                         (function (setf schar))) :test #'equal)
+                  (not (env-find-fn env (second (first args))))
+                  (not (env-notinline-p env (second (first args)))))
          (multiple-value-bind (vs bb) (compile-args-list (cdr args) env)
-           (return-from try-compile-builtin
-             (values t (ir-emit fn bb :checked-svset :args vs :type (ir-val-type (first vs))) bb))))
+           (let ((name (second (second (first args)))))
+             (return-from try-compile-builtin
+               (values t (if (eq name 'svref)
+                             (ir-emit fn bb :checked-svset :args vs :type (ir-val-type (first vs)))
+                             (ir-emit fn bb :checked-char-set :args vs :aux name :type :character))
+                       bb)))))
        (when (>= n 1)
          (let* ((farg (first args))
                 (setter-acc
