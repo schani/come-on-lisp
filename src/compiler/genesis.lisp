@@ -294,15 +294,19 @@
                                   (if fp 2 0) (if target 4 0))))
             (dotimes (i rank)
               (genesis-set-word img header (+ 48 (* i 8)) (box-fixnum (array-dimension obj i))))
-            (let ((parent (and target (genesis-dump-literal img target))))
-              (genesis-set-word img header 32 (or parent +genesis-nil-val+))
-              (genesis-set-word img header 8
-                (cond (raw (logior raw +tag-other+))
-                      (parent
-                       (let ((pos (- parent +tag-other+ +genesis-heap-base+)))
-                         (if (= (ldb (byte 8 4) (genesis-read-u64-at heap pos)) +wt-array-header+)
-                             (genesis-read-u64-at heap (+ pos 8)) parent)))
-                      (t +genesis-nil-val+)))))
+            (genesis-set-word img header 8
+              (cond (raw (logior raw +tag-other+))
+                    (target
+                     (let* ((base (loop for a = target then next
+                                        for next = (array-displacement a)
+                                        unless next return a))
+                            (ptr (genesis-dump-literal img base))
+                            (pos (- ptr +tag-other+ +genesis-heap-base+)))
+                       (if (= (ldb (byte 8 4) (genesis-read-u64-at heap pos)) +wt-array-header+)
+                           (genesis-read-u64-at heap (+ pos 8)) ptr)))
+                    (t +genesis-nil-val+)))
+            (genesis-set-word img header 32
+                              (if target (genesis-dump-literal img target) +genesis-nil-val+)))
           (when raw
             (genesis-set-word img raw 0 (make-hdr wt n))
             (dotimes (i n)
