@@ -4619,6 +4619,34 @@
   (check= (funcall (compile nil '(lambda (a &key (b (lambda () a)) &aux (c (lambda () (funcall b))))
                                    (funcall c))) 6) 6))
 
+(defun binding-pair () (values 8 9))
+(deftest lexical-primary-value
+  (check= (multiple-value-list (let ((x (binding-pair))) x)) '(8))
+  (let ((x (binding-pair)))
+    (check= (multiple-value-bind (a b) x (list a b)) '(8 nil))
+    (dolist (flag '(t nil))
+      (check= (multiple-value-list (if flag x (binding-pair)))
+              (if flag '(8) '(8 9))))))
+(deftest secondary-values-after-variable-reads
+  (flet ((capture (v)
+           (lambda ()
+             (binding-pair)
+             (multiple-value-bind (a b) v (list a b)))))
+    (check= (funcall (capture 3)) '(3 nil)))
+  (binding-pair)
+  (check= (multiple-value-bind (a b) *keyword-default-value* (list a b)) '(42 nil)))
+
+(deftest secondary-values-at-join
+  (dolist (flag '(t nil))
+    (let ((side nil))
+      (multiple-value-bind (a b)
+          (if flag (progn (setq side :left) (binding-pair))
+                   (progn (setq side :right) (values 3 4)))
+        (check= (list a b side) (if flag '(8 9 :left) '(3 4 :right)))))))
+
+(deftest special-binding-values
+  (check= (multiple-value-list (let ((*keyword-default-value* 1)) (truncate 5 2))) '(2 1)))
+
 (deftest adjustable-array-shape
   (let ((build (compile nil '(lambda (dims) (make-array dims :element-type 'double-float :adjustable t)))))
     (check= (array-element-type (funcall build '(2 2))) 'double-float))

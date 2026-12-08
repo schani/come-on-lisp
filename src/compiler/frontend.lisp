@@ -1184,7 +1184,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                   (unless (and def (eq (ir-insn-op def) :const-pool)) (return nil))
                   (when (eq sym (aref (ir-func-consts fn) (ir-insn-aux def)))
                     (return (and (ir-val-const-p (second args)) (second args))))))
-               ((:const-nil :const-t :const-tagged :const-pool :var-get))
+               ((:const-nil :const-t :const-tagged :const-pool :var-get :lexical-get))
                (otherwise (return nil))))))
 
 (defun emit-var-read (env sym)
@@ -1198,7 +1198,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
        (let ((ty (if (eq decl-ty :top) (var-binding-type vb) decl-ty)))
          (ecase (var-binding-kind vb)
            (:local
-            (ir-emit fn bb :var-get :aux (var-binding-var-id vb) :rep :tagged :type ty))
+            (ir-emit fn bb :lexical-get :aux (var-binding-var-id vb) :rep :tagged :type ty))
            (:cell
             (ir-emit fn bb :cell-ref :args (list (var-binding-val vb)) :rep :tagged :type ty))
            (:env
@@ -1239,7 +1239,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                     (not (ir-val-const-p val))
                     def
                     (eq (ir-insn-block def) bb)
-                    (not (member (ir-insn-op def) '(:phi :arg :arg-dyn :opt-arg :nargs :arg-dyn-idx :var-get)))
+                    (not (member (ir-insn-op def) '(:phi :arg :arg-dyn :opt-arg :nargs :arg-dyn-idx :var-get :lexical-get)))
                     (or (eq (ir-val-type val) :top)
                         (type-subtypep decl-ty (ir-val-type val))))
            (setf (ir-val-type val) decl-ty)))
@@ -1306,7 +1306,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
   (let ((def (ir-val-def v)))
     (when def
       (case (ir-insn-op def)
-        ((:add-generic :sub-generic :mul-generic :div-generic :sqrt-generic
+        ((:lexical-get :add-generic :sub-generic :mul-generic :div-generic :sqrt-generic
           :logand-generic :logior-generic :logxor-generic :ash-generic :aref-generic :aref2-generic
           :checked-svset :alloc-small-string :alloc-sized-sv :alloc-sized-f64) t)
         (:call-sym (member (ir-insn-aux def) '(cl:sbit cl:float cl:sin cl:cos)))

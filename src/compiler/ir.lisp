@@ -98,6 +98,9 @@
   (asm-entry-label nil)
   (asm-fast-entry-label nil))
 
+(defun mv-preserving-op-p (op)
+  (member op '(:unwind-pop :unbind-special :restore-bind-sp :nop)))
+
 (defun phi-edge-key (pred succ)
   (declare (optimize (speed 3) (safety 0)))
   (cons (ir-block-id pred) (ir-block-id succ)))

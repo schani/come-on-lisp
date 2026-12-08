@@ -163,12 +163,33 @@
 ;;; Pass 2: mem2reg (Promote :var-set / :var-get into Minimal SSA :phi Nodes!)
 ;;; ============================================================================
 
+(defun ir-mark-single-value-reads (fn)
+  ;; A lexical reference has one value. Compiler temporaries also carry the
+  ;; results of IF, BLOCK and CATCH, including all their secondary values.
+  (let ((assignments (make-array (ir-func-next-var-id fn) :initial-element nil))
+        (pending nil))
+    (loop for bb across (ir-func-blocks fn) do
+      (loop for insn across (ir-block-insns bb)
+            for args = (ir-insn-args insn) do
+        (case (ir-insn-op insn)
+          (:var-set (push (first args) (aref assignments (ir-insn-aux insn))))
+          ((:ret :mv-count :mv-save-all :mv-ref) (push (first args) pending))
+          (:throw (push (second args) pending)))))
+    (loop while pending for def = (ir-val-def (pop pending)) when def do
+      (case (ir-insn-op def)
+        (:lexical-get (setf (ir-insn-op def) :single-value-get))
+        (:var-get
+         (let ((id (ir-insn-aux def)))
+           (setf pending (nconc (aref assignments id) pending)
+                 (aref assignments id) nil)))))))
+
 (defun ir-mem2reg (fn)
   (declare (optimize (speed 3) (safety 0)))
   (when (= (ir-func-next-var-id fn) 0)
     (ir-compute-dominators fn)
     (return-from ir-mem2reg fn))
   (ir-compute-dominators fn)
+  (ir-mark-single-value-reads fn)
   (let* ((nvars (ir-func-next-var-id fn))
          (nb-id (ir-func-next-block-id fn))
          (def-blocks (make-array nvars :initial-element nil))
@@ -266,7 +287,7 @@
                             (push val (svref stacks vid))
                             (push vid pushed-vids)
                             (setf (ir-insn-dead-p insn) t)))
-                         ((eq op :var-get)
+                         ((member op '(:var-get :lexical-get :single-value-get))
                           (let* ((vid (ir-insn-aux insn))
                                  (dst (ir-insn-dst insn))
                                  (val (cur-val vid)))
@@ -274,10 +295,15 @@
                             (when (and (not (eq (ir-val-type dst) :top))
                                        (eq (ir-val-type val) :top))
                               (setf (ir-val-type val) (ir-val-type dst)))
-                            (unless (eq dst val)
-                              (setf (svref repl (ir-val-id dst)) val
-                                    has-repl t))
-                            (setf (ir-insn-dead-p insn) t))))))
+                            (if (eq op :single-value-get)
+                                (setf (ir-insn-op insn) :values
+                                      (ir-insn-args insn) (list val)
+                                      (ir-insn-aux insn) nil)
+                                (progn
+                                  (unless (eq dst val)
+                                    (setf (svref repl (ir-val-id dst)) val
+                                          has-repl t))
+                                  (setf (ir-insn-dead-p insn) t))))))))
                    ;; Fill phi operands in successors (only when phis exist, stop at first non-phi!)
                    (when phi-var-map
                      (dolist (succ (ir-block-succs bb))
@@ -3549,22 +3575,9 @@
                        (eq (ir-insn-aux insn) 'cl:truncate)
                        (= (length (cdr (ir-insn-args insn))) 2)
                        (< (+ i 1) len))
-              (let* ((nxt (aref insns (+ i 1)))
-                     (nop (ir-insn-op nxt))
-                     (single-val-p
-                       (cond
-                         ((member nop '(:mv-ref :mv-save-all :mv-count :ret :throw)) nil)
-                         ((eq nop :br)
-                          (let* ((tgt (ir-insn-aux nxt))
-                                 (tins (and (ir-block-p tgt) (ir-block-insns tgt)))
-                                 (first-non-phi
-                                   (and tins
-                                        (loop for ti across tins
-                                              unless (eq (ir-insn-op ti) :phi)
-                                              return (ir-insn-op ti)))))
-                            (not (member first-non-phi '(:mv-ref :mv-save-all :mv-count :ret :throw)))))
-                         (t t))))
-                (when single-val-p
+              (let ((next (ir-insn-op (aref insns (1+ i)))))
+                (unless (or (mv-preserving-op-p next)
+                            (member next '(:br :mv-ref :mv-save-all :mv-count :ret :throw)))
                   (setf (ir-insn-aux insn) q-sym))))))))))
 
 ;;; ============================================================================
