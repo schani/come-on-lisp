@@ -4377,6 +4377,18 @@
                           (list (make-array 6 :element-type '(unsigned-byte 32)) 0)))
         (check (handler-case (progn (apply #'view args) nil) (error () t)))))))
 
+(deftest unary-vector-map-into
+  (let* ((base (vector 1 9 9 9 9))
+         (out (make-array 4 :displaced-to base :displaced-index-offset 1 :fill-pointer 0))
+         (src (make-array 5 :displaced-to base :fill-pointer 3)))
+    (check (eq out (map-into out #'1+ src)))
+    (check= (coerce out 'list) '(2 3 4))
+    (check= (fill-pointer (map-into out #'identity #())) 0)
+    (check= (map-into (list nil nil) #'1+ #(4 5 6)) '(5 6))
+    #+col
+    (check (handler-case (progn (map-into (make-array 1 :element-type nil) #'identity #(7)) nil)
+             (type-error (e) (eql (type-error-datum e) 7))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

@@ -200,6 +200,7 @@
       ((= wt 17) (%raw-u32-set vec idx val))
       ((= wt 18) (%raw-u8-set vec idx (logand val #xFF)))
       ((= wt 19) (%raw-u8-set vec idx val))
+      ((null vec) (%type-error val nil))
       (t (error "Invalid vector widetag ~S" wt))))
   val)
 
