@@ -714,8 +714,17 @@
   (member op '(:call :call-sym :call-self :call-local
                :apply-vec :mv-call :values :mv-restore-all :catch-val)))
 
-(defun mv-preserving-op-p (op)
-  (member op '(:unwind-pop :unbind-special :restore-bind-sp :nop)))
+(defun may-have-secondary-values-p (value)
+  (let ((seen nil))
+    (labels ((walk (v)
+               (let* ((def (ir-val-def v)) (op (and def (ir-insn-op def))))
+                 (if (eq op :phi)
+                     (unless (and seen (gethash def seen))
+                       (unless seen (setf seen (make-hash-table :test 'eq)))
+                       (setf (gethash def seen) t)
+                       (some (lambda (edge) (walk (cdr edge))) (ir-insn-aux def)))
+                     (mv-producer-op-p op)))))
+      (walk value))))
 
 (defun block-live-phi-count (bb)
   (let ((count 0)
@@ -1533,20 +1542,6 @@ must materialize (x0=val, x6=1) before branching."
              (rd (dst-gp-reg dst +reg-tmp0+)))
          (emit-ldur buf rd ra (- (* 8 (1+ aux)) +tag-other+))
          (store-gp-dst ctx dst rd)))
-      (:require-matrix-number
-       (let ((r (val-gp-reg ctx (first args) 14)) (rd (dst-gp-reg dst +reg-tmp0+))
-             (bad (asm-make-label buf)))
-         (emit-cmp-reg buf r +reg-nil+)
-         (emit-b-cond buf +cc-eq+ bad)
-         (emit-mov-reg buf rd r)
-         (store-gp-dst ctx dst rd)
-         (push (lambda ()
-                 (asm-bind-label buf bad)
-                 (emit-cold-stub-call ctx insn
-                   (lambda () (emit-mov-reg buf 0 +reg-nil+)
-                              (emit-load-const ctx 1 (ir-add-const fn 'number)))
-                   2 'cl-user::%type-error))
-               (cg-ctx-cold-stubs ctx))))
       (:check-array-axis
        (let ((idx (val-gp-reg ctx (first args) 14))
              (size (val-gp-reg ctx (second args) 15))
@@ -5246,6 +5241,9 @@ must materialize (x0=val, x6=1) before branching."
          (when dst (store-gp-dst ctx dst 0))))
 
       (:mv-ref
+       (unless (may-have-secondary-values-p (first args))
+         (store-gp-dst ctx dst +reg-nil+)
+         (return-from emit-insn))
        ;; Read multiple-value index AUX (1, 2, 3 from x1..x3 or 4+ from mv_buf) if x6 > aux, else NIL!
        (let ((idx aux)
              (rd (dst-gp-reg dst +reg-tmp0+))

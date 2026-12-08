@@ -652,13 +652,6 @@
                         *fasl-declarations*)))
 
 #+col
-(defun fasl-key-worker (name signature)
-  ;; Uninterned worker symbols are private to the defining load.
-  (let ((info (gethash name *jit-key-fast-fns*)))
-    (when (and (eq (second info) name) (equal (cddr info) signature))
-      (first info))))
-
-#+col
 (defun fasl-compile-unit (name ll body ct-macros ct-smacs)
   (let* ((env (fasl-environment ct-macros ct-smacs))
          (*fasl-ltv-collector*
@@ -879,33 +872,16 @@
               (ll (second args))
               (body (cddr args)))
          (check-defun-name fname)
-         (when (symbolp fname) (remhash fname *jit-key-fast-fns*))
          (register-defun-inline-info fname ll body)
-         (multiple-value-bind (wsym wll kf-info public-ll wbody public-body)
-             (analyze-key-fast-defun fname ll body)
-           (if wsym
-               (let* ((wunit (fasl-compile-unit wsym wll wbody ct-macros ct-smacs))
-                      (unit (fasl-compile-unit fname public-ll public-body ct-macros ct-smacs)))
-                 (setf (gethash fname *jit-key-fast-fns*) kf-info)
-                 (when ctp
-                   (cl-user::%sym-set-fn wsym (fasl-materialize-func-ct wunit))
-                   (cl-user::%sym-set-fn fname (cl-user::%sym-set-val wsym (fasl-materialize-func-ct unit))))
-                 (fw-u8 fw +fasl-op-key-fast+)
-                 (fw-write-obj fw fname)
-                 (fw-write-obj fw wsym)
-                 (fw-write-obj fw kf-info)
-                 (fw-write-obj fw wunit)
-                 (fw-write-obj fw unit))
-               (let ((unit (fasl-compile-unit fname ll (wrap-defun-body fname body)
-                                              ct-macros ct-smacs)))
-                 (when ctp
-                   (let ((fn (fasl-materialize-func-ct unit)))
-                     (if (and (consp fname) (eq (car fname) 'setf))
-                         (cl-user::%sym-set-setf-fn (second fname) fn)
-                         (cl-user::%sym-set-fn fname fn))))
-                 (fw-u8 fw +fasl-op-defun+)
-                 (fw-write-obj fw fname)
-                 (fw-write-obj fw unit))))))
+         (let ((unit (fasl-compile-unit fname ll (wrap-defun-body fname body) ct-macros ct-smacs)))
+           (when ctp
+             (let ((fn (fasl-materialize-func-ct unit)))
+               (if (and (consp fname) (eq (car fname) 'setf))
+                   (cl-user::%sym-set-setf-fn (second fname) fn)
+                   (cl-user::%sym-set-fn fname fn))))
+           (fw-u8 fw +fasl-op-defun+)
+           (fw-write-obj fw fname)
+           (fw-write-obj fw unit))))
 
       (otherwise
        ;; Macroexpand top-level forms (handles defpackage, defstruct, defclass, defmethod, etc.)
@@ -948,8 +924,7 @@
           (*compile-inline-fns* *jit-inline-fns*)
           (*compile-struct-accessors* *jit-struct-accessors*)
           (*compile-struct-setters* *jit-struct-setters*)
-          (*compile-struct-constructors* *jit-struct-constructors*)
-          (*compile-key-fast-fns* *jit-key-fast-fns*))
+          (*compile-struct-constructors* *jit-struct-constructors*))
       (handler-bind ((style-warning (lambda (c) (declare (ignore c)) (setq warnings-p t)))
                      (warning (lambda (c) (declare (ignore c)) (setq warnings-p t failure-p t))))
         (with-open-file (in in-true :direction :input)
@@ -1033,10 +1008,7 @@
                    (kf-info (fr-read-obj fr))
                    (wcode (fr-read-obj fr))
                    (code (fr-read-obj fr)))
-              (if (and (eq (second kf-info) fname)
-                       (every (lambda (key) (= (length key) 3)) (fourth kf-info)))
-                  (setf (gethash fname *jit-key-fast-fns*) kf-info)
-                  (remhash fname *jit-key-fast-fns*))
+              (declare (ignore kf-info))
               (cl-user::%sym-set-fn wsym (cl-user::%alloc-func wcode wsym))
               (cl-user::%sym-set-fn fname (cl-user::%sym-set-val wsym (cl-user::%alloc-func code fname)))
               (when print (format t "~&; ~S~%" fname))))

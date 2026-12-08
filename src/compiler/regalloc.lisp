@@ -48,7 +48,7 @@
       :ash-imm-generic :ash-generic :checked-vector-ref :check-list
       :logand-generic :logior-generic :logxor-generic
       :aref-generic :aref2-generic :aset-generic :checked-char :checked-unbox-char :checked-svset :length-generic
-      :vector-push-extend :vector-push :vector-pop :checked-sym-val :check-array-axis :generic-minmax :mod-generic :require-matrix-number :abs-generic
+      :vector-push-extend :vector-push :vector-pop :checked-sym-val :check-array-axis :generic-minmax :mod-generic :abs-generic
       :div-generic :sqrt-generic :alloc-list-vector :check-slot-type :check-structure :require-structure-match)
      t)
     (otherwise nil)))
@@ -237,7 +237,7 @@
                        (when (/= (aref def-bb vid) bidx1)
                          (let ((g (ensure-global vid)))
                            (declare (type fixnum g))
-                           (push (logior (ash bidx 24) g) upward-uses))))))
+                           (push (cons bidx g) upward-uses))))))
               (loop for insn across (ir-block-insns bb) do
                 (setf (ir-insn-id insn) pos)
                 (let ((op (ir-insn-op insn))
@@ -266,7 +266,7 @@
                             (declare (type fixnum vid prev1))
                             (setf (svref val-vec vid) dst)
                             (when (and (> prev1 0) (/= prev1 bidx1))
-                              (push (logior (ash (- prev1 1) 24) vid) extra-defs))
+                              (push (cons (- prev1 1) vid) extra-defs))
                             (setf (aref def-bb vid) bidx1))))
                       (let ((args (ir-insn-args insn)))
                         (cond
@@ -283,7 +283,7 @@
                             (declare (type fixnum vid prev1))
                             (setf (svref val-vec vid) dst)
                             (when (and (> prev1 0) (/= prev1 bidx1))
-                              (push (logior (ash (- prev1 1) 24) vid) extra-defs))
+                              (push (cons (- prev1 1) vid) extra-defs))
                             (setf (aref def-bb vid) bidx1))))))
                 (incf pos 2)))
             (setf (aref bb-end bidx) (if (> pos (+ 2 (aref bb-start bidx))) pos (+ 2 (aref bb-start bidx))))
@@ -305,7 +305,7 @@
                                (g (ensure-global vid)))
                           (declare (type fixnum vid g))
                           (setf (svref val-vec vid) v)
-                          (push (logior (ash bidx 24) g) phi-out-uses)))))))))))
+                          (push (cons bidx g) phi-out-uses)))))))))))
 
       ;; 2. Backward dataflow fixed-point ONLY over the nglobal cross-block values!
       (let* ((nw (if (> nglobal 0) (ash (+ nglobal 31) -5) 0))
@@ -329,8 +329,8 @@
                     (declare (type fixnum idx))
                     (setf (aref def-set idx) (logior (aref def-set idx) (ash 1 (logand g 31))))))))
             (dolist (ed extra-defs)
-              (let* ((db (ash (the fixnum ed) -24))
-                     (vid (logand (the fixnum ed) #xFFFFFF))
+              (let* ((db (car ed))
+                     (vid (cdr ed))
                      (g1 (aref val-gid vid)))
                 (declare (type fixnum db vid g1))
                 (when (> g1 0)
@@ -340,8 +340,8 @@
                     (setf (aref def-set idx) (logior (aref def-set idx) (ash 1 (logand g 31))))))))
             ;; Populate use-set for upward-exposed uses
             (dolist (u upward-uses)
-              (let* ((bidx (ash (the fixnum u) -24))
-                     (g (logand (the fixnum u) #xFFFFFF))
+              (let* ((bidx (car u))
+                     (g (cdr u))
                      (idx (+ (* bidx nw) (ash g -5))))
                 (declare (type fixnum bidx g idx))
                 (setf (aref use-set idx) (logior (aref use-set idx) (ash 1 (logand g 31))))))
@@ -367,8 +367,8 @@
                     (when pdefs (setf (svref block-phi-defs bidx) pdefs))))))
             ;; Pre-seed live-out with phi-uses
             (dolist (pu phi-out-uses)
-              (let* ((bidx (ash (the fixnum pu) -24))
-                     (g (logand (the fixnum pu) #xFFFFFF))
+              (let* ((bidx (car pu))
+                     (g (cdr pu))
                      (idx (+ (* bidx nw) (ash g -5))))
                 (declare (type fixnum bidx g idx))
                 (setf (aref lo idx) (logior (aref lo idx) (ash 1 (logand g 31))))))
@@ -1180,7 +1180,7 @@
                          (src (cdr pair))
                          (key (phi-edge-key pred succ)))
                     (unless ht
-                      (setf ht (make-hash-table :test 'eql)
+                      (setf ht (make-hash-table :test 'equal)
                             (ir-func-phi-moves fn) ht))
                     (push (cons dst src) (gethash key ht)))))))))
 

@@ -4825,6 +4825,89 @@
     (let ((b (make-array 1 :element-type '(signed-byte 32) :initial-element (1- (ash 1 31)))))
       (check= (signed-array-product a b) (- (ash 1 31) (ash 1 62))))))
 
+(defmacro cache-inner () 1)
+(defmacro cache-outer () '(cache-inner))
+(defun cache-compiler-macro () nil)
+(define-compiler-macro cache-compiler-macro (&environment env)
+  (macroexpand 'cached-value env))
+
+(deftest lexical-expansion-cache
+  (check= (funcall (compile nil '(lambda () (list #1=(cache-outer) (flet ((cache-inner () 2)) #1#)))))
+          '(1 2))
+  (check= (funcall (compile nil '(lambda () (list (symbol-macrolet ((cached-value 3)) #2=(cache-compiler-macro))
+                                                  (symbol-macrolet ((cached-value 4)) #2#)))))
+          '(3 4)))
+
+(defvar *keyword-default-value* 42)
+(defun keyword-defaults (&key (a *keyword-default-value*) (*keyword-default-value* 77 supplied))
+  (list a *keyword-default-value* supplied))
+(defun worker-name-target (&key a) a)
+(defun worker-name-caller () (worker-name-target :a 7))
+(defun |%KF-COMMON-LISP-USER::WORKER-NAME-TARGET| (a) (+ a 100))
+(deftest keyword-binding-order
+  (check= (keyword-defaults) '(42 77 nil))
+  (check= (keyword-defaults :a nil :*keyword-default-value* 6) '(nil 6 t))
+  (check= (worker-name-caller) 7))
+
+(deftest lambda-initializer-capture
+  (check= (funcall (compile nil '(lambda (a &optional (b (lambda () a))) (funcall b))) 5) 5)
+  (check= (funcall (compile nil '(lambda (a &key (b (lambda () a)) &aux (c (lambda () (funcall b))))
+                                   (funcall c))) 6) 6))
+
+(defun binding-pair () (values 8 9))
+(deftest lexical-primary-value
+  (check= (multiple-value-list (let ((x (binding-pair))) x)) '(8))
+  (let ((x (binding-pair)))
+    (check= (multiple-value-bind (a b) x (list a b)) '(8 nil))
+    (dolist (flag '(t nil))
+      (check= (multiple-value-list (if flag x (binding-pair)))
+              (if flag '(8) '(8 9))))))
+(deftest secondary-values-after-variable-reads
+  (flet ((capture (v)
+           (lambda ()
+             (binding-pair)
+             (multiple-value-bind (a b) v (list a b)))))
+    (check= (funcall (capture 3)) '(3 nil)))
+  (binding-pair)
+  (check= (multiple-value-bind (a b) *keyword-default-value* (list a b)) '(42 nil)))
+
+(deftest secondary-values-at-join
+  (dolist (flag '(t nil))
+    (let ((side nil))
+      (multiple-value-bind (a b)
+          (if flag (progn (setq side :left) (binding-pair))
+                   (progn (setq side :right) (values 3 4)))
+        (check= (list a b side) (if flag '(8 9 :left) '(3 4 :right)))))))
+
+(deftest special-binding-values
+  (check= (multiple-value-list (let ((*keyword-default-value* 1)) (truncate 5 2))) '(2 1)))
+
+(deftest adjustable-array-shape
+  (let ((build (compile nil '(lambda (dims) (make-array dims :element-type 'double-float :adjustable t)))))
+    (check= (array-element-type (funcall build '(2 2))) 'double-float))
+  (let ((build (compile nil '(lambda (n fp) (make-array n :adjustable t :fill-pointer fp)))))
+    (check (eq :invalid (handler-case (funcall build 2 3) (error () :invalid))))))
+
+(deftest unary-arithmetic-and-character-types
+  (dolist (op '(+ * logxor logior logand char= char/= char< char<= char> char>=))
+    (let ((fn (compile nil (list 'lambda '(x) (if (member op '(+ * logxor logior logand))
+                                                  (list op 'x) (list op 'x 'x))))))
+      (check (eq :invalid (handler-case (funcall fn :x) (type-error () :invalid)))))))
+
+(deftest float-integer-rounding
+  (let ((fn (compile nil '(lambda (x)
+                            (declare (double-float x))
+                            (list #+col (%dfloat-trunc-fixnum x) #-col (truncate x)
+                                  #+col (%dfloat-floor-fixnum x) #-col (floor x)
+                                  #+col (%dfloat-round-fixnum x) #-col (round x))))))
+    (check= (funcall fn -1.75d0) '(-1 -2 -2))))
+
+#+col
+(deftest large-compiler-edge-ids
+  (flet ((key (a b)
+           (col-comp::phi-edge-key (col-comp::%make-ir-block a nil) (col-comp::%make-ir-block b nil))))
+    (check (not (equal (key 0 #x1000002) (key 1 2))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
