@@ -1431,15 +1431,29 @@
       (%string-equal-full s1 s2)
       (eq (%str-cmp s1 s2 start1 end1 start2 end2 nil) 0)))
 
+(defun %short-string-literal-test (literal var)
+  (let ((n (length literal)) (word 0))
+    (dotimes (i n)
+      (setq word (logior word (ash (char-code (char literal i)) (* 8 i)))))
+    `(and (eq (%hdr-data ,var) ,n)
+          ,(if (zerop n) t
+               `(eq (%fixnum-logand (%raw-u64-ref ,var 0) ,(1- (ash 1 (* 8 n)))) ,word)))))
+
 (setf (compiler-macro-function 'string=)
       (lambda (form env)
         (declare (ignore env))
         (if (= (length form) 3)
-            (let ((a (gensym)) (b (gensym)))
+            (let* ((a (gensym)) (b (gensym))
+                   (literal (find-if (lambda (x) (and (simple-base-string-p x) (< (length x) 8)))
+                                     (cdr form)))
+                   (var (if (eq literal (second form)) b a)))
               `(let* ((,a ,(second form)) (,b ,(third form)))
-                 (block nil
-                   (%full-simple-string-equality ,a ,b nil)
-                   (%string-equal-full ,a ,b))))
+                 ,(if literal
+                      `(if (%otherp-wt ,var 9) ,(%short-string-literal-test literal var)
+                           (%string-equal-full ,a ,b))
+                      `(block nil
+                         (%full-simple-string-equality ,a ,b nil)
+                         (%string-equal-full ,a ,b)))))
             form)))
 
 (defun string/= (s1 s2 &key (start1 0) end1 (start2 0) end2)

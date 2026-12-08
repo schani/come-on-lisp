@@ -551,6 +551,14 @@
            f)))
     (t (%type-error sym 'symbol))))
 
+(defconstant +symbol-macro-function-flag+ 4)
+(defconstant +symbol-special-operator-flag+ 8)
+
+(defun %remove-global-macro (sym)
+  (when *%macro-functions* (remhash sym *%macro-functions*))
+  (unless (null sym)
+    (%sym-set-flags sym (logandc2 (%sym-flags sym) +symbol-macro-function-flag+))))
+
 (defun (setf symbol-function) (fn sym)
   (unless (symbolp sym) (%type-error sym 'symbol))
   (unless (functionp fn) (%type-error fn 'function))
@@ -558,7 +566,7 @@
     (error 'simple-program-error
            :format-control "Cannot set symbol-function of NIL"
            :format-arguments nil))
-  (when *%macro-functions* (remhash sym *%macro-functions*))
+  (%remove-global-macro sym)
   (%sym-set-fn sym fn))
 
 (defun %valid-function-name-p (name)
@@ -574,13 +582,15 @@
 (defvar *%setf-compiler-macros* nil)
 (defvar *%symbol-macros* nil)
 
+(defmacro %symbol-fboundp (sym)
+  `(and ,sym (or (not (%unboundp (%sym-fn ,sym)))
+                 (not (zerop (logand (%sym-flags ,sym)
+                                     (logior +symbol-macro-function-flag+ +symbol-special-operator-flag+)))))))
+
 (defun fboundp (name)
   (cond
     ((null name) nil)
-    ((symbolp name)
-     (or (not (%unboundp (%sym-fn name)))
-         (and *%macro-functions* (not (null (gethash name *%macro-functions*))))
-         (special-operator-p name)))
+    ((symbolp name) (%symbol-fboundp name))
     ((%valid-function-name-p name)
      (not (%unboundp (%sym-setf-fn (car (cdr name))))))
     (t (%type-error name '(or symbol (cons (eql setf) (cons symbol null)))))))
@@ -608,7 +618,7 @@
     ((symbolp name)
      (unless (null name)
        (%sym-set-fn name (%make-unbound))
-       (when *%macro-functions* (remhash name *%macro-functions*)))
+       (%remove-global-macro name))
      name)
     ((%valid-function-name-p name)
      (%sym-set-setf-fn (car (cdr name)) (%make-unbound))
@@ -979,9 +989,11 @@
 (defun (setf macro-function) (fn sym &optional env)
   (declare (ignore env))
   (if (null fn)
-      (remhash sym *%macro-functions*)
+      (%remove-global-macro sym)
       (progn
-        (unless (null sym) (%sym-set-fn sym (%make-unbound)))
+        (unless (null sym)
+          (%sym-set-fn sym (%make-unbound))
+          (%sym-set-flags sym (logior (%sym-flags sym) +symbol-macro-function-flag+)))
         (setf (gethash sym *%macro-functions*) fn)))
   fn)
 
@@ -1042,12 +1054,17 @@
   (setf (gethash sym *%symbol-macros*) (cons expansion nil))
   sym)
 
+(defconstant +special-operators+
+  '(block catch eval-when flet function go if labels let let* load-time-value locally
+    macrolet multiple-value-call multiple-value-prog1 progn progv quote return-from setq
+    symbol-macrolet tagbody the throw unwind-protect))
+
+(dolist (sym +special-operators+)
+  (%sym-set-flags sym (logior (%sym-flags sym) +symbol-special-operator-flag+)))
+
 (defun special-operator-p (sym)
   (unless (symbolp sym) (%type-error sym 'symbol))
-  (not (null (member sym '(block catch eval-when flet function go if labels let let*
-                           load-time-value locally macrolet multiple-value-call
-                           multiple-value-prog1 progn progv quote return-from setq
-                           symbol-macrolet tagbody the throw unwind-protect)))))
+  (not (null (member sym +special-operators+))))
 
 (defun macroexpand-1 (form &optional env)
   (cond
@@ -1100,15 +1117,31 @@
                        (constantp literal)
                        form))
                   (special-operator-p (if (and quoted (symbolp literal)) (special-operator-p literal) form))
-                  ((fboundp symbol-function)
+                  (fboundp
+                   (let ((name (gensym)))
+                     `(let ((,name ,arg))
+                        (if (symbolp ,name)
+                            (%symbol-fboundp ,name)
+                            (locally (declare (notinline fboundp)) (fboundp ,name))))))
+                  (symbol-function
                    (if (and quoted literal (symbolp literal))
                        `(let ((f (%sym-fn ,arg)))
                           (if (%unboundp f)
                               (locally (declare (notinline fboundp symbol-function)) ,form)
-                              ,(if (eq (car form) 'fboundp) t 'f)))
+                              f))
                        form))
                   (otherwise form))
                 form)))))
+
+(setf (compiler-macro-function 'symbol-name)
+      (lambda (form env)
+        (declare (ignore env))
+        (if (= (length form) 2)
+            (let ((sym (gensym)))
+              `(let ((,sym ,(second form)))
+                 (cond ((null ,sym) "NIL") ((symbolp ,sym) (%sym-name ,sym))
+                       (t (%type-error ,sym 'symbol)))))
+            form)))
 
 (defun proclaim (decl-spec)
   (unless (and (consp decl-spec) (symbolp (car decl-spec)) (list-length decl-spec))
