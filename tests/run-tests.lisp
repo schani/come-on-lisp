@@ -2364,6 +2364,17 @@
     (check= (string-greaterp wide #\a) 1)
     (check (null (string-not-lessp "ab" wide)))))
 
+(deftest equal-cons-hash-growth
+  (let ((ht (make-hash-table :test 'equal)))
+    (dolist (i (list most-negative-fixnum -1 0 most-positive-fixnum))
+      (setf (gethash (cons i i) ht) i))
+    (dotimes (i 1000) (setf (gethash (list i) ht) i))
+    (dolist (i (list most-negative-fixnum -1 0 most-positive-fixnum))
+      (check= (gethash (cons i i) ht) i)
+      (check (remhash (cons i i) ht))
+      (check (null (gethash (cons i i) ht))))
+    (check= (hash-table-count ht) 1000)))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

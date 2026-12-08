@@ -378,6 +378,22 @@
     (%obj-set ht 7 (if (and (not weak) (eq (%obj-ref ht 0) 'eq)) (%gc-count) -1))
     ht))
 
+(defmacro %ht-fixnum-hash (key)
+  (let ((x (gensym)))
+    `(let ((,x ,key))
+       (declare (fixnum ,x))
+       (%fixnum-logxor
+        (%fixnum-logxor ,x (%fixnum-ash ,x -16))
+        (%fixnum-logxor (%fixnum-ash ,x -32) (%fixnum-ash ,x -48))))))
+
+(defmacro %ht-cons-hash (key)
+  (let ((a (gensym)) (d (gensym)))
+    `(let ((,a (%car ,key)) (,d (%cdr ,key)))
+       (if (and (%fixnump ,a) (%fixnump ,d))
+           (+ (%fixnum-logand (%fixnum-mul (%ht-fixnum-hash ,a) 2654435761) #x1fffffffffffffff)
+              (%fixnum-logand (%ht-fixnum-hash ,d) #x1fffffffffffffff))
+           (%sxhash-depth ,key 6)))))
+
 (defun %ht-hash (test key)
   (declare (optimize (speed 3) (safety 0)))
   (when (%otherp key)
@@ -393,9 +409,9 @@
         (case tag
           (4 (return-from %ht-hash (%hash-double-bits key)))
           (5 (return-from %ht-hash (%hash-bignum key)))))))
-  (if (eq test 'equalp)
-      (%equalp-hash key 6)
-      (%sxhash-depth key 6)))
+  (cond ((eq test 'equalp) (%equalp-hash key 6))
+        ((and (eq test 'equal) (consp key)) (%ht-cons-hash key))
+        (t (%sxhash-depth key 6))))
 
 (defmacro %ht-bstrings-p (a b)
   `(and (%otherp ,a) (%otherp ,b)
@@ -638,14 +654,6 @@
        (incf index)
        (go next))))
 
-(defmacro %ht-fixnum-hash (key)
-  (let ((x (gensym)))
-    `(let ((,x ,key))
-       (declare (fixnum ,x))
-       (%fixnum-logxor
-        (%fixnum-logxor ,x (%fixnum-ash ,x -16))
-        (%fixnum-logxor (%fixnum-ash ,x -32) (%fixnum-ash ,x -48))))))
-
 (defun %ht-rehash (ht new-cap)
   (declare (optimize (speed 3) (safety 0)) (fixnum new-cap))
   (let* ((test (%obj-ref ht 0))
@@ -772,7 +780,7 @@
 (%define-ht-equal-probe %ht-probe-equal-bstring (%hash-base-bytes key)
   (if (%otherp-wt k 9) (%simple-string-data-equal key k 9) (equal key k)))
 
-(%define-ht-equal-probe %ht-probe-equal-cons (%sxhash-depth key 6)
+(%define-ht-equal-probe %ht-probe-equal-cons (%ht-cons-hash key)
   (and (consp k) (%ht-equal-cons key k)))
 
 (defmacro %ht-fast-equal-key-p (key)
@@ -932,7 +940,8 @@
 
 (defun %ht-set-grow (val key ht cap)
   (declare (optimize (speed 3) (safety 0)) (fixnum cap))
-  (%ht-rehash ht (if (< (* 2 (the fixnum (%obj-ref ht 1))) cap) cap (* cap 2)))
+  ;; Grow when a same-size rehash would soon have to copy these live keys again.
+  (%ht-rehash ht (if (< (* 3 (the fixnum (%obj-ref ht 1))) cap) cap (* cap 2)))
   (col::%ht-set val key ht))
 
 (defun %ht-set-equal-key (val key ht)
