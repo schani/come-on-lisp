@@ -1525,6 +1525,12 @@
         (setf (t-shared-state old) 17)
         (check= (read-state new) 11)))))
 
+(deftest clos-polymorphic-writer
+  (let ((a (make-instance 't-left)) (b (make-instance 't-right)))
+    (loop for object in (list a b b a)
+          for value from 1 do (check= (setf (t-id object) value) value))
+    (check= (list (slot-value a 'id) (slot-value b 'id)) '(4 3))))
+
 (defgeneric t-cache-builtin (object))
 (defmethod t-cache-builtin ((object vector)) :vector)
 (defmethod t-cache-builtin (object) :other)
