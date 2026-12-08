@@ -539,6 +539,10 @@
            (shape (cond ((or (null dims) (integerp dims)) dims)
                         ((and (consp dims) (eq (car dims) 'quote)) (second dims))
                         (t :dynamic))))
+      ;; The frontend already lowers the ordinary displaced-vector constructor.
+      (when (and (integerp shape) (member :displaced-to seen)
+                 (subsetp seen '(:displaced-to :displaced-index-offset)))
+        (return-from %specialize-array-constructor form))
       (cond
         ((and (member :displaced-to seen)
               (or integer-type (member et '(t bit character base-char single-float double-float)))
