@@ -6067,6 +6067,13 @@
     (dolist (x (list nil :symbol (list 3) #\A "abc" #(1 2) #'car))
       (check (null (numberp x))))))
 
+(deftest constant-divisor-remainders
+  (dolist (d (list 3 -3 5 7 10 257 65535 most-positive-fixnum (- most-positive-fixnum)))
+    (let ((f (compile nil `(lambda (n) (declare (type fixnum n)) (values (rem n ,d))))))
+      (dolist (n (list most-negative-fixnum (1+ most-negative-fixnum) -65535 -1 0 1
+                       d (- d) 65535 (1- most-positive-fixnum) most-positive-fixnum))
+        (check= (funcall f n) (nth-value 1 (truncate n d)))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

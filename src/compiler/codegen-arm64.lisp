@@ -1811,8 +1811,15 @@ must materialize (x0=val, x6=1) before branching."
        (let ((ra (val-gp-reg ctx (first args) 14))
              (rb (val-gp-reg ctx (second args) +reg-tmp1+))
              (rd (dst-gp-reg dst +reg-tmp0+)))
-         ;; rem = a - (a / b) * b
-         (emit-sdiv buf +reg-tmp0+ ra rb)
+         (if aux
+             ;; For a non-power-of-two divisor d, m = ceil(2^(64+s)/d)
+             ;; fits a signed word. |a| <= 2^62 and d < 2^(s+2), so the
+             ;; reciprocal error is below 1/d. Correct the floor for a < 0.
+             (let ((magic (val-gp-reg ctx (third args) +reg-tmp0+)))
+               (emit-smulh buf +reg-tmp0+ ra magic)
+               (unless (zerop aux) (emit-asr-imm buf +reg-tmp0+ +reg-tmp0+ aux))
+               (emit-add-shifted buf +reg-tmp0+ +reg-tmp0+ ra 1 63))
+             (emit-sdiv buf +reg-tmp0+ ra rb))
          (emit-msub buf rd +reg-tmp0+ rb ra)
          (store-gp-dst ctx dst rd)))
       (:imod
