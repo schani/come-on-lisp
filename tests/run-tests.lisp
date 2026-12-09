@@ -645,6 +645,26 @@
   (check= (ldb (byte 4 4) #xAB) #xA)
   (check= (dpb #x5 (byte 4 4) #xAB) #x5B))
 
+(deftest bignum-gcd-euclidean-reference
+  (flet ((reference (a b)
+           (setf a (abs a) b (abs b))
+           (loop until (zerop b) do (psetq a b b (rem a b)))
+           a))
+    (dolist (bits '(63 64 65 95 96 127 128 129 191 257 1023 4032 4096 4160 32768))
+      (let* ((p (ash 1 bits)) (scale (1+ (ash 1 (floor bits 2)))))
+        (dolist (pair (list (list (1- p) (1+ p)) (list p (- p 1)) (list p p)
+                            (list (* 89 scale) (* 55 scale)) (list (* 257 p) 0)))
+          (destructuring-bind (a b) pair
+            (let ((g (reference a b)))
+              (check= (gcd a b) g)
+              (check= (gcd (- b) a) g)
+              (check= (gcd (- a) (- b)) g))))))
+    (let ((a 1) (b 1))
+      (dotimes (i 500)
+        (psetq a b b (+ a b))
+        (when (zerop (mod i 7))
+          (check= (gcd (* a 35) (* b 35)) (reference (* a 35) (* b 35))))))))
+
 (deftest numbers-gcd-and-ratio-cancellation
   (let* ((factor (ash (+ (ash 1 137) 17) 71))
          (a (* factor (+ (ash 1 263) 7)))
