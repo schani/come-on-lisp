@@ -72,6 +72,37 @@ Fresh COL builds alternating at each of 314 Maxima source files took 6.054 → 5
 
 In three workload-interleaved CPU runs, geometric mean COL speed relative to the original build was 1.013× on the classic suite, 0.995× on cl-bench and 1.018× on shootout. Relative to SBCL it was 1.530×, 1.736× and 1.553× respectively. Repeats of apparent outliers (including typed Fibonacci, TAK, spectral norm and pidigits) gave paired old/new ratios from 0.99× to 1.02× across two independent process pairs and 20 repetitions.
 
+## Call, allocation and nursery changes
+
+At `1704340`, three file-interleaved trials gave **1.083× → 1.188× SBCL** against parent `6059375`. The target was 1.30×. The table sums the median for each of 88 files. The five integration and limit files took 14.08 → 12.91 CPU seconds. The five multiprecision files took 8.20 → 7.78.
+
+| Maxima | Baseline COL | Revised COL | SBCL |
+|---|---:|---:|---:|
+| CPU seconds | 33.583 | 30.608 | 36.366 |
+| Retired instructions (billions) | 537.1 | 494.5 | 474.6 |
+| Allocated GB | 34.35 | 32.07 | 29.24 |
+| Collections | 1903 | 304 | 545 |
+| Peak physical footprint (MiB) | 412 | 316 | 148 |
+
+Allocation samples identified rest lists in binary `APPEND` and `NCONC`, digit lists in `GENSYM`, and intermediate bignums. Variable-arity frames now save register arguments in pairs and trace only supplied arguments. Small leaf functions can keep their constant pool in a caller-saved register. Ordinary named calls still read the current function cell and validate arity. COL's `ALIKE1` shrank from 5,132 to 5,072 bytes and `GETL` from 984 to 976, including cold paths. SBCL emits 1,516 and 412 bytes. An arity-specific entry experiment cut instructions but left CPU time at 38.47 versus 38.49 seconds, and slowed typed Fibonacci.
+
+Each row compares two builds interleaved across all 88 files in one trial. These CPU deltas are sensitive to concurrent load. The guarded-return and decimal-string experiments used the same provisional nursery policy. The last row holds the compiled Maxima files and Lisp core fixed.
+
+| Change | Δ CPU seconds | Δ retired instructions (billions) |
+|---|---:|---:|
+| Argument saves | +0.13 | -2.65 |
+| Binary APPEND and NCONC | -0.66 | -2.79 |
+| Call and leaf code generation | -0.27 | -8.00 |
+| Ceiling shifts | -0.83 | -4.86 |
+| List and plist scans | +0.10 | -0.86 |
+| Guarded single-value returns | +0.32 | +0.73 |
+| Decimal fixnum strings | -0.57 | -0.85 |
+| Nursery sizing | -1.80 | -18.82 |
+
+Across three file-interleaved pairs, compiling 314 Maxima files took 4.211 → 3.908 CPU seconds. Across seven workload-interleaved trials, SBCL/COL CPU ratios went from 1.508× to 1.544× on classic, held at 1.557× on cl-bench, and fell from 1.481× to 1.471× on shootout. Each suite uses the geometric mean of its workloads’ median paired ratios. An earlier seven-trial run gave 1.514× → 1.545×, 1.543× → 1.559× and 1.401× → 1.420×. Pidigits improved 3.1% in 40 paired repeats. In 20 further post-restart pairs, Boyer took 0.9% longer, fannkuch 3.3%, and k-nucleotide and binary-trees (16) 4.3% each.
+
+During rapidly rising host load before a restart, one full paired trial gave COL 76.41 → 82.55 CPU seconds against SBCL's 78.58, despite a drop from 534.5B to 494.9B instructions. The table uses the complete three-trial rerun after restart. Raw timings, disassemblies and counters are in `~/Work/maxima-src/call-profile.kj4p080v/`.
+
 ## Per-file baseline
 
 Run `python3 benchmarks/maxima/time-files.py /path/to/run.XXXXXX > files.csv` against a matching COL build and Maxima source trees from `run.sh`. One loaded process per Lisp keeps the default suite order and state. The driver alternates Lisps at every file boundary and reverses the lead on the second of three repetitions. Waiting at the boundary is outside each file's timer. Raw timings, profiles and hardware counts for this machine are in `~/Work/maxima-src/run.mMZwoZ/profile/`.
