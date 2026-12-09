@@ -41,7 +41,7 @@
 
 #+col
 (defstruct jit-template
-  name args expression speed safety debug unit slot)
+  name args expression bindings speed safety debug unit slot)
 
 #+col
 (defun jit-template-literal-p (x)
@@ -60,7 +60,8 @@
                (eql *compile-safety* (jit-template-safety plan))
                (eql *compile-debug* (jit-template-debug plan))
                (consp forms) (null (cdr forms))
-               (not (some #'cl-user::%interp-special-p ll)))
+               (not (some (lambda (v) (or (constantp v) (cl-user::%interp-special-p v)))
+                          (jit-template-bindings plan))))
       (labels ((match (pattern x)
                  (cond ((atom pattern) (eq pattern x))
                        ((and (eq (car pattern) 'cl-user::%svref)
@@ -85,16 +86,42 @@
   ;; After a second matching definition, share its instructions across pools.
   (declare (optimize (speed 3)))
   (unless (and (consp forms) (null (cdr forms)) (consp (car forms))
-               (listp ll) (not *fasl-ltv-collector*) (eq *macroexpand-hook* #'funcall)
-               (every (lambda (x) (and (cl-user::%plain-binding-name-p x)
-                                       (not (cl-user::%interp-special-p x)))) ll))
+               (listp ll) (not *fasl-ltv-collector*) (eq *macroexpand-hook* #'funcall))
     (return-from jit-prepare-template nil))
-  (let ((count 0) (nodes 0))
-    (labels ((walk (x)
+  (let ((count 0) (nodes 0) (scope nil) (bindings nil))
+    (labels ((bind (v)
+               (unless (and (cl-user::%plain-binding-name-p v) (not (cl-user::%interp-special-p v)))
+                 (return-from jit-prepare-template nil))
+               (push v scope)
+               (pushnew v bindings))
+             (bind-list (items nested)
+               ;; Initializers may refer to earlier parameters. Other expressions
+               ;; must go through ordinary compilation on each call.
+               (let ((mode nil))
+                 (loop while (consp items) do
+                   (when (> (incf nodes) 32) (return-from jit-prepare-template nil))
+                   (let ((v (pop items)))
+                     (cond ((member v lambda-list-keywords) (setf mode v))
+                           ((and nested (not mode) (listp v)) (bind-list v t))
+                           ((atom v) (bind v))
+                           ((and (member mode '(&key &optional &aux))
+                                 (consp (cdr v)) (null (cddr v))
+                                 (or (member (second v) scope) (member (second v) '(nil t))
+                                     (keywordp (second v))))
+                            (bind (first v)))
+                           (t (return-from jit-prepare-template nil)))))
+                 (when items (bind items))))
+             (walk (x)
                (when (> (incf nodes) 32) (return-from jit-prepare-template nil))
-               (cond ((member x ll) x)
+               (cond ((member x scope) x)
                      ((jit-template-literal-p x)
                       (prog1 `(cl-user::%svref (load-time-value :jit-literals) ,count) (incf count)))
+                     ((and (consp x) (eq (car x) 'destructuring-bind) (consp (cddr x)))
+                      (let ((outer scope) (input (walk (third x))))
+                        (bind-list (second x) t)
+                        (prog1 (list* 'destructuring-bind (copy-tree (second x)) input
+                                      (mapcar #'walk (cdddr x)))
+                          (setf scope outer))))
                      ((and (consp x) (eq (car x) 'block) (consp (cdr x)) (symbolp (second x)))
                       (list* 'block (second x) (mapcar #'walk (cddr x))))
                      ((and (consp x) (symbolp (car x))
@@ -104,6 +131,7 @@
                                     (not (special-operator-p (car x))))))
                       (cons (car x) (mapcar #'walk (cdr x))))
                      (t (return-from jit-prepare-template nil)))))
+      (bind-list ll nil)
       (let ((expr (walk (car forms))) (last *last-jit-template*))
         (unless (and last (eq name (jit-template-name last)) (equal ll (jit-template-args last))
                      (eql *compile-speed* (jit-template-speed last))
@@ -111,7 +139,7 @@
                      (eql *compile-debug* (jit-template-debug last))
                      (equal expr (jit-template-expression last)))
           (setf *last-jit-template*
-                (make-jit-template :name name :args (copy-list ll) :expression expr
+                (make-jit-template :name name :args (copy-tree ll) :expression expr :bindings bindings
                                    :speed *compile-speed* :safety *compile-safety* :debug *compile-debug*))
           (return-from jit-prepare-template nil))
         (let* ((marker (make-fasl-ltv))

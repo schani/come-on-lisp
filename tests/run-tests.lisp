@@ -3657,6 +3657,20 @@
                                'function) (+ i 2)) (+ i 2)))
     (check= *print-base* 10)))
 
+(deftest compile-lambda-binding-templates
+  (dotimes (i 4)
+    (let ((f (compile nil `(lambda (x &optional (y x) &key (k y))
+                             (destructuring-bind ((x . z) &key a) x
+                               (values x z a y k ,i))))))
+      (check= (multiple-value-list (funcall f '((1 . 2) :a 3) 7)) (list 1 2 3 7 7 i))
+      (check (handler-case (progn (funcall f '((1 . 2) :bad 3)) nil) (program-error () t)))))
+  (let ((*gensym-counter* 0))
+    (dotimes (i 4)
+      (let ((f (compile nil '(lambda (&key (x (incf *gensym-counter*))) x))))
+        (let ((before *gensym-counter*))
+          (check= (funcall f) (1+ before))
+          (check= (funcall f :x :supplied) :supplied))))))
+
 (deftest concatenate-specialized-vector-storage
   (dolist (type '((unsigned-byte 8) (signed-byte 16) fixnum double-float))
     (let* ((data (if (eq type 'double-float) '(1d0 2d0 3d0 4d0) '(1 2 3 4)))
