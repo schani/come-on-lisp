@@ -39,6 +39,8 @@ Each figure is the geometric mean of COL's speed relative to SBCL, so 100% means
 
 ⁴ Excluding `seq/subseq-concatenate-100k` and `str/string-upcase-100k`, where SBCL skips most of the measured work.
 
+Against compiled GNU CLISP 2.49.92, COL is faster on all 1,223 benchmarks CLISP can run (slowest: 106%, bignum `isqrt`); see [`benchmarks/clisp/`](benchmarks/clisp/README.md).
+
 The adversarial rounds are micro-benchmarks written specifically to find operations where COL loses to SBCL; each round's losses were then fixed. Run one with `--load benchmarks/adversarial-rounds/round3.lisp`; `--eval '(defvar *adv-only* "hash3/")'` before it selects benchmarks by name.
 
 ## Building
