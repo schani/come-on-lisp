@@ -193,19 +193,26 @@
   (let* ((nvars (ir-func-next-var-id fn))
          (nb-id (ir-func-next-block-id fn))
          (def-blocks (make-array nvars :initial-element nil))
-         (phi-var-map nil) ; lazy eq ht: phi-insn -> var-id
+         (last-store (make-array nvars :initial-element nil))
+         (live-in (make-array nvars :initial-element nil))
+         (block-phis nil) ; block id -> ((variable id . phi) ...)
          (in-wl-ep nil)
          (has-phi-ep nil))
-    (declare (type fixnum nvars nb-id) (type simple-vector def-blocks))
+    (declare (type fixnum nvars nb-id) (type simple-vector def-blocks last-store live-in))
     ;; Collect def blocks for each var-id (:var-set and :unwind-push) in ONE scan!
     (loop for bb across (ir-func-blocks fn) do
       (loop for insn across (ir-block-insns bb) do
         (let ((op (ir-insn-op insn)))
           (cond
+            ((member op '(:var-get :lexical-get :single-value-get))
+             (let ((vid (ir-insn-aux insn)))
+               (unless (eq bb (svref last-store vid))
+                 (setf (svref live-in vid) t))))
             ((eq op :var-set)
              (let* ((vid (ir-insn-aux insn))
                     (cur (svref def-blocks vid)))
                (declare (type fixnum vid))
+               (setf (svref last-store vid) bb)
                (unless (and cur (or (eq (car cur) bb)
                                     (dolist (x (cdr cur) nil)
                                       (when (eq x bb) (return t)))))
@@ -223,7 +230,7 @@
     ;; Insert phi nodes at iterated dominance frontiers (zero hash tables via epoch arrays!)
     (dotimes (vid nvars)
       (let ((dbs (svref def-blocks vid)))
-        (when (and dbs
+        (when (and (svref live-in vid) dbs
                    (dolist (d dbs nil)
                      (when (ir-block-df d) (return t))))
           (unless in-wl-ep
@@ -245,14 +252,20 @@
                       (setf (aref has-phi-ep yid) stamp)
                       (let* ((dst (ir-new-val fn :rep :tagged :type :top))
                              (phi (%make-ir-insn :phi dst nil nil y)))
-                        (unless phi-var-map
-                          (setf phi-var-map (make-hash-table :test 'eq)))
-                        (setf (ir-val-def dst) phi
-                              (gethash phi phi-var-map) vid)
-                        (ir-insert-at-front y phi))
+                        (unless block-phis
+                          (setf block-phis (make-array nb-id :initial-element nil)))
+                        (setf (ir-val-def dst) phi)
+                        (push (cons vid phi) (svref block-phis yid)))
                       (unless (= (aref in-wl-ep yid) stamp)
                         (setf (aref in-wl-ep yid) stamp)
                         (push y worklist)))))))))))
+    (when block-phis
+      (loop for bb across (ir-func-blocks fn)
+            for phis = (svref block-phis (ir-block-id bb)) when phis do
+        (let* ((insns (ir-block-insns bb)) (n (length insns)) (count (length phis)))
+          (dotimes (i count) (vector-push-extend nil insns))
+          (replace insns insns :start1 count :end2 n)
+          (loop for pair in phis for i from 0 do (setf (aref insns i) (cdr pair))))))
     ;; Rename variables via DFS over dominator tree!
     (let ((stacks (make-array nvars :initial-element nil))
           (repl (make-array (ir-func-next-val-id fn) :initial-element nil))
@@ -273,14 +286,13 @@
                    (if st (car st) nil-val)))
                (rename (bb)
                  (let ((pushed-vids nil))
+                   (when block-phis
+                     (dolist (pair (svref block-phis (ir-block-id bb)))
+                       (push (ir-insn-dst (cdr pair)) (svref stacks (car pair)))
+                       (push (car pair) pushed-vids)))
                    (loop for insn across (ir-block-insns bb) do
                      (let ((op (ir-insn-op insn)))
                        (cond
-                         ((and phi-var-map (eq op :phi))
-                          (let ((vid (gethash insn phi-var-map)))
-                            (when vid
-                              (push (ir-insn-dst insn) (svref stacks vid))
-                              (push vid pushed-vids))))
                          ((eq op :var-set)
                           (let ((vid (ir-insn-aux insn))
                                 (val (first (ir-insn-args insn))))
@@ -302,14 +314,10 @@
                                     (setf (svref repl (ir-val-id dst)) val
                                           has-repl t))
                                   (setf (ir-insn-dead-p insn) t))))))))
-                   ;; Fill phi operands in successors (only when phis exist, stop at first non-phi!)
-                   (when phi-var-map
+                   (when block-phis
                      (dolist (succ (ir-block-succs bb))
-                       (loop for insn across (ir-block-insns succ)
-                             while (eq (ir-insn-op insn) :phi) do
-                               (let ((vid (gethash insn phi-var-map)))
-                                 (when vid
-                                   (push (cons bb (cur-val vid)) (ir-insn-aux insn)))))))
+                       (dolist (pair (svref block-phis (ir-block-id succ)))
+                         (push (cons bb (cur-val (car pair))) (ir-insn-aux (cdr pair))))))
                    ;; Recurse into dominator children
                    (dolist (child (ir-block-dom-children bb))
                      (rename child))
@@ -321,7 +329,7 @@
           (ir-apply-replacements fn repl))))
     ;; Compact blocks and eliminate trivial phis (only if phis were placed!)
     (loop for bb across (ir-func-blocks fn) do (ir-compact-block bb))
-    (when phi-var-map
+    (when block-phis
       (ir-eliminate-trivial-phis fn)))
   fn)
 
@@ -3842,66 +3850,60 @@
   "Mark-and-sweep ADCE: eliminates dead cyclic :phi webs and all dead pure
    instructions (including dead :box-f64 / :box-fixnum / :const-* / :mv-ref)."
   (declare (optimize (speed 3) (safety 0)))
-  (let ((blocks (ir-func-blocks fn))
-        (ninsns 0))
-    (declare (type fixnum ninsns))
-    ;; Assign dense IDs 0..ninsns-1 to all non-dead instructions
-    (loop for bb across blocks do
-      (loop for insn across (ir-block-insns bb) do
-        (unless (ir-insn-dead-p insn)
-          (setf (ir-insn-id insn) ninsns)
-          (incf ninsns))))
-    (when (= ninsns 0)
-      (return-from ir-dce nil))
-    (let ((live (make-array ninsns :element-type '(unsigned-byte 8) :initial-element 0))
-          (wl nil))
-      (declare (type (simple-array (unsigned-byte 8) (*)) live))
-      (labels ((mark (insn)
-                 (when (and insn (not (ir-insn-dead-p insn)))
-                   (let ((id (ir-insn-id insn)))
-                     (declare (type fixnum id))
-                     (when (= (aref live id) 0)
-                       (setf (aref live id) 1)
-                       (push insn wl))))))
-        ;; Seed roots: all side-effecting instructions and terminators (dst=nil or non-pure)
-        (loop for bb across blocks do
-          (loop for insn across (ir-block-insns bb) do
-            (when (and (not (ir-insn-dead-p insn))
-                       (or (null (ir-insn-dst insn))
-                           (and (not (ir-insn-pure-p (ir-insn-op insn)))
-                                (not (mixed-extremum-p (ir-insn-dst insn)))
-                                (not (and (eq (ir-insn-op insn) :mul-generic)
-                                          (eq (ir-insn-aux insn) :exact-complex-operands)))
-                                (not (and (eq (ir-insn-op insn) :div-generic)
-                                          (eq (ir-insn-aux insn) :exact-double-operands))))))
-              (mark insn))))
-        ;; Propagate liveness backwards through operands
-        (loop while wl do
-          (let* ((insn (pop wl))
-                 (op (ir-insn-op insn)))
-            (cond
-              ((eq op :phi)
-               (dolist (pair (ir-insn-aux insn))
-                 (let ((v (cdr pair)))
-                   (when v (mark (ir-val-def v))))))
-              ((or (eq op :call-sym) (eq op :tail-call-sym))
-               ;; First arg (sym-v) is unused by codegen (uses aux symbol directly)
-               (dolist (a (cdr (ir-insn-args insn)))
-                 (when a (mark (ir-val-def a)))))
-              (t
-               (dolist (a (ir-insn-args insn))
-                 (when a (mark (ir-val-def a))))))))
-        ;; Sweep unmarked instructions
-        (loop for bb across blocks do
-          (loop for insn across (ir-block-insns bb) do
-            (when (and (not (ir-insn-dead-p insn))
-                       (= (aref live (ir-insn-id insn)) 0))
-              (if (member (ir-insn-op insn) '(:mv-save-all :mv-restore-all))
-                  ;; Retain the boundary between an earlier call and a single-value use.
-                  (setf (ir-insn-op insn) :discard-values (ir-insn-args insn) nil
-                        (ir-insn-aux insn) nil (ir-insn-dst insn) nil)
-                  (setf (ir-insn-dead-p insn) t))))
-          (ir-compact-block bb))))))
+  ;; Register allocation assigns instruction positions after optimization.
+  ;; Use the ID slot as a mark bit until then.
+  (let* ((blocks (ir-func-blocks fn))
+         (work (make-array (loop for bb across blocks sum (length (ir-block-insns bb)))))
+         (top 0))
+    (declare (simple-vector work) (fixnum top))
+    (labels ((mark (insn)
+               (when (and insn (not (ir-insn-dead-p insn)) (zerop (ir-insn-id insn)))
+                 (setf (ir-insn-id insn) 1)
+                 (setf (svref work top) insn)
+                 (incf top))))
+      (loop for bb across blocks do
+        (loop for insn across (ir-block-insns bb) do
+          (setf (ir-insn-id insn) 0)
+          (when (or (null (ir-insn-dst insn))
+                    (and (not (ir-insn-pure-p (ir-insn-op insn)))
+                         (not (mixed-extremum-p (ir-insn-dst insn)))
+                         (not (and (eq (ir-insn-op insn) :mul-generic)
+                                   (eq (ir-insn-aux insn) :exact-complex-operands)))
+                         (not (and (eq (ir-insn-op insn) :div-generic)
+                                   (eq (ir-insn-aux insn) :exact-double-operands)))))
+            (mark insn))))
+      ;; Propagate liveness backwards through operands
+      (loop while (plusp top) do
+        (let* ((insn (svref work (decf top)))
+               (op (ir-insn-op insn)))
+          (cond
+            ((eq op :phi)
+             (dolist (pair (ir-insn-aux insn))
+               (let ((v (cdr pair)))
+                 (when v (mark (ir-val-def v))))))
+            ((or (eq op :call-sym) (eq op :tail-call-sym))
+             ;; First arg (sym-v) is unused by codegen (uses aux symbol directly)
+             (dolist (a (cdr (ir-insn-args insn)))
+               (when a (mark (ir-val-def a)))))
+            (t
+             (dolist (a (ir-insn-args insn))
+               (when a (mark (ir-val-def a))))))))
+      ;; Sweep unmarked instructions
+      (loop for bb across blocks do
+        (let* ((insns (ir-block-insns bb)) (kept 0))
+          (declare (fixnum kept))
+          (loop for insn across insns for i of-type fixnum from 0 do
+            (unless (ir-insn-dead-p insn)
+              (when (zerop (ir-insn-id insn))
+                (if (member (ir-insn-op insn) '(:mv-save-all :mv-restore-all))
+                    ;; Preserve the single-value boundary after an earlier call.
+                    (setf (ir-insn-op insn) :discard-values (ir-insn-args insn) nil
+                          (ir-insn-aux insn) nil (ir-insn-dst insn) nil)
+                    (setf (ir-insn-dead-p insn) t)))
+              (unless (ir-insn-dead-p insn)
+                (unless (= kept i) (setf (aref insns kept) insn))
+                (incf kept))))
+          (unless (= kept (length insns)) (setf (fill-pointer insns) kept)))))))
 
 ;;; ============================================================================
 ;;; Pass 7c: Single-Value Call Specialization (e.g. 2-arg TRUNCATE -> %TRUNCATE2-Q)

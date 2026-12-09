@@ -5699,6 +5699,21 @@
       (fmakunbound name))))
 
 #+col
+(deftest register-liveness-at-instruction-boundaries
+  (let ((intervals (loop for (start end) in '((0 20) (1 3) (3 5) (3 7) (8 9))
+                         collect (col-comp::make-live-interval :start start :end end))))
+    (dolist (strict '(nil t))
+      (let ((pending intervals) (active nil))
+        (dotimes (p 21)
+          (multiple-value-setq (pending active)
+            (col-comp::advance-live-intervals pending active p (if strict (1+ p) p)))
+          (dolist (iv intervals)
+            (check (eq (not (null (member iv active)))
+                       (and (< (col-comp::live-interval-start iv) p)
+                            (if strict (< p (col-comp::live-interval-end iv))
+                                (<= p (col-comp::live-interval-end iv))))))))))))
+
+#+col
 (deftest genesis-compound-literals
   (let* ((img (col-comp::make-genesis-image))
          (cell (list :a)) (vec (vector cell cell))
