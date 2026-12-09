@@ -1345,6 +1345,19 @@
     (check (eq view (nreverse view)))
     (check= (coerce base 'list) '(1 4 3 2 5 6))))
 
+(deftest wide-string-case-prefix
+  (let ((chars (mapcar #'code-char '(64 65 90 91 96 97 122 123 191 192 214 215 216
+                                     222 223 224 246 247 248 254 255 376 931 962 1040 128512))))
+    (dolist (a chars)
+      (dolist (b chars)
+        (dotimes (lane 4)
+          (let ((x (make-string 13 :initial-element #\a))
+                (y (make-string 13 :initial-element #\A)))
+            (setf (char x (+ 4 lane)) a (char y (+ 4 lane)) b)
+            (check (eq (string-equal x y) (char-equal a b)))
+            (check (eq (string-equal x y :start1 1 :end1 12 :start2 1 :end2 12)
+                       (char-equal a b)))))))))
+
 (deftest nreverse-word-vector-alignment
   (dotimes (n 20)
     (dotimes (offset 3)

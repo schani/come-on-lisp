@@ -1528,13 +1528,50 @@
 
 (defsysasm rt-wide-case-prefix (buf ctx)
   (declare (ignore ctx))
-  (let ((loop (asm-make-label buf)) (next (asm-make-label buf)) (done (asm-make-label buf)))
+  (let ((batch (asm-make-label buf)) (scalar (asm-make-label buf))
+        (loop (asm-make-label buf)) (next (asm-make-label buf)) (done (asm-make-label buf)))
     (emit-sub-imm buf 1 1 (- +tag-other+ 8))
     (emit-add-shifted buf 1 1 2 0 1)
     (emit-sub-imm buf 3 3 (- +tag-other+ 8))
     (emit-add-shifted buf 3 3 4 0 1)
     (emit-movz buf 0 0 0)
-    (emit-cbz buf 5 done)
+    (emit-cmp-imm buf 5 8) ; four UTF-32 code points
+    (emit-b-cond buf +cc-lo+ scalar)
+    ;; Equal lanes need no folding. Bit 5 toggles case for A..Z, À..Ö and Ø..Þ.
+    (emit-sub-imm buf 8 5 6)
+    (asm-emit32 buf #x4f010410) ; movi v16.4s,#32
+    (asm-emit32 buf #x4f030431) ; movi v17.4s,#97
+    (asm-emit32 buf #x4f000732) ; movi v18.4s,#25
+    (asm-emit32 buf #x4f070413) ; movi v19.4s,#224
+    (asm-emit32 buf #x4f0007d4) ; movi v20.4s,#30
+    (asm-emit32 buf #x4f0706f5) ; movi v21.4s,#247
+    (asm-bind-label buf batch)
+    (asm-emit32 buf #x3dc00020) ; ldr q0,[x1]
+    (asm-emit32 buf #x3dc00061) ; ldr q1,[x3]
+    (asm-emit32 buf #x6ea18c02) ; cmeq v2.4s,v0.4s,v1.4s
+    (asm-emit32 buf #x6e211c01) ; eor v1.16b,v0.16b,v1.16b
+    (asm-emit32 buf #x6eb08c21) ; cmeq v1.4s,v1.4s,v16.4s
+    (asm-emit32 buf #x4eb01c00) ; orr v0.16b,v0.16b,v16.16b
+    (asm-emit32 buf #x6eb18403) ; sub v3.4s,v0.4s,v17.4s
+    (asm-emit32 buf #x6ea33e43) ; cmhs v3.4s,v18.4s,v3.4s
+    (asm-emit32 buf #x6eb38404) ; sub v4.4s,v0.4s,v19.4s
+    (asm-emit32 buf #x6ea43e84) ; cmhs v4.4s,v20.4s,v4.4s
+    (asm-emit32 buf #x6eb58c00) ; cmeq v0.4s,v0.4s,v21.4s
+    (asm-emit32 buf #x4e601c84) ; bic v4.16b,v4.16b,v0.16b
+    (asm-emit32 buf #x4ea41c63) ; orr v3.16b,v3.16b,v4.16b
+    (asm-emit32 buf #x4e231c21) ; and v1.16b,v1.16b,v3.16b
+    (asm-emit32 buf #x4ea11c42) ; orr v2.16b,v2.16b,v1.16b
+    (asm-emit32 buf #x6eb1a840) ; uminv s0,v2.4s
+    (asm-emit32 buf #x1e260007) ; fmov w7,s0
+    (emit-cbz buf 7 scalar)
+    (emit-add-imm buf 1 1 16)
+    (emit-add-imm buf 3 3 16)
+    (emit-add-imm buf 0 0 8)
+    (emit-cmp-reg buf 0 8)
+    (emit-b-cond buf +cc-lo+ batch)
+    (asm-bind-label buf scalar)
+    (emit-cmp-reg buf 0 5)
+    (emit-b-cond buf +cc-hs+ done)
     (asm-bind-label buf loop)
     (emit-ldur-w buf 6 1 0)
     (emit-ldur-w buf 7 3 0)
