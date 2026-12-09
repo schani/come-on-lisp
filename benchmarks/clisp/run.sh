@@ -32,7 +32,7 @@ for suite do
   esac
   fas="$out/fasl/$suite.fas"
   case " $impls " in *" clisp "*)
-    clisp -ansi -q -q -norc -c "$src" -o "$fas" >"$out/fasl/$suite.log" 2>&1 ;;
+    clisp -Efile UTF-8 -Eterminal UTF-8 -ansi -q -q -norc -c "$src" -o "$fas" >"$out/fasl/$suite.log" 2>&1 ;;
   esac
   cats=all
   case $suite in round5|round6)
@@ -48,7 +48,7 @@ for suite do
         log="$out/$suite.$cat.$impl.$trial.log"
         echo "$log"
         case $impl in
-          clisp) cmd=(clisp -C -ansi -q -q -norc -i "$init" -i "$fas" -x '(values)');;
+          clisp) cmd=(clisp -Efile UTF-8 -Eterminal UTF-8 -C -ansi -q -q -norc -i "$init" -i "$fas" -x '(values)');;
           col) cmd=(build/col --core build/col.core --non-interactive --load "$init" --load "$src");;
           sbcl) cmd=(sbcl --noinform --no-sysinit --no-userinit --non-interactive --load "$init" --load "$src");;
           *) echo "Unknown implementation: $impl" >&2; exit 2 ;;

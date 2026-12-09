@@ -59,7 +59,7 @@ for trial in 1 2; do
     if [[ $impl == col ]]; then
       lisp=("$repo/build/col" --core "$repo/build/col.core" --non-interactive)
     elif [[ $impl == clisp ]]; then
-      lisp=(clisp -Efile UTF-8 -Eterminal UTF-8 -ansi -norc -q -q)
+      lisp=(clisp -Efile UTF-8 -Eterminal UTF-8 -C -ansi -norc -q -q)
     else
       lisp=(sbcl --noinform --no-sysinit --no-userinit --non-interactive)
     fi
