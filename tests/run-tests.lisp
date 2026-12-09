@@ -7295,6 +7295,15 @@ ab!" out :start 1 :end 6)
                     (pair :inner))))
           '(:inner :visible)))
 
+(deftest conditional-format-control
+  (let ((events nil))
+    (flet ((emit (n)
+             (format (progn (push :out events) nil)
+                     (if (progn (push :test events) (oddp n)) "~@D" "~D")
+                     (progn (push :arg events) n))))
+      (check= (mapcar #'emit '(-3 0 7)) '("-3" "0" "+7"))
+      (check= events '(:arg :test :out :arg :test :out :arg :test :out)))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

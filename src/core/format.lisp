@@ -1798,7 +1798,8 @@
                 (#\: (when colon (return-from %fmt-expand-simple-output nil)) (setq colon t))
                 (#\@ (when at (return-from %fmt-expand-simple-output nil)) (setq at t)))
               (incf i))
-            (when (or (= i end) (and (or colon at) (char/= (char control i) #\/)))
+            (when (or (= i end) (and (or colon at) (char/= (char control i) #\/)
+                                      (not (and at (not colon) (char-equal (char control i) #\D)))))
               (return-from %fmt-expand-simple-output nil))
             (case (char-upcase (char control i))
               (#\~ (push `(write-char #\~ ,stream) writes))
@@ -1829,6 +1830,7 @@
                     (push `(%fmt-write-base ,arg ,stream) writes))
                    (#\D
                     (push `(%fixnump ,arg) tests)
+                    (when at (push `(when (>= (the fixnum ,arg) 0) (write-char #\+ ,stream)) writes))
                     (push `(%fmt-write-fixnum ,arg ,stream) writes))
                    ((#\B #\O #\X)
                     (push `(%fixnump ,arg) tests)
@@ -2441,6 +2443,14 @@
 
 (defun %format-compiler-macro (form environment)
   (declare (ignore environment))
+  (let ((control (third form)))
+    (when (and (eq (car form) 'format) (consp control) (eq (car control) 'if) (= (length control) 4)
+               (stringp (third control)) (stringp (fourth control)))
+      (let ((out (gensym)) (test (gensym))
+            (vars (mapcar (lambda (arg) (declare (ignore arg)) (gensym)) (cdddr form))))
+        (return-from %format-compiler-macro
+          `(let ((,out ,(second form)) (,test ,(second control)) ,@(mapcar #'list vars (cdddr form)))
+             (if ,test (format ,out ,(third control) ,@vars) (format ,out ,(fourth control) ,@vars)))))))
   (if (and (eq (car form) 'format) (consp (cdr form)) (consp (cddr form))
            (stringp (third form)))
       (or (and (null (second form)) (simple-base-string-p (third form))
