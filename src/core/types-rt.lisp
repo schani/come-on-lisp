@@ -508,6 +508,7 @@
                                                  (simple-vector . simple-vector-p) (array . arrayp))))))
                         (cond ((eq spec 'double-float) `(%otherp-wt ,value 4))
                               ((eq spec 'fixnum) `(%fixnump ,value))
+                              ((eq spec 'bignum) `(%otherp-wt ,value 5))
                               ((eq spec 'string)
                                `(and (%otherp ,value)
                                      (let ((tag (%widetag-of ,value)))

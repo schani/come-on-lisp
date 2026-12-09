@@ -1818,6 +1818,13 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (:%tag-of
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :tag-of :args vs :rep :tagged :type :fixnum) bb)))
+      (:integerp
+       (when (= n 1)
+         (let ((x (gensym)))
+           (multiple-value-bind (v bb)
+               (compile-form `(let ((,x ,(first args)))
+                                (or (cl-user::%fixnump ,x) (cl-user::%otherp-wt ,x 5))) env nil)
+             (values t v bb)))))
       (:%fixnump
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (if (eq (ir-val-type (first vs)) :fixnum)

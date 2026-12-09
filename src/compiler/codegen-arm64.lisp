@@ -545,6 +545,12 @@
     (:>= +cc-ge+)
     (:unsigned<= +cc-ls+)))
 
+(defun binary-comparison-function (op)
+  (ecase op
+    (:< 'cl-user::%lt2) (:<= 'cl-user::%le2)
+    (:> 'cl-user::%gt2) (:>= 'cl-user::%ge2)
+    (:= 'cl:=) (:/= 'cl:/=)))
+
 ;;; ============================================================================
 ;;; Call Argument Setup Helper (x0..x5 + outgoing stack args)
 ;;; ============================================================================
@@ -3038,8 +3044,7 @@ must materialize (x0=val, x6=1) before branching."
                (rd (dst-gp-reg dst +reg-tmp0+))
                (slow-lbl (asm-make-label buf))
                (done-lbl (asm-make-label buf))
-               (sym (ecase aux
-                      (:< 'cl:<) (:<= 'cl:<=) (:> 'cl:>) (:>= 'cl:>=) (:= 'cl:=) (:/= 'cl:/=))))
+               (sym (binary-comparison-function aux)))
           (emit-orr-reg buf +reg-tmp0+ ra rb)
           (if (> (length (ir-func-blocks fn)) 64)
               (progn (emit-tst-imm buf +reg-tmp0+ 1) (emit-b-cond buf +cc-ne+ slow-lbl))
@@ -6480,8 +6485,7 @@ must materialize (x0=val, x6=1) before branching."
               (slow-lbl (asm-make-label buf))
               (then-edge (if has-then-phi (asm-make-label buf) (ir-block-asm-label then-bb)))
               (else-edge (if has-else-phi (asm-make-label buf) (ir-block-asm-label else-bb)))
-              (sym (ecase cc-op
-                     (:< 'cl:<) (:<= 'cl:<=) (:> 'cl:>) (:>= 'cl:>=) (:= 'cl:=) (:/= 'cl:/=))))
+              (sym (binary-comparison-function cc-op)))
          (let ((big-fn (> (length (ir-func-blocks fn)) 64)))
            (if b-const
                (progn
