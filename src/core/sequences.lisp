@@ -121,15 +121,6 @@
        (setf (aref seq index) val)))
     (t (%type-error seq 'sequence))))
 
-(declaim (inline %simple-vector-element-width))
-
-(defun %simple-vector-element-width (seq)
-  (when (%otherp seq)
-    (case (%widetag-of seq)
-      ((8 12 14 15) 8)
-      ((10 13 16 17) 4)
-      ((9 18 19) 1))))
-
 (defun %vector-range-storage (seq start n)
   (declare (optimize (speed 3) (safety 0)) (fixnum start n))
   (let ((width (%simple-vector-element-width seq)))
@@ -614,13 +605,17 @@
           ((listp seq2) (%replace-from-list seq1 (nthcdr start2 seq2) start1 n))
           ((and (%otherp seq1) (%otherp seq2)
                 (= (%widetag-of seq1) (%widetag-of seq2))
-                (let* ((wt (%widetag-of seq1))
-                       (bytes (cond ((or (= wt 9) (= wt 18) (= wt 19)) 1)
-                                    ((or (= wt 10) (= wt 13) (= wt 16) (= wt 17)) 4)
-                                    ((or (= wt 8) (= wt 12) (= wt 14) (= wt 15)) 8))))
-                  (when bytes
-                    (%rt-call 63 seq1 (* start1 bytes) seq2 (* start2 bytes) (* n bytes))
+                (let ((width (%simple-vector-element-width seq1)))
+                  (when width
+                    (%rt-call 63 seq1 (* start1 width) seq2 (* start2 width) (* n width))
                     t))))
+          ((and (or (not (%otherp-wt seq1 20)) (zerop (ash (%obj-ref seq1 4) -3)))
+                (multiple-value-bind (dst di width) (%vector-range-storage seq1 start1 n)
+                  (when width
+                    (multiple-value-bind (src si) (%vector-range-storage seq2 start2 n)
+                      (when (and src (= (%widetag-of dst) (%widetag-of src)))
+                        (%rt-call 63 dst (* di width) src (* si width) (* n width))
+                        t))))))
           (backwards
            (do ((k (- n 1) (- k 1)))
                ((< k 0))

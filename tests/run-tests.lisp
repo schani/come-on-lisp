@@ -2901,6 +2901,22 @@
              (check= (read-byte in nil :eof) :eof)))
       (when (probe-file tmp) (delete-file tmp)))))
 
+(deftest replace-adjustable-vector-ranges
+  (let* ((a (make-array 6 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 5
+                          :initial-contents '(10 11 12 13 14 15)))
+         (src (make-array 3 :element-type '(unsigned-byte 8) :initial-contents '(0 1 200)))
+         (view (make-array 2 :element-type '(unsigned-byte 8) :displaced-to src
+                             :displaced-index-offset 1)))
+    (replace a a :start1 2 :start2 1)
+    (check= (coerce a 'list) '(10 11 11 12 13))
+    (replace a view :start1 1)
+    (check= (coerce a 'list) '(10 1 200 12 13))
+    (adjust-array a 10)
+    (check= (aref a 5) 15)
+    #+col
+    (let ((narrow (make-array 2 :element-type '(unsigned-byte 7) :adjustable t)))
+      (check (handler-case (progn (replace narrow view) nil) (type-error () t))))))
+
 (deftest buffered-utf8-and-escaped-output
   (let* ((tmp "/tmp/col-test-stream-utf8")
          (smile (code-char #x1f642))

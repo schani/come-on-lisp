@@ -214,8 +214,7 @@
   (let* ((vec (ir-block-insns bb))
          (n (length vec)))
     (vector-push-extend nil vec)
-    (loop for i from n downto 1 do
-      (setf (aref vec i) (aref vec (1- i))))
+    (replace vec vec :start1 1 :end2 n)
     (setf (aref vec 0) insn)
     (setf (ir-insn-block insn) bb)
     insn))

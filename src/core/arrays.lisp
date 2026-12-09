@@ -775,6 +775,15 @@
       (%svset v i x)
       (setq i (+ i 1)))))
 
+(declaim (inline %simple-vector-element-width))
+
+(defun %simple-vector-element-width (seq)
+  (when (%otherp seq)
+    (case (%widetag-of seq)
+      ((8 12 14 15) 8)
+      ((10 13 16 17) 4)
+      ((9 18 19) 1))))
+
 (defun %copy-nd-array-data (old-arr new-data old-dims new-dims)
   "Copy overlapping coordinates from OLD-ARR into flat vector NEW-DATA of dimensions NEW-DIMS."
   (let ((rank (length old-dims)))
@@ -786,10 +795,11 @@
          (let ((data (if (= (%widetag-of old-arr) 20)
                          (and (null (%obj-ref old-arr 3)) (%obj-ref old-arr 0))
                          old-arr)))
-           (if (and (simple-vector-p data) (simple-vector-p new-data))
-               (%rt-call 63 new-data 0 data 0 (* n 8))
-               (dotimes (i n)
-                 (%store-vector-element new-data i (row-major-aref old-arr i)))))))
+           (let ((width (%simple-vector-element-width new-data)))
+             (if (and width data (= (%widetag-of data) (%widetag-of new-data)))
+                 (%rt-call 63 new-data 0 data 0 (* n width))
+                 (dotimes (i n)
+                   (%store-vector-element new-data i (row-major-aref old-arr i))))))))
       (t
        (labels ((copy-rec (od nd old-off new-off)
                   (let ((d0 (car od))
