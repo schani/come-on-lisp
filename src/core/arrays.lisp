@@ -593,6 +593,12 @@
       (%check-displacement target offset total uet)))
   (%rt-call 395 target dims rank offset flags))
 
+(defun %make-typed-array (dims et init supplied storage-type width)
+  ;; The compiler uses the upgraded layout when it can also prove the rank.
+  (declare (ignore storage-type width) (notinline make-array))
+  (if supplied (make-array dims :element-type et :initial-element init)
+      (make-array dims :element-type et)))
+
 (defun %specialize-array-constructor (form env)
   (declare (ignore env))
   (let* ((dims (second form)) (keys (cddr form))
@@ -603,7 +609,8 @@
           (return-from %specialize-array-constructor form))
         (push k seen)
         (push (list k (gensym) (cadr p)) bindings)))
-    (unless (or (member :displaced-to seen) (member :element-type seen))
+    (unless (or (member :displaced-to seen) (member :element-type seen)
+                (and (consp dims) (member (car dims) '(quote list))))
       (return-from %specialize-array-constructor form))
     (let* ((et-form (getf keys :element-type t))
            (et (cond ((eq et-form t) t)
@@ -640,6 +647,19 @@
                      ,(or (second (assoc :displaced-index-offset bindings)) 0)
                      ,(+ (ash (or width 0) 3) 4 (if (getf keys :adjustable) 1 0))
                      ',(upgraded-array-element-type et) ,(%element-type-to-wt et)))))))
+        ((and (or integer-type (member et '(t character base-char standard-char bit fixnum double-float single-float))
+                   (equal et '(complex double-float)))
+              (let ((axes (if (and (consp dims) (eq (car dims) 'list)) (cdr dims) shape)))
+                (and (consp axes) (consp (cdr axes)) (integerp (%list-length-or-dotted axes))
+                     (or (cddr axes) (eq et 'single-float) (equal et '(complex double-float))
+                         (and integer-type
+                              (not (member et '((unsigned-byte 8) (unsigned-byte 32) (signed-byte 64))
+                                           :test #'equal))))))
+              (subsetp seen '(:element-type :initial-element)))
+         (return-from %specialize-array-constructor
+           `(%make-typed-array ,dims ',et ,(getf keys :initial-element)
+                               ,(not (null (member :initial-element seen)))
+                               ',(%wt-to-element-type (%element-type-to-wt et)) ,(or width 0))))
         ((and (consp u) (or (null shape) (and width (or (integerp shape) (eq shape :dynamic))))
               (subsetp seen '(:element-type :initial-element)))
          (multiple-value-bind (wt sz) (%element-type-to-wt et)
@@ -1122,6 +1142,15 @@
      (if (= ,wt 8)
          (%svref ,vec ,index)
          (%simple-vec-ref ,vec ,index))))
+
+(defun %indexed-header-ref (array index)
+  ;; The caller checked the view's axes. Check the target at its current size.
+  (let ((target (%obj-ref array 3)))
+    (if (and target (not (%otherp-wt target 20)))
+        (let ((off (+ (the fixnum index) (the fixnum (%obj-ref array 2)))))
+          (%check-array-index off (%hdr-data target))
+          (%simple-vec-ref target off))
+        (%array-header-ref array index))))
 
 (defun %array-header-ref (array index)
   (declare (optimize (speed 3) (safety 0)))

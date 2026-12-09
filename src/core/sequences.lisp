@@ -162,7 +162,10 @@
     ((null seq) nil)
     ((consp seq) (length seq) (copy-list seq))
     ((simple-bit-vector-p seq) (%rt-call 392 seq 0 (%hdr-data seq)))
-    ((vectorp seq) (%copy-vector-range seq 0 (length seq) nil))
+    ((vectorp seq)
+     (let ((width (%simple-vector-element-width seq)))
+       (if width (%rt-call 369 seq 0 (%hdr-data seq) width 0)
+           (%copy-vector-range seq 0 (length seq) nil))))
     (t (%type-error seq 'sequence))))
 
 (defun %subseq-list (cur start end)

@@ -11,6 +11,7 @@
 ;;;   :integer        - fixnum or bignum
 ;;;   :s64 / :u64     - signed / unsigned 64-bit integer
 ;;;   (:matrix vector-type columns &optional rows) - simple rank-two array
+;;;   (:shaped storage-type narrow-width dimensions &optional :view) - fixed-shape array
 ;;;   :double-float   - IEEE-754 double-float
 ;;;   :single-float   - IEEE-754 single-float
 ;;;   :float          - single-float or double-float
@@ -157,10 +158,13 @@
                   ((eq et 'bit)
                    :simple-bit-vec)
                   (t :array))
-                (if (and (listp dims) (= (length dims) 2) (or (integerp (second dims)) (eq (second dims) '*))
-                         (or (member et '(fixnum double-float t)) (equal et '(signed-byte 64))))
-                    (list :matrix (parse-cl-type (list 'simple-array et '(*))) (second dims))
-                    :array))))
+                (let* ((axes (if (typep dims '(integer 2 63)) (make-list dims :initial-element '*) dims))
+                       (kind (and (consp axes) (consp (cdr axes)) (ignore-errors (list-length axes))
+                                  (every (lambda (d) (or (typep d '(integer 0 *)) (eq d '*))) axes)
+                                  (parse-cl-type (list 'simple-array et '(*))))))
+                  (cond ((or (null kind) (member kind '(:array :vector :vec-u31-header))) :array)
+                        ((null (cddr axes)) (list :matrix kind (second axes) (first axes)))
+                        (t (list :shaped kind 0 axes)))))))
          (simple-vector :simple-vector)
          (simple-base-string :simple-bstring)
          (simple-string :simple-string)
@@ -201,7 +205,7 @@
   (or (eq a :bottom)
       (eq b :top)
       (eq a b)
-      (and (consp a) (eq (first a) :structure) (equal a b))
+      (and (consp a) (member (first a) '(:structure :matrix :shaped)) (equal a b))
       (case b
         (:integer (member a '(:fixnum :s64 :u64)))
         (:s64 (eq a :fixnum))
@@ -214,7 +218,7 @@
         (:vector (member a '(:simple-vector :vec-f64 :vec-f32 :vec-i64 :vec-u64
                              :vec-i32 :vec-u32 :vec-i8 :vec-u8
                              :simple-bstring :simple-string :string :simple-bit-vec :checked-i64-vector :checked-u8-vector)))
-        (:array (or (type-subtypep a :vector) (and (consp a) (eq (car a) :matrix)) (eq a :array)))
+        (:array (or (type-subtypep a :vector) (and (consp a) (member (car a) '(:matrix :shaped))) (eq a :array)))
         (t nil))))
 
 (defun type-join (a b)
