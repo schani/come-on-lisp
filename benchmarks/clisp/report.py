@@ -115,10 +115,12 @@ def report(dirs, ref, suites, before=()):
         gm = f"{geometric_mean(ratios):.2f}×" if ratios else "—"
         print(f"| {suite} | {len(ratios)} | {len(names)} | {gm} |")
     print(f"\n| Suite | Row | {ref.upper()} ms | COL ms | Ratio |\n|---|---|---:|---:|---:|")
+    if not slow:
+        print("| — | No rows below 1.05× | — | — | — |")
     for suite, name, other, col, ratio in sorted(slow, key=lambda row: row[-1]):
         print(f"| {suite} | `{name}` | {other:.3f} | {col:.3f} | {ratio:.3f}× |")
     if before:
-        print("\n| Suite | Initially below 0.80× | Initial | Paired before | After |\n|---|---|---:|---:|---:|")
+        print("\n| Suite | Row below 0.80× before optimization | Initial | Paired before | After |\n|---|---|---:|---:|---:|")
         for suite, name, initial, control, new in sorted(crossings, key=lambda row: (row[0], row[1])):
             values = [f"{r:.3f}×" if r is not None else "—" for r in (initial, control, new)]
             print(f"| {suite} | `{name}` | " + " | ".join(values) + " |")
