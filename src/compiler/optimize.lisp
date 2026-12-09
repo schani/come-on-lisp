@@ -734,7 +734,9 @@
 (defun vector-constructor-dimension (def)
   (when def
     (case (ir-insn-op def)
-      ((:alloc-sized-f64 :alloc-sized-sv) (first (ir-insn-args def)))
+      ((:alloc-sized-f64 :alloc-sized-sv :alloc-narrow-integer) (first (ir-insn-args def)))
+      (:call-c (when (eql (ir-insn-aux def) col-abi::+rt-alloc-filled-halfword+)
+                 (first (ir-insn-args def))))
       (:alloc-vec (when (eq (ir-val-type (ir-insn-dst def)) :vec-f32) (second (ir-insn-args def))))
       (:call-sym
        (when (member (ir-insn-aux def) '(col::%make-sv-init col::%make-i64-init col::%make-f64-init

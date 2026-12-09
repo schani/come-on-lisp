@@ -2005,11 +2005,11 @@
          (p (call col-alloc-raw th (+ 8 length)))
          (word (* (logand (asr value 1) #xffff) #x1000100010001)))
     (set-u64 p 0 (logior (shl n 12) (shl wt 3) +tag-header+))
-    ;; Allocation is word-aligned, including the last partial word.
-    (let ((i 0))
-      (while (u< i length)
-        (set-u64 p (+ 8 i) word)
-        (incf i 8)))
+    (if (= value 0)
+        (got-call "_memset" (+ p 8) 0 length)
+        (stack-buf pattern 8
+          (set-u64 pattern 0 word)
+          (got-call "_memset_pattern8" (+ p 8) pattern length)))
     (logior p +tag-other+)))
 
 (defsysfun rt-vector-to-string (th vec)
