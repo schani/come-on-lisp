@@ -7289,6 +7289,12 @@ ab!" out :start 1 :end 6)
   (check= (array-dimensions (read-from-string "#3A(() ())")) '(2 0 0))
   (check-signals error (read-from-string "#2A((1 2) (3))")))
 
+(deftest lexical-macro-parameter-shadowing
+  (check= (eval '(symbol-macrolet ((x :outer) (y :visible))
+                  (macrolet ((pair (x) (list 'quote (list x y))))
+                    (pair :inner))))
+          '(:inner :visible)))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
