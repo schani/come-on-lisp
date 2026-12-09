@@ -28,12 +28,12 @@ Each figure is the geometric mean of COL's speed relative to SBCL, so 100% means
 
 | Suite | Benchmarks | COL speed vs. SBCL | Slowest benchmark |
 |---|---:|---:|---:|
-| `make bench` (classic programs) | 13 | 152% | 101% (spectral) |
-| `benchmarks/cl-bench.lisp` (Gabriel benchmarks) | 14 | 149% | 107% (puzzle) |
-| `benchmarks/shootout.lisp` | 9 | 145% | 101% (mandelbrot) |
-| `benchmarks/bench-selfcompile.lisp` (total) | 1 | 114% | |
-| `benchmarks/adversarial.lisp` | 29 | 188% | 95% (apply-list) |
-| `benchmarks/adversarial-rounds/` (rounds 1–5) | 973 | 194–226% | 84%⁴ |
+| `make bench` (classic programs) | 13 | 150% | 101% (quicksort) |
+| `benchmarks/cl-bench.lisp` (Gabriel benchmarks) | 14 | 152% | 109% (puzzle) |
+| `benchmarks/shootout.lisp` | 9 | 149% | 101% (mandelbrot) |
+| `benchmarks/bench-selfcompile.lisp` (total) | 1 | 132% | |
+| `benchmarks/adversarial.lisp` | 29 | 183% | 92% (apply-list) |
+| `benchmarks/adversarial-rounds/` (rounds 1–6) | 1175 | 194–234% | 80%⁴ |
 
 ⁴ Excluding `seq/subseq-concatenate-100k` and `str/string-upcase-100k`, where SBCL skips most of the measured work.
 
