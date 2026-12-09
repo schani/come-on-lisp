@@ -6332,6 +6332,12 @@
       (check= observed (if warning 'simple-warning 'simple-condition))
       (check= (nreverse steps) '(:type :control :args)))))
 
+(deftest dynamic-logbitp-boundaries
+  (dolist (n (list -1 0 most-positive-fixnum most-negative-fixnum (ash 1 80)))
+    (dolist (i '(0 1 60 61 62 80 90))
+      (check (eql (logbitp i n) (oddp (ash n (- i)))))))
+  (check-type-error (logbitp (identity -1) 3)))
+
 (deftest escaping-go-destinations
   (let ((v 0))
     (flet ((jump (fn) (unwind-protect (funcall fn) (incf v 1))))
