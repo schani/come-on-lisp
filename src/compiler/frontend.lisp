@@ -1338,6 +1338,12 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
 ;;; ============================================================================
 
 (defun primary-value-form (form env)
+  (when (and *jit-runtime-mode* (consp form) (member (car form) '(progn let let*))
+             (let ((body (if (eq (car form) 'progn) (cdr form) (cddr form))))
+               (and body (not (and (consp (car body)) (eq (caar body) 'declare))))))
+    (let* ((last (car (last form))) (primary (primary-value-form last env)))
+      (unless (eq last primary)
+        (return-from primary-value-form (append (butlast form) (list primary))))))
   (when (and (consp form) (eq (car form) 'multiple-value-prog1) (cdr form))
     (let ((value (gensym)))
       (return-from primary-value-form
@@ -2945,6 +2951,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                          ((equal q '(unsigned-byte 32)) (setf et-kind :u32))
                          ((or (equal q '(signed-byte 64)) (eq q 'fixnum)) (setf et-kind :i64))
                          ((eq q 'double-float) (setf et-kind :f64))
+                         ((eq q 'single-float) (setf et-kind :f32))
                          ((eq q 'bit) (setf et-kind :bit))
                          ((member q '(base-char standard-char)) (setf et-kind :bchar))
                          ((eq q 'character) (setf et-kind :char))
@@ -2985,6 +2992,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                               :type (list :matrix et (if (integerp cols) cols '*)
                                                           (if (integerp rows) rows '*))) bb))))))))
              (cond
+               ((and (eq et-kind :f32) (not adj-val) (not has-fp) (not has-ie)
+                     (typep (first args) '(integer 0 #x3fffffff)))
+                (multiple-value-bind (vs bb) (compile-args-list (list 13 (first args) 4) env)
+                  (values t (ir-emit fn bb :alloc-vec :args vs :type :vec-f32) bb)))
                ((and (not adj-val) (not has-fp) (member et-kind '(:t :u8 :u32 :i64 :f64)))
                 (let* ((helper (ecase et-kind
                                  (:t 'col::%make-sv-init)
@@ -3032,8 +3043,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                      (typep (first args) '(integer 0 (#x40000000)))
                      (or (member fp-form '(nil t))
                          (and (integerp fp-form) (<= 0 fp-form (first args)))))
-                (let ((wt (ecase et-kind (:t 8) (:bchar 9) (:char 10) (:f64 12) (:i64 14) (:u32 17) (:u8 19)))
-                      (esz (ecase et-kind (:t 8) (:bchar 1) (:char 4) (:f64 8) (:i64 8) (:u32 4) (:u8 1))))
+                (let ((wt (ecase et-kind (:t 8) (:bchar 9) (:char 10) (:f64 12) (:f32 13) (:i64 14) (:u32 17) (:u8 19)))
+                      (esz (ecase et-kind (:t 8) (:bchar 1) (:char 4) (:f64 8) (:f32 4) (:i64 8) (:u32 4) (:u8 1))))
                   (multiple-value-bind (vs bb)
                       (compile-args-list (list (first args) (if has-fp fp-form nil)) env)
                     (let* ((sym-v (emit-const-literal fn bb 'col::%make-adj-vec))

@@ -49,7 +49,7 @@
       :logand-generic :logior-generic :logxor-generic
       :aref-generic :aref2-generic :aset-generic :checked-char :checked-unbox-char :checked-svset :length-generic
       :vector-push-extend :vector-push :vector-pop :checked-sym-val :check-array-axis :generic-minmax :mod-generic :abs-generic
-      :div-generic :sqrt-generic :alloc-list-vector :check-slot-type :check-structure :require-structure-match :checked-char-set :checked-i64-set)
+      :div-generic :sqrt-generic :alloc-list-vector :check-slot-type :check-structure :require-structure-match :checked-char-set :checked-i64-set :f64-round-integer)
      t)
     (otherwise nil)))
 
@@ -66,7 +66,7 @@
       :df-sqrt :df-abs :df-neg
       :alloc-small-string :alloc-instance :alloc-symbol :alloc-ratio :alloc-complex :alloc-func :short-list-vector
       :alloc-wide-string-for-overwrite
-      :rest-list :call-c-f64 :alloc-small-array :alloc-list-vector :alloc-narrow-integer)
+      :rest-list :call-c-f64 :alloc-small-array :alloc-list-vector :alloc-narrow-integer :f64-round-integer)
      t)
     (:alloc-sized-sv (inline-simple-vector-length args))
     ((:add-generic :sub-generic)

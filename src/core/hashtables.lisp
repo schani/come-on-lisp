@@ -319,6 +319,8 @@
        (cond ((%fixnump ,x) (%equalp-fixnum-hash ,x))
              ((null ,x) 17)
              ((single-float-p ,x) (%equalp-single-hash ,x))
+             ((and (%otherp-wt ,x 6) (%fixnump (%obj-ref ,x 0)) (%fixnump (%obj-ref ,x 1)))
+              (%equalp-fixnum-hash (%fixnum-div (%obj-ref ,x 0) (%obj-ref ,x 1))))
              ((and (%otherp-wt ,x 9) (> ,depth 0)) (%hash-bstring-ci ,x))
              (t (%equalp-hash ,x ,depth))))))
 
@@ -548,6 +550,9 @@
   `(cond (,pair
           (+ (%fixnum-logand (%fixnum-mul (%ht-fixnum-hash ,a) 2654435761) #x1fffffffffffffff)
              (%fixnum-logand (%ht-fixnum-hash ,d) #x1fffffffffffffff)))
+         ((and (%fixnump ,a) (%otherp-wt ,d 6))
+          (%fixnum-logxor (%fixnum-mul (%ht-fixnum-hash ,a) 2654435761)
+                          (%hash-number-pair ,d)))
          ((%fixnump ,a) (%ht-fixnum-list-hash ,key ,a ,d))
          (t (%sxhash-depth ,key 6))))
 

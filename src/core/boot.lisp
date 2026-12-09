@@ -459,6 +459,8 @@
           (equalp (cdr x) (cdr y))))
     ((and (%otherp-wt x 12) (%otherp-wt y 12))
      (%rt-call 245 x y))
+    ((and (%otherp-wt x 13) (%otherp-wt y 12)) (%rt-call 471 x y))
+    ((and (%otherp-wt x 12) (%otherp-wt y 13)) (%rt-call 471 y x))
     ((and (vectorp x) (vectorp y))
      (let ((lx (length x)) (ly (length y)))
        (when (= lx ly)
