@@ -1818,12 +1818,13 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (:%tag-of
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :tag-of :args vs :rep :tagged :type :fixnum) bb)))
-      (:integerp
+      ((:integerp :floatp)
        (when (= n 1)
          (let ((x (gensym)))
            (multiple-value-bind (v bb)
                (compile-form `(let ((,x ,(first args)))
-                                (or (cl-user::%fixnump ,x) (cl-user::%otherp-wt ,x 5))) env nil)
+                                (or ,(if (eq kw :integerp) `(cl-user::%fixnump ,x) `(cl-user::%sfloatp ,x))
+                                    (cl-user::%otherp-wt ,x ,(if (eq kw :integerp) 5 4)))) env nil)
              (values t v bb)))))
       (:%fixnump
        (multiple-value-bind (vs bb) (compile-args-list args env)
@@ -3386,6 +3387,22 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
              (values t value bb)))))
       (:funcall
        (when (and (eq op-sym 'cl:funcall) (not (env-notinline-p env op-sym)))
+         ;; A lexical variable initialized to a standard function can use the
+         ;; same lowering as a direct call, including inside LOOP steppers.
+         (let* ((callee (first args))
+                (binding (and *analysis-active* (symbolp callee) (env-find-var env callee)))
+                (init (and binding (eq (var-binding-kind binding) :local)
+                           (eq (var-binding-owner-fn binding) fn)
+                           (not (and *mutated-vars* (gethash callee *mutated-vars*)))
+                           (var-binding-val binding)))
+                (def (and init (ir-val-def init)))
+                (name (standard-call-name
+                       (if (and def (eq (ir-insn-op def) :sym-fn) (ir-insn-aux def))
+                           (list 'function (ir-insn-aux def))
+                           callee) env)))
+           (when (and name (not (compiler-macro-function name)) (not (eq name (ir-func-name fn))))
+             (multiple-value-bind (v bb) (compile-form (cons name (cdr args)) env tail-p)
+               (return-from try-compile-builtin (values t v bb)))))
          (when (and (consp (first args)) (eq (caar args) 'cl:funcall))
            (let ((expanded (inline-curried-call args env)))
              (when expanded
