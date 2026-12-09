@@ -52,10 +52,8 @@
 
 (defmethod print-object ((c condition) stream)
   (if (or *print-escape* *print-readably*)
-      (progn
-        (write-string "#<" stream)
-        (write-string (symbol-name (class-name (class-of c))) stream)
-        (write-char #\> stream))
+      (print-unreadable-object (c stream)
+        (write-string (symbol-name (class-name (class-of c))) stream))
       (let ((rep (some (lambda (cls) (gethash (class-name cls) *condition-reports*))
                        (%cls-cpl (class-of c)))))
         (if rep
@@ -379,8 +377,9 @@
     ((symbolp identifier)
      (dolist (cluster *%restart-clusters* nil)
        (dolist (r cluster)
-         (when (and (eq (restart-name r) identifier)
-                    (%restart-applicable-p r condition))
+         (when (and (eq (%inst-ref r 0) identifier)
+                    (or (and (null (%inst-ref r 4)) (or (null condition) (null *%condition-restart-assocs*)))
+                        (%restart-applicable-p r condition)))
            (return-from find-restart r)))))
     (t (%type-error identifier '(or symbol restart)))))
 
@@ -391,12 +390,24 @@
           (return designator)))
       (find-restart designator)))
 
-(defun invoke-restart (restart &rest values)
+(defun %restart-function (restart)
   (let ((r (%active-restart restart)))
     (unless r
       (error 'simple-control-error :format-control "Restart ~S is not active."
              :format-arguments (list restart)))
-    (apply (%inst-ref r 1) values)))
+    (%inst-ref r 1)))
+
+(defun invoke-restart (restart &rest values)
+  (apply (%restart-function restart) values))
+
+(setf (compiler-macro-function 'invoke-restart)
+      (lambda (form env)
+        (declare (ignore env))
+        (if (cdr form)
+            (let ((vars (mapcar (lambda (x) (declare (ignore x)) (gensym)) (cdr form))))
+              `(let ,(mapcar #'list vars (cdr form))
+                 (funcall (%restart-function ,(car vars)) ,@(cdr vars))))
+            form)))
 
 (defun invoke-restart-interactively (restart)
   (let ((r (%active-restart restart)))
@@ -430,6 +441,8 @@
            (cons (cons condition (car *%restart-clusters*)) *%condition-restart-assocs*)))
     (case op
       (cerror (%cerror-with-condition continue-format args condition))
+      (signal (%signal-condition condition))
+      (error (%error-condition condition))
       (otherwise (funcall op condition)))))
 
 (defmacro restart-case (expr &rest clauses &environment env)
@@ -438,6 +451,13 @@
          (protected
            (cond
              ((eq op 'cerror) `(%restart-case-signal 'cerror ,@(cdr expanded)))
+             ((and (member op '(error signal)) (consp (second expanded))
+                   (eq (car (second expanded)) 'quote) (symbolp (second (second expanded))))
+              (let ((condition (gensym)))
+                `(let* ((,condition (make-condition ,@(cdr expanded)))
+                        (*%condition-restart-assocs*
+                          (cons (cons ,condition (car *%restart-clusters*)) *%condition-restart-assocs*)))
+                   (,(if (eq op 'error) '%error-condition '%signal-condition) ,condition))))
              ((member op '(error signal warn)) `(%restart-case-signal ',op nil ,@(cdr expanded)))
              (t expanded)))
          (blk (gensym "RCBLK-"))
@@ -468,6 +488,22 @@
                  (:test (setq test (if (symbolp v) `#',v v)))))
              (setq rest (cddr rest))
              (go olp)))
+        (when (and (null (cdr clauses)) (listp ll)
+                   (every (lambda (v) (and (symbolp v) (not (member v lambda-list-keywords)))) ll)
+                   (<= (length ll) 1))
+          (let ((args (if ll (list (gensym)) nil)))
+            (return-from restart-case
+              `(block ,blk
+                 (let* ((,ctag (cons nil nil))
+                        (,res (catch ,ctag
+                                (return-from ,blk
+                                  (restart-bind
+                                      ((,rname (lambda ,args (throw ,ctag ,(first args)))
+                                        ,@(when rep `(:report-function ,rep))
+                                        ,@(when inter `(:interactive-function ,inter))
+                                        ,@(when test `(:test-function ,test))))
+                                    ,protected)))))
+                   ,(if ll `(let ((,(first ll) ,res)) ,@rest) `(locally ,@rest)))))))
         (push `(,rname (lambda (&rest %ra) (throw ,ctag (cons ,my-idx %ra)))
                        ,@(when rep `(:report-function ,rep))
                        ,@(when inter `(:interactive-function ,inter))
@@ -533,6 +569,20 @@
         `(make-instance ',(second entry) :format-control ,(second form)
                         :format-arguments (list ,@(cddr form)))
         env (third entry) (car form)))
+      ((and entry (not (eq (car form) 'warn)) (evenp (length (cddr form)))
+            (loop for (key) on (cddr form) by #'cddr always (keywordp key))
+            (let ((datum (second form)))
+              (and (consp datum) (eq (car datum) 'if) (= (length datum) 4)
+                   (every (lambda (arm) (and (consp arm) (eq (car arm) 'quote)
+                                             (symbolp (second arm)) (second arm))) (cddr datum)))))
+       (destructuring-bind (op test yes no) (second form)
+         (declare (ignore op))
+         (let ((choice (gensym)) (bindings nil) (args nil))
+           (loop for (key value) on (cddr form) by #'cddr for v = (gensym)
+                 do (push (list v value) bindings) (push key args) (push v args))
+           (setq args (nreverse args))
+           `(let ((,choice ,test) ,@(nreverse bindings))
+              (if ,choice (,(car form) ,yes ,@args) (,(car form) ,no ,@args))))))
       ((and entry (not (eq (car form) 'warn)))
        (let* ((constructor `(make-instance ,@(cdr form)))
               (expansion (%expand-literal-constructor constructor env (third entry) (car form))))

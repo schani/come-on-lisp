@@ -6523,11 +6523,153 @@
     (check= (get-output-stream-string s) "X  y")))
 
 #+col
+(deftest readable-unreadable-objects
+  (dolist (obj (list #'identity (find-package :cl) (make-hash-table)
+                     (make-string-input-stream "") (copy-readtable) (make-condition 'error)))
+    (dolist (pretty '(nil t))
+      (check (handler-case (progn (write-to-string (list obj) :readably t :pretty pretty) nil)
+               (print-not-readable (e) (eq (print-not-readable-object e) obj)))))))
+
+#+col
 (deftest readable-nonfinite-floats
   (dolist (bits '(#x7ff0000000000000 #xfff0000000000000 #x7ff8000000000001))
     (let ((x (%float-from-bits bits 1 t)))
       (check (handler-case (progn (write-to-string x :readably t) nil)
                (print-not-readable (e) (eq (print-not-readable-object e) x)))))))
+
+(deftest string-storage-windows
+  (let* ((wide (make-array 6 :element-type 'character :initial-contents "XAßQYZ"))
+         (a (make-array 4 :element-type 'character :displaced-to wide :displaced-index-offset 1))
+         (b (make-array 3 :element-type 'character :displaced-to a :fill-pointer 2))
+         (base (coerce "aß!" 'simple-base-string)))
+    (check (string-equal b base :end2 2))
+    (check (equalp b (subseq base 0 2)))
+    (check (string= b wide :start2 1 :end2 3))
+    (check (not (string= b base :end2 2)))
+    (check (string= b base :start1 2 :start2 3))
+    (check-type-error (string= b base :end1 3))
+    (setf (char wide 2) #\λ)
+    (check (not (equalp b (subseq base 0 2)))))
+  (let ((s (make-array 5 :element-type 'base-char :fill-pointer 2 :initial-element #\x)))
+    (check= (array-dimension s 0) 5)
+    (check= (char s 4) #\x)
+    (check-type-error (make-array 4 :element-type 'base-char :initial-element #\λ))))
+
+(deftest bulk-string-stream-windows
+  (let ((s (make-array 3 :element-type 'character :fill-pointer 1 :adjustable t :initial-element #\!)))
+    (with-output-to-string (out s)
+      (write-string "xλ終
+ab!" out :start 1 :end 6)
+      (format out "~4T!")
+      (write-line "xλy" out :start 1 :end 2))
+    (check= s (format nil "!λ終~%ab  !λ~%")))
+  (let ((out (make-string-output-stream)))
+    (write-string "xλ" out)
+    (write-char #\Newline out)
+    (write-char #\終 out)
+    (format out "~3T!")
+    (check= (get-output-stream-string out) (format nil "xλ~%終  !"))
+    (write-line "again" out)
+    (check= (get-output-stream-string out) (format nil "again~%")))
+  (with-input-from-string (s "xλy" :start 1 :end 2)
+    (check (listen s))
+    (check= (read-char-no-hang s) #\λ)
+    (check (not (listen s)))
+    (unread-char #\λ s)
+    (check (listen s))
+    (check= (read-char-no-hang s nil :eof) #\λ)
+    (check= (read-char-no-hang s nil :eof) :eof)))
+
+(deftest displaced-string-copies
+  (let* ((base (coerce "!abcdefghijklmnop?" 'simple-base-string))
+         (view (make-array 16 :element-type 'base-char :displaced-to base :displaced-index-offset 1))
+         (wide (make-array 18 :element-type 'character :initial-element #\λ))
+         (nested (make-array 12 :element-type 'base-char :displaced-to view :displaced-index-offset 2
+                            :fill-pointer 9)))
+    (replace wide view :start1 1 :start2 1 :end2 15)
+    (check= wide "λbcdefghijklmnoλλλ")
+    (check= (concatenate 'string nested wide) "cdefghijkλbcdefghijklmnoλλλ")
+    (check (not (string-equal (subseq "@" 0) (subseq "`" 0))))))
+
+(deftest handler-cluster-scope
+  (let (seen)
+    (handler-bind ((warning (lambda (c) (declare (ignore c)) (push :outer seen))))
+      (handler-bind ((simple-warning (progn (push :first seen)
+                                            (lambda (c) (declare (ignore c))
+                                              (signal 'warning) (push :simple seen))))
+                     (warning (progn (push :second seen)
+                                     (lambda (c) (declare (ignore c)) (push :warning seen)))))
+        (signal 'simple-warning)))
+    (check= (nreverse seen) '(:first :second :outer :simple :warning :outer))))
+
+(deftest conditional-condition-initargs
+  (dolist (warning '(nil t))
+    (let ((steps nil) (observed nil))
+      (handler-bind ((simple-condition (lambda (c) (setf observed (class-name (class-of c))))))
+        (signal (if (progn (push :type steps) warning) 'simple-warning 'simple-condition)
+                :format-control (progn (push :control steps) "hi")
+                :format-arguments (progn (push :args steps) nil)))
+      (check= observed (if warning 'simple-warning 'simple-condition))
+      (check= (nreverse steps) '(:type :control :args)))))
+
+(deftest dynamic-logbitp-boundaries
+  (dolist (n (list -1 0 most-positive-fixnum most-negative-fixnum (ash 1 80)))
+    (dolist (i '(0 1 60 61 62 80 90))
+      (check (eql (logbitp i n) (oddp (ash n (- i)))))))
+  (check-type-error (logbitp (identity -1) 3)))
+
+(deftest escaping-go-destinations
+  (let ((v 0))
+    (flet ((jump (fn) (unwind-protect (funcall fn) (incf v 1))))
+      (tagbody
+         (jump (lambda () (go again)))
+       again
+         (incf v 2)
+         (jump (lambda () (go last)))
+         (incf v 20)
+       last)
+      (tagbody
+         (jump (lambda () (go end)))
+         (incf v 60)
+       unused end))
+    (check= v 5)))
+
+#+col
+(deftest readable-random-state-without-read-eval
+  (let ((*read-eval* nil) (obj (make-random-state)))
+    (check (handler-case (progn (write-to-string obj :readably t) nil)
+             (print-not-readable (e) (eq (print-not-readable-object e) obj))))))
+
+(deftest compiled-fields-and-plurals
+  (dolist (s '("x" "long field" "λ"))
+    (check= (format nil "~6,3,1,'*<~%>~,7:;~A~;~D~>" s 9)
+            (format nil (copy-seq "~6,3,1,'*<~%>~,7:;~A~;~D~>") s 9)))
+  (dolist (x '(0 1 1.0 2))
+    (check= (format nil "~2&~D cit~:@P~%~&~D dog~:P~2%" x x)
+            (format nil (copy-seq "~2&~D cit~:@P~%~&~D dog~:P~2%") x x))))
+
+(deftest integer-prefix-window-boundaries
+  (dolist (s '("zzz" "x -" "x+0000000000000000000012!" "x-zzzzzzzzzzz!"
+               "x000000000019!" "x            +19" "xZZZZZZZZZZZZZZZZZZZZZZ"))
+    (dolist (base '(2 10 36))
+      (let ((wide (make-string (length s))))
+        (replace wide s)
+        (check= (multiple-value-list (parse-integer s :start 1 :end (length s) :radix base :junk-allowed t))
+                (multiple-value-list (parse-integer wide :start 1 :end (length wide)
+                                                    :radix base :junk-allowed t)))))))
+
+#+col
+(deftest values-across-collecting-cleanup
+  (dotimes (n 8)
+    (let ((objects (loop repeat n collect (list :live))))
+      (flet ((transfer () (throw 'outer (values-list objects))))
+        (let ((result
+                (multiple-value-list
+                 (multiple-value-prog1
+                     (catch 'outer (unwind-protect (transfer) (col:gc :full t)))
+                   (col:gc)))))
+          (check (= n (length result)))
+          (check (every #'eq objects result)))))))
 
 (deftest position-vector-ranges
   (let* ((x (list :x)) (v (make-array 25 :initial-element nil)))

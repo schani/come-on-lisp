@@ -416,17 +416,7 @@
         (%raw-u32-set trie node (1+ (cdr entry)))))))
 
 (defun %ascii-character-name (string start end)
-  (declare (optimize (speed 3) (safety 0)) (fixnum start end))
-  (let ((node 0) (trie *%ascii-character-name-trie*))
-    (declare (fixnum node))
-    (do ((i start (1+ i))) ((= i end))
-      (declare (fixnum i))
-      (let ((c (the fixnum (%raw-u8-ref string i))))
-        (when (or (= c 0) (>= c 128)) (return-from %ascii-character-name nil))
-        (setq node (%raw-u32-ref trie (+ node (if (<= 97 c 122) (- c 32) c))))
-        (when (= node 0) (return-from %ascii-character-name nil))))
-    (let ((code (the fixnum (%raw-u32-ref trie node))))
-      (unless (= code 0) (%box-char (- code 1))))))
+  (%rt-call 487 string start end *%ascii-character-name-trie*))
 
 (defun name-char (name)
   (let ((s (string name)))

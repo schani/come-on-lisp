@@ -5003,6 +5003,11 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                       (dolist (pair ordered-tags nil)
                                         (when (gethash (car pair) *escaping-tags*)
                                           (return t)))))
+                       (terminal-exits
+                         (and escaping
+                              (every (lambda (item) (or (symbolp item) (integerp item)))
+                                     (member (caar ordered-tags) items :test #'eql))
+                              (ir-new-block fn :tagbody-exit)))
                        (tag-vals (when escaping
                                    (let ((i 0) (acc nil))
                                      (dolist (pair ordered-tags (nreverse acc))
@@ -5012,7 +5017,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                        (env-with-tag env))
                   (when escaping
                     (let* ((land-bb (ir-new-block fn :tagbody-land))
-                           (disp-bb (ir-new-block fn :tagbody-disp))
+                           (disp-bb (unless terminal-exits (ir-new-block fn :tagbody-disp)))
                            (tag-val (ir-emit fn bb :cons
                                              :args (list (emit-const-literal fn bb :tagbody)
                                                          (emit-const-literal fn bb nil))
@@ -5022,27 +5027,28 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                       (setf env-with-tag (bind-new-var env tag-sym tag-val :decl-type :cons))
                       (ir-emit fn bb :unwind-push :args (list tag-val)
                                :aux (list +unwind-block+ land-bb nil) :has-dst nil)
-                      ;; Landing pad catches tag index, re-pushes this tagbody's unwind frame,
-                      ;; and dispatches to the target tag's basic block!
-                      (let ((cv (ir-emit fn land-bb :catch-val :rep :tagged :type :top)))
-                        (ir-emit fn land-bb :br :aux disp-bb :has-dst nil)
-                        (let ((tag-v2 (emit-var-read (env-with-bb env-with-tag disp-bb) tag-sym)))
-                          (ir-emit fn disp-bb :unwind-push :args (list tag-v2)
-                                   :aux (list +unwind-block+ land-bb nil) :has-dst nil))
-                        (let ((cur-disp disp-bb)
-                              (idx 0))
-                          (do ((rest ordered-tags (cdr rest)))
-                              ((null (cdr rest))
-                               (ir-emit fn cur-disp :br :aux (cdar rest) :has-dst nil))
-                            (let* ((tbb (cdar rest))
-                                   (next-disp (ir-new-block fn :tagbody-disp))
-                                   (idx-v (emit-const-literal fn cur-disp idx))
-                                   (cmp (ir-emit fn cur-disp :eq :args (list cv idx-v)
-                                                 :rep :tagged :type :boolean)))
-                              (ir-emit fn cur-disp :cond-br :args (list cmp)
-                                       :aux (cons tbb next-disp) :has-dst nil)
-                              (setf cur-disp next-disp)
-                              (incf idx)))))))
+                      ;; Only a transfer back into the body needs a new unwind frame.
+                      (if terminal-exits
+                          (ir-emit fn land-bb :br :aux terminal-exits :has-dst nil)
+                          (let ((cv (ir-emit fn land-bb :catch-val :rep :tagged :type :top)))
+                            (ir-emit fn land-bb :br :aux disp-bb :has-dst nil)
+                            (let ((tag-v2 (emit-var-read (env-with-bb env-with-tag disp-bb) tag-sym)))
+                              (ir-emit fn disp-bb :unwind-push :args (list tag-v2)
+                                       :aux (list +unwind-block+ land-bb nil) :has-dst nil))
+                            (let ((cur-disp disp-bb)
+                                  (idx 0))
+                              (do ((rest ordered-tags (cdr rest)))
+                                  ((null (cdr rest))
+                                   (ir-emit fn cur-disp :br :aux (cdar rest) :has-dst nil))
+                                (let* ((tbb (cdar rest))
+                                       (next-disp (ir-new-block fn :tagbody-disp))
+                                       (idx-v (emit-const-literal fn cur-disp idx))
+                                       (cmp (ir-emit fn cur-disp :eq :args (list cv idx-v)
+                                                     :rep :tagged :type :boolean)))
+                                  (ir-emit fn cur-disp :cond-br :args (list cmp)
+                                           :aux (cons tbb next-disp) :has-dst nil)
+                                  (setf cur-disp next-disp)
+                                  (incf idx))))))))
                   (let* ((inner-unwind-depth (if escaping
                                                  (1+ (comp-env-unwind-depth env-with-tag))
                                                  (comp-env-unwind-depth env-with-tag)))
@@ -5072,6 +5078,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                            (setf cur-bb next-bb)))))
                     (when (and escaping (not (ir-block-terminated-p cur-bb)))
                       (ir-emit fn cur-bb :unwind-pop :has-dst nil))
+                    (when terminal-exits
+                      (unless (ir-block-terminated-p cur-bb)
+                        (ir-emit fn cur-bb :br :aux terminal-exits :has-dst nil))
+                      (setq cur-bb terminal-exits))
                     (values (emit-const-literal fn cur-bb nil) cur-bb)))))
 
              (:go
