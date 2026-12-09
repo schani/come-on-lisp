@@ -398,25 +398,21 @@
      (%multiply-rationals a b))
     (t (error "*: invalid numeric arguments ~S ~S" a b))))
 
-(defmacro %smith-component-in-range-p (x)
+(defmacro %bounded-complex-component-p (x)
   `(let ((hi (%fixnum-logand (%raw-u32-ref ,x 1) #x7fffffff)))
      (<= #x31000000 (the fixnum hi) #x4eefffff)))
 
 (defun %divide-complex-float (ar ai br bi)
-  ;; Smith's ratio keeps the smaller denominator component in the
-  ;; numerator of the first division. These exponent bounds also keep
-  ;; the products and sums normal throughout cancellation.
+  ;; These exponent bounds keep the products, sums and nonzero differences
+  ;; normal. Compiled divisions of bounded complexes use the same formula.
   (when (and (double-float-p ar) (double-float-p br)
              (double-float-p ai) (double-float-p bi)
-             (%smith-component-in-range-p ar) (%smith-component-in-range-p ai)
-             (%smith-component-in-range-p br) (%smith-component-in-range-p bi))
+             (%bounded-complex-component-p ar) (%bounded-complex-component-p ai)
+             (%bounded-complex-component-p br) (%bounded-complex-component-p bi))
     (locally (declare (double-float ar ai br bi))
       (return-from %divide-complex-float
-        (if (>= (abs br) (abs bi))
-            (let* ((r (/ bi br)) (d (+ br (* bi r))))
-              (values (/ (+ ar (* ai r)) d) (/ (- ai (* ar r)) d)))
-            (let* ((r (/ br bi)) (d (+ bi (* br r))))
-              (values (/ (+ (* ar r) ai) d) (/ (- (* ai r) ar) d)))))))
+        (let ((d (+ (* br br) (* bi bi))))
+          (values (/ (+ (* ar br) (* ai bi)) d) (/ (- (* ai br) (* ar bi)) d))))))
 
   ;; Normalize the denominator before squaring it. Divide the numerator
   ;; early for large divisors to keep the products and sums in range.

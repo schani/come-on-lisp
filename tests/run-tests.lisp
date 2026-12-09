@@ -6093,6 +6093,16 @@
     (let ((z (complex m least-positive-double-float)))
       (check= (/ z #c(1d0 0d0)) z))))
 
+(deftest complex-division-compiled-matches-runtime
+  (flet ((local (i)
+           (declare (fixnum i))
+           (let* ((x (scale-float (+ 1d0 (* 0.375d0 (logand i 15))) (if (oddp i) 40 -40)))
+                  (y (scale-float (+ 1d0 (* 0.0625d0 (logand i 63))) (if (oddp i) -40 40))))
+             (values (/ (complex x y) (complex (* 3d0 y) (- x))) (complex x y) (complex (* 3d0 y) (- x))))))
+    (dotimes (i 200)
+      (multiple-value-bind (q a b) (local i)
+        (check (eql q (funcall (fdefinition '/) a b)))))))
+
 #+col
 (deftest shifted-intersection-respects-ash-limit
   (flet ((count-bits (a b k) (logcount (logand a (ash b k)))))
