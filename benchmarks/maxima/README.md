@@ -8,11 +8,11 @@ Each trial starts from a fresh extraction of the same patched release. Elapsed t
 
 | Lisp | Compile (s) | Suite (s) | Passed | Failed | Expected failures |
 |---|---:|---:|---:|---:|---:|
-| COL | 5.054 | 48.132 | 15,433 | 11 | 107 |
-| SBCL 2.6.9 | 17.046 | 40.104 | 15,444 | 0 | 107 |
-| SBCL / COL | 3.373× | 0.833× | | | |
+| COL | 4.036 | 37.503 | 15,444 | 0 | 107 |
+| SBCL 2.6.9 | 16.810 | 39.808 | 15,444 | 0 | 107 |
+| SBCL / COL | 4.165× | 1.061× | | | |
 
-Seven COL failures signaled floating-point underflow. Four exceeded numerical tolerances in `rtest_gamma`. Both trials gave the same failures across 15,551 tests.
+Both implementations produced the same outcomes across all 15,551 tests in both trials.
 
 ## COL port
 
