@@ -1,0 +1,108 @@
+"""Compare the best wall times from two fresh processes per implementation."""
+import argparse
+import importlib.util
+from collections import defaultdict
+from pathlib import Path
+import re
+import sys
+from statistics import geometric_mean
+
+BENCH = Path(__file__).resolve().parents[1]
+SUITES = ["run-benchmarks", "cl-bench", "shootout", "adversarial",
+          *(f"round{i}" for i in range(1, 7)), "maxima"]
+DECL = re.compile(r'\((?:bench-run|run-clb|run-sho|defadv|defbench|row5|series6|data6-row|d6-row|text-row6)\s+"([^"]+)"')
+TIMED = re.compile(r"^  (.+?)\s+([0-9.]+) ms\b")
+RESULT = re.compile(r"^RESULT (\S+) ([0-9.]+|ERROR) (.*)")
+NA = {
+    "str2/write-string-to-string-stream": "CLISP's string stream cannot grow its buffer to 6,553,600 characters",
+    "prog4/html-builder-concatenate-x10": "5,001 arguments exceed CLISP's CALL-ARGUMENTS-LIMIT of 4,096",
+    "ctl/mutual-labels-10M": "CLISP exhausts its Lisp stack during mutual recursion",
+    "clos3/and-method-combination-2M": "FIXNUM is not a class in CLISP",
+    "thread/create-join-500": "the Homebrew CLISP image lacks threads",
+}
+
+
+def expected(suite):
+    if suite == "maxima":
+        return ["compile", "test suite"]
+    folder = BENCH / "adversarial-rounds" if suite.startswith("round") else BENCH
+    return DECL.findall((folder / (suite + ".lisp")).read_text())
+
+
+def read_runs(dirs):
+    times = defaultdict(dict)
+    errors = {}
+    spec = importlib.util.spec_from_file_location("maxima_report", BENCH / "maxima/report.py")
+    maxima = importlib.util.module_from_spec(spec)
+    sys.dont_write_bytecode = True
+    spec.loader.exec_module(maxima)
+    for directory in dirs:
+        for tree in (directory / "maxima").glob("*-[12]"):
+            impl, trial = tree.name.rsplit("-", 1)
+            suite_log = (tree / "suite.log").read_text()
+            maxima.counts(suite_log)
+            times["maxima", "compile", impl][trial] = 1000 * maxima.wall((tree / "compile.log").read_text())
+            times["maxima", "test suite", impl][trial] = 1000 * maxima.wall(suite_log)
+        for log in sorted(directory.glob("*.*.*.[12].log")):
+            suite, _, impl, trial, _ = log.name.rsplit(".", 4)
+            for line in log.read_text(errors="replace").splitlines():
+                match = RESULT.match(line) or TIMED.match(line)
+                if not match:
+                    continue
+                name, value = match[1], match[2]
+                key = suite, name, impl
+                if value == "ERROR":
+                    errors[key] = match[3]
+                else:
+                    times[key][trial] = float(value)
+    return times, errors
+
+
+def report(dirs, ref, suites):
+    times, errors = read_runs(dirs)
+    slow = []
+    excluded = []
+    incomplete = []
+    print("| Suite | Paired rows | Expected | Geomean |")
+    print("|---|---:|---:|---:|")
+    for suite in suites:
+        ratios = []
+        names = expected(suite)
+        for name in names:
+            reason = NA.get(name) if ref == "clisp" else None
+            if ref == "clisp" and name.startswith("thread5/"):
+                reason = "the Homebrew CLISP image lacks threads"
+            if reason:
+                excluded.append((suite, name, reason))
+                continue
+            pair = [times[suite, name, impl] for impl in (ref, "col")]
+            if any(len(run) < 2 or min(run.values()) <= 0 for run in pair):
+                reason = next((errors[suite, name, impl] for impl in (ref, "col")
+                               if (suite, name, impl) in errors), "missing or zero timing")
+                incomplete.append((suite, name, reason))
+                continue
+            other, col = (min(run.values()) for run in pair)
+            ratio = other / col
+            ratios.append(ratio)
+            if ratio < 1.05:
+                slow.append((suite, name, other, col, ratio))
+        gm = f"{geometric_mean(ratios):.2f}×" if ratios else "—"
+        print(f"| {suite} | {len(ratios)} | {len(names)} | {gm} |")
+    print(f"\n| Suite | Row | {ref.upper()} ms | COL ms | Ratio |\n|---|---|---:|---:|---:|")
+    for suite, name, other, col, ratio in sorted(slow, key=lambda row: row[-1]):
+        print(f"| {suite} | `{name}` | {other:.3f} | {col:.3f} | {ratio:.3f}× |")
+    for heading, rows in [("N/A", excluded), ("Incomplete", incomplete)]:
+        if rows:
+            print(f"\n{heading} ({len(rows)})\n")
+            for suite, name, reason in rows:
+                print(f"- {suite} `{name}` — {reason}")
+    return bool(incomplete)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("dirs", nargs="+", type=Path)
+    parser.add_argument("--ref", choices=("clisp", "sbcl"), default="clisp")
+    parser.add_argument("--suite", choices=SUITES, action="append")
+    args = parser.parse_args()
+    raise SystemExit(report(args.dirs, args.ref, args.suite or SUITES))

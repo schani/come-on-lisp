@@ -227,6 +227,7 @@
 (defun c-tail (n acc) (if (zerop n) acc (c-tail (1- n) (1+ acc))))
 (defbench "ctl/self-tail-call-10M" (c-tail 10000000 0))
 (defun c-labels (n) (labels ((ev (k) (if (zerop k) t (od (1- k)))) (od (k) (if (zerop k) nil (ev (1- k))))) (ev n)))
+#-clisp
 (defbench "ctl/mutual-labels-10M" (c-labels 10000000))
 
 ;;; ---------------- calling conventions ----------------

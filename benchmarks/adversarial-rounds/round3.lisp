@@ -313,7 +313,10 @@
 (defbench "clos3/funcall-accessor-object-5M" (let ((o (make-instance 'circle3 :r 3)) (f #'circle-r) (s 0)) (dotimes (i 5000000 s) (incf s (funcall f o)))))
 (defbench "clos3/with-accessors-setf-5M" (let ((o (make-instance 'rect3 :w 1 :h 1))) (dotimes (i 5000000 (rect-w o)) (with-accessors ((w rect-w) (h rect-h)) o (setf w (+ h i))))))
 (defgeneric c3-and (x) (:method-combination and))
-(defmethod c3-and and ((x integer)) (> x -1)) (defmethod c3-and and ((x fixnum)) (< x most-positive-fixnum)) (defmethod c3-and and ((x number)) t)
+(defmethod c3-and and ((x integer)) (> x -1))
+#-clisp (defmethod c3-and and ((x fixnum)) (< x most-positive-fixnum))
+(defmethod c3-and and ((x number)) t)
+#-clisp
 (defbench "clos3/and-method-combination-2M" (let ((s 0)) (dotimes (i 2000000 s) (when (c3-and i) (incf s)))))
 (defgeneric c3-list-mc (x) (:method-combination list))
 (defmethod c3-list-mc list ((x integer)) 1) (defmethod c3-list-mc list ((x number)) 2) (defmethod c3-list-mc list ((x t)) 3)

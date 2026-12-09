@@ -237,7 +237,7 @@
   (let ((h (make-hash-table)) (s 0)) (dotimes (i 100000) (setf (gethash i h) i))
     (dotimes (k 10 s) (loop for v being the hash-values of h do (incf s v)))))
 (defbench "hash2/weak-key-table"
-  (let ((h (make-hash-table :test 'eq #+sbcl :weakness #+sbcl :key #-sbcl :weakness #-sbcl :key)) (keep (make-array 10000)) (s 0))
+  (let ((h (make-hash-table :test 'eq #+clisp :weak #-clisp :weakness :key)) (keep (make-array 10000)) (s 0))
     (dotimes (i 10000) (let ((k (list i))) (setf (svref keep i) k (gethash k h) i)))
     (dotimes (i 10000 s) (incf s (gethash (svref keep i) h)))))
 (defbench "hash2/equalp-struct-keys"
@@ -559,6 +559,7 @@
 #+sbcl (require :sb-concurrency)
 (defun t2-make-thread (f) #+sbcl (sb-thread:make-thread f) #-sbcl (bt-shim-make-thread f))
 (defun t2-join (th) #+sbcl (sb-thread:join-thread th) #-sbcl (bt-shim-join th))
+#+(or col sbcl)
 (defbench "thread/create-join-500"
   (if (fboundp 't2-make-thread)
       (let ((s 0)) (dotimes (i 500 s) (incf s (or (ignore-errors (t2-join (t2-make-thread (lambda () 1)))) 0))))

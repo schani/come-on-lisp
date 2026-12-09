@@ -200,12 +200,12 @@
 (row5 "clos5/unbound-slot-hook" 61978 (i)
   (let ((x (make-instance 'root5))) (field5 x)))
 (row5 "clos5/mop-effective-slot-names" 628684 (i)
-  (loop for sd in (#+sbcl sb-mop:class-slots #+col col-mop::class-slots
+  (loop for sd in (#+sbcl sb-mop:class-slots #+col col-mop::class-slots #+clisp clos:class-slots
                    (class-of (aref *objs5* (mod i 2))))
-        sum (length (symbol-name (#+sbcl sb-mop:slot-definition-name #+col col-mop::slot-definition-name sd)))))
+        sum (length (symbol-name (#+sbcl sb-mop:slot-definition-name #+col col-mop::slot-definition-name #+clisp clos:slot-definition-name sd)))))
 (row5 "clos5/mop-method-specializers" 922432 (i)
-  (loop for m in (#+sbcl sb-mop:generic-function-methods #+col col-mop::generic-function-methods #'flags5)
-        sum (length (#+sbcl sb-mop:method-specializers #+col col-mop::method-specializers m))))
+  (loop for m in (#+sbcl sb-mop:generic-function-methods #+col col-mop::generic-function-methods #+clisp clos:generic-function-methods #'flags5)
+        sum (length (#+sbcl sb-mop:method-specializers #+col col-mop::method-specializers #+clisp clos:method-specializers m))))
 (defgeneric visit5 (op obj))
 (defmethod visit5 ((op (eql :size)) (obj child5)) (+ 4 (field5 obj)))
 (defmethod visit5 ((op (eql :size)) (obj root5)) (field5 obj))
@@ -637,7 +637,7 @@
     (loop for v in views for j from 0 do (incf (aref v 0) j))
     (loop for j below 64 sum (aref a (* j 116)))))
 (row5 "alloc5/weak-key-live-roots" 885 (i)
-  (let* ((h (make-hash-table :test 'eq :weakness :key)) (roots (mapcar #'list *xs5*)))
+  (let* ((h (make-hash-table :test 'eq #+clisp :weak #-clisp :weakness :key)) (roots (mapcar #'list *xs5*)))
     (loop for root in roots do (setf (gethash root h) (+ i (car root))))
     (loop for root in roots sum (gethash root h))))
 (row5 "alloc5/escaped-lexical-environments" 16565 (i)
@@ -658,6 +658,8 @@
     (loop for a across v sum (aref a (1- (length a))))))
 
 ;;; Thread adapters target the native APIs on both implementations.
+#+(or col sbcl)
+(progn
 (defmacro lock5 ((mutex) &body body)
   `(#+sbcl sb-thread:with-mutex #+col col::with-mutex (,mutex) ,@body))
 (defun mutex5 () (#+sbcl sb-thread:make-mutex #+col col::make-mutex))
@@ -686,7 +688,7 @@
 (row5 "thread5/special-binding-isolation" 516 (i)
   (let ((*d5* (+ i 7)))
     (let ((th (spawn5 (lambda () (let ((*d5* (+ i 17))) (loop repeat 53 sum *d5*))))))
-      (+ *d5* (join5 th)))))
+      (+ *d5* (join5 th))))))
 
 ;;; FORMAT argument cursor, non-local termination, compiled control strings.
 (defvar *format5* "~:{~A~#[~;~:;(~@{~A~^,~})~]~^;~}")

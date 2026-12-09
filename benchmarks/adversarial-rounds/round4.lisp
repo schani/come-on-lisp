@@ -401,7 +401,7 @@
 (defbench "str4/format-nested-iteration-colon-star" (let ((s 0) (data (loop for i below 100 collect (list i (* i i))))) (dotimes (k 2000 s) (incf s (length (format nil "~{~{~A=~A~}~^, ~}" data))))))
 
 ;;; ---------------- hash tables ----------------
-(defbench "hash4/weak-value-table-churn" (let ((h (make-hash-table :weakness :value)) (keep nil)) (dotimes (i 500000 (hash-table-count h)) (let ((v (list i))) (setf (gethash i h) v) (when (zerop (mod i 100)) (push v keep))))))
+(defbench "hash4/weak-value-table-churn" (let ((h (make-hash-table #+clisp :weak #-clisp :weakness :value)) (keep nil)) (dotimes (i 500000 (hash-table-count h)) (let ((v (list i))) (setf (gethash i h) v) (when (zerop (mod i 100)) (push v keep))))))
 (defbench "hash4/equalp-float-keys-mixed-x20" (repeat 20 (let ((h (make-hash-table :test 'equalp)) (s 0)) (dotimes (i 50000) (setf (gethash (float i 1d0) h) i)) (dotimes (i 50000 s) (incf s (gethash i h 0))))))
 (defbench "hash4/eql-character-keys-10M" (let ((h (make-hash-table)) (s 0) (str (subseq *text* 0 1000))) (loop for c across str do (setf (gethash c h) (char-code c))) (dotimes (i 10000000 s) (incf s (gethash (char str (mod i 1000)) h)))))
 (defbench "hash4/keyword-keys-eq-10M" (let ((h (make-hash-table :test 'eq)) (ks (coerce (loop for i below 50 collect (intern (format nil "KW~D" i) :keyword)) 'vector)) (s 0)) (loop for k across ks for i from 0 do (setf (gethash k h) i)) (dotimes (i 10000000 s) (incf s (gethash (svref ks (mod i 50)) h)))))
