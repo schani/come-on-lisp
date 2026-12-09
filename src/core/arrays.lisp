@@ -1892,9 +1892,9 @@
               (%rt-call 486 x (* i 4) y (* j 4) (* n 4)))
           (eq (%str-cmp-simple x y i (+ i n) j (+ j n) fold) 0)))))
 
-(defun %string-ranges-equal (s1 s2 start1 end1 start2 end2 fold)
-  (when (and (not fold) (simple-string-p s1) (simple-string-p s2)
-             (eq (%widetag-of s1) (%widetag-of s2)))
+(defun %string-ranges-equal (s1 s2 start1 end1 start2 end2 &optional fold)
+  (when (and (not fold) (or (%otherp-wt s1 9) (%otherp-wt s1 10))
+             (%otherp s2) (eq (%widetag-of s1) (%widetag-of s2)))
     (let* ((e1 (%simple-string-window-end s1 start1 end1))
            (e2 (%simple-string-window-end s2 start2 end2))
            (n (- (the fixnum e1) (the fixnum start1))))
@@ -1949,7 +1949,8 @@
                       `(block nil
                          (%full-simple-string-equality ,a ,b nil)
                          (%string-equal-full ,a ,b)))))
-            form)))
+            (%sequence-keyword-call form 2 '%string-ranges-equal
+                                    '((:start1 . 0) (:end1) (:start2 . 0) (:end2))))))
 
 (defun string/= (s1 s2 &key (start1 0) end1 (start2 0) end2)
   (multiple-value-bind (rel pos) (%str-cmp s1 s2 start1 end1 start2 end2 nil)

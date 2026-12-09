@@ -1568,6 +1568,60 @@
     (emit-ldr-imm buf 0 0 +th-nil+)
     (emit-ret buf)))
 
+(defsysasm rt-position-string-code (buf ctx)
+  (declare (ignore ctx))
+  ;; Search a checked span of a flat string. x2/x3 are tagged bounds.
+  (let ((wide (asm-make-label buf)) (found (asm-make-label buf))
+        (miss (asm-make-label buf)))
+    (emit-ldurb buf 5 1 (- +tag-other+))
+    (emit-sub-imm buf 1 1 (- +tag-other+ 8))
+    (emit-lsr-imm buf 4 4 1)
+    (emit-cmp-imm buf 5 (make-hdr +wt-simple-string+ 0))
+    (emit-b-cond buf +cc-eq+ wide)
+    (emit-cmp-imm buf 4 255)
+    (emit-b-cond buf +cc-hi+ miss)
+    (dolist (width '(1 4))
+      (let ((block (asm-make-label buf)) (tail (asm-make-label buf))
+            (scalar (asm-make-label buf)) (step (/ 32 width)))
+        (if (= width 1)
+            (progn
+              (emit-add-shifted buf 1 1 2 1 1)
+              (asm-emit32 buf #x4e010c80)) ; dup v0.16b,w4
+            (progn
+              (asm-bind-label buf wide)
+              (emit-add-shifted buf 1 1 2 0 1)
+              (asm-emit32 buf #x4e040c80))) ; dup v0.4s,w4
+        (emit-sub-reg buf 3 3 2)
+        (asm-bind-label buf block)
+        (emit-cmp-imm buf 3 step)
+        (emit-b-cond buf +cc-lo+ tail)
+        (asm-emit32 buf #x3dc00021) ; ldr q1,[x1]
+        (asm-emit32 buf (if (= width 1) #x6e208c21 #x6ea08c21)) ; cmeq
+        (asm-emit32 buf #x6e30a821) ; umaxv b1,v1.16b
+        (emit-fmov-s-to-w buf 5 1)
+        (emit-cbnz buf 5 scalar)
+        (emit-add-imm buf 1 1 16)
+        (emit-add-imm buf 2 2 step)
+        (emit-sub-imm buf 3 3 step)
+        (emit-b buf block)
+        (asm-bind-label buf tail)
+        (emit-cbz buf 3 miss)
+        (asm-bind-label buf scalar)
+        (if (= width 1) (emit-ldrb-imm buf 5 1 0) (emit-ldr-w-imm buf 5 1 0))
+        (emit-cmp-reg buf 5 4)
+        (emit-b-cond buf +cc-eq+ found)
+        (emit-add-imm buf 1 1 width)
+        (emit-add-imm buf 2 2 2)
+        (emit-sub-imm buf 3 3 2)
+        (emit-cbnz buf 3 scalar)
+        (emit-b buf miss)))
+    (asm-bind-label buf found)
+    (emit-mov-reg buf 0 2)
+    (emit-ret buf)
+    (asm-bind-label buf miss)
+    (emit-ldr-imm buf 0 0 +th-nil+)
+    (emit-ret buf)))
+
 (defsysasm rt-position-eq (buf ctx)
   (declare (ignore ctx))
   ;; x1 = simple vector, x2/x3 = checked tagged bounds, x4 = object.
@@ -2664,6 +2718,7 @@
     (set-u64 rt (* 8 157) (func-addr rt-fill-u32))
     (set-u64 rt (* 8 156) (func-addr rt-assoc-fixnum))
     (set-u64 rt (* 8 155) (func-addr rt-rassoc-eq))
+    (set-u64 rt (* 8 col-abi::+rt-position-string-code+) (func-addr rt-position-string-code))
     (set-u64 rt (* 8 col-abi::+rt-position-eq+) (func-addr rt-position-eq))
     (set-u64 rt (* 8 col-abi::+rt-sha256-blocks+) (func-addr rt-sha256-blocks))
     (set-u64 rt (* 8 368) (func-addr rt-position-bits))
