@@ -160,7 +160,7 @@
            (finish-output *trace-output*))))))
 
 (defun lisp-implementation-type () "Come On Lisp")
-(defun lisp-implementation-version () "0.1.0")
+(defun lisp-implementation-version () "0.1.1")
 (defun machine-type () "ARM64")
 (defun machine-version () "Apple Silicon")
 (defun machine-instance () "localhost")
@@ -865,11 +865,13 @@
           (setf (fdefinition name) fn)))
     (values (or name fn) nil nil)))
 
+(defconstant +fasl-pathname-type+ "cfasl2")
+
 (defun compile-file-pathname (input-file &key output-file &allow-other-keys)
   (let ((in (merge-pathnames input-file)))
     (if output-file
-        (merge-pathnames output-file (make-pathname :type "cfasl" :defaults in))
-        (make-pathname :type "cfasl" :defaults in))))
+        (merge-pathnames output-file (make-pathname :type +fasl-pathname-type+ :defaults in))
+        (make-pathname :type +fasl-pathname-type+ :defaults in))))
 
 (defvar *%in-compilation-unit* nil)
 
@@ -890,8 +892,8 @@
   nil)
 
 (defun %fasl-file-p (path)
-  "Check if PATH starts with the 8-byte COLFASL1 magic header."
-  (let ((magic #(67 79 76 70 65 83 76 49))) ; "COLFASL1"
+  "Check if PATH starts with the 8-byte COLFASL2 magic header."
+  (let ((magic #(67 79 76 70 65 83 76 50))) ; "COLFASL2"
     (handler-case
         (with-open-file (s path :direction :input :element-type '(unsigned-byte 8))
           (dotimes (i 8 t)
@@ -922,7 +924,7 @@
   (let* ((p (merge-pathnames filespec))
          (found (or (probe-file p)
                     (when (null (pathname-type p))
-                      (or (probe-file (make-pathname :type "cfasl" :defaults p))
+                      (or (probe-file (make-pathname :type +fasl-pathname-type+ :defaults p))
                           (probe-file (make-pathname :type "lisp" :defaults p)))))))
     (unless found
       (if if-does-not-exist
@@ -937,7 +939,7 @@
       (cond
         ((and *jit-load-fasl-hook* (%fasl-file-p found))
          (funcall *jit-load-fasl-hook* found :verbose verbose :print print))
-        ((equal (pathname-type found) "cfasl") (error 'file-error :pathname found))
+        ((member (pathname-type found) (list +fasl-pathname-type+ "cfasl") :test #'equal) (error 'file-error :pathname found))
         (t (with-open-file (in found :direction :input)
             (let ((eof (gensym "EOF-")))
               (tagbody

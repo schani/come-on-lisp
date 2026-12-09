@@ -143,7 +143,7 @@
                         (eql (second et) 32))
                    :vec-i32)
                   ((and (consp et) (eq (car et) 'unsigned-byte)
-                        (integerp (second et)) (<= 9 (second et) 32))
+                        (integerp (second et)) (<= 17 (second et) 32))
                    (if (= (second et) 32) :vec-u32 :vec-u31-header))
                   ((and (consp et) (eq (car et) 'signed-byte)
                         (eql (second et) 8))
@@ -155,6 +155,12 @@
                    :simple-bstring)
                   ((eq et 'character)
                    :simple-string)
+                  ((and (consp et) (member (car et) '(signed-byte unsigned-byte))
+                        (if (eq (car et) 'signed-byte) (typep (second et) '(integer 9 16))
+                            (eql (second et) 16)))
+                   (if (eq (car et) 'signed-byte) :vec-i16 :vec-u16))
+                  ((equal et '(unsigned-byte 2)) :vec-u2)
+                  ((equal et '(complex double-float)) :vec-c128)
                   ((eq et 'bit)
                    :simple-bit-vec)
                   (t :array))
@@ -217,7 +223,8 @@
         (:string (member a '(:simple-bstring :simple-string)))
         (:vector (member a '(:simple-vector :vec-f64 :vec-f32 :vec-i64 :vec-u64
                              :vec-i32 :vec-u32 :vec-i8 :vec-u8
-                             :simple-bstring :simple-string :string :simple-bit-vec :checked-i64-vector :checked-u8-vector)))
+                             :simple-bstring :simple-string :string :simple-bit-vec :checked-i64-vector :checked-u8-vector
+                             :vec-i16 :vec-u16 :vec-u2 :vec-c128)))
         (:array (or (type-subtypep a :vector) (and (consp a) (member (car a) '(:matrix :shaped))) (eq a :array)))
         (t nil))))
 
@@ -260,6 +267,8 @@
     (:vec-f32 :single-float)
     ((:vec-i64 :checked-i64-vector) :s64)
     (:vec-u64 :integer)
+    ((:vec-i16 :vec-u16 :vec-u2) :fixnum)
+    (:vec-c128 :complex-f64)
     (:vec-i32 :fixnum)
     ((:vec-u31-header :vec-u32) :fixnum)
     (:vec-i8 :fixnum)

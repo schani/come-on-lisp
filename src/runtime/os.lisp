@@ -1661,12 +1661,16 @@
 (defsysasm reverse-vector-copy (buf ctx)
   (declare (ignore ctx))
   ;; x0 = destination, x1 = end of source, x2 = count, x3 = byte width.
-  (let ((byte (asm-make-label buf)) (word (asm-make-label buf)))
+  (let ((byte (asm-make-label buf)) (word (asm-make-label buf)) (half (asm-make-label buf)) (quad (asm-make-label buf)))
     (emit-cmp-imm buf 3 1)
     (emit-b-cond buf +cc-eq+ byte)
     (emit-cmp-imm buf 3 4)
     (emit-b-cond buf +cc-eq+ word)
-    (loop for width in '(8 1 4) for label in (list nil byte word) do
+    (emit-cmp-imm buf 3 2)
+    (emit-b-cond buf +cc-eq+ half)
+    (emit-cmp-imm buf 3 16)
+    (emit-b-cond buf +cc-eq+ quad)
+    (loop for width in '(8 1 4 2 16) for label in (list nil byte word half quad) do
       (when label (asm-bind-label buf label))
       (let ((block (asm-make-label buf)) (tail (asm-make-label buf))
             (scalar (asm-make-label buf)) (done (asm-make-label buf))
@@ -1676,12 +1680,13 @@
         (asm-bind-label buf block)
         (emit-sub-imm buf 1 1 32)
         (asm-emit32 buf #xad400420) ; ldp q0, q1, [x1]
-        (unless (= width 8)
-          (let ((op (if (= width 1) #x4e200800 #x4ea00800))) ; rev64
+        (when (< width 8)
+          (let ((op (ecase width (1 #x4e200800) (2 #x4e600800) (4 #x4ea00800)))) ; rev64
             (asm-emit32 buf op)
             (asm-emit32 buf (+ op #x21))))
-        (asm-emit32 buf #x6e004000) ; ext v0.16b, v0.16b, v0.16b, #8
-        (asm-emit32 buf #x6e014021) ; ext v1.16b, v1.16b, v1.16b, #8
+        (unless (= width 16)
+          (asm-emit32 buf #x6e004000) ; ext v0.16b, v0.16b, v0.16b, #8
+          (asm-emit32 buf #x6e014021)) ; ext v1.16b, v1.16b, v1.16b, #8
         (asm-emit32 buf #xac810001) ; stp q1, q0, [x0], #32
         (emit-sub-imm buf 2 2 lanes)
         (emit-cmp-imm buf 2 lanes)
@@ -1691,6 +1696,8 @@
         (asm-bind-label buf scalar)
         (emit-sub-imm buf 1 1 width)
         (ecase width
+          (2 (col-asm::emit-ldrh-imm buf 4 1 0) (col-asm::emit-strh-imm buf 4 0 0))
+          (16 (emit-ldp buf 4 5 1 0) (emit-stp buf 4 5 0 0))
           (1 (emit-ldurb buf 4 1 0) (emit-sturb buf 4 0 0))
           (4 (emit-ldr-w-imm buf 4 1 0) (emit-str-w-imm buf 4 0 0))
           (8 (emit-ldr-imm buf 4 1 0) (emit-str-imm buf 4 0 0)))
@@ -1774,13 +1781,17 @@
 (defsysasm rt-nreverse-vector-range (buf ctx)
   (declare (ignore ctx))
   ;; x1 = vector (also the result), x2 = tagged start, x3 = tagged count, x4 = tagged width.
-  (let ((byte (asm-make-label buf)) (word (asm-make-label buf)) (done (asm-make-label buf)))
+  (let ((byte (asm-make-label buf)) (word (asm-make-label buf)) (half (asm-make-label buf)) (quad (asm-make-label buf)) (done (asm-make-label buf)))
     (emit-sub-imm buf 5 1 3)
     (emit-cmp-imm buf 4 2)
     (emit-b-cond buf +cc-eq+ byte)
     (emit-cmp-imm buf 4 8)
     (emit-b-cond buf +cc-eq+ word)
-    (loop for width in '(8 1 4) for label in (list nil byte word) do
+    (emit-cmp-imm buf 4 4)
+    (emit-b-cond buf +cc-eq+ half)
+    (emit-cmp-imm buf 4 32)
+    (emit-b-cond buf +cc-eq+ quad)
+    (loop for width in '(8 1 4 2 16) for label in (list nil byte word half quad) do
       (when label (asm-bind-label buf label))
       (let ((shift (1- (integer-length width))) (chunk (asm-make-label buf))
             (tail (asm-make-label buf)) (pair (asm-make-label buf)))
@@ -1795,9 +1806,9 @@
         (asm-emit32 buf #xad4004a0) ; ldp q0, q1, [x5]
         (asm-emit32 buf #xad400cc2) ; ldp q2, q3, [x6]
         (dotimes (r 4)
-          (unless (= width 8)
-            (asm-emit32 buf (+ (if (= width 1) #x4e200800 #x4ea00800) (* r #x21))))
-          (asm-emit32 buf (+ #x6e004000 (* r #x10021)))) ; ext vR.16b, vR.16b, vR.16b, #8
+          (when (< width 8)
+            (asm-emit32 buf (+ (ecase width (1 #x4e200800) (2 #x4e600800) (4 #x4ea00800)) (* r #x21))))
+          (unless (= width 16) (asm-emit32 buf (+ #x6e004000 (* r #x10021))))) ; ext vR.16b, vR.16b, vR.16b, #8
         (asm-emit32 buf #xad0000c1) ; stp q1, q0, [x6]
         (asm-emit32 buf #xac8108a3) ; stp q3, q2, [x5], #32
         (emit-sub-imm buf 3 3 (/ 64 width))
@@ -1809,6 +1820,10 @@
         (asm-bind-label buf pair)
         (emit-sub-imm buf 6 6 width)
         (ecase width
+          (2 (col-asm::emit-ldrh-imm buf 7 5 0) (col-asm::emit-ldrh-imm buf 8 6 0)
+             (col-asm::emit-strh-imm buf 8 5 0) (col-asm::emit-strh-imm buf 7 6 0))
+          (16 (emit-ldp buf 7 8 5 0) (emit-ldp buf 9 10 6 0)
+              (emit-stp buf 9 10 5 0) (emit-stp buf 7 8 6 0))
           (1 (emit-ldurb buf 7 5 0) (emit-ldurb buf 8 6 0)
              (emit-sturb buf 8 5 0) (emit-sturb buf 7 6 0))
           (4 (emit-ldr-w-imm buf 7 5 0) (emit-ldr-w-imm buf 8 6 0)
@@ -2042,6 +2057,10 @@
     (set-u64 p 48 len)
     (set-u64 data 0 (logior (shl n 12) (shl wt 3) +tag-header+))
     (cond ((= w 1) (got-call "_memset" (+ data 8) raw n))
+          ((= w 2)
+           (stack-buf pattern 4
+             (set-u32 pattern 0 (logior raw (shl raw 16)))
+             (got-call "_memset_pattern4" (+ data 8) pattern (shl n 1))))
           ((= n 1) (set-u64 data 8 raw))
           (t (stack-buf pattern 8
                (set-u64 pattern 0 raw)

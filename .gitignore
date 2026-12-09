@@ -1,6 +1,7 @@
 # Build outputs and core images
 /build/
 *.cfasl
+*.cfasl2
 *.fasl
 *.o
 *.dylib

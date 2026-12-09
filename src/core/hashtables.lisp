@@ -722,7 +722,7 @@
                    (not (or (stringp ,obj) (bit-vector-p ,obj))))
                   (t (/= tag +wt-pathname+)))
                 ;; EQUALP also compares arrays and hash tables structurally.
-                (and (> tag +wt-hash-table+) (/= tag +wt-pathname+)))))
+                (and (> tag +wt-hash-table+) (/= tag +wt-pathname+) (not (%simple-vector-widetag-p tag))))))
          ((%instancep ,obj)
           (or (eq ,tn 'equal)
               (let ((layout (%inst-layout ,obj)))

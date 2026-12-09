@@ -49,7 +49,8 @@
       :logand-generic :logior-generic :logxor-generic
       :aref-generic :aref2-generic :aset-generic :checked-char :checked-unbox-char :checked-svset :length-generic
       :vector-push-extend :vector-push :vector-pop :checked-sym-val :check-array-axis :generic-minmax :mod-generic :abs-generic
-      :div-generic :sqrt-generic :alloc-list-vector :check-slot-type :check-structure :require-structure-match :checked-char-set :checked-i64-set :f64-round-integer)
+      :div-generic :sqrt-generic :alloc-list-vector :check-slot-type :check-structure :require-structure-match :checked-char-set :checked-i64-set
+      :f64-round-integer :require-fixnum-interval :require-specialized-vector)
      t)
     (otherwise nil)))
 
@@ -592,7 +593,7 @@
                                                                    :fadd :fsub :fmul :fdiv
                                                                    :fneg :fabs :fsqrt
                                                                    :f32-add :f32-sub :f32-mul :f32-div
-                                                                   :call :call-sym :call-self :inc-if-i64 :select-i64 :fmul-masked :fdiv-masked))))
+                                                                   :call :call-sym :call-self :inc-if-i64 :select-i64 :fmul-masked :fdiv-masked :imadd))))
                                             ;; Check v is not live-in to any succ, not used by any other phi on pred->succ,
                                             ;; and pdst is not used in pred strictly after def!
                                             (let ((ok t)
