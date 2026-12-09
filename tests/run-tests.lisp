@@ -7244,6 +7244,15 @@ ab!" out :start 1 :end 6)
                 (check= (row-major-aref grown (1- size)) hi)
                 (check= (row-major-aref grown size) lo)))))))))
 
+(deftest shift-and-remainder-boundaries
+  (flet ((shift (x k) (ash (- (logand x 255) 128) (- (logand k 63) 31)))
+         (remainder-pair (x y) (list (mod x y) (rem x y))))
+    (dolist (x '(0 127 128 255))
+      (dotimes (k 64) (check= (shift x k) (ash (- x 128) (- k 31)))))
+    (dolist (x (list most-negative-fixnum -7 0 7 most-positive-fixnum))
+      (dolist (y '(-16 -1 1 16))
+        (check= (remainder-pair x y) (list (nth-value 1 (floor x y)) (nth-value 1 (truncate x y))))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

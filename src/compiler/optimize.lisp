@@ -1018,6 +1018,20 @@
                          (some (lambda (v) (eq source (ir-copy-source v)))
                                (ir-insn-args cmp)))))))
 
+(defun infer-ash-range (value count type lo hi)
+  (when (and (type-subtypep (ir-val-type value) :integer)
+             (type-subtypep (ir-val-type count) :integer))
+    (let ((min-shift (ir-val-lo count)) (max-shift (ir-val-hi count))
+          (lower (ir-val-lo value)) (upper (ir-val-hi value)))
+      (unless (eq type :fixnum) (setf type :integer))
+      (when (and min-shift max-shift (<= -62 min-shift max-shift 62))
+        (when (and (eq (ir-val-type value) :fixnum) (<= max-shift 0))
+          (setf type :fixnum))
+        (when (and lower upper)
+          (setf lo (ash lower (if (minusp lower) max-shift min-shift))
+                hi (ash upper (if (minusp upper) min-shift max-shift)))))))
+  (values type lo hi))
+
 (defun ir-propagate-types (fn)
   "Forward dataflow type & sound integer-interval inference until fixed point."
   ;; Seed constant ranges once
@@ -1180,24 +1194,8 @@
                                  (not (eq old-ty :fixnum)))
                             (setf new-ty :integer))))))
                     (:ash-generic
-                     (let ((a0 (first args)) (a1 (second args)))
-                       (cond
-                         ((and (ir-val-const-p a1) (integerp (ir-val-const-val a1)))
-                          (let ((sh (ir-val-const-val a1))
-                                (t0 (ir-val-type a0)))
-                            (when (and (<= -62 sh 62) (ir-val-lo a0) (ir-val-hi a0))
-                              (setf new-lo (ash (ir-val-lo a0) sh)
-                                    new-hi (ash (ir-val-hi a0) sh)))
-                            (cond
-                              ((and (eq t0 :fixnum)
-                                    (<= -62 sh 0))
-                               (setf new-ty :fixnum))
-                              ((and (type-subtypep t0 :integer) (not (eq old-ty :fixnum)))
-                               (setf new-ty :integer)))))
-                         ((and (type-subtypep (ir-val-type a0) :integer)
-                               (type-subtypep (ir-val-type a1) :integer)
-                               (not (eq old-ty :fixnum)))
-                          (setf new-ty :integer)))))
+                     (multiple-value-setq (new-ty new-lo new-hi)
+                       (infer-ash-range (first args) (second args) old-ty new-lo new-hi)))
                     (:aref2-generic
                      (let ((ty (ir-val-type (first args))))
                        (when (and (consp ty) (eq (car ty) :matrix))
@@ -1337,24 +1335,8 @@
                                  (member (ir-val-type (first cargs)) '(:double-float :single-float)))
                             (setf new-ty (ir-val-type (first cargs))))
                            ((and (eq sym 'cl:ash) (= (length cargs) 2))
-                            (let ((a0 (first cargs)) (a1 (second cargs)))
-                              (cond
-                                ((and (ir-val-const-p a1) (integerp (ir-val-const-val a1)))
-                                 (let ((sh (ir-val-const-val a1))
-                                       (t0 (ir-val-type a0)))
-                                   (when (and (<= -62 sh 62) (ir-val-lo a0) (ir-val-hi a0))
-                                     (setf new-lo (ash (ir-val-lo a0) sh)
-                                           new-hi (ash (ir-val-hi a0) sh)))
-                                   (cond
-                                     ((and (eq t0 :fixnum)
-                                           (<= -62 sh 0))
-                                      (setf new-ty :fixnum))
-                                     ((and (type-subtypep t0 :integer) (not (eq old-ty :fixnum)))
-                                      (setf new-ty :integer)))))
-                                ((and (type-subtypep (ir-val-type a0) :integer)
-                                      (type-subtypep (ir-val-type a1) :integer)
-                                      (not (eq old-ty :fixnum)))
-                                 (setf new-ty :integer)))))
+                            (multiple-value-setq (new-ty new-lo new-hi)
+                              (infer-ash-range (first cargs) (second cargs) old-ty new-lo new-hi)))
                            ((and (eq sym 'cl:logand) (= (length cargs) 2))
                             (let ((a0 (first cargs)) (a1 (second cargs)))
                               (cond
@@ -2221,7 +2203,10 @@
             (when (and mul (eq (ir-insn-op mul) :mul-generic) (eq bb (ir-insn-block mul))
                        (eq (ir-val-type v) :integer) (type-subtypep (ir-val-type other) :integer)
                        (every (lambda (x) (type-subtypep (ir-val-type x) :integer)) (ir-insn-args mul))
-                       (not (every (lambda (x) (eq (ir-val-type x) :fixnum)) (ir-insn-args mul))))
+                       ;; Keep word arithmetic inline and leave constant products available for LICM.
+                       (not (every (lambda (x) (member (ir-val-type x) '(:fixnum :s64 :u64))) (ir-insn-args mul)))
+                       (not (some (lambda (x) (and (ir-val-const-p x) (eq (ir-val-type x) :fixnum)))
+                                  (ir-insn-args mul))))
               (unless counts (setf counts (ir-use-counts fn)))
               (when (= (aref counts (ir-val-id v)) 1)
                 (setf (ir-insn-dead-p mul) t
