@@ -7528,6 +7528,15 @@ ab!" out :start 1 :end 6)
   (check= (first (pathname-directory "./")) :relative)
   (check (probe-file (merge-pathnames "Makefile" (pathname "./")))))
 
+(deftest gradual-underflow
+  (dolist (x '(-1000d0 -200f0))
+    (check (eql (exp x) (float 0 x))))
+  (check (eql (exp -103.5f0) least-positive-single-float))
+  (dolist (x '(1d-200 1f-30))
+    (check (eql (expt x 2) (float 0 x))))
+  (check (eql (float-sign (expt -1d-200 3)) -1d0))
+  (check (eql (expt 2d0 -1074d0) least-positive-double-float)))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
