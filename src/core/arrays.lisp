@@ -2192,7 +2192,7 @@
 
 (defmacro %parse-small-integer-prefix (str radix)
   (let ((packed (gensym)))
-    `(let ((,packed (%rt-call 489 ,str ,radix 0 (%hdr-data ,str))))
+    `(let ((,packed (%rt-call 218 ,str ,radix)))
        (values (unless (eq (%fixnum-logand ,packed 16) 0)
                  (%fixnum-ash ,packed -5))
                (%fixnum-logand ,packed 15)))))
