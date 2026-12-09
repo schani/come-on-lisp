@@ -798,6 +798,11 @@
                    (and (car args) (functionp (%sym-fn (car args)))
                         (not (special-operator-p (car args))))
                    (fboundp (car args)))))
+         ((if progv)
+          (and (consp args) (consp (cdr args))
+               (or (eq op 'progv) (null (cddr args))
+                   (and (consp (cddr args)) (null (cdddr args))))
+               (every #'%eval-simple-p args)))
          (setq
           (do ((tail args (cddr tail)))
               ((null tail) t)
@@ -825,6 +830,11 @@
        (case op
          (quote (car args))
          (function (fdefinition (car args)))
+         (if (if (%eval-simple (first args))
+                 (%eval-simple (second args))
+                 (%eval-simple (third args))))
+         (progv (progv (%eval-simple (first args)) (%eval-simple (second args))
+                  (%eval-simple (cons 'progn (cddr args)))))
          (setq
           (do ((tail args (cddr tail)) (result nil))
               ((null tail) result)
@@ -838,6 +848,10 @@
          (otherwise
           (let ((values (mapcar #'%eval-simple args)))
             (%apply-list (%coerce-fn op) values))))))))
+
+(defun %plain-binding-name-p (name)
+  (and name (symbolp name) (not (constantp name))
+       (not (member name lambda-list-keywords))))
 
 (defun eval (form)
   (cond

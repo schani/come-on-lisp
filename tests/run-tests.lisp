@@ -3580,6 +3580,57 @@
              (if (zerop n) xs (apply #'consume (1- n) n xs))))
     (check= (consume 3 :tail) '(1 2 3 :tail))))
 
+(deftest eval-simple-bindings
+  (let ((*print-base* 10))
+    (check= (multiple-value-list
+             (eval '(let ((*print-base* 8) (a *print-base*))
+                      (funcall (lambda (b) (values b *print-base*)) a))))
+            '(10 8))
+    (check= *print-base* 10))
+  (check= (eval '(let* ((x 2) (x (* x x))) (setq x (+ x x)) x)) 8)
+  (check= (eval '(let ((x 0)) (declare (special x)) (symbol-value 'x))) 0))
+
+(deftest eval-repeated-forms
+  (let* ((body (list '+ 'n 1)) (form (list 'let '((n 5)) body)))
+    (dotimes (i 4) (check= (eval form) 6))
+    (setf (third body) 9)
+    (check= (eval form) 14))
+  (check= (eval '(macrolet ((twice (x) `(+ ,x ,x)))
+                   (flet ((f (y) (twice y))) (f 7)))) 14)
+  (check= (eval '(symbol-macrolet ((v 17))
+                   (list v (let ((v 3)) v) v))) '(17 3 17))
+  (check= (eval '(macrolet ((twice (x) `(+ ,x ,x)))
+                   (funcall (function (lambda (y) (twice y))) 3))) 6)
+  (check= (eval '(symbol-macrolet ((expression '(+ 2 3)))
+                   (macrolet ((emit () expression)) (emit)))) 5)
+  (let* ((counter (gensym))
+         (form `(macrolet ((next () (incf (symbol-value ',counter)) 7))
+                  (let ((x (next))) (block nil x)))))
+    (set counter 0)
+    (dotimes (i 3) (check= (eval form) 7))
+    (check= (symbol-value counter) 3))
+  (let ((sym (gensym)))
+    (set sym 19)
+    (check= (eval `(progv '(,sym) nil (if (boundp ',sym) 1 2))) 2)
+    (check= (catch 'done (eval `(progv '(,sym) '(8) (throw 'done (symbol-value ',sym))))) 8)
+    (check= (symbol-value sym) 19)))
+
+(deftest coerce-generated-lambdas
+  (let* ((data (loop repeat 4 collect (list :same)))
+         (functions (loop for item in data collect (coerce `(lambda () (list ',item)) 'function))))
+    (loop for item in data for fn in functions do (check (eq item (car (funcall fn))))))
+  (let ((closures (loop for i below 4
+                        collect (coerce `(lambda (x y) (values (+ x ,i) y ',(list i)))
+                                        'function))))
+    (loop for f in closures for i from 0 do
+      (check= (multiple-value-list (funcall f 10 7)) (list (+ 10 i) 7 (list i)))
+      (check (handler-case (progn (funcall f) nil) (program-error () t)))))
+  (let ((*print-base* 10))
+    (dotimes (i 3)
+      (check= (funcall (coerce '(lambda (*print-base*) (symbol-value '*print-base*))
+                               'function) (+ i 2)) (+ i 2)))
+    (check= *print-base* 10)))
+
 (deftest concatenate-specialized-vector-storage
   (dolist (type '((unsigned-byte 8) (signed-byte 16) fixnum double-float))
     (let* ((data (if (eq type 'double-float) '(1d0 2d0 3d0 4d0) '(1 2 3 4)))
