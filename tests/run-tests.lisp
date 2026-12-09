@@ -6424,7 +6424,7 @@ ab!" out :start 1 :end 6)
 
 (deftest integer-prefix-window-boundaries
   (dolist (s '("zzz" "x -" "x+0000000000000000000012!" "x-zzzzzzzzzzz!"
-               "xZZZZZZZZZZZZZZZZZZZZZZ"))
+               "x000000000019!" "x            +19" "xZZZZZZZZZZZZZZZZZZZZZZ"))
     (dolist (base '(2 10 36))
       (let ((wide (make-string (length s))))
         (replace wide s)

@@ -1373,11 +1373,6 @@
     (asm-bind-label buf done)
     (emit-ret buf)))
 
-(defsysfun rt-position-wide-char (th string start end code)
-  (let* ((base (+ (logand string +untag-mask+) 8))
-         (p (got-call "_wmemchr" (+ base (shl start 1)) (lsr code 1) (lsr (- end start) 1))))
-    (if (= p 0) (u64 th +th-nil+) (lsr (- p base) 1))))
-
 (defsysfun rt-ascii-character-name (th string start end trie)
   (let ((p (+ (logand string +untag-mask+) 8 (lsr start 1)))
         (n (lsr (- end start) 1))
@@ -2510,7 +2505,6 @@
     (set-u64 rt (* 8 col-abi::+rt-eql+) (func-addr rt-eql))
     (set-u64 rt (* 8 col-abi::+rt-equal-octet-ranges+) (func-addr rt-equal-octet-ranges))
     (set-u64 rt (* 8 col-abi::+rt-wide-case-prefix+) (func-addr rt-wide-case-prefix))
-    (set-u64 rt (* 8 col-abi::+rt-position-wide-char+) (func-addr rt-position-wide-char))
     (set-u64 rt (* 8 col-abi::+rt-ascii-character-name+) (func-addr rt-ascii-character-name))
     (set-u64 rt (* 8 +rt-mixed-string-equal+) (func-addr rt-mixed-string-equal))
     (set-u64 rt (* 8 +rt-base-string-case+) (func-addr rt-base-string-case))

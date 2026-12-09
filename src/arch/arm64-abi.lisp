@@ -333,7 +333,6 @@
 (defconstant +rt-eql+ 348)
 (defconstant +rt-equal-octet-ranges+ 486)
 (defconstant +rt-ascii-character-name+ 487)
-(defconstant +rt-position-wide-char+ 488)
 (defconstant +rt-parse-integer-window+ 489)
 (defconstant +rt-wide-case-prefix+ 490)
 (defconstant +rt-find-stream-byte+ 424)

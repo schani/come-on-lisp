@@ -5094,7 +5094,6 @@ must materialize (x0=val, x6=1) before branching."
                  (= aux col-abi::+rt-integral-single-float+)
                  (= aux col-abi::+rt-equal-octet-ranges+)
                  (= aux col-abi::+rt-ascii-character-name+)
-                 (= aux col-abi::+rt-position-wide-char+)
                  (= aux col-abi::+rt-parse-integer-window+)
                  (= aux col-abi::+rt-wide-case-prefix+)
                  (= aux col-abi::+rt-find-stream-byte+)
