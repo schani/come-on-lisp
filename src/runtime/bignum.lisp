@@ -2215,7 +2215,8 @@
 (defsysfun shift-magnitude (out src n shift neg words bits)
   (cond
     ((> shift 0)
-     (when words (got-call "_memset" out 0 (shl words 3)))
+     (cond ((= words 1) (set-u64 out 0 0))
+           ((u> words 1) (got-call "_memset" out 0 (shl words 3))))
      (let ((dst (+ out (shl words 3))))
        (if bits
            (+ n words (/= (call bn-lshift-asm dst src n bits) 0))
@@ -2494,7 +2495,7 @@
         (set-u64 limbs 8 hi)
         (call col-alloc-cons th (call normalize-limbs th limbs 2 neg) (shl i 1))))))
 
-(defsysconst +rt-bignum-length+ 324)
+(defsysconst +rt-bignum-length+ col-abi::+rt-integer-length+)
 
 (defsysasm rt-bignum-length (buf ctx)
   (declare (ignore ctx))

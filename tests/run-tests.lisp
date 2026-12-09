@@ -7565,6 +7565,19 @@ ab!" out :start 1 :end 6)
           (check (eql (realpart q) (float (realpart exact) 1d0)))
           (check (eql (imagpart q) (float (imagpart exact) 1d0))))))))
 
+(deftest compiled-list-comparisons
+  (let ((same (compile nil '(lambda (x y) (equal x y))))
+        (find-eq (compile nil '(lambda (x xs) (member x xs :test #'eq)))))
+    (dolist (x (list '((a b) c) '(((a b)) c) (list (copy-seq "abc") 3/7) '(a . b)))
+      (check (funcall same x (copy-tree x))))
+    (check (funcall same (list (copy-seq "abc")) (list (copy-seq "abc"))))
+    (check (not (funcall same '((a) b) '((a) c))))
+    (check (not (funcall same nil '(nil))))
+    (let* ((tail (list nil 'b)) (xs (append '(a c d e f) tail)))
+      (check (eq tail (funcall find-eq nil xs)))
+      (check (null (funcall find-eq 'missing xs))))
+    (check (handler-case (progn (funcall find-eq 'missing '(a . b)) nil) (type-error () t)))))
+
 (deftest large-integer-products
   (dolist (n '(2944 3072 3137 6200))
     (let* ((a (ash 1 n)) (b (ash 1 (- n 73))))

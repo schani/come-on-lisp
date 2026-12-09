@@ -1005,17 +1005,25 @@ must materialize (x0=val, x6=1) before branching."
                 (emit-b buf resume))
               (cg-ctx-cold-stubs ctx))))))
 
+(defun list-call-slot (name nargs)
+  (when (= nargs 2)
+    (case name
+      (cl-user::%get2 col-abi::+rt-get2+)
+      (col::%memq col-abi::+rt-memq+)
+      (cl:equal col-abi::+rt-equal-list+))))
+
 (defun emit-named-call-target (ctx name nargs)
-  (if (and (eq name 'cl-user::%get2) (= nargs 2))
+  (if (list-call-slot name nargs)
       (emit-load-const ctx +reg-fn+ (ir-add-const (cg-ctx-fn ctx) name))
       (emit-load-global-function ctx name)))
 
 (defun emit-named-call-entry (buf name nargs)
-  (if (and (eq name 'cl-user::%get2) (= nargs 2))
-      (progn
-        (emit-ldr-imm buf +reg-tmp0+ +reg-thread+ +th-rt-table+)
-        (emit-ldr-imm buf +reg-tmp0+ +reg-tmp0+ (* 8 col-abi::+rt-get2+)))
-      (emit-ldur buf +reg-tmp0+ +reg-fn+ 3)))
+  (let ((slot (list-call-slot name nargs)))
+    (if slot
+        (progn
+          (emit-ldr-imm buf +reg-tmp0+ +reg-thread+ +th-rt-table+)
+          (emit-ldr-imm buf +reg-tmp0+ +reg-tmp0+ (* 8 slot)))
+        (emit-ldur buf +reg-tmp0+ +reg-fn+ 3))))
 
 (defun emit-call-global-sym (ctx sym)
   "Emit call to global symbol SYM assuming args are already in x0..x5 and nargs in x6!"
@@ -5755,6 +5763,7 @@ must materialize (x0=val, x6=1) before branching."
                  (= aux col-abi::+rt-read-stream-small-integer+)
                  (= aux col-abi::+rt-parse-stream-integer+)
                  (= aux +rt-bignum-cmp+)
+                 (= aux col-abi::+rt-integer-length+)
                  (= aux col-abi::+rt-set-underflow-trap+)
                  (= aux col-abi::+rt-logcount+))
              ;; These AAPCS64 runtime calls cannot allocate or enter Lisp.
@@ -6622,12 +6631,15 @@ must materialize (x0=val, x6=1) before branching."
                      (asm-bind-label buf other)))
                  (when b-const
                    (let ((fallback (asm-make-label buf))
-                         (ratio (and (zerop b-const) (asm-make-label buf))))
+                         (ratio (and (zerop b-const) (asm-make-label buf)))
+                         (bignum (asm-make-label buf)))
                      (emit-and-imm buf +reg-tmp0+ ra #xf)
                      (emit-cmp-imm buf +reg-tmp0+ +tag-other+)
                      (emit-b-cond buf +cc-ne+ fallback)
                      (emit-ldur buf +reg-tmp0+ ra (- +tag-other+))
                      (emit-and-imm buf +reg-tmp0+ +reg-tmp0+ #xfff)
+                     (emit-cmp-imm buf +reg-tmp0+ (make-hdr +wt-bignum+ 0))
+                     (emit-b-cond buf +cc-eq+ bignum)
                      (when ratio
                        (emit-cmp-imm buf +reg-tmp0+ (make-hdr +wt-ratio+ 0))
                        (emit-b-cond buf +cc-eq+ ratio))
@@ -6642,6 +6654,16 @@ must materialize (x0=val, x6=1) before branching."
                            (emit-fcmp-d buf +fp-tmp0+ +fp-tmp1+)))
                      (emit-b-cond buf (cmp-op-to-arm64-cc cc-op t) then-edge)
                      (emit-b buf else-edge)
+                     (asm-bind-label buf bignum)
+                     ;; Every canonical bignum is outside the fixnum range.
+                     (case cc-op
+                       (:= (emit-b buf else-edge))
+                       (:/= (emit-b buf then-edge))
+                       (otherwise
+                        (emit-ldur buf +reg-tmp0+ ra (- +tag-other+))
+                        (emit-cmp-imm buf +reg-tmp0+ 0)
+                        (emit-b-cond buf (if (member cc-op '(:< :<=)) +cc-lt+ +cc-ge+) then-edge)
+                        (emit-b buf else-edge)))
                      (when ratio
                        (asm-bind-label buf ratio)
                        (emit-ldur buf +reg-tmp0+ ra (- 8 +tag-other+))

@@ -2034,6 +2034,14 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (ir-emit fn bb :sym-set-pkg :args vs :has-dst nil)
          (values t (second vs) bb)))
+      (:symbol-plist
+       (when (= n 1)
+         (let ((sym (gensym)))
+           (multiple-value-bind (v bb)
+               (compile-form `(let ((,sym ,(first args)))
+                                (if (symbolp ,sym) (cl-user::%sym-plist ,sym)
+                                    (cl-user::%type-error ,sym 'symbol))) env nil)
+             (values t v bb)))))
       (:%sym-plist
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :sym-plist :args vs :rep :tagged :type :list) bb)))
