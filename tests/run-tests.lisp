@@ -7267,6 +7267,32 @@ ab!" out :start 1 :end 6)
       (check (same s s 0 0 0))
       (check-signals type-error (same s s 0 0 1)))))
 
+(deftest checked-character-loops
+  (flet ((scan (s n c)
+           (loop for i below n count (char= (char s i) c)))
+         (code (s i) (char-code (char s i)))
+         (ordered (a b i) (char< (char a i) (char b i))))
+    (check= (scan "banana" 6 #\a) 3)
+    (check= (scan :unused 0 #\a) 0)
+    (check-signals type-error (scan :invalid 1 #\a))
+    (check-signals type-error (scan "a" 2 #\a))
+    (check-signals type-error (scan "a" 1 :invalid))
+    (let* ((s (make-string 6 :initial-element #\a))
+           (view (make-array 3 :element-type 'character :displaced-to s :displaced-index-offset 1)))
+      (check= (scan view 3 #\a) 3)
+      (setf (char s 2) (code-char #x1f643))
+      (check= (code view 1) #x1f643)
+      (check (ordered "abc" view 1))
+      (check-signals type-error (code view 3))
+      (check-signals type-error (ordered "abc" nil 0)))))
+
+(deftest bounded-bit-tests
+  (flet ((bits (x) (let ((r 0)) (dotimes (i 64 r) (when (logbitp i x) (incf r (ash 1 i)))))))
+    (dolist (x (list 0 -1 most-positive-fixnum most-negative-fixnum
+                     (+ (ash 1 130) 17) (- (ash 1 130)) (- (+ (ash 1 130) 17))))
+      (check= (bits x) (ldb (byte 64 0) x)))
+    (check-signals type-error (bits 1/2))))
+
 (deftest positive-bignum-union
   (flet ((unite (a b) (logior a b)))
     (dolist (m '(62 63 64 65 128 255))
@@ -7287,6 +7313,66 @@ ab!" out :start 1 :end 6)
         (check= (get-output-stream-string s) (concatenate 'string prefix (string ch) "end"))
         (write-char #\Newline s)
         (check= (get-output-stream-string s) (string #\Newline))))))
+
+(deftest bounded-induction-with-integer-extrema
+  (flet ((up (n) (declare (integer n)) (loop for i from 0 below (min n 5) collect i))
+         (down (n) (declare (integer n)) (loop for i from 0 above (max n -5) collect i)))
+    (dolist (n (list (- (ash 1 80)) -2 0 2 (ash 1 80)))
+      (check= (up n) (subseq '(0 1 2 3 4) 0 (max 0 (min n 5))))
+      (check= (down n) (subseq '(0 -1 -2 -3 -4) 0 (max 0 (min (- n) 5)))))))
+
+(deftest distinct-matrix-bounds
+  (flet ((access (i)
+           (let ((a (make-array '(1 5) :element-type '(unsigned-byte 8) :initial-element 2))
+                 (b (make-array '(1 3) :element-type '(unsigned-byte 8) :initial-element 3)))
+             (+ (aref a 0 i) (aref b 0 i)))))
+    (check= (access 2) 5)
+    (check-signals type-error (access 3))
+    (check-signals type-error (access -1))
+    (check-signals type-error (access 1/2))))
+
+(deftest guarded-bit-vector-access
+  (flet ((read-bit (a i) (+ 0 (bit a i)))
+         (read-array (a i) (+ 0 (aref a i)))
+         (write-bit (a i) (setf (bit a i) 1))
+         (set-simple (a i) (setf (sbit a i) 1)))
+    (let* ((v (make-array 90 :element-type 'bit :initial-element 0))
+           (s (make-array 65 :element-type 'bit :displaced-to v :displaced-index-offset 7)))
+      (dolist (i '(0 7 8 62 64))
+        (check= (read-bit s i) 0)
+        (check= (write-bit s i) 1)
+        (check= (read-bit v (+ i 7)) 1)
+        (check= (read-array s i) 1)
+        (check= (read-array v (+ i 7)) 1))
+      (check-signals type-error (read-array v 90))
+      (check= (set-simple v 89) 1)
+      (check-signals type-error (read-bit s 65))
+      (check-signals type-error (write-bit v -1))
+      (check-signals type-error (read-bit v 1/2))
+      (check-signals type-error (write-bit '#(0 0) 0)))))
+
+(deftest bounded-string-and-vector-stores
+  (flet ((store-char (i)
+           (let ((s (make-string 128)))
+             (values (setf (schar s i) #\X) (schar s i))))
+         (store-ref (i x)
+           (let ((v (make-array 9 :initial-element nil)))
+             (values (setf (svref v i) x) (svref v i)))))
+    (check= (multiple-value-list (store-char 127)) '(#\X #\X))
+    (check= (multiple-value-list (store-ref 8 :x)) '(:x :x))
+    (check-signals type-error (store-char -1))
+    (check-signals type-error (store-char 128))
+    (check-signals type-error (store-ref 9 t))
+    (check-signals type-error (store-ref 1/2 t))))
+
+(deftest bounded-word-operations
+  (flet ((shift (x n) (ash (logand x 3) (logand n 31)))
+         (mask (n) (ash 1 (logand n 63)))
+         (remainder-pair (x) (let ((n (logand x 15))) (list (rem n 9) (mod n 9)))))
+    (dotimes (i 64)
+      (check= (shift 7 i) (* 3 (expt 2 (mod i 32))))
+      (check= (mask i) (expt 2 i))
+      (check= (remainder-pair i) (make-list 2 :initial-element (nth-value 1 (floor (mod i 16) 9)))))))
 
 ;;; Summary
 ;;; ----------------------------------------------------------------------------

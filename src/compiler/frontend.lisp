@@ -2213,10 +2213,14 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
        (when (and (= n 2) (member op-sym '(cl:char= cl:char/= cl:char< cl:char<= cl:char> cl:char>=))
                   (not (eq (ir-func-name fn) op-sym)))
          (multiple-value-bind (vs bb) (compile-args-list args env)
-           (let ((codes (mapcar (lambda (v) (emit-character-code fn bb env v)) vs))
-                 (cmp (ecase kw (:char= :=) (:char/= :/=) (:char< :<) (:char<= :<=)
+           (let ((cmp (ecase kw (:char= :=) (:char/= :/=) (:char< :<) (:char<= :<=)
                                 (:char> :>) (:char>= :>=))))
-             (values t (ir-emit fn bb :cmp-generic :args codes :aux cmp :type :symbol) bb)))))
+             ;; Immediate character tags preserve code point order.
+             (dolist (v vs)
+               (when (and (plusp (comp-env-safety env)) (not (eq (ir-val-type v) :character)))
+                 (ir-emit fn bb :check-slot-type :args (list v (emit-const-literal fn bb 'character))
+                          :aux 'character :has-dst nil)))
+             (values t (ir-emit fn bb :icmp-bool :args vs :aux cmp :type :symbol) bb)))))
       (:symbol-name
        (when (and (= n 1) (= (comp-env-safety env) 0) (eq op-sym 'cl:symbol-name) (not (eq (ir-func-name fn) 'cl:symbol-name)))
          (multiple-value-bind (vs bb) (compile-args-list args env)
