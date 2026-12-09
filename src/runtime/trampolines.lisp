@@ -47,8 +47,11 @@
     (emit-ldr-imm buf 17 17 0)
     (emit-cbz buf 17 ready)
     (emit-movz buf 17 #x9800 0) ; mask underflow, inexact and input denormal
+    (emit-mov-reg buf 9 16)
     (emit-bic-reg buf 16 16 17)
     (emit-orr-imm buf 16 16 #x700) ; invalid, divide-by-zero, overflow
+    (emit-cmp-reg buf 16 9)
+    (emit-b-cond buf +cc-eq+ ready)
     (emit-write-fpcr buf 16)
     (asm-bind-label buf ready))
 
@@ -82,8 +85,13 @@
 
   (emit-ldur buf 17 29 -40)
   (emit-str-imm buf 17 27 col-abi::+th-quiet-fp+)
-  (emit-ldur buf 16 29 -32)
-  (emit-write-fpcr buf 16)
+  (let ((restored (asm-make-label buf)))
+    (emit-ldur buf 16 29 -32)
+    (emit-read-fpcr buf 17)
+    (emit-cmp-reg buf 16 17)
+    (emit-b-cond buf +cc-eq+ restored)
+    (emit-write-fpcr buf 16)
+    (asm-bind-label buf restored))
 
   ;; Pop sentinel entry frame & restore C callee-saved regs
   (emit-add-imm buf 31 31 64)

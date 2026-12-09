@@ -6311,6 +6311,35 @@
       (check (handler-case (progn (write-to-string x :readably t) nil)
                (print-not-readable (e) (eq (print-not-readable-object e) x)))))))
 
+(deftest escaping-go-destinations
+  (let ((v 0))
+    (flet ((jump (fn) (unwind-protect (funcall fn) (incf v 1))))
+      (tagbody
+         (jump (lambda () (go again)))
+       again
+         (incf v 2)
+         (jump (lambda () (go last)))
+         (incf v 20)
+       last)
+      (tagbody
+         (jump (lambda () (go end)))
+         (incf v 60)
+       unused end))
+    (check= v 5)))
+
+#+col
+(deftest values-across-collecting-cleanup
+  (dotimes (n 8)
+    (let ((objects (loop repeat n collect (list :live))))
+      (flet ((transfer () (throw 'outer (values-list objects))))
+        (let ((result
+                (multiple-value-list
+                 (multiple-value-prog1
+                     (catch 'outer (unwind-protect (transfer) (col:gc :full t)))
+                   (col:gc)))))
+          (check (= n (length result)))
+          (check (every #'eq objects result)))))))
+
 (deftest position-vector-ranges
   (let* ((x (list :x)) (v (make-array 25 :initial-element nil)))
     (dolist (i '(0 7 8 15 16 24))

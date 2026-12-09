@@ -5373,11 +5373,35 @@ must materialize (x0=val, x6=1) before branching."
        ;; preceding this instruction (ignoring dead insns and MV-preserving cleanup ops).
        ;; Otherwise materialize single value (x0=val, x6=1) from v0's actual register/slot!
        (let* ((v0 (first args))
-              (mv-prod-p (mv-live-from-prev-p ctx v0 insn)))
+              (mv-prod-p (mv-live-from-prev-p ctx v0 insn))
+              (slow (asm-make-label buf))
+              (finish (asm-make-label buf))
+              (done (asm-make-label buf)))
          (unless mv-prod-p
            (let ((r0 (val-gp-reg ctx v0 0)))
              (emit-mov-reg buf 0 r0)
              (emit-mov-imm buf +reg-nargs+ 1)))
+         ;; Up to four values already live in registers. Reserve the aligned
+         ;; vector directly when the nursery has room.
+         (emit-cmp-imm buf +reg-nargs+ 4)
+         (emit-b-cond buf +cc-hi+ slow)
+         (emit-add-shifted buf 14 +reg-alloc+ +reg-nargs+ 0 3)
+         (emit-add-imm buf 14 14 16)
+         (emit-and-imm buf 14 14 (lognot 15))
+         (emit-cmp-reg buf 14 +reg-alloc-end+)
+         (emit-b-cond buf +cc-hi+ slow)
+         (emit-lsl-imm buf 15 +reg-nargs+ 12)
+         (emit-add-imm buf 15 15 (make-hdr +wt-simple-vector+ 0))
+         (emit-str-imm buf 15 +reg-alloc+ 0)
+         (dotimes (r 4)
+           (emit-cmp-imm buf +reg-nargs+ r)
+           (emit-b-cond buf +cc-eq+ finish)
+           (emit-str-imm buf r +reg-alloc+ (* 8 (1+ r))))
+         (asm-bind-label buf finish)
+         (emit-add-imm buf 0 +reg-alloc+ +tag-other+)
+         (emit-mov-reg buf +reg-alloc+ 14)
+         (emit-b buf done)
+         (asm-bind-label buf slow)
          ;; Save x0..x3 into c_root_stack so GC traces them during rt_alloc_vec!
          (emit-sub-sp buf 48)
          (emit-ldr-imm buf +reg-tmp0+ +reg-thread+ +th-c-root-ptr+)
@@ -5434,6 +5458,7 @@ must materialize (x0=val, x6=1) before branching."
            (emit-b-cond buf +cc-lt+ lp)
            (asm-bind-label buf done))
          (emit-add-sp buf 48)
+         (asm-bind-label buf done)
          (store-gp-dst ctx dst 0)))
 
       (:mv-restore-all
