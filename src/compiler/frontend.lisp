@@ -2512,7 +2512,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
          (let* ((decl (env-var-type env (first args)))
                 (binding (env-find-var env (first args)))
                 (ty (if (and binding (eq decl :top)) (var-binding-type binding) decl)))
-           (when (and (consp ty) (eq (car ty) :matrix))
+           (when (and (consp ty) (eq (car ty) :matrix)
+                      (member (second ty) '(:vec-f64 :vec-i64 :simple-vector)))
              (multiple-value-bind (vs bb) (compile-args-list args env)
                (let* ((data (ir-emit fn bb :matrix-storage :args (list (first vs)) :type (second ty)))
                       (stride (if (integerp (third ty))
@@ -2892,6 +2893,22 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
              (loop for item in items for i from 0 do
                (ir-emit fn bb :svset :args (list vec (emit-const-literal fn bb i) item) :has-dst nil))
              (values t vec bb)))))
+      (:%make-typed-array
+       (when (and (eq op-sym 'cl-user::%make-typed-array) (= n 6))
+         (let* ((dim (first args))
+                (axes (and (consp dim)
+                           (cond ((and (eq (car dim) 'quote) (listp (second dim))) (second dim))
+                                 ((and (eq (car dim) 'cl:list) (not (env-find-fn env 'cl:list))
+                                       (not (env-notinline-p env 'cl:list))
+                                       (not (assoc 'cl:list (comp-env-macros env)))) (cdr dim))))))
+           (when (and axes (cdr axes) (consp (fifth args)) (eq (car (fifth args)) 'quote)
+                      (integerp (sixth args)))
+             (multiple-value-bind (vs bb) (compile-args-list args env)
+               (let ((callee (emit-const-literal fn bb op-sym)))
+                 (values t (ir-emit fn bb :call-sym :args (cons callee vs) :aux op-sym
+                                    :type (list :shaped (parse-cl-type (list 'simple-array (second (fifth args)) '(*)))
+                                                (sixth args)
+                                                (mapcar (lambda (x) (if (integerp x) x '*)) axes))) bb)))))))
       (:make-array
        (when (and (eq op-sym 'cl:make-array)
                   (not (member (ir-func-name fn) '(cl:make-array col::%make-displaced-vector)))
@@ -3019,7 +3036,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                (eq (ir-val-type (second vs)) :double-float))
                       (return-from try-compile-builtin
                         (values t (ir-emit fn bb :alloc-sized-f64 :args vs
-                                           :aux col-abi::+rt-alloc-filled-f64+ :type :vector) bb)))
+                                           :aux col-abi::+rt-alloc-filled-f64+ :type :vec-f64) bb)))
                     (let* ((sym-v (emit-const-literal fn bb helper))
                            (call-op (if tail-p :tail-call-sym :call-sym)))
                       (values t (ir-emit fn bb call-op
