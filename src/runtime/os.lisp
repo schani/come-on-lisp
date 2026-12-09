@@ -26,7 +26,8 @@
 (defsysconst +s-ifdir+       #x4000)
 (defsysconst +s-ifreg+       #x8000)
 
-;; macOS ARM64 struct dirent d_name offset
+;; macOS ARM64 struct dirent offsets
+(defsysconst +dirent-d-type+ 20)
 (defsysconst +dirent-d-name+ 21)
 
 ;; Globals in __DATA
@@ -475,15 +476,19 @@
           (set-u64 sap 8 d)
           (logior sap +tag-other+))))))
 
-(defsysfun rt-os-readdir (th dir-sap)
+(defsysfun rt-os-readdir (th dir-sap directories-only)
   (unless (= (logand dir-sap #xF) +tag-other+)
     (return (u64 th +th-nil+)))
   (let ((d (u64 (logand dir-sap +untag-mask+) 8)))
     (when (= d 0) (return (u64 th +th-nil+)))
-    (let ((ent (got-call "_readdir" d)))
-      (when (= ent 0) (return (u64 th +th-nil+)))
-      (let ((name (+ ent +dirent-d-name+)))
-        (call os-decode-utf8 th name (got-call "_strlen" name))))))
+    (while 1
+      (let ((ent (got-call "_readdir" d)))
+        (when (= ent 0) (return (u64 th +th-nil+)))
+        ;; DT_UNKNOWN and DT_LNK still need stat to resolve the file type.
+        (let ((kind (u8 ent +dirent-d-type+)))
+          (when (or (/= directories-only (u64 th +th-t+)) (= kind 0) (= kind 4) (= kind 10))
+            (let ((name (+ ent +dirent-d-name+)))
+              (return (call os-decode-utf8 th name (got-call "_strlen" name))))))))))
 
 (defsysfun rt-os-closedir (th dir-sap)
   (unless (= (logand dir-sap #xF) +tag-other+)

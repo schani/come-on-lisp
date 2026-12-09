@@ -791,14 +791,14 @@
             (setq prefix (%concatenate-two-strings prefix "/"))))))
     (values pathspec created)))
 
-(defun %readdir-entries (dir-str)
+(defun %readdir-entries (dir-str &optional directories-only)
   (let ((dh (%rt-call 48 dir-str)) ; RT_OS_OPENDIR
         (entries nil))
     (when dh
       (unwind-protect
            (tagbody
             lp
-              (let ((ent (%rt-call 49 dh))) ; RT_OS_READDIR
+              (let ((ent (%rt-call 49 dh directories-only))) ; RT_OS_READDIR
                 (when (null ent) (go dn))
                 (unless (or (string= ent ".") (string= ent ".."))
                   (push ent entries))
@@ -808,32 +808,24 @@
     (nreverse entries)))
 
 (defun %directory-match-leaf (dir-ns want-name want-type acc)
-  (let* ((dir-str (if (= (length dir-ns) 0) "." dir-ns))
-         (entries (%readdir-entries dir-str)))
+  ;; Most literal leaves in a search path are absent. Let the filesystem
+  ;; reject them without opening and scanning the containing directory.
+  (when (and (stringp want-name) (not (%wild-string-p want-name))
+             (or (null want-type) (eq want-type :unspecific)
+                 (and (stringp want-type) (not (%wild-string-p want-type)))))
+    (let ((file (if (stringp want-type)
+                    (%concatenate-two-strings want-name (%concatenate-two-strings "." want-type))
+                    want-name)))
+      (unless (%rt-call 43 (%concatenate-two-strings dir-ns file))
+        (return-from %directory-match-leaf acc))))
+  (let ((entries (%readdir-entries (if (zerop (length dir-ns)) "." dir-ns))))
     (dolist (ent entries acc)
-      (let* ((full (%concatenate-two-strings dir-ns ent))
-             (st (%rt-call 43 full))
-             (is-dir (and st (svref st 1))))
-        (cond
-          ;; Directory-only search (name=nil and type=nil)
-          ((and (null want-name) (null want-type))
-           (when is-dir
-             (let ((dp (probe-file full)))
-               (when dp (push dp acc)))))
-          (t
-           (let* ((ep (pathname full))
-                  (ename (pathname-name ep))
-                  (etype (pathname-type ep))
-                  (name-ok (or (null want-name)
-                               (eq want-name :wild)
-                               (values (%wild-comp-match ename want-name))))
-                  (type-ok (or (eq want-type :wild)
-                               (and (null want-type) (null etype))
-                               (and (eq want-type :unspecific) (null etype))
-                               (values (%wild-comp-match etype want-type)))))
-             (when (and name-ok type-ok)
-               (let ((tp (probe-file full)))
-                 (when tp (push tp acc)))))))))))
+      (let ((ep (pathname ent)))
+        (when (and (values (%wild-comp-match (pathname-name ep) want-name))
+                   (if (null want-type) (null (pathname-type ep))
+                       (values (%wild-comp-match (pathname-type ep) want-type))))
+          (let ((tp (probe-file (%concatenate-two-strings dir-ns ent))))
+            (when tp (push tp acc))))))))
 
 (defun %directory-walk (prefix-str rem-dir want-name want-type acc)
   (cond
@@ -846,7 +838,7 @@
      ;; Match 0 levels here, then recurse into every subdirectory
      (setq acc (%directory-walk prefix-str (cdr rem-dir) want-name want-type acc))
      (let* ((dir-str (if (= (length prefix-str) 0) "." prefix-str))
-            (entries (%readdir-entries dir-str)))
+            (entries (%readdir-entries dir-str t)))
        (dolist (ent entries acc)
          (let* ((full (%concatenate-two-strings prefix-str ent))
                 (st (%rt-call 43 full)))
@@ -856,7 +848,7 @@
     ((or (eq (car rem-dir) :wild) (%wild-string-p (car rem-dir)))
      (let* ((pat (car rem-dir))
             (dir-str (if (= (length prefix-str) 0) "." prefix-str))
-            (entries (%readdir-entries dir-str)))
+            (entries (%readdir-entries dir-str t)))
        (dolist (ent entries acc)
          (when (values (%wild-comp-match ent pat))
            (let* ((full (%concatenate-two-strings prefix-str ent))
