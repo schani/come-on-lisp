@@ -6329,6 +6329,31 @@
     (check= (char s 4) #\x)
     (check-type-error (make-array 4 :element-type 'base-char :initial-element #\λ))))
 
+(deftest bulk-string-stream-windows
+  (let ((s (make-array 3 :element-type 'character :fill-pointer 1 :adjustable t :initial-element #\!)))
+    (with-output-to-string (out s)
+      (write-string "xλ終
+ab!" out :start 1 :end 6)
+      (format out "~4T!")
+      (write-line "xλy" out :start 1 :end 2))
+    (check= s (format nil "!λ終~%ab  !λ~%")))
+  (let ((out (make-string-output-stream)))
+    (write-string "xλ" out)
+    (write-char #\Newline out)
+    (write-char #\終 out)
+    (format out "~3T!")
+    (check= (get-output-stream-string out) (format nil "xλ~%終  !"))
+    (write-line "again" out)
+    (check= (get-output-stream-string out) (format nil "again~%")))
+  (with-input-from-string (s "xλy" :start 1 :end 2)
+    (check (listen s))
+    (check= (read-char-no-hang s) #\λ)
+    (check (not (listen s)))
+    (unread-char #\λ s)
+    (check (listen s))
+    (check= (read-char-no-hang s nil :eof) #\λ)
+    (check= (read-char-no-hang s nil :eof) :eof)))
+
 (deftest displaced-string-copies
   (let* ((base (coerce "!abcdefghijklmnop?" 'simple-base-string))
          (view (make-array 16 :element-type 'base-char :displaced-to base :displaced-index-offset 1))
