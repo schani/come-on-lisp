@@ -509,6 +509,33 @@
           (return (u64 th +th-nil+)))
         (call os-decode-utf8 th resolved (got-call "_strlen" resolved))))))
 
+(defsysfun rt-os-probe-path (th path-str)
+  ;; Darwin packs OBJTYPE followed by an attrreference_t to FULLPATH.
+  ;; Return a namestring, NIL for an absent file, or fixnum zero to retry
+  ;; with stat/realpath on filesystems without these attributes.
+  (stack-buf tmp 4096
+    (stack-buf attrs 24
+      (stack-buf info 4112
+        (let ((path (call extract-cstr path-str tmp 4096)))
+          (when (= path 0) (return (u64 th +th-nil+)))
+          (set-u32 attrs 0 5) ; ATTR_BIT_MAP_COUNT
+          (set-u32 attrs 4 #x08000008) ; ATTR_CMN_FULLPATH | ATTR_CMN_OBJTYPE
+          (set-u64 attrs 8 0)
+          (set-u64 attrs 16 0)
+          (when (/= (got-call "_getattrlist" path attrs info 4112 0) 0)
+            (let ((err (u32 (got-call "___error") 0)))
+              (return (if (or (= err 2) (= err 20)) (u64 th +th-nil+) 0))))
+          (let* ((size (u32 info 0)) (offset (u32 info 8)) (length (u32 info 12))
+                 (start (+ 8 offset)))
+            (unless (and (u<= size 4112) (u>= start 16) (u> length 1)
+                         (u<= (+ start length) size))
+              (return 0))
+            (let ((name (+ info start)) (n (- length 1)))
+              (when (and (= (u32 info 4) 2) (/= (u8 name (- n 1)) 47)) ; VDIR
+                (set-u8 name n 47)
+                (incf n 1))
+              (call os-decode-utf8 th name n))))))))
+
 (defsysfun rt-os-getenv (th name-str)
   (stack-buf tmp 1024
     (stack-buf owner 8
@@ -2886,6 +2913,7 @@
     (set-u64 rt (* 8 +rt-os-readdir+)         (func-addr rt-os-readdir))
     (set-u64 rt (* 8 +rt-os-closedir+)        (func-addr rt-os-closedir))
     (set-u64 rt (* 8 +rt-os-realpath+)        (func-addr rt-os-realpath))
+    (set-u64 rt (* 8 +rt-os-probe-path+)      (func-addr rt-os-probe-path))
     (set-u64 rt (* 8 +rt-os-getenv+)          (func-addr rt-os-getenv))
     (set-u64 rt (* 8 +rt-os-real-time-ns+)    (func-addr rt-os-real-time-ns))
     (set-u64 rt (* 8 +rt-os-run-time-ns+)     (func-addr rt-os-run-time-ns))

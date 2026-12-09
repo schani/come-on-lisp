@@ -717,17 +717,18 @@
     p))
 
 (defun probe-file (pathspec)
-  (%check-non-wild-pathname pathspec)
-  (let* ((ns (%physical-namestring pathspec))
-         (st (%rt-call 43 ns))) ; RT_OS_STAT
-    (when st
-      (let* ((real (or (%rt-call 51 ns) ns)) ; RT_OS_REALPATH
-             (is-dir (svref st 1)))
-        (pathname
-         (if (and is-dir (> (length real) 0)
-                  (not (char= (char real (- (length real) 1)) #\/)))
-             (%concatenate-two-strings real "/")
-             real))))))
+  (let* ((ns (%physical-namestring (%check-non-wild-pathname pathspec)))
+         (resolved (%rt-call 509 ns)))
+    (unless (eql resolved 0)
+      (return-from probe-file (when resolved (pathname resolved))))
+    (let ((st (%rt-call 43 ns)))
+      (when st
+        (let ((real (or (%rt-call 51 ns) ns)))
+          (pathname
+           (if (and (svref st 1) (plusp (length real))
+                    (not (char= (char real (1- (length real))) #\/)))
+               (%concatenate-two-strings real "/")
+               real)))))))
 
 (defun truename (pathspec)
   (let* ((orig (%check-non-wild-pathname pathspec))

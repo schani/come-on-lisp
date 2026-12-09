@@ -3223,7 +3223,13 @@
     (unwind-protect
          (progn
            (ensure-directories-exist dir)
+           (check (null (probe-file path)))
+           (check= (namestring (probe-file "/")) "/")
+           (check (null (pathname-name (probe-file dir))))
            (with-open-file (out path :direction :output) (write-line "ok" out))
+           (with-open-file (in path)
+             (check= (probe-file in) (probe-file path)))
+           (check= (pathname-directory (probe-file path)) (pathname-directory (probe-file dir)))
            (check (member (truename path) (directory (concatenate 'string dir "*.txt")) :test #'equal))
            (check (search "λ" (namestring (truename dir)))))
       (when (probe-file path) (delete-file path))
