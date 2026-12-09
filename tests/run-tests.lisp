@@ -7267,6 +7267,16 @@ ab!" out :start 1 :end 6)
       (check (same s s 0 0 0))
       (check-signals type-error (same s s 0 0 1)))))
 
+(deftest positive-bignum-union
+  (flet ((unite (a b) (logior a b)))
+    (dolist (m '(62 63 64 65 128 255))
+      (dolist (n '(63 127 192 256))
+        (let ((a (+ (ash 1 m) 3)) (b (+ (ash 1 n) 6)))
+          (check= (unite a b) (- (+ a b) (logand a b)))
+          (check= (unite b a) (unite a b))
+          (check= (unite a a) a)
+          (check= (unite a -1) -1))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
