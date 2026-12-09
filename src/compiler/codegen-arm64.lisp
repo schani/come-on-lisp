@@ -22,6 +22,7 @@
   fn
   buf
   leaf-p
+  code-in-x24-p
   frame-size
   n-tagged-words
   callee-tagged-offs    ; alist (reg . fp-off)
@@ -50,6 +51,18 @@
             :check-structure :structure-match :require-structure-match)
            (return-from ir-func-uses-consts-p t))))))
   nil)
+
+(defun cache-code-object-p (fn)
+  ;; Closures and direct local/self calls need the function object itself.
+  (and (> (length (ir-func-consts fn)) 1)
+       (zerop (ir-func-env-count fn))
+       (not (ir-func-is-local-p fn))
+       (null (ir-func-local-funcs fn))
+       (loop for bb across (ir-func-blocks fn)
+             never (loop for insn across (ir-block-insns bb)
+                         thereis (member (ir-insn-op insn)
+                                         '(:env-ref :call-self :tail-call-self
+                                           :call-local :tail-call-local))))))
 
 (defun compute-frame-layout (fn &optional shared-buf)
   "Compute exact GC-aware stack frame layout for FN."
@@ -119,6 +132,7 @@
       (make-cg-ctx :fn fn
                    :buf buf
                    :leaf-p nil
+                   :code-in-x24-p (cache-code-object-p fn)
                    :frame-size total
                    :n-tagged-words n-tagged
                    :callee-tagged-offs (nreverse ct-offs)
@@ -359,15 +373,15 @@
 
 (defun emit-load-const (ctx reg idx)
   "Load const-pool entry IDX into REG without clobbering any other register."
-  (let ((buf (cg-ctx-buf ctx))
-        ;; x24 is tagged TAG_FUNC (+5): code_obj is at untagged +16 => [x24, #11]
-        ;; code_obj is tagged TAG_OTHER (+11): consts[0] is at untagged +32 => [code, #21 + 8*idx]
-        (off (+ 21 (* 8 idx))))
-    (emit-ldur buf reg +reg-cur-fn+ 11)
+  (let* ((buf (cg-ctx-buf ctx))
+         (base (if (cg-ctx-code-in-x24-p ctx) +reg-cur-fn+ reg))
+         (off (+ 21 (* 8 idx))))
+    (unless (cg-ctx-code-in-x24-p ctx)
+      (emit-ldur buf reg +reg-cur-fn+ 11))
     (if (<= off 255)
-        (emit-ldur buf reg reg off)
+        (emit-ldur buf reg base off)
         (progn
-          (emit-and-imm buf reg reg (lognot 15))
+          (emit-and-imm buf reg base (lognot 15))
           (let ((uoff (+ 32 (* 8 idx))))
             (if (<= uoff 32760)
                 (emit-ldr-imm buf reg reg uoff)
@@ -703,7 +717,9 @@
             (t
              (emit-mov-imm buf +reg-tmp0+ base-desc)))
           (emit-stp buf +reg-cur-fn+ +reg-tmp0+ +reg-fp+ -16))
-        (emit-mov-reg buf +reg-cur-fn+ +reg-fn+)
+        (if (cg-ctx-code-in-x24-p ctx)
+            (emit-ldur buf +reg-cur-fn+ +reg-fn+ 11)
+            (emit-mov-reg buf +reg-cur-fn+ +reg-fn+))
         ;; Save callee-saved tagged GP regs (x19..x21)
         (emit-st-fp-list buf (cg-ctx-callee-tagged-offs ctx))
         ;; Initialize tagged spill slots to NIL so GC never sees garbage!
@@ -907,6 +923,25 @@ must materialize (x0=val, x6=1) before branching."
 ;;; ============================================================================
 ;;; Helper: Emit Global Symbol Call (for slow paths & :call-sym)
 ;;; ============================================================================
+
+(defun emit-load-global-function (ctx sym)
+  (let* ((buf (cg-ctx-buf ctx)) (fn (cg-ctx-fn ctx)) (idx (ir-add-const fn sym)))
+    (emit-load-const ctx +reg-fn+ idx)
+    (emit-ldur buf +reg-fn+ +reg-fn+ 9)
+    (when (and (>= (ir-func-safety fn) 1) (not (eq sym 'cl-user::%undefined-function-error)))
+      (let ((error-label (asm-make-label buf)) (resume (asm-make-label buf))
+            (err-idx (ir-add-const fn 'cl-user::%undefined-function-error)))
+        (emit-cmp-imm buf +reg-fn+ +unbound+)
+        (emit-b-cond buf +cc-eq+ error-label)
+        (asm-bind-label buf resume)
+        (push (lambda ()
+                (asm-bind-label buf error-label)
+                (emit-load-const ctx 0 idx)
+                (emit-mov-imm buf +reg-nargs+ 1)
+                (emit-load-const ctx +reg-fn+ err-idx)
+                (emit-ldur buf +reg-fn+ +reg-fn+ 9)
+                (emit-b buf resume))
+              (cg-ctx-cold-stubs ctx))))))
 
 (defun emit-call-global-sym (ctx sym)
   "Emit call to global symbol SYM assuming args are already in x0..x5 and nargs in x6!"
@@ -5692,8 +5727,7 @@ must materialize (x0=val, x6=1) before branching."
          (when dst (store-gp-dst ctx dst 0))))
 
       (:call-sym
-       (let* ((sym-v (first args))
-              (call-args (cdr args))
+       (let* ((call-args (cdr args))
               (sb (emit-setup-call-args ctx call-args))
               (done (and (member aux '(cl:truncate cl:floor)) (= (length call-args) 2)
                          (every (lambda (v) (type-subtypep (ir-val-type v) :integer)) call-args)
@@ -5703,22 +5737,7 @@ must materialize (x0=val, x6=1) before branching."
              (emit-integer-divmod buf (eq aux 'cl:floor) fallback done)
              (asm-bind-label buf fallback)))
          (emit-mov-imm buf +reg-nargs+ (length call-args))
-         ;; Load sym from const pool directly using aux symbol!
-         (let ((idx (ir-add-const fn aux)))
-           (declare (ignore sym-v))
-           (emit-load-const ctx +reg-fn+ idx)
-           (emit-ldur buf +reg-fn+ +reg-fn+ 9)     ; sym->function
-           (when (and (>= (ir-func-safety fn) 1)
-                      (not (eq aux 'cl-user::%undefined-function-error)))
-             (let ((ok-lbl (asm-make-label buf))
-                   (err-idx (ir-add-const fn 'cl-user::%undefined-function-error)))
-               (emit-cmp-imm buf +reg-fn+ +unbound+)
-               (emit-b-cond buf +cc-ne+ ok-lbl)
-               (emit-load-const ctx 0 idx)
-               (emit-mov-imm buf +reg-nargs+ 1)
-               (emit-load-const ctx +reg-fn+ err-idx)
-               (emit-ldur buf +reg-fn+ +reg-fn+ 9)
-               (asm-bind-label buf ok-lbl))))
+         (emit-load-global-function ctx aux)
          (emit-ldur buf +reg-tmp0+ +reg-fn+ 3)   ; fn->entry
          (emit-blr buf +reg-tmp0+)
          (when done (asm-bind-label buf done))
@@ -5771,20 +5790,7 @@ must materialize (x0=val, x6=1) before branching."
             (emit-mov-imm buf +reg-nargs+ (length call-args))
             (cond
               ((eq op :tail-call-sym)
-               (let ((idx (ir-add-const fn aux)))
-                 (emit-load-const ctx +reg-fn+ idx)
-                 (emit-ldur buf +reg-fn+ +reg-fn+ 9)
-                 (when (and (>= (ir-func-safety fn) 1)
-                            (not (eq aux 'cl-user::%undefined-function-error)))
-                   (let ((ok-lbl (asm-make-label buf))
-                         (err-idx (ir-add-const fn 'cl-user::%undefined-function-error)))
-                     (emit-cmp-imm buf +reg-fn+ +unbound+)
-                     (emit-b-cond buf +cc-ne+ ok-lbl)
-                     (emit-load-const ctx 0 idx)
-                     (emit-mov-imm buf +reg-nargs+ 1)
-                     (emit-load-const ctx +reg-fn+ err-idx)
-                     (emit-ldur buf +reg-fn+ +reg-fn+ 9)
-                     (asm-bind-label buf ok-lbl)))))
+               (emit-load-global-function ctx aux))
               ((or (eq op :tail-call-self) (eq op :tail-call-local))
                (emit-mov-reg buf +reg-fn+ +reg-cur-fn+))
               ((eq op :tail-call)
@@ -5829,22 +5835,9 @@ must materialize (x0=val, x6=1) before branching."
               (emit-mov-imm buf +reg-nargs+ (length call-args))
               (ecase op
                 (:tail-call-sym
-                 (let ((idx (ir-add-const fn aux)))
-                   (emit-load-const ctx +reg-fn+ idx)
-                   (emit-ldur buf +reg-fn+ +reg-fn+ 9)
-                   (when (and (>= (ir-func-safety fn) 1)
-                              (not (eq aux 'cl-user::%undefined-function-error)))
-                     (let ((ok-lbl (asm-make-label buf))
-                           (err-idx (ir-add-const fn 'cl-user::%undefined-function-error)))
-                       (emit-cmp-imm buf +reg-fn+ +unbound+)
-                       (emit-b-cond buf +cc-ne+ ok-lbl)
-                       (emit-load-const ctx 0 idx)
-                       (emit-mov-imm buf +reg-nargs+ 1)
-                       (emit-load-const ctx +reg-fn+ err-idx)
-                       (emit-ldur buf +reg-fn+ +reg-fn+ 9)
-                       (asm-bind-label buf ok-lbl)))
-                   (emit-ldur buf +reg-tmp0+ +reg-fn+ 3)
-                   (emit-blr buf +reg-tmp0+)))
+                 (emit-load-global-function ctx aux)
+                 (emit-ldur buf +reg-tmp0+ +reg-fn+ 3)
+                 (emit-blr buf +reg-tmp0+))
                 (:tail-call-self
                  (emit-mov-reg buf +reg-fn+ +reg-cur-fn+)
                  (emit-bl buf (ir-func-asm-fast-entry-label fn)))
