@@ -7546,6 +7546,14 @@ ab!" out :start 1 :end 6)
           (check (eql (realpart q) (float (realpart exact) 1d0)))
           (check (eql (imagpart q) (float (imagpart exact) 1d0)))))))
 
+(deftest large-integer-products
+  (dolist (n '(2944 3072 3137 6200))
+    (let* ((a (ash 1 n)) (b (ash 1 (- n 73))))
+      (check (= (* (1- a) (1+ a)) (1- (ash 1 (* 2 n)))))
+      (check (= (* (- a) (1+ b)) (- (+ (ash a (- n 73)) a))))
+      (let ((x (+ a 7)))
+        (check (= (* x x) (+ (ash 1 (* n 2)) (* 14 a) 49)))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

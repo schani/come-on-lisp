@@ -549,7 +549,7 @@
   (ecase op
     (:< 'cl-user::%lt2) (:<= 'cl-user::%le2)
     (:> 'cl-user::%gt2) (:>= 'cl-user::%ge2)
-    (:= 'cl:=) (:/= 'cl:/=)))
+    (:= 'cl-user::%numeric-equal2) (:/= 'cl-user::%numeric-distinct2)))
 
 ;;; ============================================================================
 ;;; Call Argument Setup Helper (x0..x5 + outgoing stack args)

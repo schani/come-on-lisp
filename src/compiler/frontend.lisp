@@ -2439,10 +2439,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                    (values t (ir-emit fn bb :sub-generic :args (list z x)
                                       :rep :tagged :type :number) bb)))
                 (t
-                 (let* ((sym-v (emit-const-literal fn bb 'cl:-))
+                 (let* ((sym-v (emit-const-literal fn bb 'cl-user::%negate))
                         (call-op (if tail-p :tail-call-sym :call-sym)))
                    (values t (ir-emit fn bb call-op :args (list sym-v x)
-                                      :aux 'cl:- :rep :tagged :type :number) bb)))))))
+                                      :aux 'cl-user::%negate :rep :tagged :type :number) bb)))))))
          ((>= n 2)
           (multiple-value-bind (vs bb) (compile-args-list args env)
             (let ((acc (first vs)))
@@ -4584,6 +4584,37 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                   (not (member kw allowed-keys :test #'eq)))
                          (cl:warn "Unknown keyword argument ~S in call to ~S" kw lam)))))))))))))
 
+(defun compile-test-branch (form env yes no)
+  (let ((fn (comp-env-cur-fn env)) (bb (comp-env-cur-bb env)))
+    (cond
+      ((and (consp form) (member (car form) '(cl:and cl:or))
+            (not (assoc (car form) (comp-env-macros env)))
+            (not (env-find-fn env (car form))))
+       (let ((andp (eq (car form) 'cl:and)))
+         (do ((args (cdr form) (cdr args))) ((null args)
+                                              (ir-emit fn bb :br :aux (if andp yes no) :has-dst nil))
+           (unless (cdr args)
+             (return (compile-test-branch (car args) (env-with-bb env bb) yes no)))
+           (let ((next (ir-new-block fn :test-next)))
+             (compile-test-branch (car args) (env-with-bb env bb)
+                                  (if andp next yes) (if andp no next))
+             (setq bb next)))))
+      (t
+       (multiple-value-bind (x keys) (match-eq-member-const-list form env)
+         (multiple-value-bind (v end) (compile-form (if keys x form) env nil)
+           (unless (ir-block-terminated-p end)
+             (cond ((null keys)
+                    (ir-emit fn end :cond-br :args (list v) :aux (cons yes no) :has-dst nil))
+                   ((and (> (length keys) 12) (all-non-empty-symbols-p keys))
+                    (emit-symbol-set-dispatch fn end v keys :hit-bb yes :miss-bb no))
+                   (t
+                    (loop for (key . rest) on keys
+                          for next = (if rest (ir-new-block fn :mem-next) no)
+                          for kv = (emit-const-literal fn end key)
+                          for eqv = (ir-emit fn end :eq :args (list v kv) :rep :tagged :type :symbol)
+                          do (ir-emit fn end :cond-br :args (list eqv) :aux (cons yes next) :has-dst nil)
+                             (setq end next)))))))))))
+
 (defun compile-form (form env tail-p)
   "Compile FORM in ENV; returns (values result-ir-val next-bb)."
   (declare (optimize (speed 3) (safety 0)))
@@ -4646,82 +4677,34 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
               (compile-progn args env tail-p))
 
              (:if
-              (let* ((test-form (first args))
-                     (then-form (second args))
-                     (else-form (third args)))
-                (when (or (eq test-form t) (null test-form))
-                  (return-from compile-form (compile-form (if test-form then-form else-form) env tail-p)))
-                (multiple-value-bind (mem-x mem-list) (match-eq-member-const-list test-form env)
-                  (if mem-list
-                      (multiple-value-bind (x-val cur-bb) (compile-form mem-x env nil)
-                        (let ((then-bb (ir-new-block fn :if-then))
-                              (else-bb (ir-new-block fn :if-else))
-                              (join-bb (unless tail-p (ir-new-block fn :if-join)))
-                              (res-vid (unless tail-p (new-local-var-id fn))))
-                          (unless (ir-block-terminated-p cur-bb)
-                            (if (and (> (length mem-list) 12) (all-non-empty-symbols-p mem-list))
-                                (emit-symbol-set-dispatch fn cur-bb x-val mem-list
-                                                          :hit-bb then-bb :miss-bb else-bb)
-                                (let ((tail mem-list))
-                                  (loop while tail do
-                                    (let* ((k (car tail))
-                                           (rest (cdr tail))
-                                           (next-bb (if rest (ir-new-block fn :mem-next) else-bb))
-                                           (kv (emit-const-literal fn cur-bb k))
-                                           (eqv (ir-emit fn cur-bb :eq :args (list x-val kv)
-                                                         :rep :tagged :type :symbol)))
-                                      (ir-emit fn cur-bb :cond-br :args (list eqv)
-                                               :aux (cons then-bb next-bb) :has-dst nil)
-                                      (setf cur-bb next-bb
-                                            tail rest))))))
-                          (multiple-value-bind (tv t-end)
-                              (compile-form then-form (env-with-bb env then-bb) tail-p)
-                            (unless (ir-block-terminated-p t-end)
-                              (if tail-p
-                                  (ir-emit fn t-end :ret :args (list tv) :has-dst nil)
-                                  (progn
-                                    (ir-emit fn t-end :var-set :args (list tv) :aux res-vid :has-dst nil)
-                                    (ir-emit fn t-end :br :aux join-bb :has-dst nil)))))
-                          (multiple-value-bind (ev e-end)
-                              (compile-form else-form (env-with-bb env else-bb) tail-p)
-                            (unless (ir-block-terminated-p e-end)
-                              (if tail-p
-                                  (ir-emit fn e-end :ret :args (list ev) :has-dst nil)
-                                  (progn
-                                    (ir-emit fn e-end :var-set :args (list ev) :aux res-vid :has-dst nil)
-                                    (ir-emit fn e-end :br :aux join-bb :has-dst nil)))))
+              (let ((test (first args)))
+                (if (or (eq test t) (null test))
+                    (compile-form (if test (second args) (third args)) env tail-p)
+                    (let ((then-bb (ir-new-block fn :if-then))
+                          (else-bb (ir-new-block fn :if-else))
+                          (join-bb (unless tail-p (ir-new-block fn :if-join)))
+                          (res-vid (unless tail-p (new-local-var-id fn))))
+                      (compile-test-branch test env then-bb else-bb)
+                      (multiple-value-bind (tv t-end)
+                          (compile-form (second args) (env-with-bb env then-bb) tail-p)
+                        (unless (ir-block-terminated-p t-end)
                           (if tail-p
-                              (values (emit-const-literal fn cur-bb nil) cur-bb)
-                              (values (ir-emit fn join-bb :var-get :aux res-vid :rep :tagged :type :top)
-                                      join-bb))))
-                      (multiple-value-bind (test-val test-bb)
-                          (compile-form test-form env nil)
-                        (let ((then-bb (ir-new-block fn :if-then))
-                              (else-bb (ir-new-block fn :if-else))
-                              (join-bb (unless tail-p (ir-new-block fn :if-join)))
-                              (res-vid (unless tail-p (new-local-var-id fn))))
-                          (ir-emit fn test-bb :cond-br :args (list test-val)
-                                   :aux (cons then-bb else-bb) :has-dst nil)
-                          (multiple-value-bind (tv t-end)
-                              (compile-form then-form (env-with-bb env then-bb) tail-p)
-                            (unless (ir-block-terminated-p t-end)
-                              (if tail-p
-                                  (ir-emit fn t-end :ret :args (list tv) :has-dst nil)
-                                  (progn
-                                    (ir-emit fn t-end :var-set :args (list tv) :aux res-vid :has-dst nil)
-                                    (ir-emit fn t-end :br :aux join-bb :has-dst nil)))))
-                          (multiple-value-bind (ev e-end)
-                              (compile-form else-form (env-with-bb env else-bb) tail-p)
-                            (unless (ir-block-terminated-p e-end)
-                              (if tail-p
-                                  (ir-emit fn e-end :ret :args (list ev) :has-dst nil)
-                                  (progn
-                                    (ir-emit fn e-end :var-set :args (list ev) :aux res-vid :has-dst nil)
-                                    (ir-emit fn e-end :br :aux join-bb :has-dst nil)))))
+                              (ir-emit fn t-end :ret :args (list tv) :has-dst nil)
+                              (progn
+                                (ir-emit fn t-end :var-set :args (list tv) :aux res-vid :has-dst nil)
+                                (ir-emit fn t-end :br :aux join-bb :has-dst nil)))))
+                      (multiple-value-bind (ev e-end)
+                          (compile-form (third args) (env-with-bb env else-bb) tail-p)
+                        (unless (ir-block-terminated-p e-end)
                           (if tail-p
-                              (values (emit-const-literal fn test-bb nil) test-bb)
-                              (values (ir-emit fn join-bb :var-get :aux res-vid :rep :tagged :type :top)
-                                      join-bb))))))))
+                              (ir-emit fn e-end :ret :args (list ev) :has-dst nil)
+                              (progn
+                                (ir-emit fn e-end :var-set :args (list ev) :aux res-vid :has-dst nil)
+                                (ir-emit fn e-end :br :aux join-bb :has-dst nil)))))
+                      (if tail-p
+                          (values (emit-const-literal fn bb nil) bb)
+                          (values (ir-emit fn join-bb :var-get :aux res-vid :rep :tagged :type :top)
+                                  join-bb))))))
 
              (:let
               (let ((bindings (first args)))

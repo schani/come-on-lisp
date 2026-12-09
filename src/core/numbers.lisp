@@ -502,14 +502,18 @@
 (defun + (&optional (first 0) &rest more)
   (%sum-list first more))
 
+(defun %negate (number)
+  (cond ((%fixnump number) (- 0 (the fixnum number)))
+        ((%otherp-wt number 5) (%rt-call 3 0 number))
+        ((floatp number) (%negate-float number))
+        ((complexp number) (complex (- (realpart number)) (- (imagpart number))))
+        (t (%sub2 0 number))))
+
 (defun - (number &optional (second nil supplied) &rest more)
   (if supplied
       (let ((acc (- number second)))
         (dolist (n more acc) (setq acc (- acc n))))
-      (cond ((%fixnump number) (- 0 (the fixnum number)))
-            ((floatp number) (%negate-float number))
-            ((complexp number) (complex (- (realpart number)) (- (imagpart number))))
-            (t (%sub2 0 number)))))
+      (%negate number)))
 
 (defun * (&rest numbers)
   (let ((acc (if numbers (car numbers) 1)))
@@ -534,17 +538,13 @@
 (defun %real-cmp (a b)
   ;; Compare two real numbers; returns -1, 0, 1, or 2 (NaN)
   (cond
-    ((%otherp-wt a +wt-bignum+)
-     (cond ((%fixnump b) (if (< (the fixnum (%hdr-data a)) #x8000000000000) 1 -1))
-           ((%otherp-wt b +wt-bignum+) (%rt-call 6 a b))
-           ((floatp b)
-            (let ((cmp (%real-cmp b a))) (if (eq cmp 2) 2 (- (the fixnum cmp)))))
-           ((ratiop b) (%int-cmp (%int-mul a (denominator b)) (numerator b)))
-           (t (%type-error b 'real))))
-    ((and (%fixnump a) (%otherp-wt b +wt-bignum+))
-     (if (< (the fixnum (%hdr-data b)) #x8000000000000) -1 1))
     ((and (%fixnump a) (%fixnump b))
      (cond ((< (the fixnum a) (the fixnum b)) -1) ((eq a b) 0) (t 1)))
+    ((and (%otherp-wt a 5) (%fixnump b))
+     (if (< (the fixnum (%hdr-data a)) #x8000000000000) 1 -1))
+    ((and (%fixnump a) (%otherp-wt b 5))
+     (if (< (the fixnum (%hdr-data b)) #x8000000000000) -1 1))
+    ((and (%otherp-wt a 5) (%otherp-wt b 5)) (%rt-call 6 a b))
     ((and (floatp a) (floatp b))
      (%dfloat-cmp (%to-double a) (%to-double b)))
     ((and (ratiop a) (double-float-p b)
@@ -631,6 +631,13 @@
      (and (%num-eq2 (imagpart b) 0) (%num-eq2 a (realpart b))))
     (t (= (%real-cmp a b) 0))))
 
+(defun %numeric-equal2 (a b)
+  (unless (%numeric-object-p a) (%type-error a 'number))
+  (unless (%numeric-object-p b) (%type-error b 'number))
+  (%num-eq2 a b))
+
+(defun %numeric-distinct2 (a b) (not (%numeric-equal2 a b)))
+
 (defun %check-number-arguments (first more)
   (unless (numberp first) (%type-error first 'number))
   (dolist (x more) (unless (numberp x) (%type-error x 'number))))
@@ -701,6 +708,8 @@
 
 (defun abs (n)
   (cond
+    ((%otherp-wt n 5)
+     (if (< (the fixnum (%hdr-data n)) #x8000000000000) n (%rt-call 3 0 n)))
     ((complexp n)
      (let ((x (%obj-ref n 0)) (y (%obj-ref n 1)))
        (when (%sfloatp x)
