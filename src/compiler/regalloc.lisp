@@ -49,7 +49,7 @@
       :logand-generic :logior-generic :logxor-generic
       :aref-generic :aref2-generic :aset-generic :checked-char :checked-unbox-char :checked-svset :length-generic
       :vector-push-extend :vector-push :vector-pop :checked-sym-val :check-array-axis :generic-minmax :mod-generic :abs-generic
-      :div-generic :sqrt-generic :alloc-list-vector :check-slot-type :check-structure :require-structure-match :checked-char-set :checked-i64-set :f64-round-integer :integer-bit-test :require-fixnum-interval :require-specialized-vector)
+      :div-generic :sqrt-generic :alloc-list-vector :check-slot-type :check-structure :require-structure-match :checked-char-set :checked-i64-set :f64-round-integer :integer-bit-test :require-fixnum-interval :require-specialized-vector :checked-bit-word :checked-char-code)
      t)
     (otherwise nil)))
 
@@ -90,7 +90,7 @@
                   :svset :svset-raw :aset-f64-raw :aset-i64-raw) (<= 0 cv 32))
                 ((:aref-i32-raw :aref-u32-raw :aset-i32-raw :aset-u32-raw) (<= 0 cv 64))
                 ((:aref-u8-raw :aref-bchar-raw :aset-u8-raw) (<= 0 cv 258))
-                ((:iadd :isub :icmp :icmp-bool) (<= 0 cv 4095))
+                ((:iadd :isub :icmp :icmp-bool :check-array-axis) (<= 0 cv 4095))
                 (:imul (shifted-add-multiply-shift b))
                 (:br-mask (col-asm::encode-logical-imm64 cv))
                 ((:obj-ref :obj-set :raw-u64-ref :raw-u64-set) (<= -1 cv 4094))
