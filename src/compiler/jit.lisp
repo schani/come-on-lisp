@@ -197,6 +197,9 @@
                  ((and (symbolp op) (macro-function op env))
                   (walk (macroexpand-1 x (or env (when vars (list :%col-env (second environment) macs vars))))
                         macs vars localp))
+                 ((and (eq op 'block) (consp args) (symbolp (first args)))
+                  (multiple-value-bind (forms ready) (body (cdr args) macs vars localp)
+                    (values (if ready (cons 'progn forms) (list* op (first args) forms)) ready)))
                  ((and (member op '(let let*)) (consp args)
                        (not (declared-body-p (cdr args))) (listp (car args)) (every #'binding-p (car args)))
                   (let ((scope vars) (bindings nil) (ok t))
@@ -313,6 +316,20 @@
       (t (setf *last-jit-eval* (list form)) nil))))
 
 #+col
+(defun jit-local-macro-expander (form)
+  ;; A simple MACROLET expander usually runs only once during EVAL.
+  (let ((args (second form)) (body (cddr form)))
+    (when (or (not (eq *macroexpand-hook* #'funcall))
+              (and (consp (car body)) (eq (caar body) 'declare))
+              (/= (length args) (length (remove-duplicates args))))
+      (return-from jit-local-macro-expander (compile nil form)))
+    (let ((env (list :%col-env nil nil (mapcar (lambda (v) (cons v :%shadowed)) args))))
+      (multiple-value-bind (prepared ready) (jit-prepare-eval (cons 'progn body) env)
+        (if ready
+            (cl-user::%interp-make-closure args (list prepared) (cl-user::%make-env))
+            (compile nil (list 'lambda args prepared)))))))
+
+#+col
 (defun jit-eval-lexical (form)
   (let ((*jit-runtime-mode* t) (*compile-specials* *jit-specials*) (scope nil))
     ;; Peel lexical macro bindings together so each expander is constructed
@@ -324,7 +341,7 @@
                (setf scope (make-comp-env :speed *compile-speed* :safety *compile-safety*
                                           :debug *compile-debug*)))
              (if (eq (car form) 'macrolet)
-                 (setf scope (copy-env scope :macros (compile-macrolet-macros (second form) scope)))
+                 (setf scope (copy-env scope :macros (compile-macrolet-macros (second form) scope #'jit-local-macro-expander)))
                  (let ((vars (comp-env-vars scope)))
                    (dolist (binding (second form))
                      (unless (and (consp binding) (consp (cdr binding)) (null (cddr binding))

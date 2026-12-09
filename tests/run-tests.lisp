@@ -3608,6 +3608,8 @@
     (check= (eval form) 14))
   (check= (eval '(macrolet ((twice (x) `(+ ,x ,x)))
                    (flet ((f (y) (twice y))) (f 7)))) 14)
+  (check= (eval '(macrolet ((early (x) (when x (return-from early ''ok)) ''miss))
+                   (list (early nil) (early t)))) '(miss ok))
   (check= (eval '(symbol-macrolet ((v 17))
                    (list v (let ((v 3)) v) v))) '(17 3 17))
   (check= (eval '(macrolet ((twice (x) `(+ ,x ,x)))

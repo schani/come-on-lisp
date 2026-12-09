@@ -601,7 +601,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                              (make-fn-binding :name (fn-binding-name fb) :kind :unavailable))
                            (comp-env-fns env)))))
 
-(defun compile-macrolet-macros (mdefs env)
+(defun compile-macrolet-macros (mdefs env &optional simple-expander)
   (let ((new-macs (if env (comp-env-macros env) nil))
         (sm-bindings (when env
                        (let ((seen nil) (acc nil))
@@ -637,7 +637,9 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                (symbol-macrolet ,visible-sm ,@forms)))
                           lform))
              (expander (let ((*macrolet-definition-env* (macrolet-definition-env env)))
-                         (compile nil wrapped))))
+                         (if (and plain simple-expander (null *macrolet-definition-env*))
+                             (funcall simple-expander wrapped)
+                             (compile nil wrapped)))))
         (push (cons mname (if plain
                               (lambda (call env)
                                 (declare (ignore env))
