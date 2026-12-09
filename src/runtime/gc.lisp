@@ -242,6 +242,10 @@
        (logand (+ 8 (shl (lsr (+ data 63) 6) 3) 15) +untag-mask+))
       ((or (= wt +wt-vec-i8+) (= wt +wt-vec-u8+))
        (logand (+ 8 data 15) +untag-mask+))
+      ((or (= wt +wt-vec-i16+) (= wt +wt-vec-u16+))
+       (logand (+ 8 (shl data 1) 15) +untag-mask+))
+      ((= wt +wt-vec-c128+) (logand (+ 8 (shl data 4) 15) +untag-mask+))
+      ((= wt +wt-vec-u2+) (logand (+ 8 (lsr (+ data 3) 2) 15) +untag-mask+))
       ((= wt +wt-array-header+)
        (logand (+ 48 (shl data 3) 15) +untag-mask+))
       ((= wt +wt-code+)
@@ -853,6 +857,7 @@
 (defsysfun col-alloc-vec (th wt len elem-sz)
   (let ((data-bytes 0))
     (cond
+      ((= wt +wt-vec-u2+) (setq data-bytes (lsr (+ len 3) 2)))
       ((= wt +wt-simple-bit-vector+)
        (setq data-bytes (shl (lsr (+ len 63) 6) 3)))
       ((= wt +wt-simple-base-string+)

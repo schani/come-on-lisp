@@ -354,9 +354,11 @@
          (simple (eq head 'simple-array))
          (header (and rank (/= rank 1)))
          (uet (unless (eq element '*) (upgraded-array-element-type element)))
-         (width (%narrow-array-width uet)))
+         (width (%narrow-array-width uet))
+         (numeric-storage (member uet '((signed-byte 16) (unsigned-byte 16) (unsigned-byte 2)
+                                            (complex double-float)) :test #'equal)))
     (when (and simple (equal dims '(*))
-               (member element '(t bit character base-char single-float double-float)))
+               (or numeric-storage (member element '(t bit character base-char single-float double-float))))
       (return-from %array-type-test `(%otherp-wt ,value ,(%element-type-to-wt element))))
     `(and ,(cond (header `(%otherp-wt ,value 20))
                  (simple `(simple-array-p ,value))
@@ -373,6 +375,9 @@
                         dims)))
           ,(cond ((eq element '*) t)
                  ((and header width) `(eql (%fixnum-ash (%obj-ref ,value 4) -3) ,width))
+                 ((and header uet)
+                  `(and (zerop (%fixnum-ash (%obj-ref ,value 4) -3))
+                        (%otherp-wt (%obj-ref ,value 0) ,(%element-type-to-wt uet))))
                  (t `(equal (array-element-type ,value) ',uet))))))
 
 (defun %float-range-test (value type bounds)
@@ -619,9 +624,10 @@
 
 (defconstant +upgraded-array-element-types+
   '(nil t bit base-char character single-float double-float
-    (unsigned-byte 7) (unsigned-byte 31) (unsigned-byte 63)
+    (unsigned-byte 7) (unsigned-byte 15) (unsigned-byte 31) (unsigned-byte 63)
     (unsigned-byte 8) (unsigned-byte 32) (unsigned-byte 64)
-    (signed-byte 8) (signed-byte 32) (signed-byte 64)))
+    (signed-byte 8) (signed-byte 32) (signed-byte 64)
+    (signed-byte 16) (unsigned-byte 16) (unsigned-byte 2) (complex double-float)))
 
 (defun %parse-num-bound (b)
   "Return (values val inclusive-p) for a numeric type bound (NIL/* -> (values NIL NIL))."

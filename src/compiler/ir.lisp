@@ -32,6 +32,7 @@
   (lo nil)               ; sound integer lower bound (inclusive) or nil
   (hi nil)               ; sound integer upper bound (inclusive) or nil
   (loc nil)              ; physical location assigned by regalloc
+  (fixed-length nil)      ; declared simple-vector length at this definition
   (uses nil))            ; optional use list / count
 
 (defstruct (ir-insn (:constructor %make-ir-insn (op dst args aux block)))

@@ -27,6 +27,7 @@
    #:+wt-bignum+ #:+wt-ratio+ #:+wt-complex+ #:+wt-simple-vector+
    #:+wt-simple-base-string+ #:+wt-simple-string+ #:+wt-simple-bit-vector+
    #:+wt-vec-f64+ #:+wt-vec-f32+ #:+wt-vec-i64+ #:+wt-vec-u64+
+   #:+wt-vec-i16+ #:+wt-vec-u16+ #:+wt-vec-u2+ #:+wt-vec-c128+
    #:+wt-vec-i32+ #:+wt-vec-u32+ #:+wt-vec-i8+ #:+wt-vec-u8+
    #:+wt-array-header+ #:+wt-hash-table+ #:+wt-package+ #:+wt-stream+
    #:+wt-readtable+ #:+wt-pathname+ #:+wt-random-state+ #:+wt-code+
