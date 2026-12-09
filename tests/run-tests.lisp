@@ -3536,6 +3536,24 @@
   (check= (multiple-value-list (subtypep '(integer * 9) '(integer 0 10))) '(nil t))
   (check= (multiple-value-list (subtypep '(cons nil *) 'null)) '(t t)))
 
+(deftest recursive-rest-forwarding
+  (let ((seen (make-array 3 :fill-pointer 0)))
+    (labels ((grow (n sink &rest xs)
+               (if (zerop n) (length xs)
+                   (+ 1 (apply #'grow (1- n) sink (vector-push n sink) xs)))))
+      (check= (grow 3 seen :a :b) 8)
+      (check= (coerce seen 'list) '(3 2 1))))
+  (flet ((grow (n tail)
+           (labels ((count-down (n &rest xs)
+                      (if (zerop n) (length xs) (apply #'count-down (1- n) n xs))))
+             (apply #'count-down n tail))))
+    (check= (grow 1000 '(:tail)) 1001)
+    (check (handler-case (progn (grow 3 (make-list (- call-arguments-limit 3))) nil)
+             (program-error () t))))
+  (labels ((consume (n &rest xs)
+             (if (zerop n) xs (apply #'consume (1- n) n xs))))
+    (check= (consume 3 :tail) '(1 2 3 :tail))))
+
 (deftest coerce-character-vectors
   (dotimes (n 25)
     (let* ((characters (loop for i below n collect (code-char (if (evenp i) (+ 65 i) (+ #x10000 i)))))

@@ -894,6 +894,11 @@
     (declare (fixnum n))
     (when (>= n (1- call-arguments-limit)) (error 'program-error))))
 
+(defun %extend-rest-count (count extra required)
+  (let ((new (+ count extra)))
+    (when (>= (+ new required) call-arguments-limit) (error 'program-error))
+    new))
+
 (defmacro %spread-short-list (block fn args &rest prefix)
   (let ((tail (gensym "TAIL")))
     (labels ((next (arguments)

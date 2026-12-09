@@ -4207,6 +4207,48 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
        (null (cddar args)) (symbolp (second (first args)))
        (second (first args))))
 
+(defun counted-rest-body (definition env)
+  ;; A recursive local function that only forwards and counts its rest list
+  ;; can carry the count through recursive calls, including non-tail calls.
+  (let* ((body (cddr definition)) (ll (second definition)) (start (position '&rest ll))
+         (name (first definition)))
+    (unless (and start (= (+ start 2) (length ll))
+                 (not (env-find-fn env 'length)) (not (env-find-fn env 'apply))
+                 (not (assoc 'length (comp-env-macros env))) (not (assoc 'apply (comp-env-macros env)))
+                 (not (env-notinline-p env 'length)) (not (env-notinline-p env 'apply)))
+      (return-from counted-rest-body body))
+    (let ((rest (nth (1+ start) ll)) (required (subseq ll 0 start))
+          (worker (gensym "COUNTED-")) (count (gensym "COUNT-")) (forwarded nil))
+      (labels ((walk (form)
+                 (cond
+                   ((eq form rest) (return-from counted-rest-body body))
+                   ((atom form)
+                    (if (or (not (symbolp form)) (member form required) (keywordp form)
+                            (eq form t) (null form))
+                        form (return-from counted-rest-body body)))
+                   ((eq (car form) 'quote) form)
+                   ((equal form (list 'length rest)) count)
+                   ((and (eq (spread-local-name (car form) (cdr form)) name)
+                         (eq (car (last form)) rest) (>= (- (length form) 3) start))
+                    (setf forwarded t)
+                    (let* ((args (mapcar #'walk (butlast (cddr form))))
+                           (extra (nthcdr start args)))
+                      `(,worker ,@(subseq args 0 start)
+                                (progn ,@extra (cl-user::%extend-rest-count ,count ,(length extra) ,start)))))
+                   ((or (member (car form) '(if progn))
+                        (and (symbolp (car form))
+                             (eq (symbol-package (car form)) (find-package :cl))
+                             (not (env-find-fn env (car form))) (not (assoc (car form) (comp-env-macros env)))
+                             (fboundp (car form)) (not (macro-function (car form)))
+                             (not (special-operator-p (car form)))))
+                    (cons (car form) (mapcar #'walk (cdr form))))
+                   (t (return-from counted-rest-body body)))))
+        (let ((forms (mapcar #'walk body)))
+          (if forwarded
+              `((labels ((,worker (,@required ,count) ,@forms))
+                  (,worker ,@required (length ,rest))))
+              body))))))
+
 (defun analyze-local-fdefs (fdefs is-labels body env)
   "Conservatively check if FDEFS in FLET/LABELS are non-escaping local functions
    that can be lambda-lifted to direct :call-local/:tail-call-local targets.
@@ -4890,7 +4932,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                                       :fns (append new-fbs (comp-env-fns body-env)))))
                             (dolist (entry (nreverse lf-entries))
                               (destructuring-bind (fd lf caps) entry
-                                (compile-local-lambda lf (first fd) (ir-func-lambda-list lf) (cddr fd)
+                                (compile-local-lambda lf (first fd) (ir-func-lambda-list lf)
+                                                      (if is-labels (counted-rest-body fd lifted-env) (cddr fd))
                                                       (if is-labels (copy-env inner-env :fns (comp-env-fns lifted-env)) env)
                                                       caps)))
                             (compile-progn body lifted-env tail-p)))
