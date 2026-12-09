@@ -4145,7 +4145,7 @@
       (share-vector-bases fn bb))))
 
 (defun ir-select-integer-diamonds (fn)
-  (loop with changed = nil for bb across (ir-func-blocks fn) for term = (ir-block-last bb)
+  (loop with changed = nil with boxed = nil for bb across (ir-func-blocks fn) for term = (ir-block-last bb)
         when (and term (member (ir-insn-op term) '(:br-cmp :br-mask))) do
     (destructuring-bind (test yes no) (ir-insn-aux term)
       (let* ((end (ir-block-last yes)) (join (and end (ir-insn-aux end))))
@@ -4184,6 +4184,7 @@
                                                   (list a b))))
                      (args (append (ir-insn-args term) (if inc-p (list b) (list a b)))))
                 (when tagged-literals
+                  (setf boxed t)
                   (let* ((dst (ir-insn-dst phi)) (raw (ir-new-val fn :rep :i64 :type :fixnum))
                          (box (%make-ir-insn :box-fixnum dst (list raw) nil join)))
                     (setf (ir-insn-dst phi) raw (ir-val-def raw) phi (ir-val-def dst) box)
@@ -4203,7 +4204,7 @@
                     (ir-block-succs bb) (list join) (ir-block-preds join) (list bb)
                     (ir-block-succs yes) nil (ir-block-preds yes) nil
                     (ir-block-succs no) nil (ir-block-preds no) nil changed t))))))
-        finally (when changed (ir-compute-rpo fn) (ir-cancel-box-unbox fn))))
+        finally (when changed (ir-compute-rpo fn)) (when boxed (ir-cancel-box-unbox fn))))
 
 (defun ir-split-double-complex (fn)
   (unless (find-if (lambda (x) (and (complexp x) (typep (realpart x) 'double-float)))

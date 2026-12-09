@@ -1105,8 +1105,8 @@ must materialize (x0=val, x6=1) before branching."
     (emit-b buf done)
     (asm-bind-label buf miss)))
 
-(defun emit-integer-divmod (buf args floorp fallback done)
-  ;; Arguments already occupy x0 and x1. Preserve them on the general numeric path.
+(defun emit-integer-divmod (buf floorp fallback done)
+  ;; Integer arguments already occupy x0 and x1. Defer a zero divisor to Lisp.
   (let ((big (asm-make-label buf)) (finish (asm-make-label buf)))
     (emit-cbz buf 1 fallback)
     (emit-orr-reg buf 16 0 1)
@@ -1127,17 +1127,6 @@ must materialize (x0=val, x6=1) before branching."
     (emit-mov-reg buf 1 16)
     (emit-b buf finish)
     (asm-bind-label buf big)
-    (loop for arg in args for r from 0 unless (type-subtypep (ir-val-type arg) :integer) do
-      (let ((valid (asm-make-label buf)))
-        (emit-tbz buf r 0 valid)
-        (emit-and-imm buf 16 r 15)
-        (emit-cmp-imm buf 16 +tag-other+)
-        (emit-b-cond buf +cc-ne+ fallback)
-        (emit-ldur buf 16 r (- +tag-other+))
-        (emit-and-imm buf 16 16 #xfff)
-        (emit-cmp-imm buf 16 (make-hdr +wt-bignum+ 0))
-        (emit-b-cond buf +cc-ne+ fallback)
-        (asm-bind-label buf valid)))
     (emit-mov-reg buf 2 1)
     (emit-mov-reg buf 1 0)
     (emit-mov-reg buf 0 +reg-thread+)
@@ -5347,11 +5336,11 @@ must materialize (x0=val, x6=1) before branching."
               (call-args (cdr args))
               (sb (emit-setup-call-args ctx call-args))
               (done (and (member aux '(cl:truncate cl:floor)) (= (length call-args) 2)
-                         (every (lambda (v) (type-subtypep :fixnum (ir-val-type v))) call-args)
+                         (every (lambda (v) (type-subtypep (ir-val-type v) :integer)) call-args)
                          (asm-make-label buf))))
          (when done
            (let ((fallback (asm-make-label buf)))
-             (emit-integer-divmod buf call-args (eq aux 'cl:floor) fallback done)
+             (emit-integer-divmod buf (eq aux 'cl:floor) fallback done)
              (asm-bind-label buf fallback)))
          (emit-mov-imm buf +reg-nargs+ (length call-args))
          ;; Load sym from const pool directly using aux symbol!
