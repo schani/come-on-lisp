@@ -52,10 +52,8 @@
 
 (defmethod print-object ((c condition) stream)
   (if (or *print-escape* *print-readably*)
-      (progn
-        (write-string "#<" stream)
-        (write-string (symbol-name (class-name (class-of c))) stream)
-        (write-char #\> stream))
+      (print-unreadable-object (c stream)
+        (write-string (symbol-name (class-name (class-of c))) stream))
       (let ((rep (some (lambda (cls) (gethash (class-name cls) *condition-reports*))
                        (%cls-cpl (class-of c)))))
         (if rep

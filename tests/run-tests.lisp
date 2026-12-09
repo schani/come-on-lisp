@@ -6297,6 +6297,14 @@
     (check= (get-output-stream-string s) "X  y")))
 
 #+col
+(deftest readable-unreadable-objects
+  (dolist (obj (list #'identity (find-package :cl) (make-hash-table)
+                     (make-string-input-stream "") (copy-readtable) (make-condition 'error)))
+    (dolist (pretty '(nil t))
+      (check (handler-case (progn (write-to-string (list obj) :readably t :pretty pretty) nil)
+               (print-not-readable (e) (eq (print-not-readable-object e) obj)))))))
+
+#+col
 (deftest readable-nonfinite-floats
   (dolist (bits '(#x7ff0000000000000 #xfff0000000000000 #x7ff8000000000001))
     (let ((x (%float-from-bits bits 1 t)))
