@@ -6408,6 +6408,20 @@ ab!" out :start 1 :end 6)
        unused end))
     (check= v 5)))
 
+#+col
+(deftest readable-random-state-without-read-eval
+  (let ((*read-eval* nil) (obj (make-random-state)))
+    (check (handler-case (progn (write-to-string obj :readably t) nil)
+             (print-not-readable (e) (eq (print-not-readable-object e) obj))))))
+
+(deftest compiled-fields-and-plurals
+  (dolist (s '("x" "long field" "λ"))
+    (check= (format nil "~6,3,1,'*<~%>~,7:;~A~;~D~>" s 9)
+            (format nil (copy-seq "~6,3,1,'*<~%>~,7:;~A~;~D~>") s 9)))
+  (dolist (x '(0 1 1.0 2))
+    (check= (format nil "~2&~D cit~:@P~%~&~D dog~:P~2%" x x)
+            (format nil (copy-seq "~2&~D cit~:@P~%~&~D dog~:P~2%") x x))))
+
 (deftest integer-prefix-window-boundaries
   (dolist (s '("zzz" "x -" "x+0000000000000000000012!" "x-zzzzzzzzzzz!"
                "xZZZZZZZZZZZZZZZZZZZZZZ"))

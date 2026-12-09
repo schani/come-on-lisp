@@ -368,10 +368,6 @@
       (dotimes (i len)
         (unless (char= (char name i) #\.) (setq all-dots nil) (return)))
       (when all-dots (return-from %symbol-needs-escape-p t)))
-    ;; Would it read as a number?
-    (let ((*read-base* *print-base*))
-      (when (nth-value 1 (%try-parse-number name))
-        (return-from %symbol-needs-escape-p t)))
     (dotimes (i len)
       (let ((c (char name i)))
         (when (or (and rt (not (eq (%char-syntax c rt) :constituent)))
@@ -382,6 +378,10 @@
                             (unless (eq syntax :constituent)
                               (or (zerop i) (not (eq syntax :non-terminating)))))))
           (return-from %symbol-needs-escape-p t))))
+    ;; Would it read as a number?
+    (let ((*read-base* *print-base*))
+      (when (nth-value 1 (%try-parse-number name))
+        (return-from %symbol-needs-escape-p t)))
     nil))
 
 (defun %write-sym-name (name stream escape-p &optional literal)
@@ -634,9 +634,10 @@
                (return-from %write-object-inner (%write-object-default obj stream level nil)))))))
   (%write-object-default obj stream level *print-pretty*))
 
-(defun %write-unreadable-prefix (obj prefix stream)
-  (when *print-readably* (error 'print-not-readable :object obj))
-  (write-string prefix stream))
+(defmacro %write-unreadable-prefix (obj prefix stream)
+  `(progn
+     (when *print-readably* (error 'print-not-readable :object ,obj))
+     (write-string ,prefix ,stream)))
 
 (defun %write-object-default (obj stream level pretty)
   (cond
@@ -655,6 +656,7 @@
     ((random-state-p obj)
      (if *print-readably*
          (progn
+           (unless *read-eval* (error 'print-not-readable :object obj))
            (write-string "#." stream)
            (let ((*print-length* nil) (*print-level* nil) (*print-radix* t))
              (%write-object (list '%restore-random-state (%obj-ref obj 0) (%obj-ref obj 1))
@@ -1573,6 +1575,35 @@
 (defun %write-to-string-fallback (object &rest keys)
   (apply #'write-to-string object keys))
 
+(defun %expand-write-controls (form)
+  (let ((controls '((:array *print-array*) (:base *print-base*) (:case *print-case*)
+                    (:circle *print-circle*) (:escape *print-escape*) (:gensym *print-gensym*)
+                    (:length *print-length*) (:level *print-level*) (:lines *print-lines*)
+                    (:miser-width *print-miser-width*) (:pprint-dispatch *print-pprint-dispatch*)
+                    (:pretty *print-pretty*) (:radix *print-radix*) (:readably *print-readably*)
+                    (:right-margin *print-right-margin*)))
+        (obj (gensym)) (s (gensym)) (args nil) (specials nil))
+    (do ((keys (cddr form) (cddr keys))) ((null keys))
+      (let ((var (second (assoc (car keys) controls))) (value (gensym)))
+        (unless (and var (cdr keys) (not (assoc var specials)))
+          (return-from %expand-write-controls form))
+        (push (list value (second keys)) args)
+        (push (list var value) specials)))
+    (let ((readable (eq (getf (cddr form) :readably) t)))
+      `(let* ((,obj ,(second form)) ,@(nreverse args))
+         (let ,(mapcar (lambda (control)
+                         (let ((var (second control)))
+                           (cond ((and readable (member var '(*print-array* *print-gensym* *print-escape*)))
+                                  (list var t))
+                                 ((and readable (member var '(*print-level* *print-length* *print-lines*)))
+                                  (list var nil))
+                                 (t (or (assoc var specials) (list var var))))))
+                       controls)
+           (or (and (or *print-escape* *print-readably*) (symbolp ,obj)
+                    (not *print-circle*) (%simple-symbol-string ,obj))
+               (%with-owned-string-output (,s nil)
+                 (,(if readable '%write-object-with-circle '%write-object) ,obj ,s 0))))))))
+
 (defun %write-to-string-compiler-macro (form env)
   (declare (ignore env))
   (unless (and (eq (car form) 'write-to-string) (cdr form))
@@ -1581,7 +1612,7 @@
         (bindings nil) (args nil))
     (do ((keys (cddr form) (cddr keys))) ((null keys))
       (unless (and (cdr keys) (member (car keys) '(:base :radix)) (not (member (car keys) args)))
-        (return-from %write-to-string-compiler-macro form))
+        (return-from %write-to-string-compiler-macro (%expand-write-controls form)))
       (let ((var (if (eq (car keys) :base) base radix)))
         (push (list var (cadr keys)) bindings)
         (push (car keys) args)
