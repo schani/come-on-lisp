@@ -1707,21 +1707,11 @@
 
 ;; Copy the high bits starting at bit SKIP and return the normalized length.
 (defsysfun bn-high-bits (dst src bits skip)
-  (let* ((n (lsr (+ (- bits skip) 63) 6))
-         (whole (lsr skip 6))
-         (p (+ src (shl whole 3)))
-         (part (logand skip 63))
-         (available (- (lsr (+ bits 63) 6) whole)))
-    (if (= part 0)
-        (call bn-copy-limbs-asm dst p n)
-        (let ((i 0))
-          (while (u< i n)
-            (let ((word (lsr (u64 p (shl i 3)) part)))
-              (when (u< (+ i 1) available)
-                (setq word (logior word (shl (u64 p (shl (+ i 1) 3)) (- 64 part)))))
-              (set-u64 dst (shl i 3) word))
-            (incf i 1))))
-    n))
+  ;; DST is the full-sized prefix buffer. The shift can leave a zero high limb.
+  (let ((whole (lsr skip 6)))
+    (call bn-rshift-asm dst (+ src (shl whole 3))
+          (- (lsr (+ bits 63) 6) whole) (logand skip 63))
+    (lsr (+ (- bits skip) 63) 6)))
 
 ;; Recursive Newton refinement on an increasingly precise prefix.
 (defsysfun bn-root-approx (out src bits)
@@ -2122,6 +2112,41 @@
         (setq r next)))
     d))
 
+;; For equal-length positive magnitudes, batch pairs of Euclidean steps using
+;; their leading bits. The matrix [a,-b; -c,d] has determinant one. Each
+;; truncated prefix omits less than one unit, so r>b and s>c prove both
+;; full-width differences positive. Otherwise retain the last certified pair.
+(defsysfun bn-gcd-lehmer (left right n)
+  (let* ((p (u64 left 0)) (q (u64 right 0)) (off (shl (- n 1) 3)))
+    (when (u< (u64 p off) #x80000000) (decf off 4))
+    (let ((x (lsr (u64 p off) 1)) (y (lsr (u64 q off) 1))
+          (a 1) (b 0) (c 0) (d 1))
+      (while (/= y 0)
+        (let ((k (udiv x y)))
+          (when (or (= k 0) (u> k #x7fffffff)) (break))
+          (let ((r (- x (* k y))) (aa (+ a (* k c))) (bb (+ b (* k d))))
+            (when (or (u<= r bb) (u> aa #x7fffffff) (u> bb #x7fffffff)) (break))
+            (let ((j (udiv y r)))
+              (when (or (= j 0) (u> j #x7fffffff)) (break))
+              (let ((s (- y (* j r))) (cc (+ c (* j aa))) (dd (+ d (* j bb))))
+                (when (or (u<= s cc) (u> cc #x7fffffff) (u> dd #x7fffffff)) (break))
+                (setq x r y s a aa b bb c cc d dd))))))
+      (when (= b 0) (return 0))
+      (stack-buf local 512
+        (let ((tmp (if (u< n 64) local (got-call "_malloc" (shl (+ n 1) 3)))))
+          (call mul-single-limb tmp p n a)
+          (call bn-submul-1-asm tmp tmp q n b)
+          (call mul-single-limb q q n d)
+          (call bn-submul-1-asm q q p n c)
+          (call bn-copy-limbs-asm p tmp n)
+          (when (/= tmp local) (got-call "_free" tmp))))
+      (let ((pn n) (qn n))
+        (while (= (u64 p (shl (- pn 1) 3)) 0) (decf pn 1))
+        (while (= (u64 q (shl (- qn 1) 3)) 0) (decf qn 1))
+        (set-u64 left 8 pn)
+        (set-u64 right 8 qn))
+      1)))
+
 (defsysfun rt-bignum-gcd (th av bv)
   (stack-buf ma 32
     (stack-buf mb 32
@@ -2183,6 +2208,10 @@
                             (setq bp (u64 b 0))
                             (setq an (u64 a 8))
                             (setq bn (u64 b 8)))
+                          (when (and (= an bn) (call bn-gcd-lehmer a b an))
+                            (call bn-strip-twos a)
+                            (call bn-strip-twos b)
+                            (continue))
                           (if (u>= an (+ bn 2))
                               ;; Knuth D copies its inputs before writing the quotient,
                               ;; and finishes the quotient before writing the remainder.

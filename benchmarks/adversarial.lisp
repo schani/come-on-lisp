@@ -41,7 +41,7 @@
 ;;; --- Bit vectors / strings: element-at-a-time library code ---
 (defadv "bitvec/bit-xor-100kbit-x20000"
   (let ((a (make-array 100000 :element-type 'bit :initial-element 1))
-        (b (make-array 100000 :element-type 'bit)))
+        (b (make-array 100000 :element-type 'bit :initial-element 0)))
     (dotimes (i 20000 (count 1 b)) (bit-xor a b b))))
 (defadv "str/string-upcase-100ch-x100k"
   (let ((str (make-string 100 :initial-element #\a)) (s 0))

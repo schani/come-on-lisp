@@ -178,7 +178,7 @@
   (let ((out (make-array 512 :element-type '(unsigned-byte 8) :fill-pointer 0)) (i 0))
     (labels ((run (p) (loop with v = (aref bytes p) for j from p below (min 256 (+ p 127))
                              while (= v (aref bytes j)) count t)))
-      (loop while (< i 256) for n = (run i) do
+      (loop for n = (and (< i 256) (run i)) while n do
         (if (>= n 3)
             (progn (vector-push (+ 128 n) out) (vector-push (aref bytes i) out) (incf i n))
             (let ((start i))
@@ -360,8 +360,9 @@
       (destructuring-bind (end start weight) (aref v j)
         (declare (ignore end))
         (let ((left 0) (right j))
-          (loop while (< left right) for m = (ash (+ left right) -1) do
-            (if (<= (car (aref v m)) start) (setf left (1+ m)) (setf right m)))
+          (loop while (< left right) do
+            (let ((m (ash (+ left right) -1)))
+              (if (<= (car (aref v m)) start) (setf left (1+ m)) (setf right m))))
           (setf (aref opt (1+ j)) (max (aref opt j) (+ weight (aref opt left)))))))
     (aref opt 96)))
 (series6 "prog6/weighted-interval-scheduling" 821 (s) (p6-intervals s))
@@ -461,10 +462,11 @@
         (unless (= a b)
           (push b (aref edges a)) (push a (aref edges b)) (incf (aref degree a)) (incf (aref degree b)))))
     (dotimes (v 80) (when (< (aref degree v) 2) (push v queue)))
-    (loop while queue for v = (pop queue) do
-      (setf (bit alive v) 0)
-      (dolist (w (aref edges v))
-        (when (and (= (bit alive w) 1) (= 1 (decf (aref degree w)))) (push w queue))))
+    (loop while queue do
+      (let ((v (pop queue)))
+        (setf (bit alive v) 0)
+        (dolist (w (aref edges v))
+          (when (and (= (bit alive w) 1) (= 1 (decf (aref degree w)))) (push w queue)))))
     (loop for v below 80 when (= (bit alive v) 1) sum (1+ v))))
 (series6 "prog6/graph-two-core-peeling" 3969 (s) (p6-peel s))
 
@@ -507,9 +509,10 @@
     (loop
       (let ((parent (make-array 9 :initial-element nil)) (q (list 0)))
         (setf (aref parent 0) 0)
-        (loop while q for u = (pop q) do
-          (dotimes (v 9) (when (and (null (aref parent v)) (plusp (aref a u v)))
-                            (setf (aref parent v) u q (nconc q (list v))))))
+        (loop while q do
+          (let ((u (pop q)))
+            (dotimes (v 9) (when (and (null (aref parent v)) (plusp (aref a u v)))
+                              (setf (aref parent v) u q (nconc q (list v)))))))
         (unless (aref parent 8) (return total))
         (let ((flow (loop for v = 8 then u for u = (aref parent v)
                           until (= v 0) minimize (aref a u v))))
@@ -2051,9 +2054,9 @@
 
 (defun text-query-pairs6 (query start)
   (let ((h 0) (n (length query)))
-    (loop while (< start n)
-          for end = (or (position #\& query :start start) n)
-          for eq = (position #\= query :start start :end end)
+    (loop for end = (and (< start n) (or (position #\& query :start start) n))
+          for eq = (and end (position #\= query :start start :end end))
+          while end
           do (when eq
                (loop for j from start below end
                      for c = (char query j)
@@ -2175,8 +2178,8 @@
   ;; Return a hash of decoded scalar values, substituting one replacement
   ;; per invalid lead byte and retrying at the next byte after rejection.
   (let ((i offset) (h 0) (n (length octets)))
-    (loop while (< i n)
-          for lead = (aref octets i)
+    (loop for lead = (and (< i n) (aref octets i))
+          while lead
           do (incf i)
              (let ((scalar #xfffd))
                (if (< lead #x80)

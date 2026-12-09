@@ -102,6 +102,7 @@
 (defconstant +rt-os-readdir+         49)
 (defconstant +rt-os-closedir+        50)
 (defconstant +rt-os-realpath+        51)
+(defconstant +rt-os-probe-path+     509)
 (defconstant +rt-os-getenv+          52)
 (defconstant +rt-os-real-time-ns+    53)
 (defconstant +rt-os-run-time-ns+     54)
@@ -893,6 +894,11 @@
        n)
     (declare (fixnum n))
     (when (>= n (1- call-arguments-limit)) (error 'program-error))))
+
+(defun %extend-rest-count (count extra required)
+  (let ((new (+ count extra)))
+    (when (>= (+ new required) call-arguments-limit) (error 'program-error))
+    new))
 
 (defmacro %spread-short-list (block fn args &rest prefix)
   (let ((tail (gensym "TAIL")))

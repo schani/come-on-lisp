@@ -90,7 +90,7 @@
    #:+rt-os-lseek+ #:+rt-os-file-length+ #:+rt-os-stat+ #:+rt-os-unlink+
    #:+rt-os-rename+ #:+rt-os-mkdir+ #:+rt-os-getcwd+
    #:+rt-os-opendir+ #:+rt-os-readdir+ #:+rt-os-closedir+
-   #:+rt-os-realpath+ #:+rt-os-getenv+
+   #:+rt-os-realpath+ #:+rt-os-probe-path+ #:+rt-os-getenv+
    #:+rt-os-real-time-ns+ #:+rt-os-run-time-ns+ #:+rt-os-unix-time+
    #:+rt-os-sleep-ns+ #:+rt-os-exit+ #:+rt-os-args+
    #:+rt-jit-alloc-code+ #:+rt-save-core+ #:+rt-print-debug+

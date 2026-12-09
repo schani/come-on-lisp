@@ -657,6 +657,26 @@
   (check= (ldb (byte 4 4) #xAB) #xA)
   (check= (dpb #x5 (byte 4 4) #xAB) #x5B))
 
+(deftest bignum-gcd-euclidean-reference
+  (flet ((reference (a b)
+           (setf a (abs a) b (abs b))
+           (loop until (zerop b) do (psetq a b b (rem a b)))
+           a))
+    (dolist (bits '(63 64 65 95 96 127 128 129 191 257 1023 4032 4096 4160 32768))
+      (let* ((p (ash 1 bits)) (scale (1+ (ash 1 (floor bits 2)))))
+        (dolist (pair (list (list (1- p) (1+ p)) (list p (- p 1)) (list p p)
+                            (list (* 89 scale) (* 55 scale)) (list (* 257 p) 0)))
+          (destructuring-bind (a b) pair
+            (let ((g (reference a b)))
+              (check= (gcd a b) g)
+              (check= (gcd (- b) a) g)
+              (check= (gcd (- a) (- b)) g))))))
+    (let ((a 1) (b 1))
+      (dotimes (i 500)
+        (psetq a b b (+ a b))
+        (when (zerop (mod i 7))
+          (check= (gcd (* a 35) (* b 35)) (reference (* a 35) (* b 35))))))))
+
 (deftest numbers-gcd-and-ratio-cancellation
   (let* ((factor (ash (+ (ash 1 137) 17) 71))
          (a (* factor (+ (ash 1 263) 7)))
@@ -1229,6 +1249,13 @@
   (check= (assoc 'b '((a . 1) (b . 2) (c . 3))) '(b . 2))
   (check= (rassoc 2 '((a . 1) (b . 2) (c . 3))) '(b . 2))
   (check= (subst 'x 'b '(a (b c) (d b))) '(a (x c) (d x)))
+  (let* ((tail (list :keep)) (tree (cons (cons 42 43) tail))
+         (changed (subst :hit 42 tree)))
+    (check (eq tree (subst :miss 44 tree)))
+    (check (eq (cdr changed) tail))
+    (check= changed '((:hit . 43) :keep))
+    (check= (subst :hit 43 tree :key (lambda (x) (if (numberp x) (1+ x) x)))
+            changed))
   (check= (mapcar #'+ '(1 2 3) '(10 20 30)) '(11 22 33))
   (check= (mapcan (lambda (x) (if (evenp x) (list x (* x 10)) nil)) '(1 2 3 4))
           '(2 20 4 40))
@@ -1336,6 +1363,30 @@
     (check= (coerce (reverse view) 'list) '(4 3 2))
     (check (eq view (nreverse view)))
     (check= (coerce base 'list) '(1 4 3 2 5 6))))
+
+(deftest wide-string-case-prefix
+  (let ((chars (mapcar #'code-char '(64 65 90 91 96 97 122 123 191 192 214 215 216
+                                     222 223 224 246 247 248 254 255 376 931 962 1040 128512))))
+    (dolist (a chars)
+      (dolist (b chars)
+        (dotimes (lane 4)
+          (let ((x (make-string 13 :initial-element #\a))
+                (y (make-string 13 :initial-element #\A)))
+            (setf (char x (+ 4 lane)) a (char y (+ 4 lane)) b)
+            (check (eq (string-equal x y) (char-equal a b)))
+            (check (eq (string-equal x y :start1 1 :end1 12 :start2 1 :end2 12)
+                       (char-equal a b)))))))))
+
+(deftest nreverse-word-vector-alignment
+  (dotimes (n 20)
+    (dotimes (offset 3)
+      (let* ((values (loop for i below (+ n 4) collect (list i)))
+             (base (coerce values 'simple-vector))
+             (view (make-array n :displaced-to base :displaced-index-offset offset)))
+        (check (eq view (nreverse view)))
+        (check= (coerce base 'list) (append (subseq values 0 offset)
+                                            (reverse (subseq values offset (+ offset n)))
+                                            (nthcdr (+ offset n) values)))))))
 
 (deftest compiled-character-array-access
   (let ((m (make-array '(3 5) :element-type 'character :initial-element #\a))
@@ -3223,7 +3274,13 @@
     (unwind-protect
          (progn
            (ensure-directories-exist dir)
+           (check (null (probe-file path)))
+           (check= (namestring (probe-file "/")) "/")
+           (check (null (pathname-name (probe-file dir))))
            (with-open-file (out path :direction :output) (write-line "ok" out))
+           (with-open-file (in path)
+             (check= (probe-file in) (probe-file path)))
+           (check= (pathname-directory (probe-file path)) (pathname-directory (probe-file dir)))
            (check (member (truename path) (directory (concatenate 'string dir "*.txt")) :test #'equal))
            (check (search "λ" (namestring (truename dir)))))
       (when (probe-file path) (delete-file path))
@@ -3555,6 +3612,117 @@
   (check= (multiple-value-list (subtypep '(integer (1) 1) 'nil)) '(t t))
   (check= (multiple-value-list (subtypep '(integer * 9) '(integer 0 10))) '(nil t))
   (check= (multiple-value-list (subtypep '(cons nil *) 'null)) '(t t)))
+
+(deftest recursive-rest-forwarding
+  (let ((seen (make-array 3 :fill-pointer 0)))
+    (labels ((grow (n sink &rest xs)
+               (if (zerop n) (length xs)
+                   (+ 1 (apply #'grow (1- n) sink (vector-push n sink) xs)))))
+      (check= (grow 3 seen :a :b) 8)
+      (check= (coerce seen 'list) '(3 2 1))))
+  (flet ((grow (n tail)
+           (labels ((count-down (n &rest xs)
+                      (if (zerop n) (length xs) (apply #'count-down (1- n) n xs))))
+             (apply #'count-down n tail))))
+    (check= (grow 1000 '(:tail)) 1001)
+    (check (handler-case (progn (grow 3 (make-list (- call-arguments-limit 3))) nil)
+             (program-error () t))))
+  (labels ((consume (n &rest xs)
+             (if (zerop n) xs (apply #'consume (1- n) n xs))))
+    (check= (consume 3 :tail) '(1 2 3 :tail))))
+
+(deftest eval-simple-bindings
+  (let ((*print-base* 10))
+    (check= (multiple-value-list
+             (eval '(let ((*print-base* 8) (a *print-base*))
+                      (funcall (lambda (b) (values b *print-base*)) a))))
+            '(10 8))
+    (check= *print-base* 10))
+  (check= (eval '(let* ((x 2) (x (* x x))) (setq x (+ x x)) x)) 8)
+  (check= (eval '(let ((x 0)) (declare (special x)) (symbol-value 'x))) 0))
+
+(deftest eval-repeated-forms
+  (let* ((body (list '+ 'n 1)) (form (list 'let '((n 5)) body)))
+    (dotimes (i 4) (check= (eval form) 6))
+    (setf (third body) 9)
+    (check= (eval form) 14))
+  (check= (eval '(macrolet ((twice (x) `(+ ,x ,x)))
+                   (flet ((f (y) (twice y))) (f 7)))) 14)
+  (check= (eval '(macrolet ((early (x) (when x (return-from early ''ok)) ''miss))
+                   (list (early nil) (early t)))) '(miss ok))
+  (check= (eval '(symbol-macrolet ((v 17))
+                   (list v (let ((v 3)) v) v))) '(17 3 17))
+  (check= (eval '(macrolet ((twice (x) `(+ ,x ,x)))
+                   (funcall (function (lambda (y) (twice y))) 3))) 6)
+  (check= (eval '(symbol-macrolet ((expression '(+ 2 3)))
+                   (macrolet ((emit () expression)) (emit)))) 5)
+  (let* ((counter (gensym))
+         (form `(macrolet ((next () (incf (symbol-value ',counter)) 7))
+                  (let ((x (next))) (block nil x)))))
+    (set counter 0)
+    (dotimes (i 3) (check= (eval form) 7))
+    (check= (symbol-value counter) 3))
+  (let ((sym (gensym)))
+    (set sym 19)
+    (check= (eval `(progv '(,sym) nil (if (boundp ',sym) 1 2))) 2)
+    (check= (catch 'done (eval `(progv '(,sym) '(8) (throw 'done (symbol-value ',sym))))) 8)
+    (check= (symbol-value sym) 19)))
+
+(deftest coerce-generated-lambdas
+  (let* ((data (loop repeat 4 collect (list :same)))
+         (functions (loop for item in data collect (coerce `(lambda () (list ',item)) 'function))))
+    (loop for item in data for fn in functions do (check (eq item (car (funcall fn))))))
+  (let ((closures (loop for i below 4
+                        collect (coerce `(lambda (x y) (values (+ x ,i) y ',(list i)))
+                                        'function))))
+    (loop for f in closures for i from 0 do
+      (check= (multiple-value-list (funcall f 10 7)) (list (+ 10 i) 7 (list i)))
+      (check (handler-case (progn (funcall f) nil) (program-error () t)))))
+  (let ((*print-base* 10))
+    (dotimes (i 3)
+      (check= (funcall (coerce '(lambda (*print-base*) (symbol-value '*print-base*))
+                               'function) (+ i 2)) (+ i 2)))
+    (check= *print-base* 10)))
+
+(deftest compile-lambda-binding-templates
+  (dotimes (i 4)
+    (let ((f (compile nil `(lambda (x &optional (y x) &key (k y))
+                             (destructuring-bind ((x . z) &key a) x
+                               (values x z a y k ,i))))))
+      (check= (multiple-value-list (funcall f '((1 . 2) :a 3) 7)) (list 1 2 3 7 7 i))
+      (check (handler-case (progn (funcall f '((1 . 2) :bad 3)) nil) (program-error () t)))))
+  (dotimes (i 3)
+    (let ((f (compile nil '(lambda (v) (destructuring-bind ((%svref . tail)) v (list %svref tail))))))
+      (check= (funcall f '((1 . 2))) '(1 2))))
+  (let ((*gensym-counter* 0))
+    (dotimes (i 4)
+      (let ((f (compile nil '(lambda (&key (x (incf *gensym-counter*))) x))))
+        (let ((before *gensym-counter*))
+          (check= (funcall f) (1+ before))
+          (check= (funcall f :x :supplied) :supplied))))))
+
+(deftest concatenate-specialized-vector-storage
+  (dolist (type '((unsigned-byte 8) (signed-byte 16) fixnum double-float))
+    (let* ((data (if (eq type 'double-float) '(1d0 2d0 3d0 4d0) '(1 2 3 4)))
+           (a (make-array 4 :element-type type :initial-contents data))
+           (b (make-array 3 :element-type type :displaced-to a :displaced-index-offset 1
+                            :fill-pointer 2))
+           (joined (concatenate (list 'vector type) #() b a (list (first data)))))
+      (check= (coerce joined 'list) (append (subseq data 1 3) data (list (first data))))
+      (check= (array-element-type joined) (array-element-type a))))
+  (check (handler-case (progn (concatenate '(vector (unsigned-byte 8)) #(1 256)) nil)
+           (type-error () t))))
+
+(deftest coerce-character-vectors
+  (dotimes (n 25)
+    (let* ((characters (loop for i below n collect (code-char (if (evenp i) (+ 65 i) (+ #x10000 i)))))
+           (vector (coerce characters 'simple-vector)))
+      (check= (coerce (coerce vector 'string) 'list) characters)
+      (dotimes (i n)
+        (let ((bad (copy-seq vector)))
+          (setf (svref bad i) i)
+          (check (handler-case (progn (coerce bad 'string) nil)
+                   (type-error (e) (eql i (type-error-datum e))))))))))
 
 (deftest coerce-compound-targets
   (let ((z (complex -1d0 -0d0)))
@@ -3896,6 +4064,24 @@
       (collect-on-allocation)
       (dolist (i '(0 2048 32768 65535)) (check= (svref v i) (list i)))
       (check= cell '((:young))))))
+
+(deftest isqrt-limb-boundaries
+  (flet ((reference (n)
+           (if (zerop n) 0
+               (loop with x = (ash 1 (ceiling (integer-length n) 2))
+                     for y = (floor (+ x (floor n x)) 2)
+                     while (< y x) do (setf x y)
+                     finally (return x)))))
+    (dolist (bits '(1 31 32 62 63 64 65 99 100 101 126 127 128 129 199 200 201
+                    255 256 257 498 499 500 511 512 513 1000 4031 4032 4033))
+      (let* ((power (ash 1 bits))
+             (root (+ (ash power -1) (logand (floor power 3) (1- (ash power -1)))))
+             (square (* root root)))
+        (dolist (n (list (1- power) power (1+ power) (+ power (floor power 3))
+                         (1- square) square (1+ square)))
+          (check= (isqrt n) (reference n)))))
+    (check= (isqrt 0) 0)
+    (check (handler-case (progn (isqrt (- (ash 1 256))) nil) (type-error () t)))))
 
 (deftest integer-fast-paths
   (let ((small (expt 2 58)) (large (expt 2 100)))

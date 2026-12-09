@@ -227,6 +227,7 @@
 (defun c-tail (n acc) (if (zerop n) acc (c-tail (1- n) (1+ acc))))
 (defbench "ctl/self-tail-call-10M" (c-tail 10000000 0))
 (defun c-labels (n) (labels ((ev (k) (if (zerop k) t (od (1- k)))) (od (k) (if (zerop k) nil (ev (1- k))))) (ev n)))
+#-clisp
 (defbench "ctl/mutual-labels-10M" (c-labels 10000000))
 
 ;;; ---------------- calling conventions ----------------
@@ -303,7 +304,7 @@
 (defbench "array/adjustable-vector-push-extend"
   (let ((v (make-array 0 :adjustable t :fill-pointer 0))) (dotimes (i 2000000 (length v)) (vector-push-extend i v))))
 (defbench "array/bit-vector-ops"
-  (let ((a (make-array 100000 :element-type 'bit :initial-element 1)) (b (make-array 100000 :element-type 'bit)))
+  (let ((a (make-array 100000 :element-type 'bit :initial-element 1)) (b (make-array 100000 :element-type 'bit :initial-element 0)))
     (dotimes (i 500 (count 1 b)) (bit-xor a b b))))
 (defbench "array/sbit-loop"
   (let ((a (make-array 100000 :element-type 'bit)) (s 0))

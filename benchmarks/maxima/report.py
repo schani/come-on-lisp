@@ -25,10 +25,10 @@ def counts(log):
     return passed + xpass, failed, expected - xpass
 
 
-def report(work):
+def report(work, reference="sbcl"):
     times = {}
     totals = {}
-    for impl in ("sbcl", "col"):
+    for impl in (reference, "col"):
         runs = []
         for trial in (1, 2):
             tree = work / f"{impl}-{trial}"
@@ -39,14 +39,14 @@ def report(work):
                 raise ValueError(f"{impl} test counts changed between trials")
             totals[impl] = result
         times[impl] = tuple(map(min, zip(*runs)))
-    if sum(totals["sbcl"]) != sum(totals["col"]):
+    if sum(totals[reference]) != sum(totals["col"]):
         raise ValueError("test totals differ between implementations")
     print("Lisp       Compile (s)   Suite (s)   Passed   Failed   Expected failures")
-    for impl in ("col", "sbcl"):
+    for impl in ("col", reference):
         print(f"{impl.upper():<10} {times[impl][0]:11.3f} {times[impl][1]:11.3f}"
               + "".join(f" {n:8d}" for n in totals[impl]))
-    print("SBCL/COL   " + " ".join(f"{s/c:10.3f}x" for s, c in zip(times["sbcl"], times["col"])))
+    print(f"{reference.upper()}/COL   " + " ".join(f"{s/c:10.3f}x" for s, c in zip(times[reference], times["col"])))
 
 
 if __name__ == "__main__":
-    report(Path(sys.argv[1]))
+    report(Path(sys.argv[1]), *sys.argv[2:])

@@ -1772,8 +1772,8 @@
                       start2 (%simple-string-window-end s2 start2 end2) ci-p))
     (t (%str-cmp-ranges s1 s2 start1 end1 start2 end2 ci-p))))
 
-(defmacro %compare-string-codes (ref fold-case)
-  `(let ((i 0) ,@(when fold-case '((upcases *unicode-low-upcases*))))
+(defmacro %compare-string-codes (ref fold-case &optional (start 0))
+  `(let ((i ,start) ,@(when fold-case '((upcases *unicode-low-upcases*))))
      (declare (type fixnum i))
      (tagbody
       lp
@@ -1807,7 +1807,8 @@
              (unless (eq (%raw-u32-ref table (%raw-u8-ref s1 i))
                          (%raw-u32-ref table (%raw-u8-ref s2 i)))
                (return nil)))))
-        (ci-p (%compare-string-codes %raw-u32-ref t))
+        (ci-p (%compare-string-codes %raw-u32-ref t
+                                     (if (< n 8) 0 (the fixnum (%rt-call 490 s1 0 s2 0 n)))))
         (t (%compare-string-codes %raw-u32-ref nil))))))
 
 (defun %simple-string-data-equal (a b wt)

@@ -2,6 +2,12 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd -P)
 repo=$(cd "$here/../.." && pwd -P)
+reference=${1:-sbcl}
+case "$reference" in sbcl|clisp) ;; *) echo "Usage: $0 [sbcl|clisp]" >&2; exit 2;; esac
+impls=${MAXIMA_IMPLS:-"$reference col"}
+for impl in $impls; do
+  case "$impl" in col|clisp|sbcl) ;; *) echo "Unknown implementation: $impl" >&2; exit 2;; esac
+done
 base=${MAXIMA_BENCH_DIR:-"$HOME/Work/maxima-src"}
 mkdir -p "$base"
 base=$(cd "$base" && pwd -P)
@@ -17,21 +23,32 @@ if [[ ! -f $release ]]; then
   mv "$tmp" "$release"
 fi
 echo "$sha  $release" | shasum -a 256 -c -
-[[ $(sbcl --version) == "SBCL 2.6.9" ]] || { echo "SBCL 2.6.9 required" >&2; exit 1; }
-make -C "$repo" all
+case " $impls " in *" sbcl "*)
+  [[ $(sbcl --version) == "SBCL 2.6.9" ]] || { echo "SBCL 2.6.9 required" >&2; exit 1; };;
+esac
+case " $impls " in *" col "*) make -C "$repo" all;; esac
 work=$(mktemp -d "$base/run.XXXXXX")
 echo "Logs and sources: $work"
 export LC_ALL=C
 run_lisp() {
   local log=$1
   shift
-  "${lisp[@]}" "$@" >"$log" 2>&1 || { tail -20 "$log" >&2; return 1; }
+  local args=()
+  while [[ $# -gt 0 ]]; do
+    case "$impl/$1" in
+      clisp/--load) args+=(-i "$2");;
+      clisp/--eval) args+=(-x "$2");;
+      *) args+=("$1" "$2");;
+    esac
+    shift 2
+  done
+  "${lisp[@]}" "${args[@]}" >"$log" 2>&1 || { tail -20 "$log" >&2; return 1; }
 }
 measure() {
   printf '(let ((start (get-internal-real-time))) %s (format t "~&BENCH-TICKS ~D ~D~%%" (- (get-internal-real-time) start) internal-time-units-per-second))' "$1"
 }
 for trial in 1 2; do
-  for impl in sbcl col; do
+  for impl in $impls; do
     tree="$work/$impl-$trial"
     mkdir "$tree"
     tar xf "$base/$release" --strip-components 1 -C "$tree"
@@ -41,6 +58,8 @@ for trial in 1 2; do
     mkdir "$MAXIMA_USERDIR" "$MAXIMA_TEMPDIR"
     if [[ $impl == col ]]; then
       lisp=("$repo/build/col" --core "$repo/build/col.core" --non-interactive)
+    elif [[ $impl == clisp ]]; then
+      lisp=(clisp -Efile UTF-8 -Eterminal UTF-8 -C -ansi -norc -q -q)
     else
       lisp=(sbcl --noinform --no-sysinit --no-userinit --non-interactive)
     fi
@@ -52,4 +71,8 @@ for trial in 1 2; do
       --eval '(initialize-runtime-globals)' --eval "$(measure '($run_testsuite)')"
   done
 done
-python3 "$here/report.py" "$work"
+case " $impls " in *" col "*)
+  for ref in sbcl clisp; do
+    case " $impls " in *" $ref "*) python3 "$here/report.py" "$work" "$ref";; esac
+  done;;
+esac

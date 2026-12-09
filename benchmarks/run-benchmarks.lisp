@@ -435,8 +435,10 @@
     (let ((i 0))
       (declare (type fixnum i))
       (loop while (< i n) do
-        (setq seed (the fixnum (logand (the fixnum (+ (the fixnum (* seed 1103515245)) 12345))
-                                       #x3FFFFFFF)))
+        (setq seed (the fixnum
+                        (logand (the (unsigned-byte 61)
+                                     (+ (the (unsigned-byte 61) (* seed 1103515245)) 12345))
+                                #x3FFFFFFF)))
         (setf (aref v i) seed)
         (setq i (the fixnum (+ i 1)))))
     (qsort-vec v 0 (the fixnum (- n 1)))

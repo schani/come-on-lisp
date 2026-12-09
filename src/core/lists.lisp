@@ -739,19 +739,6 @@
        (setq cur (cddr cur))
        (go lp))))
 
-(defun subst (new old tree &key key test test-not)
-  (labels ((rec (tr)
-             (cond
-               ((%satisfies-test old tr test test-not key) new)
-               ((consp tr)
-                (let ((a (rec (car tr)))
-                      (d (rec (cdr tr))))
-                  (if (and (eq a (car tr)) (eq d (cdr tr)))
-                      tr
-                      (cons a d))))
-               (t tr))))
-    (rec tree)))
-
 (defmacro %subst-tree (new tree node matches)
   (let ((walk (gensym)) (a (gensym)) (d (gensym)))
     `(labels ((,walk (,node)
@@ -764,6 +751,11 @@
                      (if (and (eq ,a (%car ,node)) (eq ,d (%cdr ,node))) ,node (cons ,a ,d))))
                   (t ,node))))
        (,walk ,tree))))
+
+(defun subst (new old tree &key key test test-not)
+  (if (or key test test-not)
+      (%subst-tree new tree node (%satisfies-test old node test test-not key))
+      (%subst-tree new tree node (eql old node))))
 
 (defun subst-if (new pred tree &key key)
   (let ((f (%coerce-fn pred)))

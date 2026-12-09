@@ -257,6 +257,7 @@
 (defun c3-case-int (x) (case x (0 10) (1 11) (2 12) (3 13) (4 14) (5 15) (6 16) (7 17) (8 18) (9 19) (10 20) (11 21) (t 0)))
 (defbench "ctl3/case-dense-ints-20M" (let ((s 0)) (dotimes (i 20000000 s) (incf s (c3-case-int (logand i 15))))))
 (defun c3-even (n) (if (zerop n) t (c3-odd (1- n)))) (defun c3-odd (n) (if (zerop n) nil (c3-even (1- n))))
+#-clisp
 (defbench "ctl3/mutual-global-tail-10M" (let ((s 0)) (dotimes (i 100 s) (when (c3-even 100000) (incf s)))))
 (defbench "ctl3/dynamic-extent-list-5M"
   (let ((s 0)) (dotimes (i 5000000 s) (let ((l (list i 1 2 3))) (declare (dynamic-extent l)) (incf s (reduce #'+ l))))))
@@ -313,7 +314,10 @@
 (defbench "clos3/funcall-accessor-object-5M" (let ((o (make-instance 'circle3 :r 3)) (f #'circle-r) (s 0)) (dotimes (i 5000000 s) (incf s (funcall f o)))))
 (defbench "clos3/with-accessors-setf-5M" (let ((o (make-instance 'rect3 :w 1 :h 1))) (dotimes (i 5000000 (rect-w o)) (with-accessors ((w rect-w) (h rect-h)) o (setf w (+ h i))))))
 (defgeneric c3-and (x) (:method-combination and))
-(defmethod c3-and and ((x integer)) (> x -1)) (defmethod c3-and and ((x fixnum)) (< x most-positive-fixnum)) (defmethod c3-and and ((x number)) t)
+(defmethod c3-and and ((x integer)) (> x -1))
+#-clisp (defmethod c3-and and ((x fixnum)) (< x most-positive-fixnum))
+(defmethod c3-and and ((x number)) t)
+#-clisp
 (defbench "clos3/and-method-combination-2M" (let ((s 0)) (dotimes (i 2000000 s) (when (c3-and i) (incf s)))))
 (defgeneric c3-list-mc (x) (:method-combination list))
 (defmethod c3-list-mc list ((x integer)) 1) (defmethod c3-list-mc list ((x number)) 2) (defmethod c3-list-mc list ((x t)) 3)
