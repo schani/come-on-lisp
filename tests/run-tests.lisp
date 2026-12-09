@@ -7282,6 +7282,13 @@ ab!" out :start 1 :end 6)
   (let ((narrow (make-array 4 :element-type '(unsigned-byte 15))))
     (check-signals type-error (replace narrow '(32768)))))
 
+(deftest nested-array-initial-contents
+  (let* ((contents (list #((1 2) #(3 4)) '((5 6) "xy")))
+         (a (make-array '(2 2 2) :initial-contents contents)))
+    (check= (loop for i below 8 collect (row-major-aref a i)) '(1 2 3 4 5 6 #\x #\y)))
+  (check= (array-dimensions (read-from-string "#3A(() ())")) '(2 0 0))
+  (check-signals error (read-from-string "#2A((1 2) (3))")))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

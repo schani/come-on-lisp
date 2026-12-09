@@ -2101,8 +2101,10 @@
         (let ((dims nil)
               (cur init))
           (dotimes (i arg)
-            (push (length cur) dims)
-            (setq cur (if (> (length cur) 0) (elt cur 0) nil)))
+            (let ((n (length cur)))
+              (push n dims)
+              (when (< (1+ i) arg)
+                (setq cur (cond ((listp cur) (car cur)) ((plusp n) (aref cur 0)))))))
           (make-array (nreverse dims) :initial-contents init)))))
 
 (defun %read-sharp-s (stream sub arg)
