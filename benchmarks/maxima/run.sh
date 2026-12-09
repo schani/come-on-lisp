@@ -4,6 +4,10 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 repo=$(cd "$here/../.." && pwd -P)
 reference=${1:-sbcl}
 case "$reference" in sbcl|clisp) ;; *) echo "Usage: $0 [sbcl|clisp]" >&2; exit 2;; esac
+impls=${MAXIMA_IMPLS:-"$reference col"}
+for impl in $impls; do
+  case "$impl" in col|clisp|sbcl) ;; *) echo "Unknown implementation: $impl" >&2; exit 2;; esac
+done
 base=${MAXIMA_BENCH_DIR:-"$HOME/Work/maxima-src"}
 mkdir -p "$base"
 base=$(cd "$base" && pwd -P)
@@ -19,7 +23,9 @@ if [[ ! -f $release ]]; then
   mv "$tmp" "$release"
 fi
 echo "$sha  $release" | shasum -a 256 -c -
-[[ $reference != sbcl || $(sbcl --version) == "SBCL 2.6.9" ]] || { echo "SBCL 2.6.9 required" >&2; exit 1; }
+case " $impls " in *" sbcl "*)
+  [[ $(sbcl --version) == "SBCL 2.6.9" ]] || { echo "SBCL 2.6.9 required" >&2; exit 1; };;
+esac
 make -C "$repo" all
 work=$(mktemp -d "$base/run.XXXXXX")
 echo "Logs and sources: $work"
@@ -42,7 +48,7 @@ measure() {
   printf '(let ((start (get-internal-real-time))) %s (format t "~&BENCH-TICKS ~D ~D~%%" (- (get-internal-real-time) start) internal-time-units-per-second))' "$1"
 }
 for trial in 1 2; do
-  for impl in "$reference" col; do
+  for impl in $impls; do
     tree="$work/$impl-$trial"
     mkdir "$tree"
     tar xf "$base/$release" --strip-components 1 -C "$tree"
@@ -65,4 +71,8 @@ for trial in 1 2; do
       --eval '(initialize-runtime-globals)' --eval "$(measure '($run_testsuite)')"
   done
 done
-python3 "$here/report.py" "$work" "$reference"
+case " $impls " in *" col "*)
+  for ref in sbcl clisp; do
+    case " $impls " in *" $ref "*) python3 "$here/report.py" "$work" "$ref";; esac
+  done;;
+esac

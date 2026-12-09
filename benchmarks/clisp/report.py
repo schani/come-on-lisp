@@ -15,8 +15,14 @@ TIMED = re.compile(r"^  (.+?)\s+([0-9.]+) ms\b")
 RESULT = re.compile(r"^RESULT (\S+) ([0-9.]+|ERROR) (.*)")
 NA = {
     "str2/write-string-to-string-stream": "CLISP's string stream cannot grow its buffer to 6,553,600 characters",
+    "num4/sqrt-bignum-to-double-500k": "CLISP overflows when SQRT converts the integer argument to its default single float",
     "prog4/html-builder-concatenate-x10": "5,001 arguments exceed CLISP's CALL-ARGUMENTS-LIMIT of 4,096",
     "ctl/mutual-labels-10M": "CLISP exhausts its Lisp stack during mutual recursion",
+    "ctl3/mutual-global-tail-10M": "CLISP exhausts its stack during mutual recursion",
+    "ctl4/tail-call-mutual-labels-args-20M": "CLISP exhausts its Lisp stack during mutual recursion",
+    "ctl2/fdefinition-setf-fn-2M": "CLISP implements (SETF SVREF) with a SETF expander and exposes no setter function",
+    "ctl3/funcall-setf-function-5M": "CLISP implements (SETF CAR) with a SETF expander and exposes no setter function",
+    "control5/restart-bind-test-function": "CLISP retests the restart with NIL during INVOKE-RESTART and signals CONTROL-ERROR",
     "clos3/and-method-combination-2M": "FIXNUM is not a class in CLISP",
     "thread/create-join-500": "the Homebrew CLISP image lacks threads",
 }
@@ -52,15 +58,19 @@ def read_runs(dirs):
                 name, value = match[1], match[2]
                 key = suite, name, impl
                 if value == "ERROR":
-                    errors[key] = match[3]
+                    times[key].pop(trial, None)
+                    errors[key, trial] = match[3]
                 else:
+                    errors.pop((key, trial), None)
                     times[key][trial] = float(value)
     return times, errors
 
 
-def report(dirs, ref, suites):
+def report(dirs, ref, suites, before=()):
     times, errors = read_runs(dirs)
+    baseline, _ = read_runs(before) if before else ({}, {})
     slow = []
+    crossings = []
     excluded = []
     incomplete = []
     print("| Suite | Paired rows | Expected | Geomean |")
@@ -77,13 +87,18 @@ def report(dirs, ref, suites):
                 continue
             pair = [times[suite, name, impl] for impl in (ref, "col")]
             if any(len(run) < 2 or min(run.values()) <= 0 for run in pair):
-                reason = next((errors[suite, name, impl] for impl in (ref, "col")
-                               if (suite, name, impl) in errors), "missing or zero timing")
+                reason = next((errors[key] for impl in (ref, "col") for trial in ("1", "2")
+                               if (key := ((suite, name, impl), trial)) in errors), "missing or zero timing")
                 incomplete.append((suite, name, reason))
                 continue
             other, col = (min(run.values()) for run in pair)
             ratio = other / col
             ratios.append(ratio)
+            old = baseline.get((suite, name, "old")) or baseline.get((suite, name, "col"), {})
+            if len(old) == 2 and min(old.values()) > 0:
+                old_ratio = other / min(old.values())
+                if old_ratio < 0.80:
+                    crossings.append((suite, name, old_ratio, ratio))
             if ratio < 1.05:
                 slow.append((suite, name, other, col, ratio))
         gm = f"{geometric_mean(ratios):.2f}×" if ratios else "—"
@@ -91,18 +106,24 @@ def report(dirs, ref, suites):
     print(f"\n| Suite | Row | {ref.upper()} ms | COL ms | Ratio |\n|---|---|---:|---:|---:|")
     for suite, name, other, col, ratio in sorted(slow, key=lambda row: row[-1]):
         print(f"| {suite} | `{name}` | {other:.3f} | {col:.3f} | {ratio:.3f}× |")
+    if before:
+        print("\n| Suite | Initially below 0.80× | Before | After |\n|---|---|---:|---:|")
+        for suite, name, old, new in sorted(crossings, key=lambda row: row[2]):
+            print(f"| {suite} | `{name}` | {old:.3f}× | {new:.3f}× |")
     for heading, rows in [("N/A", excluded), ("Incomplete", incomplete)]:
         if rows:
             print(f"\n{heading} ({len(rows)})\n")
             for suite, name, reason in rows:
                 print(f"- {suite} `{name}` — {reason}")
-    return bool(incomplete)
+    return bool(incomplete) or (ref == "clisp" and any(row[-1] < 0.80 for row in slow))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dirs", nargs="+", type=Path)
     parser.add_argument("--ref", choices=("clisp", "sbcl"), default="clisp")
+    parser.add_argument("--before", type=Path, action="append", default=[],
+                        help="directory of pre-optimization COL trials (repeatable)")
     parser.add_argument("--suite", choices=SUITES, action="append")
     args = parser.parse_args()
-    raise SystemExit(report(args.dirs, args.ref, args.suite or SUITES))
+    raise SystemExit(report(args.dirs, args.ref, args.suite or SUITES, args.before))

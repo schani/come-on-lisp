@@ -313,6 +313,7 @@
 (defbench "ctl4/progv-dynamic-symbols-200k" (let ((s 0) (syms (list '*print-base* '*print-radix*))) (dotimes (i 200000 s) (progv syms (list 16 t) (incf s *print-base*)))))
 (defbench "ctl4/special-rebind-in-recursion" (labels ((f (n) (let ((*print-length* n)) (if (zerop n) *print-length* (+ 1 (f (1- n))))))) (let ((s 0)) (dotimes (k 200 s) (incf s (f 5000))))))
 (defbench "ctl4/catch-throw-tag-dynamic-1M-x5" (repeat 5 (let ((s 0) (tags (vector :a :b :c))) (dotimes (i 1000000 s) (let ((tg (svref tags (mod i 3)))) (incf s (catch tg (throw tg i))))))))
+#-clisp
 (defbench "ctl4/tail-call-mutual-labels-args-20M" (labels ((a (n x y) (if (zerop n) (+ x y) (b (1- n) y (1+ x)))) (b (n x y) (if (zerop n) (- x y) (a (1- n) (1+ y) x)))) (a 20000000 0 0)))
 (defbench "ctl4/dynamic-extent-closure-5M" (let ((s 0)) (dotimes (i 5000000 s) (let ((f (lambda (x) (+ x i)))) (declare (dynamic-extent f)) (incf s (funcall f 1))))))
 (defbench "ctl4/values-list-destructuring-bind-dotted-2M" (let ((s 0)) (dotimes (i 2000000 s) (destructuring-bind (a b . c) (list* i 2 3) (incf s (+ a b c))))))

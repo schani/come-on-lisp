@@ -16,11 +16,9 @@ for suite do
   report+=(--suite "$suite")
   case $suite in
     maxima)
-      ref=clisp
-      case " $impls " in *" sbcl "*) ref=sbcl ;; esac
-      benchmarks/maxima/run.sh "$ref" | tee "$out/maxima.log"
+      MAXIMA_IMPLS="$impls" benchmarks/maxima/run.sh clisp | tee "$out/maxima.log"
       work=$(sed -n 's/^Logs and sources: //p' "$out/maxima.log")
-      for impl in col "$ref"; do
+      for impl in $impls; do
         for trial in 1 2; do
           dest="$out/maxima/$impl-$trial"
           mkdir -p "$dest"

@@ -178,7 +178,7 @@
   (let ((out (make-array 512 :element-type '(unsigned-byte 8) :fill-pointer 0)) (i 0))
     (labels ((run (p) (loop with v = (aref bytes p) for j from p below (min 256 (+ p 127))
                              while (= v (aref bytes j)) count t)))
-      (loop while (< i 256) for n = (run i) do
+      (loop for n = (and (< i 256) (run i)) while n do
         (if (>= n 3)
             (progn (vector-push (+ 128 n) out) (vector-push (aref bytes i) out) (incf i n))
             (let ((start i))
@@ -2051,9 +2051,9 @@
 
 (defun text-query-pairs6 (query start)
   (let ((h 0) (n (length query)))
-    (loop while (< start n)
-          for end = (or (position #\& query :start start) n)
-          for eq = (position #\= query :start start :end end)
+    (loop for end = (and (< start n) (or (position #\& query :start start) n))
+          for eq = (and end (position #\= query :start start :end end))
+          while end
           do (when eq
                (loop for j from start below end
                      for c = (char query j)
@@ -2175,8 +2175,8 @@
   ;; Return a hash of decoded scalar values, substituting one replacement
   ;; per invalid lead byte and retrying at the next byte after rejection.
   (let ((i offset) (h 0) (n (length octets)))
-    (loop while (< i n)
-          for lead = (aref octets i)
+    (loop for lead = (and (< i n) (aref octets i))
+          while lead
           do (incf i)
              (let ((scalar #xfffd))
                (if (< lead #x80)

@@ -257,6 +257,7 @@
 (defun c3-case-int (x) (case x (0 10) (1 11) (2 12) (3 13) (4 14) (5 15) (6 16) (7 17) (8 18) (9 19) (10 20) (11 21) (t 0)))
 (defbench "ctl3/case-dense-ints-20M" (let ((s 0)) (dotimes (i 20000000 s) (incf s (c3-case-int (logand i 15))))))
 (defun c3-even (n) (if (zerop n) t (c3-odd (1- n)))) (defun c3-odd (n) (if (zerop n) nil (c3-even (1- n))))
+#-clisp
 (defbench "ctl3/mutual-global-tail-10M" (let ((s 0)) (dotimes (i 100 s) (when (c3-even 100000) (incf s)))))
 (defbench "ctl3/dynamic-extent-list-5M"
   (let ((s 0)) (dotimes (i 5000000 s) (let ((l (list i 1 2 3))) (declare (dynamic-extent l)) (incf s (reduce #'+ l))))))
