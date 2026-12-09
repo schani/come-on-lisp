@@ -12,7 +12,9 @@
 (defconstant col-abi::+th-stack-guard+ 304)
 (defconstant col-abi::+stack-page+ 16384)
 (defconstant col-abi::+th-wake-semaphore+ 320)
-(defconstant col-abi::+th-size+ 328)
+(defconstant col-abi::+th-underflow-trap+ 328) ; desired FPCR UFE bit
+(defconstant col-abi::+th-libm-fpsr+ 336)
+(defconstant col-abi::+th-size+ 344)
 
 (defconstant +col-fixnum-min+ (- (ash 1 62)))
 (defconstant +col-fixnum-max+ (1- (ash 1 62)))

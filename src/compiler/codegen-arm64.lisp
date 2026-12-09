@@ -1525,6 +1525,28 @@ must materialize (x0=val, x6=1) before branching."
     (asm-bind-label buf done)
     (store-gp-dst ctx (ir-insn-dst insn) 0)))
 
+(defun emit-libm-region (ctx body)
+  ;; libm may raise exceptions in intermediate computations or set FPSR in
+  ;; software. In trapping mode isolate its sticky flags across the call.
+  (let* ((buf (cg-ctx-buf ctx)) (call (asm-make-label buf)) (done (asm-make-label buf)))
+    (emit-ldr-imm buf +reg-tmp1+ +reg-thread+ col-abi::+th-underflow-trap+)
+    (emit-cbz buf +reg-tmp1+ call)
+    (col-asm::emit-read-fpsr buf +reg-tmp1+)
+    (emit-str-imm buf +reg-tmp1+ +reg-thread+ col-abi::+th-libm-fpsr+)
+    (col-asm::emit-write-fpsr buf 31)
+    (asm-bind-label buf call)
+    (emit-quiet-fp buf body)
+    (emit-ldr-imm buf +reg-tmp1+ +reg-thread+ col-abi::+th-underflow-trap+)
+    (emit-cbz buf +reg-tmp1+ done)
+    (col-asm::emit-read-fpsr buf +reg-tmp0+)
+    (emit-ldr-imm buf +reg-tmp1+ +reg-thread+ col-abi::+th-libm-fpsr+)
+    (emit-orr-reg buf +reg-tmp1+ +reg-tmp1+ +reg-tmp0+)
+    (col-asm::emit-write-fpsr buf +reg-tmp1+)
+    (emit-tbz buf +reg-tmp0+ 3 done)
+    (emit-mov-imm buf +reg-nargs+ 0)
+    (emit-call-global-sym ctx 'cl-user::%libm-underflow)
+    (asm-bind-label buf done)))
+
 (defun emit-libm-call (ctx insn)
   (let* ((buf (cg-ctx-buf ctx)) (op (ir-insn-op insn))
          (args (ir-insn-args insn)) (dst (ir-insn-dst insn))
@@ -2517,7 +2539,7 @@ must materialize (x0=val, x6=1) before branching."
            (:fsqrt (emit-fsqrt-d buf dd da)))
          (store-fp-dst ctx dst dd)))
       ((:fsin :fcos :fatan2 :fexp :flog :fpow :fsinf :fcosf :fsinh :flog1p)
-       (emit-quiet-fp buf (lambda () (emit-libm-call ctx insn))))
+       (emit-libm-region ctx (lambda () (emit-libm-call ctx insn))))
       (:fsqrt-imag
        (let ((a (val-fp-reg ctx (first args) +fp-tmp0+))
              (rd (dst-fp-reg dst +fp-tmp0+)))
@@ -5658,6 +5680,7 @@ must materialize (x0=val, x6=1) before branching."
                  (= aux col-abi::+rt-copy-stream-bytes+)
                  (= aux col-abi::+rt-read-stream-small-integer+)
                  (= aux col-abi::+rt-parse-stream-integer+)
+                 (= aux col-abi::+rt-set-underflow-trap+)
                  (= aux col-abi::+rt-logcount+))
              ;; These AAPCS64 runtime calls cannot allocate or enter Lisp.
              (progn
@@ -5681,8 +5704,8 @@ must materialize (x0=val, x6=1) before branching."
            (emit-ldur-d buf 1 rb -3)))
        (emit-ldr-imm buf +reg-tmp0+ +reg-thread+ +th-rt-table+)
        (emit-ldr-imm buf +reg-tmp0+ +reg-tmp0+ (* 8 aux))
-       (emit-ldr-imm buf +reg-tmp1+ +reg-thread+ +th-call-c-tramp+)
-       (emit-blr buf +reg-tmp1+)
+       (emit-libm-region ctx (lambda () (emit-blr buf +reg-tmp0+)))
+       (emit-mov-imm buf +reg-nargs+ 1)
        ;; Box d0 into double-float! (preserve live callee-saved tagged regs in mask!)
        (let ((mask (logand (fn-live-tagged-mask fn insn)
                            #x00780000))) ; x19..x22 only (caller-saved were clobbered by C call)
@@ -6700,7 +6723,7 @@ must materialize (x0=val, x6=1) before branching."
              (loop for j from (1+ ii) below ninsns for next = (aref insns j) do
                (cond ((libm-op-p (ir-insn-op next)) (setf end j))
                      ((not (quiet-fp-preparation-p next)) (return))))
-             (emit-quiet-fp buf
+             (emit-libm-region ctx
                (lambda ()
                  (loop for j from ii to end for next = (aref insns j) do
                    (if (libm-op-p (ir-insn-op next)) (emit-libm-call ctx next)

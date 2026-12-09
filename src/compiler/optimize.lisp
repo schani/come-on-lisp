@@ -3758,7 +3758,13 @@
                    (let* ((va (ir-val-const-val a)) (vb (ir-val-const-val b))
                           (res (ignore-errors (ecase op (:fadd (+ va vb)) (:fsub (- va vb))
                                                        (:fmul (* va vb)) (:fdiv (/ va vb))))))
-                     (when res
+                     ;; A caller may enable the underflow trap after compilation.
+                     (when (and res (or (>= (abs res) least-positive-normalized-double-float)
+                                        (and (zerop res)
+                                             (case op
+                                               (:fmul (or (zerop va) (zerop vb)))
+                                               (:fdiv (zerop va))
+                                               (t t)))))
                        (setf (ir-insn-op insn) :const-f64 (ir-insn-args insn) nil
                              (ir-insn-aux insn) res (ir-val-const-p dst) t
                              (ir-val-const-val dst) res))))))

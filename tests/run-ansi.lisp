@@ -20,6 +20,11 @@
         cl-test::loop.1.42
         cl-test::loop.1.43))
 
+;; Run the upstream trap assertions in the FP mode specified by their note.
+(dolist (entry (cdr rt::*entries*))
+  (when (member :no-floating-point-underflow-by-default (rt::entry-notes entry))
+    (setf (rt::form entry) `(col:with-underflow-traps (t) ,(rt::form entry)))))
+
 (time (regression-test:do-tests))
 
 (let* ((passed (length regression-test:*passed-tests*))

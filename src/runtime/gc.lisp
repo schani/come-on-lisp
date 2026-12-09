@@ -320,14 +320,14 @@
          (cause (if (= sig 8) code
                     (if (and (= code 2) (= (lsr esr 26) #x2c))
                         (cond ((logand esr 1) 5) ((logand esr 2) 1)
-                              ((logand esr 4) 2) (t 0)) 0)))
+                              ((logand esr 4) 2) ((logand esr 8) 3) (t 0)) 0)))
          (th (got-call "_pthread_getspecific" (gref g-thread-key)))
-         (fp-fault (or (= cause 1) (= cause 2) (= cause 5)))
+         (fp-fault (or (= cause 1) (= cause 2) (= cause 3) (= cause 5)))
          (sym (gref g-fp-error-symbol)))
     (when (and fp-fault th (= (u64 th col-abi::+th-quiet-fp+) th))
       (let ((fpcr (u32 mc 804))) ; __ns.__fpcr
         (set-u64 th col-abi::+th-quiet-fp+ fpcr)
-        (set-u32 mc 804 (logand fpcr (lognot #x700)))
+        (set-u32 mc 804 (logand fpcr (lognot #xf00)))
         (return 0)))
     (when (and fp-fault th (= (u64 regs (* 27 8)) th) (= (u64 th col-abi::+th-quiet-fp+) 0)
                (u>= pc (gref g-jit-base)) (u< pc (+ (gref g-jit-base) (gref g-jit-used)))

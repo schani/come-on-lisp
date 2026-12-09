@@ -1285,6 +1285,14 @@
         (%raw-u32-set v 0 (+ bits (if (minusp sign) #x80000000 0)))
         (%raw-f32-ref v 0))))
 
+(defmacro col::with-underflow-traps ((enabled) &body body)
+  "Evaluate BODY with floating-point underflow trapping set to ENABLED on this thread."
+  (let ((old (gensym)))
+    `(let ((,old (%rt-call 505 ,enabled)))
+       (unwind-protect (progn ,@body) (%rt-call 505 ,old)))))
+
+(defun %libm-underflow () (error 'floating-point-underflow :operation nil :operands nil))
+
 (defun %floating-point-trap (cause instruction alo ahi blo bhi)
   ;; Darwin's saved SIMD registers contain the operands before writeback.
   (let* ((doublep (logbitp 22 instruction))
@@ -1294,7 +1302,7 @@
          (operands (when operation
                      (list (%float-from-bits (if doublep (+ (ash ahi 32) alo) alo) 1 doublep)
                            (%float-from-bits (if doublep (+ (ash bhi 32) blo) blo) 1 doublep)))))
-    (error (case cause (1 'division-by-zero) (2 'floating-point-overflow)
+    (error (case cause (1 'division-by-zero) (2 'floating-point-overflow) (3 'floating-point-underflow)
                        (otherwise 'floating-point-invalid-operation))
            :operation operation :operands operands)))
 

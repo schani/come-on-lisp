@@ -7537,6 +7537,17 @@ ab!" out :start 1 :end 6)
   (check (eql (float-sign (expt -1d-200 3)) -1d0))
   (check (eql (expt 2d0 -1074d0) least-positive-double-float)))
 
+(deftest underflow-trap-mode
+  (let ((tiny (identity 1d-200))
+        (product (compile nil '(lambda () (* 1d-200 1d-200)))))
+    (col:with-underflow-traps (t)
+      (check (handler-case (progn (funcall product) nil) (floating-point-underflow () t)))
+      (check (handler-case (progn (* tiny tiny) nil) (floating-point-underflow () t)))
+      (check (handler-case (progn (exp -1000d0) nil) (floating-point-underflow () t)))
+      (check (zerop (cl-user::%raw-dfloat-mul tiny tiny)))
+      (col:with-underflow-traps (nil) (check (zerop (expt tiny 2)))))
+    (check (zerop (* tiny tiny)))))
+
 (deftest real-over-complex-precision
   (dolist (re '(0.62d0 -0.62d0 2.16d0))
     (dolist (im '(2.16d0 -0.62d0))

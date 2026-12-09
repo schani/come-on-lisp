@@ -351,5 +351,6 @@
 (defconstant +rt-integer-multiply-add+ 465)
 (defconstant +rt-position-eq+ 494)
 (defconstant +rt-position-string-code+ 504)
+(defconstant +rt-set-underflow-trap+ 505)
 (defconstant +rt-sha256-blocks+ 495)
 (defconstant +rt-alloc-filled-halfword+ 496)

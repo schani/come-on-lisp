@@ -592,7 +592,7 @@
           col::lstat col::stat col::readlink col::errno
           col::fd-open col::fd-close col::fd-read col::fd-write col::fd-lseek
           col::make-fd-stream col::command-line-arguments
-          col::exit col::quit col::gc
+          col::exit col::quit col::gc col::with-underflow-traps
           col::sap-p col::make-sap col::null-sap col::null-sap-p
           col::sap-addr col::sap+ col::sap= col::vector-sap
           col::dlopen col::dlsym col::dlclose col::dlerror

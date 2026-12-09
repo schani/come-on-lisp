@@ -847,6 +847,8 @@
 (defconstant +fmul-two-right+ #xd280005f)
 
 (defun emit-read-fpcr (buf reg) (asm-emit32 buf (logior #xd53b4400 reg)))
+(defun emit-read-fpsr (buf reg) (asm-emit32 buf (logior #xd53b4420 reg)))
+(defun emit-write-fpsr (buf reg) (asm-emit32 buf (logior #xd51b4420 reg)))
 (defun emit-write-fpcr (buf reg) (asm-emit32 buf (logior #xd51b4400 reg)))
 
 ;; A quiet region retries its first exceptional instruction with traps masked.

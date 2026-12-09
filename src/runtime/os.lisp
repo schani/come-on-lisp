@@ -2803,6 +2803,7 @@
     (set-u64 rt (* 8 +rt-parse-integer-prefix+) (func-addr rt-parse-integer-prefix))
     (set-u64 rt (* 8 +rt-random-short-bignum+) (func-addr rt-random-short-bignum))
     ;; Direct libSystem math function pointers from GOT (zero wrapper overhead!)
+    (set-u64 rt (* 8 col-abi::+rt-set-underflow-trap+) (func-addr rt-set-underflow-trap))
     (set-u64 rt (* 8 +rt-math-sin+)           (got-addr "_sin"))
     (set-u64 rt (* 8 +rt-math-cos+)           (got-addr "_cos"))
     (set-u64 rt (* 8 +rt-math-tan+)           (got-addr "_tan"))
