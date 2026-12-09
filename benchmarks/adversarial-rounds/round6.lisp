@@ -360,8 +360,9 @@
       (destructuring-bind (end start weight) (aref v j)
         (declare (ignore end))
         (let ((left 0) (right j))
-          (loop while (< left right) for m = (ash (+ left right) -1) do
-            (if (<= (car (aref v m)) start) (setf left (1+ m)) (setf right m)))
+          (loop while (< left right) do
+            (let ((m (ash (+ left right) -1)))
+              (if (<= (car (aref v m)) start) (setf left (1+ m)) (setf right m))))
           (setf (aref opt (1+ j)) (max (aref opt j) (+ weight (aref opt left)))))))
     (aref opt 96)))
 (series6 "prog6/weighted-interval-scheduling" 821 (s) (p6-intervals s))
@@ -461,10 +462,11 @@
         (unless (= a b)
           (push b (aref edges a)) (push a (aref edges b)) (incf (aref degree a)) (incf (aref degree b)))))
     (dotimes (v 80) (when (< (aref degree v) 2) (push v queue)))
-    (loop while queue for v = (pop queue) do
-      (setf (bit alive v) 0)
-      (dolist (w (aref edges v))
-        (when (and (= (bit alive w) 1) (= 1 (decf (aref degree w)))) (push w queue))))
+    (loop while queue do
+      (let ((v (pop queue)))
+        (setf (bit alive v) 0)
+        (dolist (w (aref edges v))
+          (when (and (= (bit alive w) 1) (= 1 (decf (aref degree w)))) (push w queue)))))
     (loop for v below 80 when (= (bit alive v) 1) sum (1+ v))))
 (series6 "prog6/graph-two-core-peeling" 3969 (s) (p6-peel s))
 
@@ -507,9 +509,10 @@
     (loop
       (let ((parent (make-array 9 :initial-element nil)) (q (list 0)))
         (setf (aref parent 0) 0)
-        (loop while q for u = (pop q) do
-          (dotimes (v 9) (when (and (null (aref parent v)) (plusp (aref a u v)))
-                            (setf (aref parent v) u q (nconc q (list v))))))
+        (loop while q do
+          (let ((u (pop q)))
+            (dotimes (v 9) (when (and (null (aref parent v)) (plusp (aref a u v)))
+                              (setf (aref parent v) u q (nconc q (list v)))))))
         (unless (aref parent 8) (return total))
         (let ((flow (loop for v = 8 then u for u = (aref parent v)
                           until (= v 0) minimize (aref a u v))))

@@ -240,7 +240,7 @@
     (length order)))
 (defbench "prog4/topological-sort-200k" (p4-topo-sort 200000))
 (defun p4-mergesort (l) (if (or (null l) (null (cdr l))) l (let ((h (floor (length l) 2))) (merge 'list (p4-mergesort (subseq l 0 h)) (p4-mergesort (nthcdr h l)) #'<))))
-(defbench "prog4/mergesort-list-recursive-x5" (repeat 5 (let ((s 0)) (dotimes (k 5 s) (incf s (first (p4-mergesort *ints-10k*)))))))
+(defbench "prog4/mergesort-list-recursive-x5" (repeat 5 (let ((s 0)) (dotimes (k 5 s) (incf s (first (p4-mergesort (copy-list *ints-10k*))))))))
 (defun p4-string-builder (n) (let ((parts nil)) (dotimes (i n) (push (format nil "<td>~A</td>" i) parts)) (length (apply #'concatenate 'string (nreverse parts)))))
 (defbench "prog4/html-builder-concatenate-x10" (repeat 10 (let ((s 0)) (dotimes (k 10 s) (incf s (p4-string-builder 5000))))))
 (defun p4-memo-fib (n) (let ((h (make-hash-table))) (labels ((f (k) (or (gethash k h) (setf (gethash k h) (if (< k 2) k (+ (f (1- k)) (f (- k 2)))))))) (f n))))
