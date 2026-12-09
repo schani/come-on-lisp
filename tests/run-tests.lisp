@@ -7304,6 +7304,48 @@ ab!" out :start 1 :end 6)
       (check= (mapcar #'emit '(-3 0 7)) '("-3" "0" "+7"))
       (check= events '(:arg :test :out :arg :test :out :arg :test :out)))))
 
+#+col
+(deftest utf8-block-boundaries
+  (let ((path "/tmp/col-utf8-block-boundaries")
+        (points '(#x41 #x7f #x80 #x7ff #x800 #x1000 #x4000 #xd7ff #xe000 #xffff #x10000 #x10ffff)))
+    (unwind-protect
+         (dotimes (offset 16)
+           (let ((text (coerce (append (make-list offset :initial-element #\x)
+                                       (loop for j below 160 collect
+                                         (code-char (nth (mod (+ j (floor j 11)) (length points)) points))))
+                               'string)))
+             (with-open-file (out path :direction :output :if-exists :supersede :external-format :utf-8)
+               (write-string text out))
+             (with-open-file (in path :external-format :utf-8)
+               (loop with pos = 0 while (< pos (length text))
+                     for buf = (make-string 44 :initial-element #\!)
+                     for end = (+ 17 (mod (+ pos offset) 27))
+                     for stop = (read-sequence buf in :start 1 :end end)
+                     do (check (> stop 1))
+                        (check= (subseq buf 1 stop) (subseq text pos (+ pos stop -1)))
+                        (check= (char buf 0) #\!)
+                        (check (every (lambda (ch) (char= ch #\!)) (subseq buf stop)))
+                        (incf pos (1- stop))))))
+      (when (probe-file path) (delete-file path)))))
+
+#+col
+(deftest utf8-block-error-position
+  (let ((path "/tmp/col-utf8-block-error-position"))
+    (unwind-protect
+         (dotimes (offset 16)
+           (with-open-file (out path :direction :output :if-exists :supersede :element-type '(unsigned-byte 8))
+             (dotimes (i 19) (write-byte #xc3 out) (write-byte #xa9 out))
+             (dotimes (i offset) (write-byte 65 out))
+             (dolist (b '(#xe2 #x82 65)) (write-byte b out))
+             (dotimes (i 32) (write-byte 66 out)))
+           (with-open-file (in path :external-format :utf-8)
+             (let ((buf (make-string 96 :initial-element #\!)))
+               (check-signals stream-error (read-sequence buf in))
+               (check= (subseq buf 0 19) (make-string 19 :initial-element (code-char #xe9)))
+               (check= (subseq buf 19 (+ 19 offset)) (make-string offset :initial-element #\A))
+               (check (every (lambda (ch) (char= ch #\!)) (subseq buf (+ 19 offset)))))))
+      (when (probe-file path) (delete-file path)))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

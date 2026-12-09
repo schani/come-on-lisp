@@ -976,6 +976,127 @@
     (emit-lsl-imm buf 0 0 1)
     (emit-ret buf)))
 
+(defun emit-utf8-bmp-blocks (buf scalar)
+  ;; X3 and X1 are the input and output cursors. Consume complete groups of 16 bytes.
+  (let ((constants (asm-make-label buf)) (loop (asm-make-label buf))
+        (finish (asm-make-label buf)) (partial (asm-make-label buf)))
+    (emit-sub-reg buf 10 5 1)
+    (emit-add-shifted buf 10 3 10 2 2)
+    (emit-cmp-reg buf 10 6)
+    (emit-csel buf 10 10 6 +cc-lo+)
+    (emit-sub-imm buf 10 10 16)
+    (emit-cmp-reg buf 3 10)
+    (emit-b-cond buf +cc-hi+ scalar)
+    (emit-adr buf 9 constants)
+    (asm-emit32 buf #x3dc00120) ; ldr q0, [x9]
+    (asm-emit32 buf #x3dc00522) ; ldr q2, [x9,#16]
+    (asm-emit32 buf #x3dc00927) ; ldr q7, [x9,#32]
+    (emit-add-imm buf 9 9 48)
+    (asm-emit32 buf #x4f00e5e1) ; movi v1.16b,#15
+    (asm-emit32 buf #x4f00e423) ; movi v3.16b,#1
+    (asm-emit32 buf #x4f06e7e4) ; movi v4.16b,#223
+    (asm-emit32 buf #x4f07e405) ; movi v5.16b,#224
+    (asm-emit32 buf #x4f06e406) ; movi v6.16b,#192
+    (asm-emit32 buf #x4f00e410) ; movi v16.16b,#0
+    (asm-emit32 buf #x4f00e412) ; movi v18.16b,#0
+    (asm-bind-label buf loop)
+    (asm-emit32 buf #x3dc00071) ; ldr q17,[x3]
+    ;; Class bits 0/1/2 mean continuation / expects one / expects two.
+    ;; Validate with the two preceding classes, including the previous block.
+    (asm-emit32 buf #x6f0c0638) ; ushr v24.16b,v17.16b,#4
+    (asm-emit32 buf #x4e180018) ; tbl v24.16b,{v0.16b},v24.16b
+    (asm-emit32 buf #x6e187a14) ; ext v20.16b,v16.16b,v24.16b,#15
+    (asm-emit32 buf #x6e187213) ; ext v19.16b,v16.16b,v24.16b,#14
+    (asm-emit32 buf #x4e211e35) ; and v21.16b,v17.16b,v1.16b
+    (asm-emit32 buf #x4e150055) ; tbl v21.16b,{v2.16b},v21.16b
+    (asm-emit32 buf #x4e381eb5) ; and v21.16b,v21.16b,v24.16b
+    (asm-emit32 buf #x6f0f0694) ; ushr v20.16b,v20.16b,#1
+    (asm-emit32 buf #x6f0e0673) ; ushr v19.16b,v19.16b,#2
+    (asm-emit32 buf #x6e341e73) ; eor v19.16b,v19.16b,v20.16b
+    (asm-emit32 buf #x6e381e73) ; eor v19.16b,v19.16b,v24.16b
+    (asm-emit32 buf #x4e231e73) ; and v19.16b,v19.16b,v3.16b
+    (asm-emit32 buf #x4eb51e73) ; orr v19.16b,v19.16b,v21.16b
+    (asm-emit32 buf #x6e30aa73) ; umaxv b19,v19.16b
+    (asm-emit32 buf #x0e013e6b) ; umov w11,v19.b[0]
+    (emit-cbnz buf 11 finish)
+    ;; Construct the two bytes of each BMP code point in its final input lane.
+    (asm-emit32 buf #x6e117254) ; ext v20.16b,v18.16b,v17.16b,#14
+    (asm-emit32 buf #x6e117a55) ; ext v21.16b,v18.16b,v17.16b,#15
+    (asm-emit32 buf #x6e208a36) ; cmge v22.16b,v17.16b,#0
+    (asm-emit32 buf #x6e243697) ; cmhi v23.16b,v20.16b,v4.16b
+    (asm-emit32 buf #x4e251eb9) ; and v25.16b,v21.16b,v5.16b
+    (asm-emit32 buf #x6e268f39) ; cmeq v25.16b,v25.16b,v6.16b
+    (asm-emit32 buf #x4eb71ed3) ; orr v19.16b,v22.16b,v23.16b
+    (asm-emit32 buf #x4eb91e79) ; orr v25.16b,v19.16b,v25.16b
+    (asm-emit32 buf #x4eb11e33) ; mov v19.16b,v17.16b
+    (asm-emit32 buf #x6f0e56b3) ; sli v19.16b,v21.16b,#6
+    (asm-emit32 buf #x6eb61e33) ; bit v19.16b,v17.16b,v22.16b
+    (asm-emit32 buf #x6f0e06b5) ; ushr v21.16b,v21.16b,#2
+    (asm-emit32 buf #x4e341ef4) ; and v20.16b,v23.16b,v20.16b
+    (asm-emit32 buf #x6f0c5695) ; sli v21.16b,v20.16b,#4
+    (asm-emit32 buf #x4e761eb4) ; bic v20.16b,v21.16b,v22.16b
+    (asm-emit32 buf #x4e271f35) ; and v21.16b,v25.16b,v7.16b
+    (dolist (upper '(nil t))
+      (if upper
+          (progn
+            (asm-emit32 buf #x6e1542b5) ; ext v21.16b,v21.16b,v21.16b,#8
+            (asm-emit32 buf #x6e194339) ; ext v25.16b,v25.16b,v25.16b,#8
+            (asm-emit32 buf #x4e147a77)) ; zip2 v23.16b,v19.16b,v20.16b
+          (asm-emit32 buf #x4e143a77)) ; zip1 v23.16b,v19.16b,v20.16b
+      (asm-emit32 buf #x0e31bab6) ; addv b22,v21.8b
+      (asm-emit32 buf #x0e013ecb) ; umov w11,v22.b[0]
+      (asm-emit32 buf #x3ceb7936) ; ldr q22,[x9,x11,lsl #4]
+      (asm-emit32 buf #x4e1602f6) ; tbl v22.16b,{v23.16b},v22.16b
+      (asm-emit32 buf #x2f10a6d7) ; uxtl v23.4s,v22.4h
+      (asm-emit32 buf #x6f10a6d6) ; uxtl2 v22.4s,v22.8h
+      (asm-emit32 buf #x0e31bb3a) ; addv b26,v25.8b
+      (asm-emit32 buf #x4e012f4b) ; smov x11,v26.b[0]
+      (emit-sub-shifted buf 12 1 11 0 2)
+      ;; Store overlapping heads and tails so the destination after the decoded text is untouched.
+      (let ((short (asm-make-label buf)) (next (asm-make-label buf)))
+        (emit-sub-reg buf 11 +reg-xzr+ 11)
+        (emit-cmp-imm buf 11 4)
+        (emit-b-cond buf +cc-lo+ short)
+        (asm-emit32 buf #x3d800037) ; str q23,[x1]
+        (asm-emit32 buf #x3c9f0196) ; stur q22,[x12,#-16]
+        (emit-b buf next)
+        (asm-bind-label buf short)
+        (asm-emit32 buf #xfd000037) ; str d23,[x1]
+        (asm-emit32 buf #xfc1f8196) ; stur d22,[x12,#-8]
+        (asm-bind-label buf next))
+      (emit-mov-reg buf 1 12))
+    (asm-emit32 buf #x4eb81f10) ; mov v16.16b,v24.16b
+    (asm-emit32 buf #x4eb11e32) ; mov v18.16b,v17.16b
+    (emit-add-imm buf 3 3 16)
+    (emit-cmp-reg buf 3 10)
+    (emit-b-cond buf +cc-ls+ loop)
+    (asm-bind-label buf finish)
+    ;; Resume at the first uncommitted scalar if the block ended inside one.
+    (asm-emit32 buf #x0e1f3e4b) ; umov w11,v18.b[15]
+    (emit-cmp-imm buf 11 #xc0)
+    (emit-b-cond buf +cc-lo+ partial)
+    (emit-sub-imm buf 3 3 1)
+    (emit-b buf scalar)
+    (asm-bind-label buf partial)
+    (asm-emit32 buf #x0e1d3e4b) ; umov w11,v18.b[14]
+    (emit-cmp-imm buf 11 #xe0)
+    (emit-b-cond buf +cc-lo+ scalar)
+    (emit-sub-imm buf 3 3 2)
+    (emit-b buf scalar)
+    (asm-bind-label buf constants)
+    ;; High/low nibble intersections send C0/C1, E0/ED and F0..FF to the scalar validator.
+    (flet ((bytes (xs)
+             (loop for (a b c d) on xs by #'cddddr do
+               (asm-emit32 buf (logior a (ash b 8) (ash c 16) (ash d 24))))))
+      (bytes '(0 0 0 0 0 0 0 0 1 1 1 1 10 2 22 32))
+      (bytes '(56 40 32 32 32 32 32 32 32 32 32 32 32 48 32 32))
+      (bytes '(1 2 4 8 16 32 64 128 1 2 4 8 16 32 64 128))
+      (dotimes (mask 256)
+        (let* ((lanes (loop for i below 8 when (logbitp i mask) collect i))
+               (n (length lanes)) (tail (if (>= n 4) 4 2)))
+          (bytes (loop for j below 8 for lane = (or (nth (if (< j 4) j (+ (max 0 (- n tail)) (- j 4))) lanes) 0)
+                       append (list (* 2 lane) (1+ (* 2 lane))))))))))
+
 (defun emit-wide-utf8-decode (buf line)
   (let ((setup (asm-make-label buf)) (loop (asm-make-label buf))
         (store (asm-make-label buf)) (ascii-four (asm-make-label buf))
@@ -997,6 +1118,7 @@
       (emit-movz buf 15 0 0)
       (emit-mov-imm buf 16 #x0b0b0b0b))
     (emit-mov-imm buf 14 #xc0c000c0c000)
+    (unless line (emit-utf8-bmp-blocks buf setup))
     (asm-bind-label buf setup)
     ;; An input byte consumes at most one output slot.
     (emit-sub-reg buf 13 5 1)
