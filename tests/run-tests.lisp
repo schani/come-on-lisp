@@ -6311,6 +6311,27 @@
       (check (handler-case (progn (write-to-string x :readably t) nil)
                (print-not-readable (e) (eq (print-not-readable-object e) x)))))))
 
+(deftest handler-cluster-scope
+  (let (seen)
+    (handler-bind ((warning (lambda (c) (declare (ignore c)) (push :outer seen))))
+      (handler-bind ((simple-warning (progn (push :first seen)
+                                            (lambda (c) (declare (ignore c))
+                                              (signal 'warning) (push :simple seen))))
+                     (warning (progn (push :second seen)
+                                     (lambda (c) (declare (ignore c)) (push :warning seen)))))
+        (signal 'simple-warning)))
+    (check= (nreverse seen) '(:first :second :outer :simple :warning :outer))))
+
+(deftest conditional-condition-initargs
+  (dolist (warning '(nil t))
+    (let ((steps nil) (observed nil))
+      (handler-bind ((simple-condition (lambda (c) (setf observed (class-name (class-of c))))))
+        (signal (if (progn (push :type steps) warning) 'simple-warning 'simple-condition)
+                :format-control (progn (push :control steps) "hi")
+                :format-arguments (progn (push :args steps) nil)))
+      (check= observed (if warning 'simple-warning 'simple-condition))
+      (check= (nreverse steps) '(:type :control :args)))))
+
 (deftest escaping-go-destinations
   (let ((v 0))
     (flet ((jump (fn) (unwind-protect (funcall fn) (incf v 1))))
