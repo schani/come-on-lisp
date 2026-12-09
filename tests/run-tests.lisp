@@ -707,6 +707,66 @@
   (check= (floor least-positive-double-float) 0)
   (check= (ceiling least-positive-double-float) 1))
 
+(deftest fraction-float-order
+  (let ((compare (compile nil '(lambda (n d f)
+                                (declare (fixnum n) (type (integer 1 #x3fffffffffffffff) d)
+                                         (double-float f))
+                                (let ((r (/ n d)))
+                                  (list (< r f) (<= r f) (= r f) (/= r f) (<= f r) (< f r)))))))
+    (dolist (n (list 0 1 -1 #x30000000000001 (- #x30000000000001) most-negative-fixnum))
+      (dolist (d (list 2 3 17 most-positive-fixnum))
+        (let* ((r (/ n d)) (near (float r 1d0)))
+          (dolist (x (list near (- near) -0d0 least-positive-double-float most-positive-double-float))
+            (let ((v (rational x)))
+              (check= (funcall compare n d x)
+                      (list (< r v) (<= r v) (= r v) (/= r v) (<= v r) (< v r))))))))
+    #+col
+    (progn
+      (check= (funcall compare -1 3 (%float-from-bits #x7ff8000000000001 1 t))
+              '(nil nil nil t nil nil))
+      (check= (funcall compare 1 3 (%float-from-bits #x7ff0000000000000 -1 t))
+              '(nil nil nil t t t)))))
+
+(deftest dynamic-float-rounding
+  (let ((f (compile nil '(lambda (i)
+                          (declare (type (integer -5 5) i))
+                          (let ((x (scale-float 2.5d0 i)) (d (scale-float -1d0 i)))
+                            (list (multiple-value-list (round x d))
+                                  (multiple-value-list (floor x d)))))))
+        (q (compile nil '(lambda (x) (declare (double-float x)) (+ (round x) 1)))))
+    (loop for i from -5 to 5 do
+      (let ((half (scale-float 0.5d0 i)))
+        (check= (funcall f i) (list (list -2 half) (list -3 (- half))))))
+    (check= (funcall q (scale-float 1d0 70)) (1+ (ash 1 70))))
+  (check= (multiple-value-list (round -3.75d0 -1.5d0)) '(2 -0.75d0))
+  (check= (multiple-value-list (round 5.25d0 -1.5d0)) '(-4 -0.75d0)))
+
+(deftest floating-powers-and-complex-quotients
+  (check= (/ #c(-2/7 3/11) #c(4/21 -5/22)) #c(-24846/18769 -2772/18769))
+  (dolist (z '(#c(4d0 1d0) #c(1d0 -4d0)))
+    (check (= (/ z z) #c(1d0 0d0))))
+  (let ((power (compile nil '(lambda (n) (declare (type (integer -20 20) n)) (expt -2d0 n)))))
+    (loop for n from -20 to 20 do (check= (funcall power n) (float (expt -2 n) 1d0))))
+  (check= (expt -0d0 3) -0d0)
+  (check (handler-case (progn (expt -0d0 -3) nil) (division-by-zero () t)))
+  (check (< (abs (- (log 8d0 0.5d0) -3d0)) 1d-14))
+  (check (handler-case (progn (log 2d0 1d0) nil) (division-by-zero () t))))
+
+(deftest mixed-float-vectors-and-rational-keys
+  (let ((a (make-array 3 :element-type 'single-float :adjustable t :fill-pointer 0)))
+    (vector-push 0.25f0 a)
+    (check (equalp a #(0.25d0))))
+  (let ((a (make-array 2 :element-type 'single-float :initial-contents '(0f0 0.5f0)))
+        (b (make-array 2 :element-type 'double-float :initial-contents '(-0d0 0.5d0))))
+    (check (and (equalp a b) (equalp b a)))
+    (incf (aref b 1) double-float-epsilon)
+    (check (and (not (equalp a b)) (not (equalp b a)))))
+  (dolist (test '(equal equalp))
+    (let ((h (make-hash-table :test test :size 1)))
+      (loop for i from -20 to 20 do (setf (gethash (cons i (/ (1+ (* 4 i)) 4)) h) i))
+      (loop for i from -20 to 20 do
+        (check= (gethash (cons i (if (eq test 'equalp) (+ i 0.25d0) (+ i 1/4))) h) i)))))
+
 (deftest numbers-print-round-trip
   (dolist (base '(2 3 10 16 36))
     (let ((*print-base* base) (*print-radix* t))

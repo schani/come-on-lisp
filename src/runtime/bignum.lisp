@@ -2515,6 +2515,30 @@
                (setq bits (+ (shl (+ exponent 1022) 52) sig))))))
     (logior bits sign)))
 
+(defsysconst +rt-word-fraction-cmp+ 472)
+(defsysfun rt-word-fraction-cmp (th num den f)
+  ;; Compare a fixnum fraction (den > 0) with a binary64. Compare the
+  ;; leading exponents first, then the normalized significands on a tie.
+  (let* ((bits (u64 (logand f +untag-mask+) 8))
+         (e (logand (lsr bits 52) 2047))
+         (mant (logand bits #xfffffffffffff))
+         (sign (if (< bits 0) -2 2)))
+    (when (= e 2047) (return (if (f64= bits bits) (- 0 sign) 4)))
+    (when (= (shl bits 1) 0) (return (if (= num 0) 0 (if (< num 0) -2 2))))
+    (when (or (= num 0) (< (logxor num bits) 0)) (return (- 0 sign)))
+    (if (= e 0) (setq e 1) (setq mant (logior mant #x10000000000000)))
+    (let* ((n (asr num 1)) (a (if (< n 0) (- 0 n) n))
+           (d (lsr den 1)) (hi (umulh d mant)) (lo (* d mant))
+           (nz (clz a)) (z (if (= hi 0) (clz lo) (clz hi)))
+           (delta (+ (- e 1075) (+ (- nz z) (if (= hi 0) 0 64)))))
+      (when (/= delta 0) (return (if (< delta 0) sign (- 0 sign))))
+      (let ((left (shl a nz))
+            (right (if (= hi 0) (shl lo z)
+                       (logior (shl hi z) (lsr lo (- 64 z))))))
+        (cond ((u> left right) sign)
+              ((or (u< left right) (and (/= hi 0) (/= (shl lo z) 0))) (- 0 sign))
+              (t 0))))))
+
 (defsysconst +rt-rational-product+ 382)
 (defsysfun rt-rational-product (th a b)
   ;; The caller supplies fixnums or ratios. Cross-products that fit can
