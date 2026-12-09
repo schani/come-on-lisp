@@ -6,13 +6,13 @@ Each trial starts from a fresh extraction of the same patched release. Elapsed t
 
 ## Apple M2 Max, macOS 26.7.3
 
-| Lisp | Compile (s) | Suite (s) | Passed | Failed | Expected failures |
-|---|---:|---:|---:|---:|---:|
-| COL | 4.036 | 37.503 | 15,444 | 0 | 107 |
-| SBCL 2.6.9 | 16.810 | 39.808 | 15,444 | 0 | 107 |
-| SBCL / COL | 4.165× | 1.061× | | | |
+| Run | COL compile (s) | SBCL compile (s) | SBCL/COL | COL suite (s) | SBCL suite (s) | SBCL/COL |
+|---|---:|---:|---:|---:|---:|---:|
+| Baseline (`run.d6jQ1v`) | 4.036 | 16.810 | 4.165× | 37.503 | 39.808 | 1.061× |
+| Revised (`run.9CKl1T`) | 7.466 | 24.282 | 3.252× | 116.302 | 60.048 | 0.516× |
+| Revised, repeat (`run.mMZwoZ`) | 6.292 | 66.295 | 10.537× | 55.399 | 131.068 | 2.366× |
 
-Both implementations produced the same outcomes across all 15,551 tests in both trials.
+Every trial produced 15,444 passes, zero failures and 107 expected failures. Concurrent jobs made the revised whole-suite wall ratios fluctuate from 0.516× to 2.366×. Alternating implementations at each test file gave 1.050× before and 1.078× after on CPU time. COL used 2.6% less CPU on the suite and 8.2% less compiling Maxima's sources. [Per-file timings and profiles](ANALYSIS.md)
 
 ## COL port
 
