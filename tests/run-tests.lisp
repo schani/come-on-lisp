@@ -1345,6 +1345,17 @@
     (check (eq view (nreverse view)))
     (check= (coerce base 'list) '(1 4 3 2 5 6))))
 
+(deftest nreverse-word-vector-alignment
+  (dotimes (n 20)
+    (dotimes (offset 3)
+      (let* ((values (loop for i below (+ n 4) collect (list i)))
+             (base (coerce values 'simple-vector))
+             (view (make-array n :displaced-to base :displaced-index-offset offset)))
+        (check (eq view (nreverse view)))
+        (check= (coerce base 'list) (append (subseq values 0 offset)
+                                            (reverse (subseq values offset (+ offset n)))
+                                            (nthcdr (+ offset n) values)))))))
+
 (deftest compiled-character-array-access
   (let ((m (make-array '(3 5) :element-type 'character :initial-element #\a))
         (s (make-array 3 :element-type 'character :fill-pointer 1
