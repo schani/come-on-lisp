@@ -1,0 +1,188 @@
+--- a/configure.lisp
++++ b/configure.lisp
+@@ -79,13 +79,14 @@
+ 	#+cmu "cmucl"
+ 	#+scl "scl"
+ 	#+sbcl "sbcl"
++	#+col "col"
+ 	#+gcl "gcl"
+ 	#+allegro "acl"
+ 	#+(and openmcl (not 64-bit-target)) "openmcl"
+ 	#+(and openmcl 64-bit-target) "ccl64"
+ 	#+abcl "abcl"
+ 	#+ecl "ecl"
+-	#-(or clisp cmu scl sbcl gcl allegro ccl abcl ecl) "unknownlisp")
++	#-(or clisp cmu scl sbcl col gcl allegro ccl abcl ecl) "unknownlisp")
+ 
+ (defun configure (&key (interactive t) (verbose nil)
+ 		  is-win32 
+--- a/lisp-utils/defsystem.lisp
++++ b/lisp-utils/defsystem.lisp
+@@ -839,7 +839,7 @@
+ ;;; ********************************
+ ;;; Let's be smart about CLtL2 compatible Lisps:
+ (eval-when (compile load eval)
+-  #+(or (and allegro-version>= (version>= 4 0)) :mcl :sbcl)
++  #+(or (and allegro-version>= (version>= 4 0)) :mcl :sbcl :col)
+   (pushnew :cltl2 *features*))
+ 
+ ;;; ********************************
+@@ -872,6 +872,7 @@
+       :clisp
+       :gcl
+       :sbcl
++      :col
+       :cormanlisp
+       :scl
+       :abcl
+@@ -4029,7 +4030,7 @@
+ ;;; (shadow '(cl:require))
+ 
+ 
+-(defvar *old-require* nil)
++(defvar *old-require* #+col #'cl:require #-col nil)
+ 
+ ;;; All calls to require in this file have been replaced with calls
+ ;;; to new-require to avoid compiler warnings and make this less of
+@@ -4128,6 +4129,7 @@
+ ;;; if anybody does a funcall on #'require.
+ 
+ ;;; Redefine old require to call the new require.
++#-col
+ (eval-when #-(or :lucid) (:load-toplevel :execute)
+ 	   #+(or :lucid) (load eval)
+ (unless *old-require*
+--- a/src/maxima.system
++++ b/src/maxima.system
+@@ -111,8 +111,8 @@
+   #+scl
+   (make-pathname :name "binary-scl"
+ 		 :directory (pathname-directory (maxima-build-directory)))
+-  #+sbcl
+-  (make-pathname :name "binary-sbcl"
++  #+(or sbcl col)
++  (make-pathname :name #+sbcl "binary-sbcl" #+col "binary-col"
+ 		 :directory (pathname-directory (maxima-build-directory)))
+   #+gcl
+   "binary-gcl"
+@@ -129,7 +129,7 @@
+ 		 :directory (pathname-directory (maxima-build-directory)))
+   #+ecl
+   "binary-ecl"
+-  #-(or clisp cmu scl sbcl gcl allegro openmcl abcl lispworks ecl)
++  #-(or clisp cmu scl sbcl gcl allegro openmcl abcl lispworks ecl col)
+   "binary-unknownlisp")
+ 
+ (mk:defsystem "maxima"
+--- a/src/globals.lisp
++++ b/src/globals.lisp
+@@ -1578,13 +1578,14 @@
+   #+clisp "clisp"
+   #+cmu "cmucl"
+   #+sbcl "sbcl"
++  #+col "col"
+   #+gcl "gcl"
+   #+allegro "acl"
+   #+openmcl "openmcl"
+   #+abcl "abcl"
+   #+lispworks "lispworks"
+   #+ecl "ecl"
+-  #-(or clisp cmu sbcl gcl allegro openmcl abcl lispworks ecl) "unknownlisp")
++  #-(or clisp cmu sbcl col gcl allegro openmcl abcl lispworks ecl) "unknownlisp")
+ 
+ ;;; Locations of various types of files. These variables are discussed
+ ;;; in more detail in the file doc/implementation/dir_vars.txt. Since
+--- a/src/init-cl.lisp
++++ b/src/init-cl.lisp
+@@ -680,7 +680,7 @@
+     (set-readtable-for-macsyma)
+     (setf *read-default-float-format* 'lisp::double-float))
+ 
+-  #+sbcl (setf *read-default-float-format* 'double-float)
++  #+(or col sbcl) (setf *read-default-float-format* 'double-float)
+ 
+   ;; GCL: disable readline symbol completion,
+   ;; leaving other functionality (line editing, anything else?) enabled.
+--- a/src/utils.lisp
++++ b/src/utils.lisp
+@@ -21,6 +21,7 @@
+ ;;; Every function in this file is known about externally.
+ 
+ (defun maxima-getenv (envvar)
++  #+col     (col:getenv envvar)
+   #+gcl     (si::getenv envvar)
+   #+ecl     (si::getenv envvar)
+   #+allegro (system:getenv envvar)
+--- a/src/intl.lisp
++++ b/src/intl.lisp
+@@ -489,6 +489,7 @@
+ (defun getenv (var)
+   (let ((val #+CMU (cdr (assoc (intern var "KEYWORD") ext:*environment-list*))
+ 	     #+scl (cdr (assoc var ext:*environment-list* :test 'string=))
++	     #+col (col:getenv var)
+ 	     #+SBCL (sb-ext:posix-getenv var)
+ 	     #+Allegro (system:getenv var)
+ 	     #+LispWorks (lw:environment-variable var)
+--- a/src/macsys.lisp
++++ b/src/macsys.lisp
+@@ -592,6 +592,20 @@
+ 	   (setf shell "cmd") (setf shell-opt "/c"))
+ 	  (t (setf shell "/bin/sh") (setf shell-opt "-c")))
+ 
++    #+col
++    (multiple-value-bind (reader writer) (col:pipe)
++      (unless reader (error "Cannot create process pipe"))
++      (with-open-stream (output (col:make-fd-stream reader :input))
++        (let ((pid (unwind-protect
++                       (col:spawn-process (list "/bin/sh" "-c" (format nil "~{~a~^ ~}" args))
++                                          :stdout-fd writer :close-fds (list reader writer))
++                     (col:fd-close writer))))
++          (when (minusp pid) (error "Cannot start shell"))
++          (unwind-protect
++               (loop for line = (read-line output nil) while line
++                     do (write-line line (or s *standard-output*)))
++            (close output)
++            (col:waitpid pid)))))
+     #+gcl (let ((output (si:run-process (first args) (rest args))))
+               (loop for line = (read-line output nil)
+                  while line do
+@@ -629,7 +643,7 @@
+                   (loop for line = (read-line output-stream nil)
+                         while line do (format (or s *standard-output*) "~a~%" line))))
+ 
+-    #-(or gcl ecl clisp cmu scl allegro sbcl openmcl abcl lispworks)
++    #-(or gcl ecl clisp cmu scl allegro sbcl col openmcl abcl lispworks)
+       (merror (intl:gettext "system: not defined for this Lisp implementation (~m)") (lisp-implementation-type)))
+ 
+ (defmfun $room (&optional (arg nil arg-p))
+--- a/src/nparse.lisp
++++ b/src/nparse.lisp
+@@ -353,7 +353,7 @@
+ (defun scan-macsyma-string () (scan-string))
+ 
+ (defun scan-string (&optional init)
+-  (let ((buf (make-array 50 :element-type ' #.(array-element-type "a")
++  (let ((buf (make-array 50 :element-type #+col 'character #-col ' #.(array-element-type "a")
+ 			 :fill-pointer 0 :adjustable t)))
+     (when init
+       (vector-push-extend init buf))
+@@ -1885,7 +1885,7 @@
+     answer))
+ 
+ (defvar *sharp-read-buffer*
+-  (make-array 140 :element-type ' #.(array-element-type "a") :fill-pointer 0 :adjustable t))
++  (make-array 140 :element-type #+col 'character #-col ' #.(array-element-type "a") :fill-pointer 0 :adjustable t))
+ 
+ (defun $-read-aux (arg stream &aux (meval-flag t) (*mread-prompt* ""))
+   (declare (special *mread-prompt*)
+--- a/src/mdebug.lisp
++++ b/src/mdebug.lisp
+@@ -249,7 +249,7 @@
+ 			    :adjustable t
+ 			    :initial-contents (nreverse all)
+ 			    :element-type
+-			    ' #.(array-element-type "ab"))
++			    #+col 'character #-col ' #.(array-element-type "ab"))
+ 		(split-string string bag start))))))
+ 
+ (declaim (special *mread-prompt*))
