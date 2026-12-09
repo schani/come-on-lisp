@@ -1755,13 +1755,13 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                      :unbox-char :checked-unbox-char)
            :args (list v) :type :fixnum))
 
-(defun try-compile-builtin (op-sym args env tail-p)
+(defun try-compile-builtin (op-sym kw args env tail-p)
   "Attempt to lower known CL builtins and %low-level intrinsics directly to SSA IR.
    Returns (values handled-p result-val next-bb)."
   (declare (optimize (speed 3) (safety 0)))
-  (let* ((fn (comp-env-cur-fn env))
-         (kw (sym-kw op-sym))
-         (n (length args)))
+  (unless kw (return-from try-compile-builtin (values nil nil nil)))
+  (let ((fn (comp-env-cur-fn env))
+        (n (length args)))
     (when (and (member op-sym '(cl:mapcar cl:mapc)) (>= n 2)
                (or (> n 2) (eq op-sym 'cl:mapc) (literal-lambda (first args)))
                (not (env-notinline-p env op-sym)))
@@ -4146,8 +4146,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                (dolist (f forms)
                  (walk f cur-fd bound shadowed-fns local-blocks local-tags in-closure)))
              (walk (form cur-fd bound shadowed-fns local-blocks local-tags in-closure)
-               (let ((exp (if (and (consp form) (symbolp (car form))
-                                   (eq (sym-kw (car form)) :multiple-value-bind))
+               (let ((exp (if (and (consp form) (eq (car form) 'cl:multiple-value-bind))
                               form
                               (col-macroexpand form env))))
                  (cond
@@ -4498,11 +4497,9 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
     (when (or (null form) (eq form t) (numberp form) (characterp form)
               (stringp form) (keywordp form) (vectorp form))
       (return-from compile-form (values (emit-const-literal fn bb form) bb)))
-    (let* ((orig-op-kw (when (and (consp form) (symbolp (car form)))
-                         (sym-kw (car form))))
-           (exp (if (eq orig-op-kw :multiple-value-bind)
-                    form
-                    (col-macroexpand form env))))
+    (let ((exp (if (and (consp form) (eq (car form) 'cl:multiple-value-bind))
+                   form
+                   (col-macroexpand form env))))
       (cond
         ;; Self-evaluating literals (after macroexpansion)
         ((or (null exp) (eq exp t) (numberp exp) (characterp exp)
@@ -4544,7 +4541,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
         (t
          (let* ((op (car exp))
                 (args (cdr exp))
-                (op-kw (if (eq exp form) orig-op-kw (sym-kw op))))
+                (op-kw (sym-kw op)))
            (case op-kw
              (:quote
               (values (emit-const-literal fn bb (first args)) bb))
@@ -5186,7 +5183,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                            (name (standard-call-name fn-form env)))
                       (when (and name (cdr arguments) (not (eq name (ir-func-name fn))))
                         (multiple-value-bind (handled value end)
-                            (try-compile-builtin name arguments (env-with-bb env cur-bb) tail-p)
+                            (try-compile-builtin name (sym-kw name) arguments (env-with-bb env cur-bb) tail-p)
                           (when handled (return-from compile-form (values value end)))))
                       (multiple-value-bind (vals call-bb)
                           (compile-args-list arguments (env-with-bb env cur-bb))
@@ -5390,9 +5387,9 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                          (multiple-value-bind (handled res-v next-bb)
                              (if (and (eq op (ir-func-name fn))
                                       (not (and (eq op 'cl:-) (= (length args) 2)))
-                                      (member (sym-kw op) '(:+ :- :* :/ := :< :> :<= :>= :sqrt :aref)))
+                                      (member op-kw '(:+ :- :* :/ := :< :> :<= :>= :sqrt :aref)))
                                  (values nil nil nil)
-                                 (try-compile-builtin op args env tail-p))
+                                 (try-compile-builtin op op-kw args env tail-p))
                            (cond
                              (handled
                               (values res-v next-bb))

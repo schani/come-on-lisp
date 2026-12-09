@@ -377,14 +377,18 @@
                      (idx (+ (* bidx nw) (ash g -5))))
                 (declare (type fixnum bidx g idx))
                 (setf (aref lo idx) (logior (aref lo idx) (ash 1 (logand g 31))))))
-            ;; Backward dataflow fixed-point over compact global bitsets!
-            (let ((changed t))
-              (loop while changed do
-                (setf changed nil)
-                (loop for bidx from (1- nblocks) downto 0 do
+            ;; Propagate a changed live-in set only to its predecessors.
+            (let ((pending (make-array nblocks :initial-element t))
+                  (last (1- nblocks)))
+              (declare (simple-vector pending) (fixnum last))
+              (loop while (>= last 0) do
+                (loop for bidx of-type fixnum downfrom (prog1 last (setf last -1)) downto 0
+                      when (svref pending bidx) do
                   (let ((bb (aref blocks bidx))
-                        (boff (* bidx nw)))
-                    (declare (type fixnum bidx boff))
+                        (boff (* bidx nw))
+                        (changed nil))
+                    (declare (type fixnum boff))
+                    (setf (svref pending bidx) nil)
                     (dolist (succ (ir-block-succs bb))
                       (let ((sidx (ir-block-rpo-num succ)))
                         (declare (type fixnum sidx))
@@ -401,15 +405,13 @@
                                            (add (logand (aref li (+ soff w)) (lognot (aref pd w))))
                                            (nv (logior old add)))
                                       (declare (type fixnum oi old add nv))
-                                      (when (/= nv old)
-                                        (setf (aref lo oi) nv changed t)))))
+                                      (setf (aref lo oi) nv))))
                                 (dotimes (w nw)
                                   (let* ((oi (+ boff w))
                                          (old (aref lo oi))
                                          (nv (logior old (aref li (+ soff w)))))
                                     (declare (type fixnum oi old nv))
-                                    (when (/= nv old)
-                                      (setf (aref lo oi) nv changed t)))))))))
+                                    (setf (aref lo oi) nv))))))))
                     (dotimes (w nw)
                       (let* ((oi (+ boff w))
                              (old (aref li oi))
@@ -418,7 +420,13 @@
                                          (logand (aref lo oi) (lognot (aref def-set oi))))))
                         (declare (type fixnum oi old nv))
                         (when (/= nv old)
-                          (setf (aref li oi) nv changed t))))))))))
+                          (setf (aref li oi) nv changed t))))
+                    (when changed
+                      (dolist (pred (ir-block-preds bb))
+                        (let ((i (ir-block-rpo-num pred)))
+                          (when (<= 0 i (1- nblocks))
+                            (setf (svref pending i) t)
+                            (when (>= i bidx) (setf last (max last i)))))))))))))
 
         ;; 3. Build [start, end] interval for every ir-val using flat iv-vec!
         (let* ((iv-vec (make-array nvals :initial-element nil))

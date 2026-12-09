@@ -90,12 +90,10 @@
          (n (length insns))
          (w 0))
     (declare (type fixnum n w))
-    (dotimes (r n)
-      (let ((insn (aref insns r)))
-        (unless (ir-insn-dead-p insn)
-          (unless (= w r)
-            (setf (aref insns w) insn))
-          (setf w (+ w 1)))))
+    (loop for insn across insns for r of-type fixnum from 0 do
+      (unless (ir-insn-dead-p insn)
+        (unless (= w r) (setf (aref insns w) insn))
+        (incf w)))
     (unless (= w n)
       (setf (fill-pointer insns) w))))
 
@@ -2914,14 +2912,18 @@
 
 (defun ir-cancel-box-unbox (fn)
   "Eliminate redundant (unbox (box x)) -> x and (unbox (const ...)) -> const-raw."
-  (let ((changed t))
-    (loop while changed do
-      (setf changed nil)
-      (let ((repl (make-array (ir-func-next-val-id fn) :initial-element nil))
-            (has-repl nil))
+  (declare (optimize (speed 3) (safety 0)))
+  (let ((changed t) (needs-compaction nil) (repl nil))
+    (flet ((substitute-value (insn dst value)
+             (unless repl (setq repl (make-array (ir-func-next-val-id fn) :initial-element nil)))
+             (setf (svref repl (ir-val-id dst)) value
+                   (ir-insn-dead-p insn) t needs-compaction t changed t)))
+      (loop while changed do
+        (setf changed nil repl nil)
         (loop for bb across (ir-func-blocks fn) do
-          (loop for insn across (ir-block-insns bb) do
-            (unless (ir-insn-dead-p insn)
+          (loop for insn across (ir-block-insns bb)
+              if (ir-insn-dead-p insn) do (setf needs-compaction t)
+              else do
               (let ((op (ir-insn-op insn))
                     (dst (ir-insn-dst insn))
                     (args (ir-insn-args insn)))
@@ -2933,13 +2935,11 @@
                                         '(:box-fixnum :box-s64 :box-u64 :box-f64 :box-f32))
                                 (eq (ir-val-rep dst) (ir-val-rep source))
                                 (type-subtypep (ir-val-type source) (ir-val-type dst)))
-                       (setf (svref repl (ir-val-id dst)) source
-                             (ir-insn-dead-p insn) t has-repl t changed t))))
+                       (substitute-value insn dst source))))
                   (:complex-part
                    (let ((def (ir-val-def (first args))))
                      (when (and def (eq (ir-insn-op def) :alloc-complex))
-                       (setf (svref repl (ir-val-id dst)) (nth (ir-insn-aux insn) (ir-insn-args def))
-                             (ir-insn-dead-p insn) t has-repl t changed t))))
+                       (substitute-value insn dst (nth (ir-insn-aux insn) (ir-insn-args def))))))
                   (:fixnump
                    ;; Flow-local declarations may also annotate the shared SSA
                    ;; input. A fixnum box or literal guarantees the tag at its definition.
@@ -2952,23 +2952,20 @@
                   (:unbox-char
                    (let ((def (ir-val-def (first args))))
                      (when (and def (eq (ir-insn-op def) :box-char))
-                       (setf (svref repl (ir-val-id dst)) (first (ir-insn-args def))
-                             (ir-insn-dead-p insn) t has-repl t changed t))))
+                       (substitute-value insn dst (first (ir-insn-args def))))))
                   ((:integer-low-word :unbox-f32)
                    (let ((def (ir-val-def (ir-copy-source (first args)))))
                      (when (and def (if (eq op :integer-low-word)
                                         (member (ir-insn-op def) '(:box-s64 :box-u64 :box-fixnum))
                                         (eq (ir-insn-op def) :box-f32)))
-                       (setf (svref repl (ir-val-id dst)) (first (ir-insn-args def))
-                             (ir-insn-dead-p insn) t has-repl t changed t))))
+                       (substitute-value insn dst (first (ir-insn-args def))))))
                   (:unbox-fixnum
                    (let* ((src (first args)) (def (ir-val-def (ir-copy-source src))))
                      (cond
                        ((and def (or (eq (ir-insn-op def) :box-fixnum)
                                      (and (eq (ir-val-type src) :fixnum)
                                           (member (ir-insn-op def) '(:box-s64 :box-u64)))))
-                        (setf (svref repl (ir-val-id dst)) (first (ir-insn-args def))
-                              (ir-insn-dead-p insn) t has-repl t changed t))
+                        (substitute-value insn dst (first (ir-insn-args def))))
                        ((and (ir-val-const-p src) (integerp (ir-val-const-val src)))
                         (setf (ir-insn-op insn) :const-i64
                               (ir-insn-args insn) nil
@@ -2980,8 +2977,7 @@
                    (let* ((src (first args)) (def (ir-val-def src)))
                      (cond
                        ((and def (not (ir-insn-dead-p def)) (eq (ir-insn-op def) :box-f64))
-                        (setf (svref repl (ir-val-id dst)) (first (ir-insn-args def))
-                              (ir-insn-dead-p insn) t has-repl t changed t))
+                        (substitute-value insn dst (first (ir-insn-args def))))
                        ((and (ir-val-const-p src) (numberp (ir-val-const-val src)))
                         (let ((dv (float (ir-val-const-val src) 1.0d0)))
                           (setf (ir-insn-op insn) :const-f64
@@ -2993,13 +2989,11 @@
                   (:box-fixnum
                    (let* ((src (first args)) (def (ir-val-def src)))
                      (when (and def (not (ir-insn-dead-p def)) (eq (ir-insn-op def) :unbox-fixnum))
-                       (setf (svref repl (ir-val-id dst)) (first (ir-insn-args def))
-                             (ir-insn-dead-p insn) t has-repl t changed t))))
+                       (substitute-value insn dst (first (ir-insn-args def))))))
                   (:box-f64
                    (let* ((src (first args)) (def (ir-val-def src)))
                      (when (and def (not (ir-insn-dead-p def)) (eq (ir-insn-op def) :unbox-f64))
-                       (setf (svref repl (ir-val-id dst)) (first (ir-insn-args def))
-                             (ir-insn-dead-p insn) t has-repl t changed t))))
+                       (substitute-value insn dst (first (ir-insn-args def))))))
                   (:svref
                    (let* ((idx (second args)) (def (and idx (ir-val-def idx))))
                      (when (and def (not (ir-insn-dead-p def)) (eq (ir-insn-op def) :box-fixnum))
@@ -3011,10 +3005,11 @@
                      (when (and def (not (ir-insn-dead-p def)) (eq (ir-insn-op def) :box-fixnum))
                        (setf (ir-insn-op insn) :svset-raw
                              (ir-insn-args insn) (list (first args) (first (ir-insn-args def)) (third args))
-                             changed t)))))))))
-        (when has-repl
-          (ir-apply-replacements fn repl)))))
-  (loop for bb across (ir-func-blocks fn) do (ir-compact-block bb)))
+                             changed t))))))))
+        (when repl
+          (ir-apply-replacements fn repl))))
+    (when needs-compaction
+      (loop for bb across (ir-func-blocks fn) do (ir-compact-block bb)))))
 
 ;;; ============================================================================
 ;;; Pass 6: Constant Folding, Strength Reduction, Compare-Branch Fusion
@@ -4530,7 +4525,6 @@
   (ir-refine-index-operations fn)
   (ir-specialize-ops fn)
   (ir-unbox-phis fn)
-  (ir-cancel-box-unbox fn)
   (ir-dce fn)
   (ir-inline-small-recursion fn)
   (ir-const-fold-and-peephole fn)
