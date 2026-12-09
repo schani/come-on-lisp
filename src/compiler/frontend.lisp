@@ -2022,7 +2022,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
        ;; (%rt-call const-rt-idx arg0 ...)
        (let ((rt-idx (first args)))
          (multiple-value-bind (vs bb) (compile-args-list (cdr args) env)
-           (when (member rt-idx (list +rt-bignum-trunc+ +rt-bignum-quot+))
+           (when (member rt-idx (list +rt-bignum-trunc+ +rt-bignum-quot+ col-abi::+rt-integer-divmod+))
              (dolist (v vs)
                (unless (type-subtypep (ir-val-type v) :integer)
                  (let* ((ok (ir-new-block fn :integer-ok))
@@ -2036,7 +2036,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                         v (emit-const-literal fn err 'integer))
                             :aux 'cl-user::%type-error :rep :tagged :type :top)
                    (setf bb ok)))))
-           (let ((res (ir-emit fn bb :call-c :args vs :aux rt-idx :rep :tagged :type :top)))
+           (let ((res (ir-emit fn bb (if (= rt-idx col-abi::+rt-integer-divmod+) :call-c-divmod :call-c)
+                               :args vs :aux rt-idx :rep :tagged :type :top)))
              (when (= rt-idx +rt-bignum-ash+)
                (let ((ok (ir-new-block fn :shift-ok))
                      (err (ir-new-block fn :shift-overflow)))
@@ -2126,6 +2127,9 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (:%fixnum-integer-length
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :fixnum-length :args vs :type :fixnum) bb)))
+      (:%integer-bit-test
+       (multiple-value-bind (vs bb) (compile-args-list args env)
+         (values t (ir-emit fn bb :integer-bit-test :args vs :type :symbol) bb)))
       (:%fixnum-field
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :fixnum-field :args vs :type :fixnum) bb)))
