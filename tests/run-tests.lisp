@@ -3877,6 +3877,24 @@
       (dolist (i '(0 2048 32768 65535)) (check= (svref v i) (list i)))
       (check= cell '((:young))))))
 
+(deftest isqrt-limb-boundaries
+  (flet ((reference (n)
+           (if (zerop n) 0
+               (loop with x = (ash 1 (ceiling (integer-length n) 2))
+                     for y = (floor (+ x (floor n x)) 2)
+                     while (< y x) do (setf x y)
+                     finally (return x)))))
+    (dolist (bits '(1 31 32 62 63 64 65 99 100 101 126 127 128 129 199 200 201
+                    255 256 257 498 499 500 511 512 513 1000 4031 4032 4033))
+      (let* ((power (ash 1 bits))
+             (root (+ (ash power -1) (logand (floor power 3) (1- (ash power -1)))))
+             (square (* root root)))
+        (dolist (n (list (1- power) power (1+ power) (+ power (floor power 3))
+                         (1- square) square (1+ square)))
+          (check= (isqrt n) (reference n)))))
+    (check= (isqrt 0) 0)
+    (check (handler-case (progn (isqrt (- (ash 1 256))) nil) (type-error () t)))))
+
 (deftest integer-fast-paths
   (let ((small (expt 2 58)) (large (expt 2 100)))
     (dolist (n (list most-negative-fixnum -3 -1 0 1 3 small large (- large)))

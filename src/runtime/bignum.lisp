@@ -1673,21 +1673,11 @@
 
 ;; Copy the high bits starting at bit SKIP and return the normalized length.
 (defsysfun bn-high-bits (dst src bits skip)
-  (let* ((n (lsr (+ (- bits skip) 63) 6))
-         (whole (lsr skip 6))
-         (p (+ src (shl whole 3)))
-         (part (logand skip 63))
-         (available (- (lsr (+ bits 63) 6) whole)))
-    (if (= part 0)
-        (call bn-copy-limbs-asm dst p n)
-        (let ((i 0))
-          (while (u< i n)
-            (let ((word (lsr (u64 p (shl i 3)) part)))
-              (when (u< (+ i 1) available)
-                (setq word (logior word (shl (u64 p (shl (+ i 1) 3)) (- 64 part)))))
-              (set-u64 dst (shl i 3) word))
-            (incf i 1))))
-    n))
+  ;; DST is the full-sized prefix buffer. The shift can leave a zero high limb.
+  (let ((whole (lsr skip 6)))
+    (call bn-rshift-asm dst (+ src (shl whole 3))
+          (- (lsr (+ bits 63) 6) whole) (logand skip 63))
+    (lsr (+ (- bits skip) 63) 6)))
 
 ;; Recursive Newton refinement on an increasingly precise prefix.
 (defsysfun bn-root-approx (out src bits)
