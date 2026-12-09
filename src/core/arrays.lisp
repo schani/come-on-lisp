@@ -1788,14 +1788,20 @@
     (t (%str-cmp-ranges s1 s2 start1 end1 start2 end2 ci-p))))
 
 (defmacro %compare-string-codes (ref fold-case)
-  `(let ((i 0))
+  `(let ((i 0) ,@(when fold-case '((upcases *unicode-low-upcases*))))
      (declare (type fixnum i))
      (tagbody
       lp
         (when (>= i n) (return-from %simple-strings-equal t))
         (let ((a (,ref s1 i)) (b (,ref s2 i)))
           (declare (type fixnum a b))
-          (unless ,(if fold-case '(%case-code-equal a b) '(= a b))
+          (unless ,(if fold-case
+                       '(or (= a b)
+                            (if (and (< a #x600) (< b #x600))
+                                (eq (%svref upcases a) (%svref upcases b))
+                                (= (the fixnum (%case-code-map a 8 upcases))
+                                   (the fixnum (%case-code-map b 8 upcases)))))
+                       '(= a b))
             (return-from %simple-strings-equal nil)))
         (setq i (+ i 1))
         (go lp))))

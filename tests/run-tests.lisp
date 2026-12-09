@@ -1800,6 +1800,8 @@
   (check= (string-upcase "Ωωÿü") "ΩΩŸÜ")
   (check= (string-downcase "ΩωŸÜ") "ωωÿü")
   (check (string-equal "Ωωÿü" "ΩΩŸÜ"))
+  (check (string-equal "ω中𐐨" "Ω中𐐀"))
+  (check (not (string-equal "ω中𐐨" "Ω中Ω")))
   #+col
   (let ((s (make-string 24 :element-type 'base-char :initial-element #\ü)))
     (check (eq s (nstring-upcase s :start 1 :end 23)))
