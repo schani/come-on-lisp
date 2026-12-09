@@ -64,7 +64,7 @@
                           (jit-template-bindings plan))))
       (labels ((match (pattern x)
                  (cond ((atom pattern) (eq pattern x))
-                       ((and (eq (car pattern) 'cl-user::%svref)
+                       ((and (eq (car pattern) 'cl-user::%svref) (consp (cdr pattern))
                              (equal (second pattern) '(load-time-value :jit-literals)))
                         (when (jit-template-literal-p x)
                           (push (if (consp x) (second x) x) literals)
