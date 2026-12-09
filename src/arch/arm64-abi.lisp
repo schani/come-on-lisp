@@ -351,3 +351,4 @@
 (defconstant +rt-integer-multiply-add+ 465)
 (defconstant +rt-position-eq+ 494)
 (defconstant +rt-sha256-blocks+ 495)
+(defconstant +rt-alloc-filled-halfword+ 496)

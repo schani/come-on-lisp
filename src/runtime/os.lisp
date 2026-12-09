@@ -1878,6 +1878,18 @@
     (got-call "_memset" (+ p 8) (lsr byte 1) n)
     (logior p +tag-other+)))
 
+(defsysfun rt-alloc-filled-halfword (th length value wt)
+  (let* ((n (lsr length 1))
+         (p (call col-alloc-raw th (+ 8 length)))
+         (word (* (logand (asr value 1) #xffff) #x1000100010001)))
+    (set-u64 p 0 (logior (shl n 12) (shl wt 3) +tag-header+))
+    ;; Allocation is word-aligned, including the last partial word.
+    (let ((i 0))
+      (while (u< i length)
+        (set-u64 p (+ 8 i) word)
+        (incf i 8)))
+    (logior p +tag-other+)))
+
 (defsysfun rt-vector-to-string (th vec)
   (let* ((n (lsr (u64 (logand vec +untag-mask+) 0) 12))
          (rp (u64 th +th-c-root-ptr+)))
@@ -2669,6 +2681,7 @@
     (set-u64 rt (* 8 368) (func-addr rt-position-bits))
     (set-u64 rt (* 8 369) (func-addr rt-copy-vector-range))
     (set-u64 rt (* 8 370) (func-addr rt-nreverse-vector-range))
+    (set-u64 rt (* 8 col-abi::+rt-alloc-filled-halfword+) (func-addr rt-alloc-filled-halfword))
     (set-u64 rt (* 8 371) (func-addr rt-alloc-filled-u8))
     (set-u64 rt (* 8 372) (func-addr rt-vector-to-string))
     (set-u64 rt (* 8 373) (func-addr rt-bit-vector-ascii))
