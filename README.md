@@ -12,13 +12,13 @@ A self-hosting Common Lisp for macOS on Apple Silicon (ARM64), written entirely 
 
 | Suite | Result |
 |---|---|
-| [ansi-test](https://gitlab.common-lisp.net/ansi-test/ansi-test) | 21,939 / 21,943 (99.98%)¹ |
+| [ansi-test](https://gitlab.common-lisp.net/ansi-test/ansi-test) | 21,931 / 21,935 (99.98%)¹ |
 | SACLA conformance tests | 9,994 / 9,994 |
 | CLISP test suite (portable parts) | 8,443 / 8,443 |
 | [mop-features](https://codeberg.org/pcostanza/mop-features) | 247 / 247 |
 | Test suites of 18 Quicklisp libraries² | 246 passed, 0 failed, 10 skipped³ |
 
-¹ The 4 failures are `LOOP.1.40`–`43`. They assume a particular value of the loop variable after `LOOP` terminates. COL follows the portable suites, which assume a different value.
+¹ The 4 failures are `LOOP.1.40`–`43`. They assume a particular value of the loop variable after `LOOP` terminates. COL follows the portable suites, which assume a different value. As for SBCL, the 8 tests that assume trapped floating-point underflow are disabled.
 ² alexandria, cl-ppcre, babel, flexi-streams, split-sequence, anaphora, nibbles, ieee-floats, esrap, parse-float, bordeaux-threads, cl-unicode, iterate, pathname-utils, cl-change-case, swap-bytes, fiveam, global-vars.
 ³ The skipped tests are Windows-specific.
 
@@ -28,11 +28,13 @@ Each figure is the geometric mean of COL's speed relative to SBCL, so 100% means
 
 | Suite | Benchmarks | COL speed vs. SBCL | Slowest benchmark |
 |---|---:|---:|---:|
-| `make bench` (classic programs) | 13 | 150% | 101% (quicksort) |
-| `benchmarks/cl-bench.lisp` (Gabriel benchmarks) | 14 | 152% | 109% (puzzle) |
-| `benchmarks/shootout.lisp` | 9 | 149% | 101% (mandelbrot) |
+| `make bench` (classic programs) | 13 | 154% | 101% (mandelbrot) |
+| `benchmarks/cl-bench.lisp` (Gabriel benchmarks) | 14 | 157% | 110% (puzzle) |
+| `benchmarks/shootout.lisp` | 9 | 147% | 102% (fannkuch-redux) |
 | `benchmarks/bench-selfcompile.lisp` (total) | 1 | 132% | |
-| `benchmarks/adversarial.lisp` | 29 | 183% | 92% (apply-list) |
+| `benchmarks/maxima/`: compiling Maxima 5.50.0 | 1 | 417% | |
+| `benchmarks/maxima/`: Maxima test suite (15,551 tests) | 1 | 106% | |
+| `benchmarks/adversarial.lisp` | 29 | 187% | 94% (apply-list) |
 | `benchmarks/adversarial-rounds/` (rounds 1–6) | 1175 | 194–234% | 80%⁴ |
 
 ⁴ Excluding `seq/subseq-concatenate-100k` and `str/string-upcase-100k`, where SBCL skips most of the measured work.
