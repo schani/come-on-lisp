@@ -820,7 +820,7 @@
         (return-from %directory-match-leaf acc))))
   (let ((entries (%readdir-entries (if (zerop (length dir-ns)) "." dir-ns))))
     (dolist (ent entries acc)
-      (let ((ep (pathname ent)))
+      (let ((ep (%physical-pathname ent (length ent))))
         (when (and (values (%wild-comp-match (pathname-name ep) want-name))
                    (if (null want-type) (null (pathname-type ep))
                        (values (%wild-comp-match (pathname-type ep) want-type))))

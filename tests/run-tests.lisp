@@ -7524,6 +7524,14 @@ ab!" out :start 1 :end 6)
                 (check= (get nil key :missing) :missing))
       (setf (symbol-plist nil) old))))
 
+(deftest directory-physical-leaf
+  (let* ((*logical-pathname-translations* (make-hash-table :test 'equalp))
+         (file (format nil "/tmp/COLLEAF:~D.txt" (col::getpid))))
+    (setf (logical-pathname-translations "COLLEAF") nil)
+    (with-open-file (s file :direction :output :if-exists :error))
+    (unwind-protect (check= (directory file) (list (truename file)))
+      (delete-file file))))
+
 (deftest explicit-current-directory
   (check= (first (pathname-directory "./")) :relative)
   (check (probe-file (merge-pathnames "Makefile" (pathname "./")))))
