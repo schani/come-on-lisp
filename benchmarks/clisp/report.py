@@ -102,11 +102,14 @@ def report(dirs, ref, suites, before=()):
             other, col = (min(run.values()) for run in pair)
             ratio = other / col
             ratios.append(ratio)
-            old = baseline.get((suite, name, "old")) or baseline.get((suite, name, "col"), {})
-            if len(old) == 2 and min(old.values()) > 0:
-                old_ratio = other / min(old.values())
-                if old_ratio < 0.80:
-                    crossings.append((suite, name, old_ratio, ratio))
+            initial = baseline.get((suite, name, "col"), {})
+            control = baseline.get((suite, name, "old"), {})
+            initial_ref = baseline.get((suite, name, ref), {})
+            first = min(initial_ref.values()) if len(initial_ref) == 2 else other
+            initial_ratio = first / min(initial.values()) if len(initial) == 2 and min(initial.values()) > 0 else None
+            control_ratio = other / min(control.values()) if len(control) == 2 and min(control.values()) > 0 else None
+            if any(r is not None and r < 0.80 for r in (initial_ratio, control_ratio)):
+                crossings.append((suite, name, initial_ratio, control_ratio, ratio))
             if ratio < 1.05:
                 slow.append((suite, name, other, col, ratio))
         gm = f"{geometric_mean(ratios):.2f}×" if ratios else "—"
@@ -115,9 +118,10 @@ def report(dirs, ref, suites, before=()):
     for suite, name, other, col, ratio in sorted(slow, key=lambda row: row[-1]):
         print(f"| {suite} | `{name}` | {other:.3f} | {col:.3f} | {ratio:.3f}× |")
     if before:
-        print("\n| Suite | Initially below 0.80× | Before | After |\n|---|---|---:|---:|")
-        for suite, name, old, new in sorted(crossings, key=lambda row: row[2]):
-            print(f"| {suite} | `{name}` | {old:.3f}× | {new:.3f}× |")
+        print("\n| Suite | Initially below 0.80× | Initial | Paired before | After |\n|---|---|---:|---:|---:|")
+        for suite, name, initial, control, new in sorted(crossings, key=lambda row: (row[0], row[1])):
+            values = [f"{r:.3f}×" if r is not None else "—" for r in (initial, control, new)]
+            print(f"| {suite} | `{name}` | " + " | ".join(values) + " |")
     for heading, rows in [("N/A", excluded), ("Incomplete", incomplete)]:
         if rows:
             print(f"\n{heading} ({len(rows)})\n")
