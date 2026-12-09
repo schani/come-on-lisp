@@ -357,5 +357,6 @@
 (defconstant +rt-get2+ 506)
 (defconstant +rt-memq+ 507)
 (defconstant +rt-equal-list+ 508)
+(defconstant +rt-ceiling-shift+ 509)
 (defconstant +rt-sha256-blocks+ 495)
 (defconstant +rt-alloc-filled-halfword+ 496)

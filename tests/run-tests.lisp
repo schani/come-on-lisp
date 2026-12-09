@@ -7792,6 +7792,159 @@ ab!" out :start 1 :end 6)
       (let ((x (+ a 7)))
         (check (= (* x x) (+ (ash 1 (* n 2)) (* 14 a) 49)))))))
 
+(deftest redefined-named-call-entries
+  (let* ((name (gensym "TARGET"))
+         (one (compile nil `(lambda (x) (,name x))))
+         (two (compile nil `(lambda (x y) (multiple-value-list (,name x y)))))
+         (indirect (compile nil '(lambda (fn x) (funcall fn x)))))
+    (unwind-protect
+         (progn
+           (setf (symbol-function name) (lambda (x) (values x :one)))
+           (check= (multiple-value-list (funcall one 7)) '(7 :one))
+           (check (handler-case (progn (funcall two 1 2) nil) (program-error () t)))
+           (let ((tag (list :two)))
+             (setf (symbol-function name) (lambda (x y) (values x tag y)))
+             (check= (funcall two 1 2) (list 1 tag 2))
+             (check (handler-case (progn (funcall one 1) nil) (program-error () t)))
+             (check (handler-case (progn (funcall indirect name 1) nil) (program-error () t))))
+           (setf (symbol-function name) (lambda (x &optional (y x yp)) (values x y yp)))
+           (check= (multiple-value-list (funcall indirect name 3)) '(3 3 nil))
+           (check= (funcall two 3 nil) '(3 nil t))
+           (setf (symbol-function name) (lambda (&rest args) (values-list args)))
+           (check= (funcall two :a :b) '(:a :b))
+           (setf (symbol-function name) (lambda (&key (k 7 supplied)) (values k supplied)))
+           (check= (funcall two :k nil) '(nil t))
+           (check (handler-case (progn (funcall one :k) nil) (program-error () t)))
+           (check (handler-case (progn (funcall two :unknown t) nil) (program-error () t)))
+           (fmakunbound name)
+           (check (handler-case (progn (funcall one 1) nil)
+                    (undefined-function (c) (eq name (cell-error-name c)))))
+           (check (handler-case (progn (funcall two 1 2) nil)
+                    (undefined-function (c) (eq name (cell-error-name c))))))
+      (fmakunbound name))))
+
+(deftest distant-undefined-function-handler
+  (let* ((name (gensym))
+         (fn (compile nil `(lambda (x)
+                             ,@(loop repeat 850 collect `(,name x))
+                             (lambda () x)))))
+    (unwind-protect
+         (progn
+           (setf (symbol-function name) #'identity)
+           (check= (funcall (funcall fn 7)) 7)
+           (fmakunbound name)
+           (check (handler-case (progn (funcall fn 7) nil)
+                    (undefined-function (c) (eq name (cell-error-name c))))))
+      (fmakunbound name))))
+
+(deftest saved-variable-argument-roots
+  (let ((collect (compile nil '(lambda (&rest args &key (fallback (progn (col:gc) :absent))
+                                             &allow-other-keys)
+                                (values args fallback)))))
+    (dolist (count '(0 1 2 3 4 8))
+      (let ((args (loop for i below count append (list :x (list i)))))
+        (multiple-value-bind (received fallback) (apply collect args)
+          (check= received args)
+          (check= fallback :absent))))
+    (check= (nth-value 1 (funcall collect :fallback 1 :fallback 2)) 1)))
+
+(deftest binary-list-concatenation
+  (dolist (fn (list #'append #'nconc))
+    (let ((tail (list :tail)))
+      (check (null (funcall fn)))
+      (check (eq tail (funcall fn tail)))
+      (check (eq tail (funcall fn nil tail)))
+      (check (eq tail (cddr (funcall fn (list 1) nil (list 2) tail))))))
+  (let* ((head (list 1 2)) (copy (append head :end)))
+    (check= copy '(1 2 . :end))
+    (check= head '(1 2))
+    (check (not (eq (cdr head) (cdr copy)))))
+  (let ((head (list* 1 2 :old)))
+    (check (eq head (nconc head :new)))
+    (check= head '(1 2 . :new))))
+
+(deftest ceiling-power-of-two-shifts
+  (let ((shift (compile nil '(lambda (x k) (- (ash (- x) k))))))
+    (dolist (bits '(0 62 64 127 128 198 2048))
+      (dolist (delta '(-1 0 1))
+        (dolist (sign '(-1 1))
+          (let ((x (* sign (+ (ash 1 bits) delta))))
+            (dolist (k '(1 0 -1 -6 -63 -64 -65 -128 -2049))
+              (check= (funcall shift x k)
+                      (if (minusp k) (ceiling x (ash 1 (- k))) (ash x k))))))))
+    (check (handler-case (progn (funcall shift 3/2 -1) nil) (type-error () t))))
+  (let* ((seen nil)
+         (f (lambda (x) (- (ash (- x) (progn (push :count seen) -3))))))
+    (check (handler-case (progn (funcall f :bad) nil) (error () t)))
+    (check (null seen))
+    (check (handler-case (progn (funcall f 1/2) nil) (type-error () t)))
+    (check= seen '(:count))))
+
+(deftest list-call-fast-paths
+  (let ((items (list nil :b :c :d :e :f :g)) (sym (gensym)))
+    (loop for tail on items do
+      (check (eq (member (car tail) items :test #'eq) tail)))
+    (check (null (member :absent items :test #'eq)))
+    (check (handler-case (progn (member :absent (list* :a :b :dot) :test #'eq) nil)
+             (type-error () t)))
+    (setf (symbol-plist sym) (list :first nil :second 2 :third 3))
+    (check (null (get sym :first)))
+    (check= (get sym :third) 3)
+    (check (null (get sym :absent)))
+    (check (equal (list* (copy-seq "ab") 1 :tail) (list* (copy-seq "ab") 1 :tail)))
+    (check (not (equal (cons 1 :a) (cons 1 :b))))
+    (check (not (equal (list 1) nil)))
+    (check (not (equal (list 1) (vector 1))))))
+
+(deftest guarded-fixnum-entry
+  (dolist (op '(< <= > >= = /=))
+    (let ((fn (compile nil `(lambda (x y)
+                              (declare (type fixnum x y) (optimize (speed 3) (safety 0)))
+                              (if (,op x y) y (list x y))))))
+      (dolist (x (list most-negative-fixnum -1 0 1 most-positive-fixnum))
+        (dolist (y '(-1 0 1))
+          (check= (multiple-value-list (funcall fn x y))
+                  (list (if (funcall op x y) y (list x y)))))))))
+
+(deftest guarded-return-value-count
+  (flet ((probe (x)
+           (declare (type fixnum x))
+           (if (< x 2) x (values x :large))))
+    (check= (multiple-value-list (probe 1)) '(1))
+    (check= (multiple-value-list (probe 2)) '(2 :large))))
+
+(deftest leaf-accessor-cold-path
+  (let ((fn (compile nil '(lambda (x) (if x (car x) :empty)))))
+    (check= (funcall fn nil) :empty)
+    (check= (funcall fn (list 9)) 9)
+    (check (handler-case (progn (funcall fn :bad) nil)
+             (type-error (c) (col:gc) (eq :bad (type-error-datum c)))))))
+
+#+col
+(deftest nursery-live-references
+  (let ((roots (make-array 256 :initial-element nil)) (sink (vector nil)))
+    (col:gc)
+    (dotimes (pass 3)
+      (dotimes (i (length roots))
+        (setf (aref roots i) (cons pass (aref roots i))))
+      (let ((epoch (%gc-count)) (size (if (oddp pass) (+ (ash 1 22) 17) 8192)))
+        (loop while (= epoch (%gc-count)) do
+          (let ((bytes (make-array size :element-type '(unsigned-byte 8))))
+            (setf (aref bytes (1- size)) pass (svref sink 0) bytes)))
+        (check= (aref (svref sink 0) (1- size)) pass)))
+    (col:gc)
+    (dotimes (i (length roots))
+      (check= (aref roots i) '(2 1 0)))))
+
+(deftest decimal-symbol-counters
+  (let ((*gensym-counter* 99))
+    (check= (symbol-name (gensym "tmp")) "tmp99")
+    (check= (symbol-name (gensym "λ")) "λ100")
+    (check= (symbol-name (gensym 0)) "G0")
+    (check= *gensym-counter* 101))
+  (dolist (n (list most-positive-fixnum (1+ most-positive-fixnum) (ash 1 100)))
+    (check= (symbol-name (gensym n)) (format nil "G~D" n))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

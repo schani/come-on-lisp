@@ -98,7 +98,7 @@
   (declare (optimize (speed 3) (safety 0)))
   (push (make-asm-fixup (asm-pos buf) kind label) (asm-buf-fixups buf)))
 
-(defun asm-finalize (buf)
+(defun asm-finalize (buf &optional retry-far-tbz)
   "Resolve all label fixups and return a simple (unsigned-byte 8) byte vector."
   (declare (optimize (speed 3) (safety 0)))
   (let ((words (asm-buf-words buf))
@@ -132,6 +132,7 @@
              (let ((imm14 (ash delta -2)))
                (declare (type fixnum imm14))
                (unless (<= (- (ash 1 13)) imm14 (1- (ash 1 13)))
+                 (when retry-far-tbz (return-from asm-finalize nil))
                  (error "ARM64 asm: TBZ/TBNZ target out of range: ~D" delta))
                (setf (aref words idx) (logior insn (ash (logand imm14 #x3FFF) 5)))))
             (:adr

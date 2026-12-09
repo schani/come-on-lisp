@@ -373,35 +373,38 @@
              (setq cur (cdr cur)))
            (go lp)))))
 
-(defun append (&rest lists)
-  (cond
-    ((null lists) nil)
-    ((null (cdr lists)) (car lists))
-    ((null (cddr lists)) (%append2 (car lists) (cadr lists)))
-    (t
-     (let ((head (cons nil nil)))
-       (let ((tail head)
-             (ls lists))
-         (tagbody
-          outer
-            (when (null (cdr ls))
-              (rplacd tail (car ls))
-              (return-from append (cdr head)))
-            (let ((cur (car ls)))
-              (tagbody
-               inner
-                 (when (null cur) (go next))
-                 (let ((nc (cons (car cur) nil)))
-                   (rplacd tail nc)
-                   (setq tail nc)
-                   (setq cur (cdr cur)))
-                 (go inner)))
-          next
-            (setq ls (cdr ls))
-            (go outer)))))))
+(defun %append-many (lists)
+  (let ((head (cons nil nil)))
+    (let ((tail head)
+          (ls lists))
+      (tagbody
+       outer
+         (when (null (cdr ls))
+           (rplacd tail (car ls))
+           (return-from %append-many (cdr head)))
+         (let ((cur (car ls)))
+           (tagbody
+            inner
+              (when (null cur) (go next))
+              (let ((nc (cons (car cur) nil)))
+                (rplacd tail nc)
+                (setq tail nc)
+                (setq cur (cdr cur)))
+              (go inner)))
+       next
+         (setq ls (cdr ls))
+         (go outer)))))
 
-(defun nconc (&rest lists)
-  (%nconc-list lists))
+(defun append (&optional a (b nil supplied-p) &rest more)
+  (cond (more (%append-many (cons a (cons b more))))
+        (supplied-p (%append2 a b))
+        (t a)))
+
+(defun nconc (&optional a (b nil supplied-p) &rest more)
+  (cond (more (%nconc-list (cons a (cons b more))))
+        ((not supplied-p) a)
+        ((null a) b)
+        (t (rplacd (last a) b) a)))
 
 (defun %nconc-list (lists)
   (let ((head nil)

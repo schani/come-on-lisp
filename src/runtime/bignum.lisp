@@ -2304,6 +2304,20 @@
              (incf len 1))))
        len))))
 
+(defsysfun rt-ceiling-shift (th value count)
+  ;; Ceiling division of a bignum by 2^(-count). Round its magnitude up
+  ;; exactly when the original integer was positive and bits were discarded.
+  (let* ((obj (- value +tag-other+)) (hdr (u64 obj 0))
+         (neg (lsr hdr 63)) (n (lsr (logand hdr (lognot +bignum-sign-bit+)) 12))
+         (shift (asr count 1)) (bits (- 0 shift)) (words (lsr bits 6))
+         (dst (u64 th +th-alloc-ptr+)))
+    (when (u>= words n) (return (if neg 0 2)))
+    (when (u> (+ dst (+ 24 (shl (- n words) 3))) (u64 th +th-alloc-end+))
+      (return (u64 th +th-nil+)))
+    (let ((len (call shift-magnitude (+ dst 8) (+ obj 8) n shift
+                     (logxor neg 1) words (logand bits 63))))
+      (call finish-nursery-magnitude th dst len neg))))
+
 (defsysfun shift-in-scratch (th src n shift neg words bits capacity)
   (stack-buf local 4096
     (let* ((out (if (u<= capacity 512) local (got-call "_malloc" (shl capacity 3))))
