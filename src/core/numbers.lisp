@@ -402,6 +402,18 @@
      (<= #x31000000 (the fixnum hi) #x4eefffff)))
 
 (defun %divide-complex-float (ar ai br bi)
+  ;; Smith's ratio formula avoids rounding both normalized components
+  ;; and their squared norm when dividing a real by a complex float.
+  (when (and (zerop ai) (double-float-p ar) (double-float-p br)
+             (%bounded-complex-component-p ar) (%bounded-complex-component-p br)
+             (%bounded-complex-component-p bi))
+    (locally (declare (double-float ar br bi))
+      (return-from %divide-complex-float
+        (if (< (abs br) (abs bi))
+            (let* ((r (/ br bi)) (d (+ bi (* br r))))
+              (values (/ (* ar r) d) (/ (- ar) d)))
+            (let* ((r (/ bi br)) (d (+ br (* bi r))))
+              (values (/ ar d) (/ (* (- ar) r) d)))))))
   ;; These exponent bounds keep the products, sums and nonzero differences
   ;; normal. Compiled divisions of bounded complexes use the same formula.
   (when (and (double-float-p ar) (double-float-p br)

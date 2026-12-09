@@ -7537,6 +7537,15 @@ ab!" out :start 1 :end 6)
   (check (eql (float-sign (expt -1d-200 3)) -1d0))
   (check (eql (expt 2d0 -1074d0) least-positive-double-float)))
 
+(deftest real-over-complex-precision
+  (dolist (re '(0.62d0 2.16d0))
+    (let* ((im (if (< re 1) 2.16d0 0.62d0))
+           (exact (/ (complex (rational re) (rational im))))
+           (q (/ 1d0 (complex re im))))
+      (if (< re im)
+          (check (eql (realpart q) (float (realpart exact) 1d0)))
+          (check (eql (imagpart q) (float (imagpart exact) 1d0)))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
