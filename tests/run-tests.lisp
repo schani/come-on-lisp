@@ -2955,6 +2955,24 @@
                (check= (char target 0) #\-))))
       (when (probe-file tmp) (delete-file tmp)))))
 
+(deftest buffered-utf8-line-boundaries
+  (let* ((path "/tmp/col-test-line-boundaries")
+         (lines (loop for n from 0 to 9
+                      append (loop for prefix in '("é" "Ā" "日本" "🙂")
+                                   collect (concatenate 'string prefix
+                                             (make-string n :initial-element #\Return)))))
+         (long (make-string 17001 :initial-element #\日)))
+    (unwind-protect
+         (progn
+           (with-open-file (out path :direction :output :if-exists :supersede :external-format :utf-8)
+             (dolist (line lines) (write-line line out))
+             (write-string long out))
+           (with-open-file (in path :external-format :utf-8)
+             (dolist (line lines) (check= (multiple-value-list (read-line in)) (list line nil)))
+             (check= (multiple-value-list (read-line in)) (list long t))
+             (check= (multiple-value-list (read-line in nil :end)) '(:end t))))
+      (delete-file path))))
+
 (deftest buffered-utf8-malformed-fallback
   (let ((tmp "/tmp/col-test-utf8-malformed"))
     (unwind-protect

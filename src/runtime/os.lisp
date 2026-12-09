@@ -943,16 +943,17 @@
     (emit-sub-shifted buf 0 5 2 0 1)
     (emit-ret buf)))
 
-(defun emit-utf8-decode (buf wide line)
+(defsysasm rt-decode-utf8-base (buf ctx)
+  (declare (ignore ctx))
   (let ((loop (asm-make-label buf))
         (multibyte (asm-make-label buf)) (store (asm-make-label buf))
         (two (asm-make-label buf)) (three (asm-make-label buf)) (four (asm-make-label buf))
         (done (asm-make-label buf)))
     ;; Arguments: destination, character index, source, byte index, and
     ;; (byte limit << 16) | character capacity. Result: (bytes << 16) |
-    ;; characters, with bit 15 marking a wide line.
+    ;; characters.
     (emit-sub-imm buf 1 1 3)
-    (emit-add-shifted buf 1 1 2 (if wide 0 2) 1)
+    (emit-add-shifted buf 1 1 2 2 1)
     (emit-sub-imm buf 3 3 3)
     (emit-lsr-imm buf 6 5 17)
     (emit-add-reg buf 6 3 6)
@@ -960,22 +961,16 @@
     (emit-ubfm buf 5 5 1 16)
     (emit-mov-reg buf 7 3)
     (emit-mov-reg buf 4 5)
-    (when line (emit-movz buf 11 0 0))
     (emit-cbz buf 5 done)
     (asm-bind-label buf loop)
     (emit-cmp-reg buf 3 6)
     (emit-b-cond buf +cc-hs+ done)
     (emit-ldrb-imm buf 8 3 0)
     (emit-tbnz buf 8 7 multibyte)
-    (when line
-      (emit-cmp-imm buf 8 10)
-      (emit-b-cond buf +cc-eq+ done)
-      (emit-cmp-imm buf 8 13)
-      (emit-b-cond buf +cc-eq+ done))
     (emit-add-imm buf 3 3 1)
     (asm-bind-label buf store)
-    (if wide (emit-str-w-imm buf 8 1 0) (emit-strb-imm buf 8 1 0))
-    (emit-add-imm buf 1 1 (if wide 4 1))
+    (emit-strb-imm buf 8 1 0)
+    (emit-add-imm buf 1 1 1)
     (emit-subs-imm buf 5 5 1)
     (emit-b-cond buf +cc-ne+ loop)
     (emit-b buf done)
@@ -987,30 +982,18 @@
     (col-asm::emit-utf8-multibyte buf 8 9 10 done two three four)
     (loop for width from 2 to 4 for label in (list two three four)
           do (asm-bind-label buf label)
-             (unless wide
-               (emit-cmp-imm buf 8 256)
-               (emit-b-cond buf +cc-hs+ done))
-             (when line
-               (emit-cmp-imm buf 8 13)
-               (emit-b-cond buf +cc-eq+ done)
-               (emit-orr-reg buf 11 11 8))
+             (emit-cmp-imm buf 8 256)
+             (emit-b-cond buf +cc-hs+ done)
              (emit-add-imm buf 3 3 width)
              (emit-b buf store))
     (asm-bind-label buf done)
     (emit-sub-reg buf 5 4 5)
-    (when line
-      (emit-tst-imm buf 11 #xffffffffffffff00)
-      (let ((base (asm-make-label buf)))
-        (emit-b-cond buf +cc-eq+ base)
-        (emit-orr-imm buf 5 5 #x8000)
-        (asm-bind-label buf base)))
     (emit-sub-reg buf 3 3 7)
     (emit-add-shifted buf 0 5 3 0 16)
     (emit-lsl-imm buf 0 0 1)
     (emit-ret buf)))
 
-(defsysasm rt-decode-utf8-wide (buf ctx)
-  (declare (ignore ctx))
+(defun emit-wide-utf8-decode (buf line)
   (let ((setup (asm-make-label buf)) (loop (asm-make-label buf))
         (store (asm-make-label buf)) (ascii-four (asm-make-label buf))
         (multibyte (asm-make-label buf)) (longer (asm-make-label buf))
@@ -1027,6 +1010,9 @@
     (emit-add-shifted buf 5 1 5 0 2)
     (emit-mov-reg buf 2 1)
     (emit-mov-reg buf 7 3)
+    (when line
+      (emit-movz buf 15 0 0)
+      (emit-mov-imm buf 16 #x0b0b0b0b))
     (emit-mov-imm buf 14 #xc0c000c0c000)
     (asm-bind-label buf setup)
     ;; An input byte consumes at most one output slot.
@@ -1040,9 +1026,18 @@
     (asm-bind-label buf loop)
     (emit-ldr-imm buf 8 3 0)
     (emit-tbnz buf 8 7 multibyte)
-    (asm-emit32 buf #x7201c11f) ; tst w8, #0x80808080
+    (if line
+        (progn
+          ;; Four bytes in [11,127] are ASCII and cannot contain a newline.
+          (emit-sub-reg buf 9 8 16)
+          (emit-orr-reg buf 9 9 8)
+          (asm-emit32 buf #x7201c13f)) ; tst w9, #0x80808080
+        (asm-emit32 buf #x7201c11f)) ; tst w8, #0x80808080
     (emit-b-cond buf +cc-eq+ ascii-four)
     (emit-and-imm buf 8 8 255)
+    (when line
+      (emit-cmp-imm buf 8 10)
+      (emit-b-cond buf +cc-eq+ done))
     (emit-add-imm buf 3 3 1)
     (asm-bind-label buf store)
     (asm-emit32 buf #xb8004428) ; str w8, [x1], #4
@@ -1069,9 +1064,12 @@
     (emit-ubfm buf 9 8 8 13)
     (emit-and-imm buf 8 8 31)
     (emit-add-shifted buf 8 9 8 0 6)
-    (emit-cmp-imm buf 8 128)
-    (emit-b-cond buf +cc-lo+ done)
-    (emit-tbnz buf 12 7 two-only)
+    (when line
+      (emit-orr-reg buf 15 15 8)
+      (emit-sub-imm buf 9 12 11)
+      (emit-cmp-imm buf 9 117)
+      (emit-b-cond buf +cc-hs+ two-only))
+    (unless line (emit-tbnz buf 12 7 two-only))
     (asm-emit32 buf #x28813028) ; stp w8, w12, [x1], #8
     (emit-add-imm buf 3 3 3)
     (emit-cmp-reg buf 3 13)
@@ -1102,35 +1100,48 @@
     (emit-add-shifted buf 10 10 8 0 12)
     (col-asm::emit-check-utf8-three buf 9 11 done)
     (col-asm::emit-check-utf8-three buf 10 11 done)
+    (when line (emit-orr-imm buf 15 15 #x100))
     (asm-emit32 buf #x28812829) ; stp w9, w10, [x1], #8
     (emit-add-imm buf 3 3 6)
     (emit-b buf next)
     (asm-bind-label buf long-single)
     (col-asm::emit-utf8-multibyte buf 8 9 10 done done three four)
     (asm-bind-label buf three)
+    (when line (emit-orr-imm buf 15 15 #x100))
     (emit-add-imm buf 3 3 3)
-    (emit-tbnz buf 12 7 store)
+    (when line
+      (emit-sub-imm buf 9 12 11)
+      (emit-cmp-imm buf 9 117)
+      (emit-b-cond buf +cc-hs+ store))
+    (unless line (emit-tbnz buf 12 7 store))
     (asm-emit32 buf #x28813028) ; stp w8, w12, [x1], #8
     (emit-add-imm buf 3 3 1)
     (emit-b buf next)
     (asm-bind-label buf four)
+    (when line (emit-orr-imm buf 15 15 #x100))
     (emit-add-imm buf 3 3 4)
     (emit-b buf store)
     (asm-bind-label buf done)
     (emit-sub-reg buf 1 1 2)
     (emit-sub-reg buf 3 3 7)
     (emit-lsr-imm buf 1 1 2)
+    (when line
+      (let ((base (asm-make-label buf)))
+        (emit-tst-imm buf 15 #xffffffffffffff00)
+        (emit-b-cond buf +cc-eq+ base)
+        (emit-orr-imm buf 1 1 #x8000)
+        (asm-bind-label buf base)))
     (emit-add-shifted buf 0 1 3 0 16)
     (emit-lsl-imm buf 0 0 1)
     (emit-ret buf)))
 
-(defsysasm rt-decode-utf8-base (buf ctx)
+(defsysasm rt-decode-utf8-wide (buf ctx)
   (declare (ignore ctx))
-  (emit-utf8-decode buf nil nil))
+  (emit-wide-utf8-decode buf nil))
 
 (defsysasm rt-decode-utf8-line (buf ctx)
   (declare (ignore ctx))
-  (emit-utf8-decode buf t t))
+  (emit-wide-utf8-decode buf t))
 
 (defsysasm rt-encode-utf8 (buf ctx)
   (declare (ignore ctx))
