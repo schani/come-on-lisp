@@ -2071,23 +2071,64 @@
           (got-call "_memset_pattern8" (+ p 8) pattern length)))
     (logior p +tag-other+)))
 
+(defsysasm unbox-character-vector (buf ctx)
+  ;; x0 = UTF-32 destination, x1 = tagged elements, x2 = count remaining.
+  ;; On a bad tag, return the number of elements from that position onward.
+  (declare (ignore ctx))
+  (let ((batch (asm-make-label buf)) (tail (asm-make-label buf))
+        (scalar (asm-make-label buf)) (done (asm-make-label buf)))
+    (emit-cmp-imm buf 2 8)
+    (emit-b-cond buf +cc-lo+ tail)
+    (emit-movz buf 9 +subtag-char+)
+    (asm-emit32 buf #x4e040d26) ; dup v6.4s, w9
+    (asm-bind-label buf batch)
+    (asm-emit32 buf #xad400420) ; ldp q0, q1, [x1]
+    (asm-emit32 buf #xad410c22) ; ldp q2, q3, [x1, #32]
+    (asm-emit32 buf #x4e811800) ; uzp1 v0.4s, v0.4s, v1.4s
+    (asm-emit32 buf #x4e831842) ; uzp1 v2.4s, v2.4s, v3.4s
+    (asm-emit32 buf #x6e261c04) ; eor v4.16b, v0.16b, v6.16b
+    (asm-emit32 buf #x6e261c45) ; eor v5.16b, v2.16b, v6.16b
+    (asm-emit32 buf #x4ea51c84) ; orr v4.16b, v4.16b, v5.16b
+    (asm-emit32 buf #x4f385484) ; shl v4.4s, v4.4s, #24
+    (asm-emit32 buf #x6eb0a884) ; umaxv s4, v4.4s
+    (emit-fmov-s-to-w buf 9 4)
+    (emit-cbnz buf 9 scalar)
+    (asm-emit32 buf #x6f380400) ; ushr v0.4s, v0.4s, #8
+    (asm-emit32 buf #x6f380442) ; ushr v2.4s, v2.4s, #8
+    (asm-emit32 buf #xad000800) ; stp q0, q2, [x0]
+    (emit-add-imm buf 0 0 32)
+    (emit-add-imm buf 1 1 64)
+    (emit-sub-imm buf 2 2 8)
+    (emit-cmp-imm buf 2 8)
+    (emit-b-cond buf +cc-hs+ batch)
+    (asm-bind-label buf tail)
+    (emit-cbz buf 2 done)
+    (asm-bind-label buf scalar)
+    (emit-ldr-imm buf 4 1 0)
+    (emit-and-imm buf 5 4 #xff)
+    (emit-cmp-imm buf 5 +subtag-char+)
+    (emit-b-cond buf +cc-ne+ done)
+    (emit-lsr-imm buf 4 4 8)
+    (emit-str-w-imm buf 4 0 0)
+    (emit-add-imm buf 0 0 4)
+    (emit-add-imm buf 1 1 8)
+    (emit-subs-imm buf 2 2 1)
+    (emit-b-cond buf +cc-ne+ scalar)
+    (asm-bind-label buf done)
+    (emit-mov-reg buf 0 2)
+    (emit-ret buf)))
+
 (defsysfun rt-vector-to-string (th vec)
   (let* ((n (lsr (u64 (logand vec +untag-mask+) 0) 12))
          (rp (u64 th +th-c-root-ptr+)))
     (set-u64 rp 0 vec)
     (set-u64 th +th-c-root-ptr+ (+ rp 8))
     (let* ((p (call col-alloc-raw th (+ 8 (shl n 2))))
-           (src (+ (logand (u64 rp 0) +untag-mask+) 8))
-           (i 0))
+           (src (+ (logand (u64 rp 0) +untag-mask+) 8)))
       (set-u64 th +th-c-root-ptr+ rp)
       (set-u64 p 0 (logior (shl n 12) (shl +wt-simple-string+ 4) +tag-header+))
-      (while (u< i n)
-        (let ((c (u64 src (shl i 3))))
-          (unless (= (logand c #xff) +subtag-char+)
-            (return (shl i 1)))
-          (set-u32 p (+ 8 (shl i 2)) (lsr c 8)))
-        (incf i 1))
-      (logior p +tag-other+))))
+      (let ((left (call unbox-character-vector (+ p 8) src n)))
+        (if left (shl (- n left) 1) (logior p +tag-other+))))))
 
 ;; Copy into a distinct span. Bit-vector payloads are rounded to whole words.
 (defsysfun copy-packed-bits (dst dst-start src src-start count)

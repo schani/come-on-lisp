@@ -3536,6 +3536,17 @@
   (check= (multiple-value-list (subtypep '(integer * 9) '(integer 0 10))) '(nil t))
   (check= (multiple-value-list (subtypep '(cons nil *) 'null)) '(t t)))
 
+(deftest coerce-character-vectors
+  (dotimes (n 25)
+    (let* ((characters (loop for i below n collect (code-char (if (evenp i) (+ 65 i) (+ #x10000 i)))))
+           (vector (coerce characters 'simple-vector)))
+      (check= (coerce (coerce vector 'string) 'list) characters)
+      (dotimes (i n)
+        (let ((bad (copy-seq vector)))
+          (setf (svref bad i) i)
+          (check (handler-case (progn (coerce bad 'string) nil)
+                   (type-error (e) (eql i (type-error-datum e))))))))))
+
 (deftest coerce-compound-targets
   (let ((z (complex -1d0 -0d0)))
     (check (eq z (coerce z '(complex double-float))))
