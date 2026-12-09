@@ -7538,13 +7538,13 @@ ab!" out :start 1 :end 6)
   (check (eql (expt 2d0 -1074d0) least-positive-double-float)))
 
 (deftest real-over-complex-precision
-  (dolist (re '(0.62d0 2.16d0))
-    (let* ((im (if (< re 1) 2.16d0 0.62d0))
-           (exact (/ (complex (rational re) (rational im))))
-           (q (/ 1d0 (complex re im))))
-      (if (< re im)
+  (dolist (re '(0.62d0 -0.62d0 2.16d0))
+    (dolist (im '(2.16d0 -0.62d0))
+      (dolist (n '(1 -1d0 3.25d0))
+        (let ((q (/ n (complex re im)))
+              (exact (/ (rational n) (complex (rational re) (rational im)))))
           (check (eql (realpart q) (float (realpart exact) 1d0)))
-          (check (eql (imagpart q) (float (imagpart exact) 1d0)))))))
+          (check (eql (imagpart q) (float (imagpart exact) 1d0))))))))
 
 (deftest large-integer-products
   (dolist (n '(2944 3072 3137 6200))

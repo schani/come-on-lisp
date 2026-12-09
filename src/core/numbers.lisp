@@ -402,18 +402,21 @@
      (<= #x31000000 (the fixnum hi) #x4eefffff)))
 
 (defun %divide-complex-float (ar ai br bi)
-  ;; Smith's ratio formula avoids rounding both normalized components
-  ;; and their squared norm when dividing a real by a complex float.
-  (when (and (zerop ai) (double-float-p ar) (double-float-p br)
-             (%bounded-complex-component-p ar) (%bounded-complex-component-p br)
-             (%bounded-complex-component-p bi))
-    (locally (declare (double-float ar br bi))
-      (return-from %divide-complex-float
-        (if (< (abs br) (abs bi))
-            (let* ((r (/ br bi)) (d (+ bi (* br r))))
-              (values (/ (* ar r) d) (/ (- ar) d)))
-            (let* ((r (/ bi br)) (d (+ br (* bi r))))
-              (values (/ ar d) (/ (* (- ar) r) d)))))))
+  ;; Align the denominator's binary significands. Both components then
+  ;; share an exact squared norm and each quotient rounds only once.
+  (when (zerop ai)
+    (let ((ar (%to-double ar)) (br (%to-double br)) (bi (%to-double bi)))
+      (when (and (%bounded-complex-component-p ar) (%bounded-complex-component-p br)
+                 (%bounded-complex-component-p bi))
+        (multiple-value-bind (a ae sa) (%float-integer-parts ar)
+          (multiple-value-bind (b be sb) (%float-integer-parts br)
+            (multiple-value-bind (c ce sc) (%float-integer-parts bi)
+              (let* ((e (min be ce)) (u (ash b (- be e))) (v (ash c (- ce e)))
+                     (n (ash a (max 0 (- ae e))))
+                     (d (ash (+ (* u u) (* v v)) (max 0 (- e ae)))))
+                (return-from %divide-complex-float
+                  (values (%ratio-to-float (* n u) d (* sa sb) t)
+                          (%ratio-to-float (* n v) d (- (* sa sc)) t))))))))))
   ;; These exponent bounds keep the products, sums and nonzero differences
   ;; normal. Compiled divisions of bounded complexes use the same formula.
   (when (and (double-float-p ar) (double-float-p br)
