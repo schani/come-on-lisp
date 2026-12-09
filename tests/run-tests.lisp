@@ -3574,6 +3574,18 @@
              (if (zerop n) xs (apply #'consume (1- n) n xs))))
     (check= (consume 3 :tail) '(1 2 3 :tail))))
 
+(deftest concatenate-specialized-vector-storage
+  (dolist (type '((unsigned-byte 8) (signed-byte 16) fixnum double-float))
+    (let* ((data (if (eq type 'double-float) '(1d0 2d0 3d0 4d0) '(1 2 3 4)))
+           (a (make-array 4 :element-type type :initial-contents data))
+           (b (make-array 3 :element-type type :displaced-to a :displaced-index-offset 1
+                            :fill-pointer 2))
+           (joined (concatenate (list 'vector type) #() b a (list (first data)))))
+      (check= (coerce joined 'list) (append (subseq data 1 3) data (list (first data))))
+      (check= (array-element-type joined) (array-element-type a))))
+  (check (handler-case (progn (concatenate '(vector (unsigned-byte 8)) #(1 256)) nil)
+           (type-error () t))))
+
 (deftest coerce-character-vectors
   (dotimes (n 25)
     (let* ((characters (loop for i below n collect (code-char (if (evenp i) (+ 65 i) (+ #x10000 i)))))

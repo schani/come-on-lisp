@@ -413,9 +413,8 @@
                         (progn
                           (%rt-call 63 res (* pos 8) s 0 (* n 8))
                           (incf pos n)))
-                      (t (dotimes (i n)
-                          (setf (aref res pos) (aref s i))
-                          (setq pos (+ pos 1)))))))))))))
+                      (t (%replace res s pos (+ pos n) 0 n)
+                         (incf pos n)))))))))))
 
 (defun %concatenate-two-strings (a b)
   (declare (optimize (speed 3) (safety 0)) (notinline concatenate))
