@@ -638,17 +638,11 @@
     (t (%type-error sym 'symbol))))
 
 (defun symbol-plist (sym)
-  (cond
-    ((null sym) nil)
-    ((symbolp sym) (%sym-plist sym))
-    (t (%type-error sym 'symbol))))
+  (unless (symbolp sym) (%type-error sym 'symbol))
+  (%sym-plist sym))
 
 (defun (setf symbol-plist) (plist sym)
   (unless (symbolp sym) (%type-error sym 'symbol))
-  (when (null sym)
-    (error 'simple-program-error
-           :format-control "Cannot set plist of NIL"
-           :format-arguments nil))
   (%sym-set-plist sym plist))
 
 (defun getf (plist indicator &optional default)
@@ -701,7 +695,6 @@
 
 (defun %get2 (sym indicator)
   (cond
-    ((null sym) nil)
     ((symbolp sym)
      (let ((cur (%sym-plist sym)))
        (tagbody
@@ -715,7 +708,6 @@
 
 (defun get (sym indicator &optional default)
   (cond
-    ((null sym) default)
     ((symbolp sym)
      (let ((cur (%sym-plist sym)))
        (tagbody

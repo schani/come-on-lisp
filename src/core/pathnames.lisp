@@ -212,7 +212,7 @@
              (let ((size (- i start)))
                (cond
                  ((zerop size))
-                 ((and (= size 1) (eql dot start)))
+                 ((and (= size 1) (eql dot start)) (push "." dirs))
                  ((and (= size 2) (eql dot (1- i)) (char= (char s start) #\.))
                   (push :up dirs))
                  ((= c -1)

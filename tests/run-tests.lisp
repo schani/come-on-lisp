@@ -7483,6 +7483,51 @@ ab!" out :start 1 :end 6)
       (check= (mask i) (expt 2 i))
       (check= (remainder-pair i) (make-list 2 :initial-element (nth-value 1 (floor (mod i 16) 9)))))))
 
+#+col
+(deftest wide-copy-with-deep-spills
+  (let* ((vars (loop repeat 48 collect (gensym)))
+         (fn (compile nil
+             `(lambda (input)
+                (let* (,@(loop for v in vars for i from 0 collect `(,v (aref input ,i)))
+                       (dest (make-string 8))
+                       (src (make-string 8 :element-type 'base-char :initial-element #\X)))
+                  (identity (list ,@vars))
+                  (%copy-base-to-wide dest 0 src 8)
+                  (list dest (list ,@vars)))))))
+    (check= (funcall fn (make-array 48 :initial-element 1))
+            (list "XXXXXXXX" (make-list 48 :initial-element 1)))))
+
+#+col
+(deftest delete-list-with-test
+  (let* ((items (list (list 1) (list 2) (list 3)))
+         (tail (last items)))
+    (check (eq items (delete '(2) items :count 1 :test #'equal)))
+    (check (eq (cdr items) tail))
+    (check= items '((1) (3)))))
+
+(deftest expt-complex-double-contagion
+  (dolist (base '(3 -3 3f0 #C(3 2)))
+    (let ((power #C(0.75d0 1d0)))
+      (check (< (abs (- (expt base power)
+                        (expt (if (realp base) (float base 1d0)
+                                  (coerce base '(complex double-float))) power)))
+                1d-14)))))
+
+(deftest nil-property-list
+  (let ((key (gensym)) (old (symbol-plist nil)))
+    (unwind-protect
+         (progn (setf (get nil key) 42)
+                (check= (get nil key) 42)
+                (check= (get nil key :missing) 42)
+                (check= (getf (symbol-plist nil) key) 42)
+                (check (remprop nil key))
+                (check= (get nil key :missing) :missing))
+      (setf (symbol-plist nil) old))))
+
+(deftest explicit-current-directory
+  (check= (first (pathname-directory "./")) :relative)
+  (check (probe-file (merge-pathnames "Makefile" (pathname "./")))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
