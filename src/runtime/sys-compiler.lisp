@@ -335,15 +335,23 @@
                (sys-emit-expr env e2 r2)
                (emit-pop1 buf r1)))))
 
+(defun sys-call-free-value-p (expr)
+  ;; These forms use x9..x17 for temporaries and write only their destination
+  ;; among the argument registers. Nested calls need the stack save path.
+  (or (atom expr)
+      (and (member (car expr) '(+ - * logand logior logxor lognot shl lsr asr
+                                u64 u32 s32 u16 u8 gref addr cstr func-addr))
+           (every #'sys-call-free-value-p (cdr expr)))))
+
 (defun sys-emit-args (env args)
   "Evaluate up to 8 call arguments into x0..x7 safely."
   (let ((buf (sys-ctx-buf (fn-env-ctx env)))
         (save-count 0))
-    ;; Only a compound argument can overwrite earlier argument registers.
+    ;; Preserve earlier arguments across nested calls.
     (loop for arg in args for i from 0 do
       (when (= i 8)
         (error "sys-compiler: >8 arguments not supported in ~S" args))
-      (when (consp arg) (setf save-count i)))
+      (unless (sys-call-free-value-p arg) (setf save-count i)))
     (loop for arg in args for i from 0 do
       (if (< i save-count)
           (progn (sys-emit-expr env arg 9)
@@ -700,16 +708,21 @@
 
            ;; Memory writes: (set-u64 base off val)
            ((set-u64 set-u32 set-u8)
-            (let ((base-e (first args))
-                  (off-e  (second args))
-                  (val-e  (third args)))
-              ;; Evaluate base, off, val safely (pop base into x17 so dst=x9 is NEVER clobbered!)
-              (sys-emit-expr env base-e 9)
-              (emit-push1 buf 9)
+            (let* ((base-e (first args))
+                   (off-e (second args))
+                   (val-e (third args))
+                   (loc (and (integerp off-e) (sys-call-free-value-p val-e)
+                             (gethash base-e (fn-env-var-locs env))))
+                   (base-reg (and (eq (car loc) :reg) (cdr loc))))
+              (unless base-reg
+                (sys-emit-expr env base-e 9)
+                (emit-push1 buf 9))
               (if (integerp off-e)
                   (progn
                     (sys-emit-expr env val-e dst)
-                    (emit-pop1 buf 17)
+                    (if base-reg
+                        (emit-mov-reg buf 17 base-reg)
+                        (emit-pop1 buf 17))
                     (cond
                       ((= off-e 0)
                        (ecase op
@@ -853,8 +866,11 @@
     (emit-mov-sp buf 29 31)
     (emit-sub-sp-const buf (fn-env-frame-size env))
     ;; Save used callee-saved regs x19..x28
-    (dotimes (i (fn-env-n-reg-locals env))
-      (emit-stur buf (aref *local-regs* i) 29 (- (* 8 (1+ i)))))
+    (loop for i from 0 below (fn-env-n-reg-locals env) by 2
+          for reg = (aref *local-regs* i)
+          if (< (1+ i) (fn-env-n-reg-locals env))
+            do (emit-stp buf (aref *local-regs* (1+ i)) reg 29 (- (* 8 (+ i 2))))
+          else do (emit-stur buf reg 29 (- (* 8 (1+ i)))))
     ;; Copy incoming args x0..x7 into their local slots/regs
     (loop for p in params
           for idx from 0 do
@@ -865,8 +881,11 @@
 
     ;; Epilogue
     (asm-bind-label buf (fn-env-ret-label env))
-    (dotimes (i (fn-env-n-reg-locals env))
-      (emit-ldur buf (aref *local-regs* i) 29 (- (* 8 (1+ i)))))
+    (loop for i from 0 below (fn-env-n-reg-locals env) by 2
+          for reg = (aref *local-regs* i)
+          if (< (1+ i) (fn-env-n-reg-locals env))
+            do (emit-ldp buf (aref *local-regs* (1+ i)) reg 29 (- (* 8 (+ i 2))))
+          else do (emit-ldur buf reg 29 (- (* 8 (1+ i)))))
     (emit-mov-sp buf 31 29)
     (emit-ldp-post buf 29 30 31 16)
     (emit-ret buf)))

@@ -479,6 +479,18 @@
   (check= (mod -7 3) 2)
   (check= (rem -7 3) -1))
 
+(deftest short-magnitude-carries-and-shifts
+  (dolist (x '(#x4000000000000000 #xffffffffffffffff #x10000000000000000
+               #xffffffffffffffffffffffffffffffff))
+    (dolist (v (list x (- x)))
+      (dolist (k '(1 31 62 63 64))
+        (let ((scale (expt 2 k)))
+          (check= (ash v k) (* v scale))
+          (check= (ash v (- k)) (floor v scale))))
+      (check= (- v v) 0)
+      (check= (+ v v) (* 2 v))
+      (check= (- 0 v) (* -1 v)))))
+
 (deftest bignum-word-boundaries
   (dolist (k '(62 63 64 65 127 128 192 256))
     (let ((bit (ash 1 k)))
@@ -2726,6 +2738,14 @@
     (locally (declare (notinline list))
       (check (contains-call (list)))
       (check (contains-call (list 'a 'b))))))
+
+(deftest loop-on-tail-assignment
+  (check= (loop for tail on '(a b c d . end) by #'cddr collect (car tail)
+                into keys finally (return (list keys tail)))
+          '((a c) nil))
+  (check= (loop for tail on '(a b) and last = nil then tail
+                collect (list tail last))
+          '(((a b) nil) ((b) (a b)))))
 
 (deftest loop-comprehensive
   (check= (loop for i from 1 to 5 collect (* i i)) '(1 4 9 16 25))

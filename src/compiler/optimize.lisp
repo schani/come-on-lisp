@@ -4345,7 +4345,7 @@
                        (when dst
                          (cond
                            ((and (eq op :check-list)
-                                 (member (canon-id (car (ir-insn-args insn))) known-lists))
+                                 (member (canon-id (ir-copy-source (car (ir-insn-args insn)))) known-lists))
                             (setf (svref repl (ir-val-id dst)) (car (ir-insn-args insn))
                                   (ir-insn-dead-p insn) t has-repl t))
                            ((eq op :const-pool)
@@ -4408,7 +4408,7 @@
                        (walk child (if sole-pred-p mem-alist nil)
                              (if (and term (eq (ir-insn-op term) :br-tag)
                                       (member (first aux) '(:list :cons)) (eq child (second aux)))
-                                 (cons (canon-id (car (ir-insn-args term))) known-lists)
+                                 (cons (canon-id (ir-copy-source (car (ir-insn-args term)))) known-lists)
                                  known-lists) indices))))
                  (when added
                    (dolist (key added)

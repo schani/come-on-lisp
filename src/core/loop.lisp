@@ -406,7 +406,7 @@
                    (push `(setq ,temp ,expr) pre-tests)
                    (push (%loop-dvar-assign var temp) driver-assignments)))
 
-               (parse-for-clause ()
+               (parse-for-clause (&optional parallelp)
                  "Parse a single FOR/AS variable driver (supports AND parallel stepping)."
                  (let ((var (next)))
                    (setq cur (%loop-maybe-skip-type cur))
@@ -447,8 +447,14 @@
                           (dolist (v (%loop-dvar-vars var))
                             (register-user-var v)
                             (push (list v nil) driver-bindings))
-                          (assign-driver var `(and (consp ,cell) ,cell))
-                          (push `(unless (consp ,cell) (go %loop-end)) driver-limits)
+                          (if (or parallelp (%loop-kw-p (peek) "AND"))
+                              (progn
+                                (assign-driver var `(and (consp ,cell) ,cell))
+                                (push `(unless (consp ,cell) (go %loop-end)) driver-limits))
+                              (push `(if (consp ,cell)
+                                         ,(%loop-dvar-assign var cell)
+                                         (progn ,(%loop-dvar-assign var nil) (go %loop-end)))
+                                    pre-tests))
                           (push (if has-by
                                     `(setq ,cell (funcall ,step-fn ,cell))
                                     `(setq ,cell (cdr ,cell)))
@@ -761,7 +767,7 @@
                           flp
                             (when (%loop-kw-p (peek) "AND")
                               (next)
-                              (parse-for-clause)
+                              (parse-for-clause t)
                               (go flp)))
                          (setq bindings (nconc driver-bindings bindings)
                                pre-tests (nconc driver-limits driver-assignments pre-tests)

@@ -2124,16 +2124,17 @@
 
 (defun ash (integer count)
   (unless (integerp integer) (%type-error integer 'integer))
-  (unless (integerp count) (%type-error count 'integer))
   (cond
+    ((%fixnump count)
+     (if (and (%fixnump integer) (<= (the fixnum count) 0))
+         (if (<= (the fixnum count) -63)
+             (if (< (the fixnum integer) 0) -1 0)
+             (%fixnum-ash integer count))
+         (%rt-call 7 integer count)))
+    ((not (bignump count)) (%type-error count 'integer))
     ((eq integer 0) 0)
-    ((and (not (fixnump count)) (< count 0))
-     (if (< integer 0) -1 0))
-    ((and (fixnump integer) (fixnump count) (<= count 0))
-     (if (<= count -63)
-         (if (< integer 0) -1 0)
-         (%fixnum-ash integer count)))
-    (t (%rt-call 7 integer count)))) ; RT_BIGNUM_ASH
+    ((minusp count) (if (minusp integer) -1 0))
+    (t (%rt-call 7 integer count))))
 
 (defun %logand2 (a b)
   (unless (integerp a) (%type-error a 'integer))
@@ -2238,9 +2239,8 @@
 
 (defun integer-length (integer)
   (cond
-    ((fixnump integer)
-     (%fixnum-integer-length integer))
-    ((bignump integer) (%rt-call 324 integer))
+    ((%fixnump integer) (%fixnum-integer-length integer))
+    ((%otherp-wt integer 5) (%rt-call 324 integer))
     (t (%type-error integer 'integer))))
 
 (setf (compiler-macro-function 'integer-length) #'%integer-length-compiler-macro)
