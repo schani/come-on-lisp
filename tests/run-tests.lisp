@@ -4884,6 +4884,37 @@
     (unwind-protect (check= (t-select-stock (allocate-instance (find-class 't-planned-stock))) :intercepted)
       (remove-method #'shared-initialize m))))
 
+(defgeneric t-key-matrix (x y &key))
+(defmethod t-key-matrix (x y &key ((:scale s) 5 sp))
+  (list x y s sp))
+(defmethod t-key-matrix ((x t-tuple-a) (y (eql :multiply)) &key ((:extra e) nil ep))
+  (setq x nil y nil)
+  (list e ep (call-next-method)))
+(defun t-key-matrix-call (x y)
+  (t-key-matrix x y :extra 2 :scale 8 :scale 10))
+(deftest applicable-keyword-plans
+  (let ((x (make-instance 't-tuple-a)))
+    (dotimes (i 3)
+      (check= (t-key-matrix-call x :multiply) (list 2 t (list x :multiply 8 t)))
+      (check (handler-case (progn (t-key-matrix-call x :other) nil) (program-error () t))))
+    (let ((m (eval '(defmethod t-key-matrix (x (y (eql :other)) &key extra)
+                     (declare (ignore extra)) (call-next-method)))))
+      (unwind-protect (check= (t-key-matrix-call x :other) (list x :other 8 t))
+        (remove-method #'t-key-matrix m)))
+    (check (handler-case (progn (t-key-matrix-call x :other) nil) (program-error () t)))))
+
+(defgeneric t-optional-chain (x y &optional a b))
+(defmethod t-optional-chain (x y &optional (a 3 ap) (b 4 bp))
+  (list x y a ap b bp))
+(defmethod t-optional-chain ((x t-tuple-b) y &optional (a 1 ap) (b 2 bp))
+  (setq x nil y nil a nil b nil ap nil bp nil)
+  (call-next-method))
+(deftest optional-original-arguments
+  (let ((x (make-instance 't-tuple-b)))
+    (check= (t-optional-chain x 0) (list x 0 3 nil 4 nil))
+    (check= (t-optional-chain x 0 nil) (list x 0 nil t 4 nil))
+    (check= (t-optional-chain x 0 8 9) (list x 0 8 t 9 t))))
+
 (defmethod slot-missing (class (x t-planned-stock) name (op (eql 'setf)) &optional v)
   (declare (ignore class name))
   (setf (slot-value x 'original) (1+ v))
@@ -4900,6 +4931,28 @@
         (remove-method #'slot-missing m)))
     (check= (t-missing-write x 2) '(2))
     (check= (slot-value x 'original) 3)))
+
+(defgeneric t-combined-maximum (x) (:method-combination max :most-specific-last))
+(defmethod t-combined-maximum max ((x t-tuple-a)) 10)
+(defmethod t-combined-maximum max ((x t-tuple-b)) 12)
+(defmethod t-combined-maximum :around ((x t-tuple-b))
+  (values (call-next-method) (next-method-p)))
+(deftest short-combination-around
+  (let ((a (make-instance 't-tuple-a)) (b (make-instance 't-tuple-b)))
+    (dotimes (i 3)
+      (check= (multiple-value-list (t-combined-maximum a)) '(10))
+      (check= (multiple-value-list (t-combined-maximum b)) '(12 t)))))
+
+(defgeneric t-map-generic (x))
+(defmethod t-map-generic ((x integer)) (+ x 10))
+(defun t-map-captured-generic (replacement)
+  (map 'vector #'t-map-generic
+       (progn (setf (symbol-function 't-map-generic) replacement) #(1 2))))
+(deftest map-captured-generic
+  (let ((original #'t-map-generic))
+    (unwind-protect
+        (check-equalp (t-map-captured-generic (lambda (x) (- x))) #(11 12))
+      (setf (symbol-function 't-map-generic) original))))
 
 (defgeneric t-next-replace (n))
 (defmethod t-next-replace ((n integer)) n)

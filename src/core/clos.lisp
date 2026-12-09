@@ -1467,8 +1467,8 @@
   ;; Slots 0 and 1 have the standard instance layout. The remaining
   ;; slots hold qualifiers, specializers, dispatch function, lambda list,
   ;; generic function, slot access metadata, AMOP function, fast entry factory,
-  ;; and an optional singleton list containing a constant method result.
-  (let ((method (%alloc-instance class 11)))
+  ;; a singleton list for a constant result, and a positional keyword entry.
+  (let ((method (%alloc-instance class 12)))
     (%inst-set method 0 (or slots #()))
     (%inst-set method 1 (%cls-eslots class))
     method))
@@ -2004,11 +2004,11 @@
     (let* ((old-svec (%ensure-instance-up-to-date real inst))
            (old-copy-svec (%alloc-vec 8 (length old-svec) 8))
            (old-method-p (%clos-subclassp old-cls *class-method*))
-           (old-copy (%alloc-instance old-cls (if old-method-p 10 2))))
+           (old-copy (%alloc-instance old-cls (if old-method-p 12 2))))
       (when (and (%clos-subclassp new-cls *class-method*) (not old-method-p))
         (error "Cannot change ~S into a method" inst))
       (when old-method-p
-        (loop for i from 2 below 10 do (%inst-set old-copy i (%inst-ref real i))))
+        (loop for i from 2 below 12 do (%inst-set old-copy i (%inst-ref real i))))
       (dotimes (i (length old-svec))
         (%svset old-copy-svec i (svref old-svec i)))
       (%inst-set old-copy 0 old-copy-svec)
@@ -2410,6 +2410,16 @@
 (defun %compile-direct-method-form (form methods arity short-operator)
   ;; In an expression of ordinary calls each CALL-METHOD can receive the
   ;; effective method's lexical arguments directly.
+  (when (and (consp form) (eq (car form) 'call-method)
+             (consp (third form)) (null (cdddr form)))
+    (let* ((chain (cons (second form) (third form)))
+           (leaf (car (last chain)))
+           (wrappers (butlast chain)))
+      (return-from %compile-direct-method-form
+        (when (and (consp leaf) (eq (first leaf) 'make-method) (= (length leaf) 2)
+                   (every (lambda (m) (and (member m methods) (functionp (%inst-ref m 9)))) wrappers))
+          (let ((inner (%compile-direct-method-form (second leaf) methods arity short-operator)))
+            (when inner (%fast-method-chain wrappers inner)))))))
   (let ((params (loop repeat arity collect (gensym "ARG"))))
     (labels ((emit (expr)
                (cond ((atom expr)
@@ -2419,6 +2429,10 @@
                       (let* ((m (second expr)) (factory (and (member m methods) (%inst-ref m 9))))
                         (unless (functionp factory) (return-from %compile-direct-method-form nil))
                         `(funcall ',(funcall factory m nil) ,@params)))
+                     ((and (member (car expr) '(min max)) (cdddr expr))
+                      (let ((args (loop for f in (cdr expr) collect (gensym))))
+                        `(let ,(mapcar #'list args (mapcar #'emit (cdr expr)))
+                           ,(reduce (lambda (a b) (list (car expr) a b)) args))))
                      ((or (and (eq expr form) (eq (car expr) short-operator))
                           (member (car expr) '(and or progn if multiple-value-prog1))
                           (and (symbolp (car expr)) (fboundp (car expr))
@@ -2458,7 +2472,7 @@
               afters (nreverse afters))
         (when (null primaries)
           (error "No primary method for generic function ~S" (svref gf-desc 0)))
-        (when (and (svref gf-desc 10)
+        (when (and (or (svref gf-desc 10) (not (or befores afters)))
                    (every (lambda (m) (functionp (%inst-ref m 9))) applicable))
           (return-from %effective-method-function
             (%fast-effective-method (svref gf-desc 1) arounds befores primaries afters)))
@@ -2896,6 +2910,106 @@
                (if (consp ,payload) (car ,payload) (funcall ,payload ,@args))))
            (funcall ,fn ,@args)))))
 
+(defun %site-dispatch-modes (gf)
+  (loop for i below (%svref gf 1) collect
+    (cond ((and (%svref gf 6) (%svref (%svref gf 6) i)) :identity)
+          ((every (lambda (m) (eq (nth i (%inst-ref m 3)) *class-t*)) (%svref gf 2)) :ignored)
+          (t :class))))
+
+(defun %positional-keyword-chain (methods arity keys)
+  (let ((params (loop repeat arity collect (gensym))) (values (loop for k in keys collect (gensym)))
+        (keyword-params (loop for k in keys collect (gensym)))
+        (next nil) (full-next nil))
+    (unless (and (every (lambda (m) (and (%inst-ref m 11)
+                                          (or (null (%inst-ref m 2))
+                                              (equal (%inst-ref m 2) '(:around))))) methods)
+                 (some (lambda (m) (null (%inst-ref m 2))) methods))
+      (return-from %positional-keyword-chain nil))
+    (let ((ll (append params (loop for k in keyword-params for v in values append (list k v)))))
+      (dolist (m (reverse (append (remove-if-not (lambda (m) (%inst-ref m 2)) methods)
+                                  (remove-if (lambda (m) (%inst-ref m 2)) methods))) next)
+        (let ((bindings nil))
+          (loop for p in (cdr (member '&key (%inst-ref m 5))) until (eq p '&allow-other-keys) do
+            (let* ((var (if (consp p) (first p) p))
+                   (key (if (consp var) (car var) (intern (symbol-name var) *keyword-package*)))
+                   (index (position key keys)))
+              (push (if index (nth index values) (and (consp p) (second p))) bindings)
+              (when (and (consp p) (third p)) (push (not (null index)) bindings))))
+          (setq next
+                (eval `(lambda ,ll
+                         (funcall ',(%inst-ref m 11)
+                           (lambda (&rest more)
+                             ,(let ((fallback `(%call-method-next ',m ',full-next (list ,@ll) more)))
+                                (if next `(if more ,fallback (funcall ',next ,@ll))
+                                    fallback)))
+                           ,(not (null next)) ,@params ,@(nreverse bindings)))))
+          (setq full-next (funcall (%inst-ref m 9) m full-next)))))))
+
+(defun %fill-method-site (fn args modes keys dispatch-keys)
+  (let ((gf (%gf-desc-of fn)) (generation *clos-dispatch-generation*) (emf fn))
+    (when (and gf (not (%svref gf 7)) (%standard-discriminator-p gf)
+               (equal modes (%site-dispatch-modes gf))
+               (or (not (%svref gf 10)) (= (length args) (%svref gf 1))))
+      (let* ((classes (loop for a in args repeat (%svref gf 1) collect (class-of a)))
+             (methods (%compute-applicable-methods-internal gf args classes)))
+        (when (and methods (every (lambda (m) (functionp (%inst-ref m 9))) methods))
+          (let ((known-keys
+                  (and (listp keys) (member '&key (%svref gf 11))
+                       (null (member '&optional (%svref gf 11)))
+                       (every (lambda (key)
+                                (some (lambda (m)
+                                        (multiple-value-bind (allowed aok) (%method-keywords m)
+                                          (or aok (member key allowed)))) methods)) keys))))
+            (setq emf (or (and known-keys (equal (%svref gf 13) '(standard))
+                               (%positional-keyword-chain methods (%svref gf 1) keys))
+                          (%effective-method-function gf methods)))
+            (unless (or (%svref gf 10) known-keys)
+              (setq emf (%checked-effective-method gf methods emf)))))))
+    (when (eq generation *clos-dispatch-generation*)
+      (coerce (list* generation fn emf dispatch-keys) 'simple-vector))))
+
+(defmacro %dispatch-key-hash (key mask)
+  `(if (and (%instance-class-layout-p ,key) (%fixnump (%svref ,key 9)))
+       (%fixnum-logand (%svref ,key 9) ,mask)
+       (%ht-eq-index ,key ,mask)))
+
+(defun %expand-method-site (name forms modes keys captured)
+  (let* ((args (loop for f in forms collect (gensym "ARG")))
+         (fn (gensym)) (table (gensym)) (entry (gensym)) (index (gensym))
+         (active-modes (remove :ignored modes))
+         (dispatch-vars (loop for mode in modes unless (eq mode :ignored) collect (gensym "KEY")))
+         (bindings
+           (loop for a in args for mode in modes unless (eq mode :ignored) collect
+             (if (eq mode :identity) a
+                 `(cond ((%instancep ,a) (%inst-layout ,a))
+                        ((%fixnump ,a) *class-fixnum*)
+                        (t (class-of ,a))))))
+         (identity-checks (loop for a in args for mode in modes when (eq mode :identity)
+                                collect `(or (symbolp ,a) (numberp ,a) (characterp ,a)))))
+    `(let* (,@(when captured `((,fn ,captured)))
+            ,@(mapcar #'list args forms)
+            ,@(unless captured `((,fn (function ,name))))
+            ,@(mapcar #'list dispatch-vars bindings)
+            (,index ,(let ((hash 0))
+                       (loop for key in dispatch-vars for mode in active-modes do
+                         (let ((part (if (eq mode :class)
+                                         `(%dispatch-key-hash ,key 127)
+                                         `(%ht-eq-index ,key 127))))
+                           (setq hash (if (eql hash 0) part `(+ (%fixnum-mul ,hash 17) (the fixnum ,part))))))
+                       `(%fixnum-logand ,hash 127)))
+            (,table (load-time-value (make-array 128 :initial-element nil)))
+            (,entry (%svref ,table ,index)))
+       (unless (and ,entry (eq (%svref ,entry 0) *clos-dispatch-generation*)
+                    (eq (%svref ,entry 1) ,fn)
+                    ,@(loop for k in dispatch-vars for i from 3 collect `(eq (%svref ,entry ,i) ,k)))
+         (cond ((and ,entry (eq (%svref ,entry 0) *clos-dispatch-generation*) (eq (%svref ,entry 1) ,fn))
+                (setq ,entry nil))
+               ((and ,@identity-checks)
+                (setq ,entry (%fill-method-site ,fn (list ,@args) ',modes ',keys (list ,@dispatch-vars)))
+                (%svset ,table ,index ,entry))
+               (t (setq ,entry nil))))
+       (funcall (if ,entry (%svref ,entry 2) ,fn) ,@args))))
+
 (defun %expand-gf-call (form env &optional captured-function)
   (declare (ignore env))
   (let* ((indirect (eq (car form) 'funcall))
@@ -2924,8 +3038,21 @@
              (return-from %expand-gf-call (%expand-tag-site name forms :builtin)))))
     (when (and methods (not indirect) (= (svref gf 1) 1)
                (member '&key (svref gf 11)) forms (evenp (length (cdr forms)))
+               (some (lambda (m) (not (%inst-ref m 11))) methods)
                (loop for p on (cdr forms) by #'cddr always (keywordp (car p))))
       (return-from %expand-gf-call (%expand-keyword-site name forms)))
+    (when (and methods (not (svref gf 7)) (>= (length forms) (svref gf 1))
+               (or (null (svref gf 10)) (= (length forms) (svref gf 1)))
+               (every (lambda (m) (functionp (%inst-ref m 9))) methods)
+               (not (member (%method-slot-role (car methods)) '(:reader :writer)))
+               (or (> (svref gf 1) 2) (null (svref gf 10)) captured-function))
+      (let* ((tail (nthcdr (svref gf 1) forms))
+             (keys (if (and (evenp (length tail))
+                            (loop for p on tail by #'cddr always (keywordp (car p))))
+                       (loop for p on tail by #'cddr collect (car p)) :dynamic)))
+        (return-from %expand-gf-call
+          (%expand-method-site name forms (%site-dispatch-modes gf) keys
+                               (when indirect (or captured-function `(function ,name)))))))
     (unless (and methods (svref gf 10) (= (length forms) (svref gf 1))
                  (member (length forms) '(1 2)) (not (svref gf 7)))
       (return-from %expand-gf-call form))
@@ -2992,16 +3119,19 @@
              ,(if checks
                   `(unless ,match
                      ,(if role
-                          `(if (and ,current (%instancep ,object) (%clos-class-p (%inst-layout ,object)))
+                          `(if (and ,current (%instancep ,object))
                                (let* ((buckets (load-time-value
                                                  (let ((v (make-array 32))
                                                        (empty (vector nil nil nil nil nil nil)))
                                                    (dotimes (i 32 v) (%svset v i (cons empty empty))))))
-                                      (,site (%svref buckets (%fixnum-logand (%svref (%inst-layout ,object) 9) 31))))
+                                      (,site (%svref buckets (%dispatch-key-hash (%inst-layout ,object) 31))))
                                  (setq ,entry (car ,site))
                                  (unless ,match (return-from ,exit (if ,current (funcall ,fn ,@args) ,miss))))
                                (return-from ,exit ,miss))
-                          `(return-from ,exit (if ,current (funcall ,fn ,@args) ,miss))))
+                          `(return-from ,exit
+                             (if ,current
+                                 ,(%expand-method-site name args (%site-dispatch-modes gf) nil fn)
+                                 ,miss))))
                   `(return-from ,exit ,miss))
              ,matched)
            ,(if role
@@ -3190,7 +3320,7 @@
       (when (eq arg '&key) (return (nreverse result))))))
 
 (defun %add-method (name qualifiers raw-specs fn &optional (fixed-arity-p t) lambda-list
-                                                       role slot doc processed-p extra-initargs fast-entry factory-p constant direct-slot)
+                                                       role slot doc processed-p extra-initargs fast-entry factory-p constant direct-slot keyword-entry)
   (let* ((nreq (length raw-specs))
          (ll (if *%clos-protocol-ready* (col-mop::extract-lambda-list lambda-list) lambda-list))
          (gf (or (gethash name *clos-generic-functions*)
@@ -3228,7 +3358,8 @@
                                          *class-standard-writer-method*)))
             (when direct-slot (%inst-set method 7 direct-slot))
             (%inst-set method 9 (or role fast-entry))
-            (%inst-set method 10 constant))
+            (%inst-set method 10 constant)
+            (%inst-set method 11 keyword-entry))
           (add-method function method)
           method)
         (progn
@@ -3241,6 +3372,7 @@
           (%inst-set method 8 processed)
           (%inst-set method 9 fast-entry)
           (%inst-set method 10 constant)
+          (%inst-set method 11 keyword-entry)
           (%svset gf 2 (cons method (svref gf 2)))
           (dolist (sp specs) (pushnew method (gethash sp *clos-direct-methods*)))
           (%gf-recompute-flags gf)
@@ -3440,7 +3572,7 @@
        (fdefinition ',name))))
 
 (defmacro %define-method-function (name qualifiers specs raw-lambda fixed-p sll doc
-                                  &optional entry entry-form constant direct-slot &environment env)
+                                  &optional entry entry-form constant direct-slot keyword-entry &environment env)
   (let* ((cold-p (let ((pkg (find-package "COL-COMP")))
                    (and pkg
                         (let ((sym (find-symbol "*COLD-COMPILING*" pkg)))
@@ -3460,7 +3592,8 @@
         `(let (,@(when (and standard entry) `((,entry ,entry-form))))
            (%add-method ,name ,qualifiers ,specs ,(if standard raw-lambda form)
                         ,fixed-p ,sll nil nil ,doc ,(not standard) (list ,@initargs)
-                        ,(when standard entry) t ,(when standard constant) ,(when standard direct-slot)))))))
+                        ,(when standard entry) t ,(when standard constant) ,(when standard direct-slot)
+                        ,(when standard keyword-entry)))))))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun %method-slot-access (args form)
@@ -3474,12 +3607,14 @@
                  (symbolp (second (third place))))
         (cons (if writer :writer :reader) (second (third place)))))))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %replacement-method-call-p (form)
+    (when (and (consp form) (not (eq (car form) 'quote)))
+      (or (and (eq (car form) 'call-next-method) (cdr form))
+          (%replacement-method-call-p (car form)) (%replacement-method-call-p (cdr form))))))
+
 (defmacro %fixed-method-entry (method next vars args decls body)
-  (labels ((replacement-call-p (form)
-             (when (and (consp form) (not (eq (car form) 'quote)))
-               (or (and (eq (car form) 'call-next-method) (cdr form))
-                   (replacement-call-p (car form)) (replacement-call-p (cdr form))))))
-    (let* ((unary (and (= (length args) 1) (replacement-call-p body)))
+  (let* ((unary (and (= (length args) 1) (%replacement-method-call-p body)))
            (generation (gensym))
            (entry
              `(lambda ,args
@@ -3500,7 +3635,60 @@
       `(lambda (,method ,next)
          ,(if unary
               `(let ((,generation (when (functionp ,next) (%class-only-next-generation ,method)))) ,entry)
-              entry)))))
+              entry))))
+
+(defmacro %variable-method-entry (method next params suffix method-suffix decls body)
+  (let* ((required (loop for p in params collect (gensym)))
+         (optional (eq (car suffix) '&optional))
+         (rest (gensym)) (generation (gensym))
+         (opts (when optional
+                 (loop for p in (cdr suffix) collect (list (gensym) (when (consp p) (second p)) (gensym)))))
+         (ll (if optional `(,@required &optional ,@opts) `(,@required &rest ,rest ,@method-suffix)))
+         (args `(list* ,@required
+                       ,(if optional
+                            `(append ,@(loop for p in opts collect `(when ,(third p) (list ,(first p)))))
+                            rest)))
+         (slow `(%call-method-next ,method ,next ,args more)))
+    (labels ((forward (tail supplied)
+               (if tail
+                   `(if ,(third (car tail))
+                        ,(forward (cdr tail) (append supplied (list (caar tail))))
+                        (funcall ,next ,@required ,@supplied))
+                   `(funcall ,next ,@required ,@supplied))))
+      `(lambda (,method ,next)
+         (let (,@(unless optional `((,generation (when (functionp ,next) (%class-only-next-generation ,method))))))
+           (lambda ,ll
+             (let (,@(mapcar #'list params required)
+                   ,@(loop for p in (cdr suffix) for v in opts append
+                           (cons (list (if (consp p) (first p) p) (first v))
+                                 (when (and (consp p) (third p)) (list (list (third p) (third v)))))))
+               ,@decls
+               (flet ((next-method-p () (not (null ,next)))
+                      (call-next-method (&rest more)
+                        (cond ((and (null more) (functionp ,next))
+                               ,(cond ((not optional) `(apply ,next ,@required ,rest))
+                                      ((> (length opts) 8) `(apply ,next ,args))
+                                      (t (forward opts nil))))
+                              ,@(unless optional
+                                  `(((and (eq ,generation *clos-dispatch-generation*)
+                                          ,@(when (cdr required) `((nthcdr ,(1- (length required)) more)))
+                                          ,@(loop for v in required for i from 0 collect
+                                                  `(eq ,(if (zerop i) '(car more) `(nth ,i more)) ,v)))
+                                     (apply ,next more))))
+                              (t ,slow))))
+                 ,body))))))))
+
+(defmacro %positional-keyword-entry (params keys decls body)
+  (let ((call (gensym)) (has-next (gensym)))
+    `(lambda (,call ,has-next ,@params
+              ,@(loop for p in keys until (eq p '&allow-other-keys)
+                      append (if (consp p)
+                                 (cons (if (consp (first p)) (second (first p)) (first p)) (cddr p))
+                                 (list p))))
+       ,@decls
+       (flet ((next-method-p () ,has-next)
+              (call-next-method (&rest more) (apply ,call more)))
+         ,body))))
 
 (defmacro %rest-around-entry (vars decls body)
   (let ((obj (gensym)) (args (gensym)) (method (gensym)) (next (gensym)) (originalp (gensym)))
@@ -3567,13 +3755,14 @@
                 (cnm-gf (gensym "CNM-GF-")))
             (if has-init-ll
                 (let* ((meth-args (gensym "METH-ARGS-"))
-                       (method (gensym)) (next (gensym)) (original (gensym))
+                       (method (gensym)) (next (gensym))
                        (params (subseq rev-ll 0 (%count-req-params rev-ll)))
                        (suffix (nthcdr (length params) rev-ll))
                        (optional (eq (first suffix) '&optional))
-                       (factory (and (or optional (and (= (length params) 1) (eq (car suffix) '&key)))
+                       (factory (and (or optional (eq (car suffix) '&key))
                                      (every (lambda (p)
-                                              (or (and (symbolp p) (not (member p lambda-list-keywords)))
+                                              (or (and (not optional) (eq p '&allow-other-keys))
+                                                  (and (symbolp p) (not (member p lambda-list-keywords)))
                                                   (and (consp p) (%literal-dispatch-argument-p (second p)))))
                                             (cdr suffix))
                                      (gensym))))
@@ -3595,37 +3784,11 @@
                                 ,fixed-p ',sll ,doc
                                 ,factory
                                 ,(when factory
-                                   (let* ((arg (first rev-ll))
-                                          (opts (when optional
-                                                  (loop for p in (cdr suffix) collect
-                                                        (list (if (consp p) (car p) p)
-                                                              (when (consp p) (second p))
-                                                              (or (and (consp p) (third p)) (gensym))))))
-                                          (ll (if optional `(,@params &optional ,@opts)
-                                                  `(,arg &rest ,meth-args ,@(cdr method-ll))))
-                                          (tail (if optional
-                                                    `(append ,@(loop for p in opts collect
-                                                                     `(when ,(third p) (list ,(first p)))))
-                                                    meth-args))
-                                          (generation (gensym))
-                                          (args (if optional original `(cons ,original ,tail))))
-                                     `(lambda (,method ,next)
-                                        (let (,@(unless optional
-                                                  `((,generation (when (functionp ,next)
-                                                                   (%class-only-next-generation ,method))))))
-                                          (lambda ,ll
-                                            ,@decls
-                                            (let ((,original ,(if optional `(list* ,@params ,tail) arg)))
-                                              (flet ((next-method-p () (not (null ,next)))
-                                                     (call-next-method (&rest more)
-                                                       (cond ((and (null more) (functionp ,next))
-                                                              (apply ,next ,args))
-                                                             ,@(unless optional
-                                                                 `(((and (eq ,generation *clos-dispatch-generation*)
-                                                                         (eq (car more) ,original))
-                                                                    (apply ,next more))))
-                                                             (t (%call-method-next ,method ,next ,args more)))))
-                                                (block ,bname ,@forms))))))))))
+                                   `(%variable-method-entry ,method ,next ,params ,suffix
+                                      ,(nthcdr (length params) method-ll) ,decls (block ,bname ,@forms)))
+                                nil nil
+                                ,(when (and factory (not optional) (not (%replacement-method-call-p forms)))
+                                   `(%positional-keyword-entry ,params ,(cdr suffix) ,decls (block ,bname ,@forms)))))
                 (if fixed-p
                     (let ((entry (gensym "METHOD-ENTRY")) (method (gensym "METHOD"))
                           (args (mapcar (lambda (v) (declare (ignore v)) (gensym "ARG")) rev-ll)))
@@ -3861,6 +4024,7 @@
   (%inst-set method 8 function)
   (%inst-set method 9 nil)
   (%inst-set method 10 nil)
+  (%inst-set method 11 nil)
   (when documentation (setf (gethash method *clos-documentation*) documentation))
   (%inst-set method 4 (lambda (&rest arguments)
                      (let ((*%clos-current-gf* (%inst-ref method 6))
