@@ -7277,6 +7277,17 @@ ab!" out :start 1 :end 6)
           (check= (unite a a) a)
           (check= (unite a -1) -1))))))
 
+(deftest buffered-string-output-growth
+  (dolist (n '(31 32 33 4096 4097))
+    (dolist (ch (list #\a (code-char #x1f643)))
+      (let ((s (make-string-output-stream)) (prefix (make-string n :initial-element #\x)))
+        (write-string prefix s)
+        (write-char ch s)
+        (write-string "end" s)
+        (check= (get-output-stream-string s) (concatenate 'string prefix (string ch) "end"))
+        (write-char #\Newline s)
+        (check= (get-output-stream-string s) (string #\Newline))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
