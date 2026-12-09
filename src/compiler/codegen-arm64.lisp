@@ -22,6 +22,7 @@
   fn
   buf
   leaf-p
+  leaf-code-p
   code-in-x24-p
   guarded-entry-edge
   frame-size
@@ -65,6 +66,18 @@
                                          '(:env-ref :call-self :tail-call-self
                                            :call-local :tail-call-local))))))
 
+(defun leaf-constant-pool-p (fn)
+  ;; Keep the pool in caller-saved x13 across leaf code and tail
+  ;; dispatch. These operations use only their assigned registers and scratch.
+  (loop for bb across (ir-func-blocks fn) never (ir-block-safepoint-p bb) always
+    (loop for insn across (ir-block-insns bb)
+          for op = (ir-insn-op insn) for dst = (ir-insn-dst insn) always
+      (and (not (and dst (equal (ir-val-loc dst) '(:gp 13))))
+           (or (member op '(:arg :opt-arg :nargs :copy :const-pool :const-nil :const-t
+                            :const-tagged :car :cdr :check-list :eq :nullp :consp :symbolp :fixnump
+                            :br :br-cmp :br-tag :cond-br :phi :ret))
+               (and (eq op :tail-call-sym) (<= (length (cdr (ir-insn-args insn))) 6)))))))
+
 (defun compute-frame-layout (fn &optional shared-buf)
   "Compute exact GC-aware stack frame layout for FN."
   (declare (optimize (speed 3) (safety 0)))
@@ -78,13 +91,12 @@
          (uses-consts (if (ir-func-is-local-p fn)
                           (ir-func-uses-consts-p fn)
                           (> (length (ir-func-consts fn)) 0)))
+         (needs-pool (or uses-consts (ir-func-has-cold-stubs-p fn)))
          (needs-frame (or (ir-func-has-calls-p fn)
                           (ir-func-has-allocs-p fn)
-                          (ir-func-has-cold-stubs-p fn)
                           (> n-tsp 0) (> n-usp 0)
                           (> (ir-func-min-args fn) 6)
                           ct cu cf varargs
-                          uses-consts
                           (ir-func-sub-funcs fn)
                           (ir-func-local-funcs fn)
                           (> (ir-func-env-count fn) 0)))
@@ -97,23 +109,23 @@
          (tsp-base nil)
          (usp-base nil)
          (nargs-off nil))
-    (unless needs-frame
+    (unless (or needs-frame (and needs-pool (not (leaf-constant-pool-p fn))))
       (return-from compute-frame-layout
-        (make-cg-ctx :fn fn :buf buf :leaf-p t :frame-size 0 :n-tagged-words 0
-                     :sub-unit-map nil)))
-    ;; Tagged area: saved x24 (-16), then callee-saved tagged regs, then varargs save, then tagged spills
+        (make-cg-ctx :fn fn :buf buf :leaf-p t :leaf-code-p needs-pool
+                     :frame-size 0 :n-tagged-words 0)))
+    ;; Tagged area: saved x24 (-16), then callee-saved tagged regs, tagged spills and supplied arguments
     (decf cur-off 8)
     (dolist (r ct)
       (push (cons r cur-off) ct-offs)
       (decf cur-off 8)
       (incf n-tagged))
-    (when varargs
-      (setf arg-save-base cur-off)
-      (decf cur-off (* 6 8))
-      (incf n-tagged 6))
     (setf tsp-base cur-off)
     (decf cur-off (* n-tsp 8))
     (incf n-tagged n-tsp)
+    ;; The descriptor includes only the supplied prefix of the argument bank.
+    (when varargs
+      (setf arg-save-base cur-off)
+      (decf cur-off (* 6 8)))
     ;; Unboxed area: callee-saved unboxed GP, callee-saved FP, saved nargs, unboxed spills
     (dolist (r cu)
       (push (cons r cur-off) cu-offs)
@@ -142,9 +154,7 @@
                    :tagged-spill-base tsp-base
                    :unboxed-spill-base usp-base
                    :arg-save-base arg-save-base
-                   :nargs-save-off nargs-off
-                   :sub-unit-map (when (ir-func-sub-funcs fn)
-                                   (make-hash-table :test 'eq))))))
+                   :nargs-save-off nargs-off))))
 
 (defun fn-phi-moves (fn pred-bb succ-bb)
   (declare (optimize (speed 3) (safety 0)))
@@ -375,9 +385,11 @@
 (defun emit-load-const (ctx reg idx)
   "Load const-pool entry IDX into REG without clobbering any other register."
   (let* ((buf (cg-ctx-buf ctx))
-         (base (if (cg-ctx-code-in-x24-p ctx) +reg-cur-fn+ reg))
+         (base (cond ((cg-ctx-leaf-code-p ctx) 13)
+                     ((cg-ctx-code-in-x24-p ctx) +reg-cur-fn+)
+                     (t reg)))
          (off (+ 21 (* 8 idx))))
-    (unless (cg-ctx-code-in-x24-p ctx)
+    (unless (or (cg-ctx-code-in-x24-p ctx) (cg-ctx-leaf-code-p ctx))
       (emit-ldur buf reg +reg-cur-fn+ 11))
     (if (<= off 255)
         (emit-ldur buf reg base off)
@@ -636,9 +648,20 @@
            (:arg (< (ir-insn-aux d) 6))
            ((:const-nil :const-t :const-tagged) t)))))
 
+(defun entry-compare-value-p (v)
+  (let ((d (ir-val-def v)))
+    (or (entry-value-p v)
+        (and d (case (ir-insn-op d)
+                 (:const-i64 t)
+                 (:unbox-fixnum (entry-value-p (first (ir-insn-args d)))))))))
+
 (defun entry-value-reg (buf v scratch)
   (let ((d (ir-val-def v)))
     (ecase (ir-insn-op d)
+      (:unbox-fixnum
+       (emit-asr-imm buf scratch (entry-value-reg buf (first (ir-insn-args d)) scratch) 1)
+       scratch)
+      (:const-i64 (emit-mov-imm buf scratch (ir-insn-aux d)) scratch)
       (:arg (ir-insn-aux d))
       (:const-nil +reg-nil+)
       (:const-t (emit-ldr-imm buf scratch +reg-thread+ +th-t+) scratch)
@@ -646,32 +669,42 @@
 
 (defun emit-guarded-return (ctx)
   ;; A predicate on incoming registers can return before saving a frame.
-  ;; Only bypass blocks containing argument and immediate-constant loads.
+  ;; Bypass only argument loads, immediate constants and fixnum unboxing.
   (let* ((fn (cg-ctx-fn ctx)) (buf (cg-ctx-buf ctx)) (entry (ir-func-entry-block fn))
          (term (ir-block-last entry)) (op (ir-insn-op term)) (aux (ir-insn-aux term)))
     (when (and (not (ir-func-has-varargs-p fn)) (null (ir-block-preds entry))
                (not (ir-block-safepoint-p entry))
                (or (eq op :cond-br)
-                   (and (eq op :br-cmp) (member (car aux) '(:= :/=)))
+                   (and (eq op :br-cmp) (member (car aux) '(:= :/= :< :<= :> :>=)))
                    (and (eq op :br-tag) (member (car aux) '(:cons :symbol :list :fixnum))))
-               (every #'entry-value-p (ir-insn-args term))
+               (every (if (eq op :br-cmp) #'entry-compare-value-p #'entry-value-p) (ir-insn-args term))
                (loop for i across (ir-block-insns entry) always
                  (or (eq i term) (ir-insn-dead-p i)
-                     (member (ir-insn-op i) '(:arg :const-nil :const-t :const-tagged)))))
+                     (member (ir-insn-op i) '(:arg :const-nil :const-t :const-tagged :const-i64 :unbox-fixnum)))))
       (let ((yes (if (eq op :cond-br) (car aux) (second aux)))
             (no (if (eq op :cond-br) (cdr aux) (third aux))))
         (dolist (fast (list yes no))
-          (let ((ret (ir-block-last fast)))
+          (let* ((ret (ir-block-last fast))
+                 (v (first (ir-insn-args ret)))
+                 (wrapper (and (eq (ir-insn-op ret) :ret) v (ir-val-def v)))
+                 (single (and wrapper (eq (ir-insn-op wrapper) :values)
+                              (= (length (ir-insn-args wrapper)) 1) wrapper))
+                 (result (if single (first (ir-insn-args single)) v)))
             (when (and (eq (ir-insn-op ret) :ret) (not (ir-block-safepoint-p fast))
-                       (first (ir-insn-args ret)) (entry-value-p (first (ir-insn-args ret)))
+                       result (entry-value-p result)
                        (loop for i across (ir-block-insns fast) always
-                         (or (eq i ret) (ir-insn-dead-p i)
+                         (or (eq i ret) (eq i single) (ir-insn-dead-p i)
                              (member (ir-insn-op i) '(:const-nil :const-t :const-tagged)))))
               (let* ((a (entry-value-reg buf (first (ir-insn-args term)) 14))
                      (slow (asm-make-label buf))
                      (cc (case op
                            (:br-cmp
-                            (emit-cmp-reg buf a (entry-value-reg buf (second (ir-insn-args term)) 15))
+                            (let* ((v (second (ir-insn-args term))) (rhs (ir-val-def v))
+                                   (imm (and (member (ir-insn-op rhs) '(:const-i64 :const-tagged))
+                                             (ir-insn-aux rhs))))
+                              (if (typep imm '(integer 0 4095))
+                                  (emit-cmp-imm buf a imm)
+                                  (emit-cmp-reg buf a (entry-value-reg buf v 15))))
                             (cmp-op-to-arm64-cc (car aux)))
                            (:cond-br (emit-cmp-reg buf a +reg-nil+) +cc-ne+)
                            (:br-tag
@@ -681,7 +714,7 @@
                                      (emit-cmp-imm buf 16 +tag-cons+) +cc-eq+)
                               (t (emit-symbol-or-cons-test buf a (car aux))))))))
                 (emit-b-cond buf (if (eq fast yes) (logxor cc 1) cc) slow)
-                (let ((r (entry-value-reg buf (first (ir-insn-args ret)) 0)))
+                (let ((r (entry-value-reg buf result 0)))
                   (unless (zerop r) (emit-mov-reg buf 0 r)))
                 (emit-mov-imm buf +reg-nargs+ 1)
                 (emit-ret buf)
@@ -745,6 +778,8 @@
                (emit-br buf +reg-tmp0+))
              (cg-ctx-cold-stubs ctx))))))
     (asm-bind-label buf fast-lbl)
+    (when (cg-ctx-leaf-code-p ctx)
+      (emit-ldur buf 13 +reg-fn+ 11))
     (unless (cg-ctx-leaf-p ctx)
       (emit-guarded-return ctx)
       (let ((fs (cg-ctx-frame-size ctx))
@@ -768,11 +803,13 @@
         (let ((base-desc (logior +frame-magic-lisp+ (cg-ctx-n-tagged-words ctx))))
           (cond
             ((ir-func-needs-arg-save-p fn)
-             (emit-mov-imm buf +reg-tmp0+ base-desc)
              (emit-subs-imm buf +reg-tmp1+ +reg-nargs+ 6)
-             (emit-csel buf +reg-tmp1+ +reg-tmp1+ 31 +cc-gt+)
-             (emit-lsl-imm buf +reg-tmp1+ +reg-tmp1+ 16)
-             (emit-orr-reg buf +reg-tmp0+ +reg-tmp0+ +reg-tmp1+))
+             (emit-csel buf +reg-tmp1+ +reg-tmp1+ 31 +cc-hi+)
+             ;; nargs - stack args = number of supplied register arguments.
+             (emit-sub-reg buf +reg-tmp0+ +reg-nargs+ +reg-tmp1+)
+             (emit-add-shifted buf +reg-tmp0+ +reg-tmp0+ +reg-tmp1+ 0 16)
+             (emit-mov-imm buf +reg-tmp1+ base-desc)
+             (emit-add-reg buf +reg-tmp0+ +reg-tmp0+ +reg-tmp1+))
             ((> (ir-func-min-args fn) 6)
              (emit-mov-imm buf +reg-tmp0+
                            (logior base-desc (ash (- (ir-func-min-args fn) 6) 16))))
@@ -797,12 +834,14 @@
                   (progn
                     (emit-st-fp buf +reg-nil+ off)
                     (incf i 1))))))
-        ;; Save varargs x0..x5 (branchlessly storing NIL for unused slots i >= nargs!) and x6 (nargs)
         (when (ir-func-needs-arg-save-p fn)
-          (dotimes (i 6)
-            (emit-cmp-imm buf +reg-nargs+ i)
-            (emit-csel buf +reg-tmp0+ i +reg-nil+ +cc-hi+)
-            (emit-st-fp buf +reg-tmp0+ (- (cg-ctx-arg-save-base ctx) (* 8 i))))
+          (loop for i from 0 below 6 by 2
+                for off = (- (cg-ctx-arg-save-base ctx) (* 8 (1+ i))) do
+            (if (>= off -512)
+                (emit-stp buf (1+ i) i +reg-fp+ off)
+                (progn
+                  (emit-st-fp buf i (+ off 8))
+                  (emit-st-fp buf (1+ i) off))))
           (emit-st-fp buf +reg-nargs+ (cg-ctx-nargs-save-off ctx)))
         ;; Save callee-saved unboxed GP (x22..x23) and FP (d8..d15)
         (emit-st-fp-list buf (cg-ctx-callee-unboxed-offs ctx))
@@ -993,8 +1032,8 @@ must materialize (x0=val, x6=1) before branching."
     (when (and (>= (ir-func-safety fn) 1) (not (eq sym 'cl-user::%undefined-function-error)))
       (let ((error-label (asm-make-label buf)) (resume (asm-make-label buf))
             (err-idx (ir-add-const fn 'cl-user::%undefined-function-error)))
-        (emit-cmp-imm buf +reg-fn+ +unbound+)
-        (emit-b-cond buf +cc-eq+ error-label)
+        ;; Function objects have lowtag 5. The unbound marker has bit 2 clear.
+        (emit-tbz buf +reg-fn+ 2 error-label)
         (asm-bind-label buf resume)
         (push (lambda ()
                 (asm-bind-label buf error-label)
@@ -1041,7 +1080,7 @@ must materialize (x0=val, x6=1) before branching."
   (let* ((fn (cg-ctx-fn ctx))
          (buf (cg-ctx-buf ctx))
          (live (fn-cold-live fn insn))
-         (lt (first live))
+         (lt (if (cg-ctx-leaf-code-p ctx) (cons 13 (first live)) (first live)))
          (lu (second live))
          (lf (third live)))
     (cond
@@ -5794,7 +5833,7 @@ must materialize (x0=val, x6=1) before branching."
       ;; ---- Function Calls & Tail Calls ----
       (:call-self
        (let ((sb (emit-setup-call-args ctx args)))
-         (emit-mov-imm buf +reg-nargs+ (length args))
+         (when (ir-func-has-varargs-p fn) (emit-mov-imm buf +reg-nargs+ (length args)))
          (emit-mov-reg buf +reg-fn+ +reg-cur-fn+)
          (emit-bl buf (ir-func-asm-fast-entry-label fn))
          (when (> sb 0) (emit-add-sp buf sb))
@@ -5802,7 +5841,7 @@ must materialize (x0=val, x6=1) before branching."
 
       (:call-local
        (let ((sb (emit-setup-call-args ctx args)))
-         (emit-mov-imm buf +reg-nargs+ (length args))
+         (when (ir-func-has-varargs-p aux) (emit-mov-imm buf +reg-nargs+ (length args)))
          (emit-mov-reg buf +reg-fn+ +reg-cur-fn+)
          (emit-bl buf (ir-func-asm-fast-entry-label aux))
          (when (> sb 0) (emit-add-sp buf sb))
@@ -5818,9 +5857,9 @@ must materialize (x0=val, x6=1) before branching."
            (let ((fallback (asm-make-label buf)))
              (emit-integer-divmod buf (eq aux 'cl:floor) fallback done)
              (asm-bind-label buf fallback)))
-         (emit-mov-imm buf +reg-nargs+ (length call-args))
+         (unless (list-call-slot aux (length call-args)) (emit-mov-imm buf +reg-nargs+ (length call-args)))
          (emit-named-call-target ctx aux (length call-args))
-         (emit-named-call-entry buf aux (length call-args))   ; fn->entry
+         (emit-named-call-entry buf aux (length call-args))
          (emit-blr buf +reg-tmp0+)
          (when done (asm-bind-label buf done))
          (when (> sb 0) (emit-add-sp buf sb))
@@ -5869,7 +5908,8 @@ must materialize (x0=val, x6=1) before branching."
               (when (and (eq op :tail-call) (ir-val-loc (first args)))
                 (push (cons (list :gp +reg-fn+) (ir-val-loc (first args))) pairs))
               (when pairs (emit-parallel-moves ctx pairs nil)))
-            (emit-mov-imm buf +reg-nargs+ (length call-args))
+            (unless (and (eq op :tail-call-sym) (list-call-slot aux (length call-args)))
+              (emit-mov-imm buf +reg-nargs+ (length call-args)))
             (cond
               ((eq op :tail-call-sym)
                (emit-named-call-target ctx aux (length call-args)))
@@ -7067,15 +7107,14 @@ must materialize (x0=val, x6=1) before branching."
               (emit-b buf (ir-block-asm-label header))
               (asm-bind-label buf scalar))))))))
 
-(defun emit-func-into-buf (fn buf)
+(defun emit-func-into-buf (fn buf sub-units)
   "Emit FN, its cold stubs, and all its lifted local functions into shared asm-buf BUF."
   (declare (optimize (speed 3) (safety 0)))
   (let ((ctx (compute-frame-layout fn buf)))
-    ;; First recursively compile all nested closures and intern their compiled-units in const pool!
+    (setf (cg-ctx-sub-unit-map ctx) sub-units)
     (dolist (sf (ir-func-sub-funcs fn))
-      (let* ((sub-unit (codegen-ir-func sf))
-             (cidx (ir-add-const fn sub-unit)))
-        (setf (gethash sf (cg-ctx-sub-unit-map ctx)) cidx)))
+      (unless (gethash sf sub-units)
+        (setf (gethash sf sub-units) (ir-add-const fn (codegen-ir-func sf)))))
     ;; Pre-create asm-labels for all basic blocks
     (let ((blocks (ir-func-blocks fn))
           (entry-bb (ir-func-entry-block fn)))
@@ -7153,33 +7192,29 @@ must materialize (x0=val, x6=1) before branching."
           (funcall stub))))
     ;; Emit all lifted local functions into the same asm-buf!
     (dolist (lf (ir-func-local-funcs fn))
-      (emit-func-into-buf lf buf))))
-
-(defun count-ir-func-insns (fn)
-  (let ((n 0))
-    (declare (type fixnum n))
-    (loop for bb across (ir-func-blocks fn) do
-      (incf n (length (ir-block-insns bb))))
-    (dolist (lf (ir-func-local-funcs fn))
-      (incf n (the fixnum (count-ir-func-insns lf))))
-    n))
+      (emit-func-into-buf lf buf sub-units))))
 
 (defun codegen-ir-func (fn)
-  "Compile register-allocated FN (and all nested closures & lifted local funcs) into a compiled-unit."
+  "Compile register-allocated FN (and its closures and lifted local functions)."
   (declare (optimize (speed 3) (safety 0)))
-  (let ((buf (make-asm-buf)))
-    (when (>= (the fixnum (count-ir-func-insns fn)) 300)
-      (setf (asm-buf-far-tbz-p buf) t))
-    (precreate-local-func-labels fn buf)
-    (emit-func-into-buf fn buf)
-    ;; Finalize machine code bytes (consts includes all constants added by fn & lifted local funcs)!
-    (make-compiled-unit :name (ir-func-name fn)
-                        :debug-info (if (ir-func-docstring fn)
-                                        (vector (ir-func-name fn) (ir-func-docstring fn))
-                                        (ir-func-name fn))
-                        :bytes (asm-finalize buf)
-                        :consts (copy-seq (ir-func-consts fn))
-                        :env-count (ir-func-env-count fn))))
+  (let ((sub-units (when (or (ir-func-sub-funcs fn) (ir-func-local-funcs fn))
+                     (make-hash-table :test 'eq))))
+    (flet ((assemble (far-branches)
+             (let ((buf (make-asm-buf)))
+               (setf (asm-buf-far-tbz-p buf) far-branches
+                     (ir-func-asm-entry-label fn) (asm-make-label buf)
+                     (ir-func-asm-fast-entry-label fn) (asm-make-label buf))
+               (precreate-local-func-labels fn buf)
+               (emit-func-into-buf fn buf sub-units)
+               (asm-finalize buf (not far-branches)))))
+      (let ((bytes (or (assemble nil) (assemble t))))
+        (make-compiled-unit :name (ir-func-name fn)
+                            :debug-info (if (ir-func-docstring fn)
+                                            (vector (ir-func-name fn) (ir-func-docstring fn))
+                                            (ir-func-name fn))
+                            :bytes bytes
+                            :consts (copy-seq (ir-func-consts fn))
+                            :env-count (ir-func-env-count fn))))))
 
 (defun compile-lambda-to-unit (name ll body &optional (env (make-comp-env :speed *compile-speed*
                                                                           :safety *compile-safety*

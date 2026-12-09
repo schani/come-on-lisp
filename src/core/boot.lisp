@@ -753,8 +753,8 @@
 (defvar *gensym-counter* 0)
 
 (defun %int-to-bstring (n)
-  (if (= n 0)
-      "0"
+  (if (%fixnump n)
+      (%rt-call 125 n 10)
       (let ((neg (< n 0))
             (v (if (< n 0) (- 0 n) n))
             (digits nil)

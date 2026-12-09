@@ -2805,6 +2805,7 @@
     ;; Direct libSystem math function pointers from GOT (zero wrapper overhead!)
     (set-u64 rt (* 8 col-abi::+rt-get2+) (func-addr rt-get2))
     (set-u64 rt (* 8 col-abi::+rt-memq+) (func-addr rt-memq))
+    (set-u64 rt (* 8 col-abi::+rt-ceiling-shift+) (func-addr rt-ceiling-shift))
     (set-u64 rt (* 8 col-abi::+rt-equal-list+) (func-addr rt-equal-list))
     (set-u64 rt (* 8 col-abi::+rt-set-underflow-trap+) (func-addr rt-set-underflow-trap))
     (set-u64 rt (* 8 +rt-math-sin+)           (got-addr "_sin"))
