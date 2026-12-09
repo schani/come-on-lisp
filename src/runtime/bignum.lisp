@@ -2890,15 +2890,15 @@
 
 (defsysconst +rt-parse-integer-prefix+ 218)
 
-(defsysfun rt-parse-integer-prefix (th string radix)
+(defsysfun rt-parse-integer-window (th string radix start stop)
   ;; For at most eleven characters, a signed value and its end index fit
-  ;; together in a fixnum. Bit 4 distinguishes no digits from zero.
+  ;; together in a fixnum. Longer ranges use the same encoding when the prefix fits.
   (let* ((p (logand string +untag-mask+))
-         (end (lsr (u64 p 0) 12))
-         (src (+ p 8))
+         (end (lsr (- stop start) 1))
+         (src (+ p 8 (lsr start 1)))
          (base (asr radix 1))
          (i 0) (acc 0) (neg 0))
-    (while (u< i end)
+    (while (and (u< i end) (u<= i 15))
       (let ((c (u8 src i)))
         (unless (or (= c 32) (= c 9) (= c 10) (= c 13) (= c 12))
           (when (or (= c 45) (= c 43))
@@ -2907,7 +2907,7 @@
           (break)))
       (incf i 1))
     (let ((start i))
-      (while (u< i end)
+      (while (and (u< i end) (u<= i 15))
         (let* ((c (u8 src i))
                (d (- c 48)))
           (when (u> d 9)
@@ -2915,10 +2915,15 @@
             (when (u> d 25) (break))
             (incf d 10))
           (when (u>= d base) (break))
+          (when (u> acc #x00ffffffffffffff) (return (u64 th +th-nil+)))
           (setq acc (+ (* acc base) d)))
         (incf i 1))
+      (when (or (u> i 15) (u>= acc #x0200000000000000)) (return (u64 th +th-nil+)))
       (when (= i start) (return (shl i 1)))
       (shl (logior (shl (if (= neg 0) acc (- 0 acc)) 5) (logior 16 i)) 1))))
+
+(defsysfun rt-parse-integer-prefix (th string radix)
+  (call rt-parse-integer-window th string radix 0 (shl (lsr (u64 (logand string +untag-mask+) 0) 12) 1)))
 
 (defsysconst +rt-random-short-bignum+ 219)
 

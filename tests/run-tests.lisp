@@ -6311,6 +6311,35 @@
       (check (handler-case (progn (write-to-string x :readably t) nil)
                (print-not-readable (e) (eq (print-not-readable-object e) x)))))))
 
+(deftest string-storage-windows
+  (let* ((wide (make-array 6 :element-type 'character :initial-contents "XAßQYZ"))
+         (a (make-array 4 :element-type 'character :displaced-to wide :displaced-index-offset 1))
+         (b (make-array 3 :element-type 'character :displaced-to a :fill-pointer 2))
+         (base (coerce "aß!" 'simple-base-string)))
+    (check (string-equal b base :end2 2))
+    (check (equalp b (subseq base 0 2)))
+    (check (string= b wide :start2 1 :end2 3))
+    (check (not (string= b base :end2 2)))
+    (check (string= b base :start1 2 :start2 3))
+    (check-type-error (string= b base :end1 3))
+    (setf (char wide 2) #\λ)
+    (check (not (equalp b (subseq base 0 2)))))
+  (let ((s (make-array 5 :element-type 'base-char :fill-pointer 2 :initial-element #\x)))
+    (check= (array-dimension s 0) 5)
+    (check= (char s 4) #\x)
+    (check-type-error (make-array 4 :element-type 'base-char :initial-element #\λ))))
+
+(deftest displaced-string-copies
+  (let* ((base (coerce "!abcdefghijklmnop?" 'simple-base-string))
+         (view (make-array 16 :element-type 'base-char :displaced-to base :displaced-index-offset 1))
+         (wide (make-array 18 :element-type 'character :initial-element #\λ))
+         (nested (make-array 12 :element-type 'base-char :displaced-to view :displaced-index-offset 2
+                            :fill-pointer 9)))
+    (replace wide view :start1 1 :start2 1 :end2 15)
+    (check= wide "λbcdefghijklmnoλλλ")
+    (check= (concatenate 'string nested wide) "cdefghijkλbcdefghijklmnoλλλ")
+    (check (not (string-equal (subseq "@" 0) (subseq "`" 0))))))
+
 (deftest handler-cluster-scope
   (let (seen)
     (handler-bind ((warning (lambda (c) (declare (ignore c)) (push :outer seen))))
@@ -6353,6 +6382,16 @@
          (incf v 60)
        unused end))
     (check= v 5)))
+
+(deftest integer-prefix-window-boundaries
+  (dolist (s '("zzz" "x -" "x+0000000000000000000012!" "x-zzzzzzzzzzz!"
+               "xZZZZZZZZZZZZZZZZZZZZZZ"))
+    (dolist (base '(2 10 36))
+      (let ((wide (make-string (length s))))
+        (replace wide s)
+        (check= (multiple-value-list (parse-integer s :start 1 :end (length s) :radix base :junk-allowed t))
+                (multiple-value-list (parse-integer wide :start 1 :end (length wide)
+                                                    :radix base :junk-allowed t)))))))
 
 #+col
 (deftest values-across-collecting-cleanup

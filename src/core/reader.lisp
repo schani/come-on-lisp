@@ -387,7 +387,8 @@
                 (when ,value
                   (return-from %parse-small (values ,value ,len)))))
             (funcall (fdefinition 'parse-integer) ,str :radix ,radix)))))
-    (t form)))
+    (t (%sequence-keyword-call form 1 '%parse-integer-range
+                               '((:start . 0) (:end) (:radix . 10) (:junk-allowed))))))
 
 (setf (compiler-macro-function 'parse-integer) #'%parse-integer-compiler-macro)
 
