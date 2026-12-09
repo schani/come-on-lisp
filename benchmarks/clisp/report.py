@@ -13,8 +13,13 @@ SUITES = ["run-benchmarks", "cl-bench", "shootout", "adversarial",
 DECL = re.compile(r'\((?:bench-run|run-clb|run-sho|defadv|defbench|row5|series6|data6-row|d6-row|text-row6)\s+"([^"]+)"')
 TIMED = re.compile(r"^  (.+?)\s+([0-9.]+) ms\b")
 RESULT = re.compile(r"^RESULT (\S+) ([0-9.]+|ERROR) (.*)")
+UNSUPPORTED_FLOATS = {
+    "number5/decode-subnormal": "CLISP's least positive double is normalized, so its input is never subnormal",
+    "number5/float-sign-negative-zero": "CLISP reads -0.0d0 as positive zero",
+}
 NA = {
     "str2/write-string-to-string-stream": "CLISP's string stream cannot grow its buffer to 6,553,600 characters",
+    "str3/write-char-loop-to-string-5M": "CLISP's string stream cannot grow its buffer to 6,553,600 characters",
     "num4/sqrt-bignum-to-double-500k": "CLISP overflows when SQRT converts the integer argument to its default single float",
     "prog4/html-builder-concatenate-x10": "5,001 arguments exceed CLISP's CALL-ARGUMENTS-LIMIT of 4,096",
     "ctl/mutual-labels-10M": "CLISP exhausts its Lisp stack during mutual recursion",
@@ -82,10 +87,13 @@ def report(dirs, ref, suites, before=()):
             reason = NA.get(name) if ref == "clisp" else None
             if ref == "clisp" and name.startswith("thread5/"):
                 reason = "the Homebrew CLISP image lacks threads"
-            if reason:
+            pair = [times[suite, name, impl] for impl in (ref, "col")]
+            if ref == "clisp" and name in UNSUPPORTED_FLOATS and len(pair[1]) == 2:
+                excluded.append((suite, name, UNSUPPORTED_FLOATS[name]))
+                continue
+            if reason and not pair[0] and len(pair[1]) == 2:
                 excluded.append((suite, name, reason))
                 continue
-            pair = [times[suite, name, impl] for impl in (ref, "col")]
             if any(len(run) < 2 or min(run.values()) <= 0 for run in pair):
                 reason = next((errors[key] for impl in (ref, "col") for trial in ("1", "2")
                                if (key := ((suite, name, impl), trial)) in errors), "missing or zero timing")

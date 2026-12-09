@@ -26,7 +26,7 @@ echo "$sha  $release" | shasum -a 256 -c -
 case " $impls " in *" sbcl "*)
   [[ $(sbcl --version) == "SBCL 2.6.9" ]] || { echo "SBCL 2.6.9 required" >&2; exit 1; };;
 esac
-make -C "$repo" all
+case " $impls " in *" col "*) make -C "$repo" all;; esac
 work=$(mktemp -d "$base/run.XXXXXX")
 echo "Logs and sources: $work"
 export LC_ALL=C
@@ -59,7 +59,7 @@ for trial in 1 2; do
     if [[ $impl == col ]]; then
       lisp=("$repo/build/col" --core "$repo/build/col.core" --non-interactive)
     elif [[ $impl == clisp ]]; then
-      lisp=(clisp -Efile UTF-8 -ansi -norc -q -q)
+      lisp=(clisp -Efile UTF-8 -Eterminal UTF-8 -ansi -norc -q -q)
     else
       lisp=(sbcl --noinform --no-sysinit --no-userinit --non-interactive)
     fi
