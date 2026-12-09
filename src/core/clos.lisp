@@ -484,7 +484,7 @@
        (8 (%simple-vector-class obj))
        ((9 10) *class-string*)
        (11 *class-bit-vector*)
-       ((12 13 14 15 16 17 18 19) *class-vector*)
+       ((12 13 14 15 16 17 18 19 30 31 32 33) *class-vector*)
        (20 (cond ((stringp obj) *class-string*)
                  ((bit-vector-p obj) *class-bit-vector*)
                  ((vectorp obj) *class-vector*)

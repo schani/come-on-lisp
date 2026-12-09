@@ -792,6 +792,14 @@
   ;; Compare |D| with 2^62 using the high word. NaNs fail the test.
   `(< (the fixnum (%fixnum-logand (%raw-u32-ref ,d 1) #x7FFFFFFF)) #x43D00000))
 
+(defmacro %truncate-unit-primary (arg)
+  (let ((x (gensym)))
+    `(let ((,x ,arg))
+       (cond ((%fixnump ,x) ,x)
+             ((and (double-float-p ,x) (%floor-double-in-range-p ,x))
+              (%dfloat-trunc-fixnum ,x))
+             (t (locally (declare (notinline truncate)) (values (truncate ,x))))))))
+
 (defmacro %floor-double-fast (d fallback &optional primary-only)
   `(if (%floor-double-in-range-p ,d)
        ,(if primary-only

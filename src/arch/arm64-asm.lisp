@@ -786,6 +786,8 @@
 
 (defun emit-ldrb-imm  (buf rt rn off) (%emit-ldst-uoff buf #x39400000 rt rn off 0))
 (defun emit-strb-imm  (buf rt rn off) (%emit-ldst-uoff buf #x39000000 rt rn off 0))
+(defun emit-ldursh (buf rt rn off) (%emit-ldst-unscaled buf #x78800000 rt rn off))
+(defun emit-sturh (buf rt rn off) (%emit-ldst-unscaled buf #x78000000 rt rn off))
 (defun emit-ldurh (buf rt rn off) (%emit-ldst-unscaled buf #x78400000 rt rn off))
 (defun emit-ldurb     (buf rt rn off) (%emit-ldst-unscaled buf #x38400000 rt rn off))
 (defun emit-sturb     (buf rt rn off) (%emit-ldst-unscaled buf #x38000000 rt rn off))

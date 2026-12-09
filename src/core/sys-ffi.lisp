@@ -113,6 +113,13 @@
     (multiple-value-bind (data start) (%array-span-storage array 0 size)
       (let ((width (%simple-vector-element-width data)))
         (cond (width (values data (* start width) (* size width)))
+              ((%otherp-wt data +wt-vec-u2+)
+               (when (and copy-bits (logtest 3 (logior start size)))
+                 (let ((copy (%alloc-vec +wt-vec-u2+ size 1)))
+                   (dotimes (i size) (%packed-pair-set copy i (%packed-pair-ref data (+ start i))))
+                   (return-from %array-byte-storage (values copy 0 (ceiling size 4)))))
+               (unless (zerop (mod start 4)) (error "Unaligned two-bit array displacement."))
+               (values data (floor start 4) (ceiling size 4)))
               ((simple-bit-vector-p data)
                (when (and copy-bits (logtest 7 (logior start size)))
                  (return-from %array-byte-storage
