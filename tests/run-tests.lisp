@@ -6657,6 +6657,37 @@
              (check= (read-line in) "end")))
       (when (probe-file path) (delete-file path)))))
 
+#+col
+(deftest fasl-fresh-lexical-analysis
+  (let* ((path "/tmp/col-array-abi-test.lisp") (fasl (compile-file-pathname path)))
+    (unwind-protect
+         (progn
+           (with-open-file (out path :direction :output :if-exists :supersede)
+             (dolist (form '((defparameter *fasl-array-cookie* :load)
+                             (defun fasl-array-cookie ()
+                               (load-time-value (list (load-time-value *fasl-array-cookie*))))
+                             (defclass fasl-array-state () ((items :accessor fasl-items :initform nil)))
+                             (defmethod fasl-array-roundtrip ((x fasl-array-state))
+                               (with-accessors ((items fasl-items)) x
+                                 (push 42 items)
+                                 (unwind-protect
+                                      (list items (load-time-value
+                                                    (let ((done nil))
+                                                      (unwind-protect (setq done 7)
+                                                        (assert (= done 7))))))
+                                   (pop items))))))
+               (write form :stream out) (terpri out)))
+           (let ((*fasl-array-cookie* :compile))
+             (declare (special *fasl-array-cookie*))
+             (compile-file path))
+           (load fasl)
+           (check= (fasl-array-cookie) '(:load))
+           (let ((x (make-instance 'fasl-array-state)))
+             (check= (fasl-array-roundtrip x) '((42) 7))
+             (check (null (fasl-items x)))))
+      (when (probe-file path) (delete-file path))
+      (when (probe-file fasl) (delete-file fasl)))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

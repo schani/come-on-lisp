@@ -4852,7 +4852,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                             (ir-emit fn bb :var-set :args (list clos) :aux vid :has-dst nil)
                                             (push (cons vb fb) new-fns)))))))
                                 (let ((flet-env body-env))
-                                  (dolist (p new-fns)
+                                  (dolist (p (nreverse new-fns))
                                     (setf flet-env (copy-env flet-env
                                                              :vars (cons (car p) (comp-env-vars flet-env))
                                                              :fns (cons (cdr p) (comp-env-fns flet-env)))))

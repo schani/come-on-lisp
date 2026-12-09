@@ -674,7 +674,7 @@
   (let* ((env (fasl-environment ct-macros ct-smacs))
          (*fasl-ltv-collector*
            (lambda (ltv-form)
-             (let ((*fasl-ltv-collector* nil))
+             (let ((*analysis-active* nil))
                (make-fasl-ltv :unit (compile-lambda-to-unit 'load-time-value nil (list ltv-form)))))))
     (compile-lambda-to-unit name ll body env)))
 
