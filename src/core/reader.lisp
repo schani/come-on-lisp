@@ -1258,8 +1258,7 @@
           (when (> arg 36) (return-from %read-radix-dispatch nil)))
         (incf i)))))
 
-(defun read-from-string (string &optional (eof-error-p t) eof-value
-                                &key (start 0) end preserve-whitespace)
+(defun %read-string-range (string eof-error-p eof-value start end preserve-whitespace)
   ;; Complete constituent tokens need neither a stream nor a token copy.
   (let ((base *read-base*) (wide (%otherp-wt string 10)))
     (when (and (%fixnump base) (<= 2 (the fixnum base) 36) (not *read-suppress*)
@@ -1277,7 +1276,7 @@
                 (multiple-value-bind (out next)
                     (%read-base-string-literal string (+ (the fixnum start) 1) stop code syntax)
                   (when out
-                    (return-from read-from-string
+                    (return-from %read-string-range
                       (values out (if (or preserve-whitespace (eq next stop)
                                           (let ((c (the fixnum (%buffered-character-code string next wide))))
                                             (not (eq (%syntax-at syntax c) :whitespace))))
@@ -1292,19 +1291,31 @@
                               (> (- stop (the fixnum start)) 32))
                          (%read-radix-number-range string start stop base syntax wide)))
                 (when out
-                  (return-from read-from-string
+                  (return-from %read-string-range
                     (values out (if (or preserve-whitespace (eq next stop)
                                         (let ((c (the fixnum (%buffered-character-code string next wide))))
                                           (not (eq (%syntax-at syntax c) :whitespace))))
                                     next (+ (the fixnum next) 1))))))
               (when (and (not wide) (<= (- stop (the fixnum start)) 32))
                 (let ((value (%read-string-number string start stop base syntax)))
-                  (when value (return-from read-from-string (values value stop)))))))))))
+                  (when value (return-from %read-string-range (values value stop)))))))))))
   (let* ((s (make-string-input-stream string start end))
          (obj (if preserve-whitespace
                   (read-preserving-whitespace s eof-error-p eof-value)
                   (read s eof-error-p eof-value))))
     (values obj (- (%stream-pos s) (if (%stream-unread s) 1 0)))))
+
+(defun read-from-string (string &optional (eof-error-p t) eof-value
+                                &key (start 0) end preserve-whitespace)
+  (%read-string-range string eof-error-p eof-value start end preserve-whitespace))
+
+(setf (compiler-macro-function 'read-from-string)
+      (lambda (form env)
+        (declare (ignore env))
+        (if (<= 2 (length form) 4)
+            (list '%read-string-range (second form) (if (cddr form) (third form) t)
+                  (fourth form) 0 nil nil)
+            form)))
 
 (defun read-delimited-list (char &optional input-stream recursive-p)
   (unless (characterp char) (%type-error char 'character))

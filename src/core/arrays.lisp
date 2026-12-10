@@ -2349,6 +2349,9 @@
                               (or (%rt-call 321 string start e) (%rt-call 429 string start e radix)))
                              (t (%rt-call 429 string start e radix)))))
           (when result (return-from %parse-integer-range (values result e)))))))
+  (%parse-integer-checked string start end radix junk-allowed))
+
+(defun %parse-integer-checked (string start end radix junk-allowed)
   (unless (stringp string) (%type-error string 'string))
   (unless (and (integerp radix) (>= radix 2) (<= radix 36))
     (%type-error radix '(integer 2 36)))
@@ -2398,7 +2401,7 @@
        after)
       (unless got-digit
         (if junk-allowed
-            (return-from %parse-integer-range (values nil i))
+            (return-from %parse-integer-checked (values nil i))
             (error 'parse-error)))
       (unless junk-allowed
         (tagbody

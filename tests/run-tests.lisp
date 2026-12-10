@@ -4150,6 +4150,10 @@
             (logxor (funcall #'sxhash 'multiple-value-bind) (funcall #'sxhash n)))))
 
 (deftest exact-radix-ranges
+  (check= (multiple-value-list (read-from-string "" nil :end)) '(:end 0))
+  (check= (multiple-value-list (read-from-string "#x7f rest" t)) '(127 5))
+  (check= (multiple-value-list (read-from-string "  3/5 x" t nil :start 2 :preserve-whitespace t))
+          '(3/5 5))
   (dolist (base '(2 3 4 7 8 10 16 17 32 36))
     (dolist (len '(11 12 38 39 511 512 513 1023 1024 1025))
       (let ((digits (make-string len :element-type 'base-char)) (n 0))
