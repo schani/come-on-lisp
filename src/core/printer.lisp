@@ -1518,7 +1518,11 @@
 (defun princ (object &optional output-stream)
   (let ((*print-escape* nil)
         (*print-readably* nil))
-    (%write-object object (%resolve-out-stream output-stream) 0))
+    (let ((s (%resolve-out-stream output-stream)))
+      (if (and (or (%otherp-wt object 9) (%otherp-wt object 10)) (%default-atom-printer-p)
+               (not *print-circle*) (not *%print-circle-table*) (not *%circle-scan-table*))
+          (write-string object s)
+          (%write-object object s 0))))
   object)
 
 (defun print (object &optional output-stream)
