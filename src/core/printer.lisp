@@ -149,7 +149,7 @@
       string)))
 
 (defun %integer-string (n base)
-  (when (fixnump n)
+  (when (and (fixnump n) (not (eq base 10)))
     (return-from %integer-string (%rt-call 125 n base)))
   (when (and (bignump n) (member base '(2 4 8 16 32)))
     (return-from %integer-string (%rt-call 216 n base)))
