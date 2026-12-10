@@ -79,7 +79,7 @@
       :fixnum->dfloat
       :df-abs :df-neg
       :fx-mul :fx-and :fx-ior :fx-xor :fx-not :fx-ash :obj-bits :fixnum-field :integer-range-p :matrix-rows :alloc-small-array :other-widetag-p
-      :fsinf :fcosf :alloc-sized-f64 :fsinh :flog1p :mv-save-all :mv-restore-all :structure-match :imadd :iadd-shifted :fmul-masked :fdiv-masked :tagged-add :tagged-sub :matrix-axis :box-known-high :simple-string-header :shift-word-left :reduce-once)
+      :fsinf :fcosf :alloc-sized-f64 :fsinh :flog1p :mv-save-all :mv-restore-all :structure-match :imadd :iadd-shifted :fmul-masked :fdiv-masked :tagged-add :tagged-sub :matrix-axis :box-known-high :simple-string-header :shift-word-left :reduce-once :extract-word-field :word-logical-imm :insert-word-field)
      t)
     (otherwise nil)))
 
@@ -3635,6 +3635,66 @@
                   (incf (aref counts id))))))))
     counts))
 
+(defun word-width (v &optional (depth 0))
+  ;; Bound the significant bits of the unsigned low machine word.
+  (let* ((d (ir-val-def v)) (op (and d (ir-insn-op d))) (args (and d (ir-insn-args d))))
+    (cond ((and (ir-val-lo v) (ir-val-hi v) (>= (ir-val-lo v) 0)) (integer-length (ir-val-hi v)))
+          ((and (ir-val-const-p v) (integerp (ir-val-const-val v)))
+           (integer-length (ldb (byte 64 0) (ir-val-const-val v))))
+          ((eq op :extract-word-field) (second (ir-insn-aux d)))
+          ((>= depth 7) 64)
+          ((eq op :copy) (word-width (first args) (1+ depth)))
+          ((member op '(:ishr-imm :iushr-imm))
+           (let ((width (word-width (first args) (1+ depth))))
+             (if (and (= width 64) (eq op :ishr-imm)) 64
+                 (max 0 (- width (ir-insn-aux d))))))
+          ((eq op :insert-word-field) (max (word-width (first args) (1+ depth)) (reduce #'+ (ir-insn-aux d))))
+          ((eq op :iand) (min (word-width (first args) (1+ depth)) (word-width (second args) (1+ depth))))
+          ((member op '(:ior :ixor)) (max (word-width (first args) (1+ depth)) (word-width (second args) (1+ depth))))
+          ((eq op :word-logical-imm)
+           (let ((width (integer-length (ldb (byte 64 0) (second (ir-insn-aux d))))))
+             (if (eq (first (ir-insn-aux d)) :iand)
+                 (min width (word-width (first args) (1+ depth)))
+                 (max width (word-width (first args) (1+ depth))))))
+          (t 64))))
+
+(defun ir-select-bit-fields (fn)
+  (loop with replacements = nil for bb across (ir-func-blocks fn) do
+    (loop for i across (ir-block-insns bb) for op = (ir-insn-op i)
+          when (member op '(:iand :ior :ixor)) do
+      (destructuring-bind (a b) (ir-insn-args i)
+        (let* ((k (cond ((ir-val-const-p b) b) ((ir-val-const-p a) a)))
+               (mask (and k (ir-val-const-val k))) (v (if (eq k a) b a)) (d (ir-val-def v)))
+          (cond
+            ((and (eq op :iand) (typep mask '(integer 1)) (= (logand mask (1+ mask)) 0)
+                  (<= (word-width v) (integer-length mask)))
+             (unless replacements (setf replacements (make-array (ir-func-next-val-id fn) :initial-element nil)))
+             (setf (ir-insn-op i) :copy (ir-insn-args i) (list v)
+                   (svref replacements (ir-val-id (ir-insn-dst i))) v))
+            ((and (eq op :iand) (typep mask '(integer 1)) (= (logand mask (1+ mask)) 0)
+                  d (member (ir-insn-op d) '(:ishr-imm :iushr-imm))
+                  (<= 0 (ir-insn-aux d) (- 64 (integer-length mask))))
+             (setf (ir-insn-op i) :extract-word-field (ir-insn-args i) (ir-insn-args d)
+                   (ir-insn-aux i) (list (ir-insn-aux d) (integer-length mask))))
+            ((and (integerp mask) (col-asm::encode-logical-imm64 mask))
+             (setf (ir-insn-op i) :word-logical-imm (ir-insn-args i) (list v) (ir-insn-aux i) (list op mask)))
+            ((eq op :ior)
+             (dolist (left (list a b))
+               (let* ((clear (ir-val-def left)) (shift (ir-val-def (if (eq left a) b a))))
+                 (when (and clear (eq (ir-insn-op clear) :word-logical-imm)
+                            (eq (first (ir-insn-aux clear)) :iand)
+                            shift (eq (ir-insn-op shift) :ishl-imm))
+                   (let* ((field (ldb (byte 64 0) (lognot (second (ir-insn-aux clear)))))
+                          (pos (ir-insn-aux shift)) (size (- (integer-length field) pos))
+                          (src (first (ir-insn-args shift))))
+                     (when (and (plusp size) (= field (ash (1- (ash 1 size)) pos))
+                                (<= (word-width src) size))
+                       (setf (ir-insn-op i) :insert-word-field
+                             (ir-insn-args i) (list (first (ir-insn-args clear)) src)
+                             (ir-insn-aux i) (list pos size))
+                       (return)))))))))))
+    finally (when replacements (ir-apply-replacements fn replacements))))
+
 (defun ir-select-word-adds (fn)
   (declare (optimize (speed 3) (safety 0)))
   (let ((counts nil))
@@ -3727,6 +3787,7 @@
               ;; Constant fold unboxed i64 ops & strength reduction
               ((:iadd :isub :imul :iand :ior :ixor)
                (let ((a (first args)) (b (second args)))
+                 (when (and (eq op :imul) (ir-val-const-p a)) (rotatef a b))
                  (cond
                    ((and (ir-val-const-p a) (ir-val-const-p b)
                          (integerp (ir-val-const-val a)) (integerp (ir-val-const-val b)))
@@ -3987,7 +4048,8 @@
               ((:const-i64 :const-f64 :const-f32 :const-tagged :const-pool :const-t :const-nil
                 :fadd :fsub :fmul :fdiv :fsqrt :fneg :fabs :f32-add :f32-sub :f32-mul :f32-div
                 :aref-f32-raw :aref-i64-raw :svref-raw :aref-u8-raw :aref-u32-raw
-                :iand :ior :ixor :ishl-imm :ishr-imm :i64->f64 :i64->f32 :box-fixnum :select-i64)
+                :iand :ior :ixor :ishl-imm :ishr-imm :i64->f64 :i64->f32 :box-fixnum :select-i64
+                :extract-word-field :insert-word-field :word-logical-imm)
                (copy-op i op args aux))
               (otherwise (abandon))))
           (unless next (abandon))
@@ -5295,6 +5357,7 @@
   (ir-gvn fn)
   (ir-fold-dominated-tags fn)
   (ir-select-integer-diamonds fn)
+  (ir-select-bit-fields fn)
   (ir-select-word-adds fn)
   (ir-dce fn)
   (ir-fold-return-values fn)

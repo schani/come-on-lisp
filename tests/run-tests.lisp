@@ -6405,6 +6405,39 @@
     (check= (funcall maximum -8 2/3) 2/3)
     (check= (funcall mixed 1 2 4) 12)))
 
+(deftest compiled-word-fields
+  (dolist (field '((1 0 40) (5 9 0) (11 14 37) (17 0 17)))
+    (destructuring-bind (size from to) field
+      (let ((f (compile nil `(lambda (a b)
+                               (declare (fixnum a b))
+                               (dpb (ldb (byte ,size ,from) a) (byte ,size ,to) b)))))
+        (dolist (a (list most-negative-fixnum -3 0 1 most-positive-fixnum))
+          (dolist (b '(-999999 -1 0 1 1234567))
+            (let ((bits (mod (floor a (ash 1 from)) (ash 1 size)))
+                  (old (mod (floor b (ash 1 to)) (ash 1 size))))
+              (check= (funcall f a b) (+ b (* (- bits old) (ash 1 to)))))))))))
+
+(deftest compiled-move-word-field
+  (dolist (field '((5 2 7) (8 17 3) (3 8 9) (8 8 8)))
+    (destructuring-bind (size from to) field
+      (let ((f (compile nil `(lambda (x) (declare (fixnum x))
+                               (dpb (ldb (byte ,size ,from) x) (byte ,size ,to) x)))))
+        (dolist (x (list most-negative-fixnum -45678 0 44332211 most-positive-fixnum))
+          (check= (funcall f x) (dpb (ldb (byte size from) x) (byte size to) x)))))))
+
+(deftest loop-carried-word-fields
+  (dolist (op '(logxor logior logand + -))
+    (let ((f (compile nil `(lambda (x n)
+                             (declare (type (unsigned-byte 16) x) (type (unsigned-byte 10) n))
+                             (loop for i below n do
+                               (setf x (logand #xffff (,op (dpb (ldb (byte 5 2) x) (byte 5 9) x) i))))
+                             x))))
+      (dolist (n '(0 1 33 255))
+        (let ((x 32123))
+          (dotimes (i n)
+            (setf x (mod (funcall (fdefinition op) (dpb (ldb (byte 5 2) x) (byte 5 9) x) i) 65536)))
+          (check= (funcall f 32123 n) x))))))
+
 (deftest complex-division-compiled-matches-runtime
   (flet ((local (i)
            (declare (fixnum i))

@@ -2400,6 +2400,27 @@ must materialize (x0=val, x6=1) before branching."
          (store-gp-dst ctx dst rd)))
 
       ;; ---- Unboxed i64 Arithmetic & Bitwise ----
+      (:extract-word-field
+       (let ((rd (dst-gp-reg dst +reg-tmp0+)))
+         (emit-ubfm buf rd (val-gp-reg ctx (first args) +reg-tmp0+)
+                    (first aux) (1- (+ (first aux) (second aux))))
+         (store-gp-dst ctx dst rd)))
+      (:word-logical-imm
+       (let ((rd (dst-gp-reg dst +reg-tmp0+)))
+         (funcall (ecase (first aux) (:iand #'emit-and-imm) (:ior #'emit-orr-imm) (:ixor #'emit-eor-imm))
+                  buf rd (val-gp-reg ctx (first args) +reg-tmp0+) (second aux))
+         (store-gp-dst ctx dst rd)))
+      (:insert-word-field
+       (let* ((old (val-gp-reg ctx (first args) 14)) (bits (val-gp-reg ctx (second args) 15))
+              (rd (dst-gp-reg dst +reg-tmp0+)) (pos (first aux)) (size (second aux)))
+         (if (and (= rd bits) (/= rd old))
+             ;; The source already fits the field. Preserve it without a copy.
+             (progn (emit-and-imm buf 14 old (lognot (ash (1- (ash 1 size)) pos)))
+                    (asm-emit32 buf (logior #xaa000000 (ash bits 16) (ash pos 10) (ash 14 5) rd)))
+             (progn (unless (= rd old) (emit-mov-reg buf rd old))
+                    (asm-emit32 buf (logior #xb3400000 (ash (mod (- pos) 64) 16)
+                                            (ash (1- size) 10) (ash bits 5) rd))))
+         (store-gp-dst ctx dst rd)))
       ((:iadd :isub :imul :idiv :iand :ior :ixor)
        (let* ((a (first args))
               (b (second args))
@@ -7071,7 +7092,9 @@ must materialize (x0=val, x6=1) before branching."
       (when (and visits (not (eq header back)))
         (loop for k from (ir-block-rpo-num header) to (ir-block-rpo-num back)
               for bb = (aref blocks k) for insns = (ir-block-insns bb)
-              sum (length insns) into size do
+              ;; Folded immediate operands emit no standalone instructions.
+              sum (count-if-not (lambda (i) (and (eq (ir-insn-op i) :const-i64)
+                                                  (null (ir-val-loc (ir-insn-dst i))))) insns) into size do
                 (when (and (not (eq bb header)) (ir-block-safepoint-p bb))
                   (let ((inner (bounded-loop-visits bb)))
                     (unless inner (return nil))
