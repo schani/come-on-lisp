@@ -2598,7 +2598,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
          (multiple-value-bind (vs bb) (compile-args-list args env)
            (values t (ir-emit fn bb kw :args vs :rep :tagged :type :top) bb))))
       (:vector-push-extend
-       (when (and (eq op-sym 'cl:vector-push-extend) (= n 2)
+       (when (and (eq op-sym 'cl:vector-push-extend) (<= 2 n 3)
+                  (not (env-notinline-p env op-sym))
                   (not (eq (ir-func-name fn) 'col::%vpe2))
                   (not (eq (ir-func-name fn) 'cl:vector-push-extend)))
          (multiple-value-bind (vs bb) (compile-args-list args env)

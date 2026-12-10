@@ -139,11 +139,13 @@
               (values target (+ start (the fixnum offset)) width)))))))
 
 (defun %copy-vector-range (seq start n reversep)
-  (when (and (not reversep) (bit-vector-p seq))
-    (when (or (simple-bit-vector-p seq) (zerop n))
-      (return-from %copy-vector-range (%rt-call 392 seq start n)))
-    (multiple-value-bind (data offset) (%array-span-storage seq start n)
-      (return-from %copy-vector-range (%rt-call 392 data offset n))))
+  (when (bit-vector-p seq)
+    (multiple-value-bind (data offset)
+        (if (or (simple-bit-vector-p seq) (zerop n)) (values seq start)
+            (%array-span-storage seq start n))
+      (return-from %copy-vector-range
+        (if reversep (%rt-call 451 (%alloc-vec 11 n 1) data offset n)
+            (%rt-call 392 data offset n)))))
   (multiple-value-bind (data offset width) (%vector-range-storage seq start n)
     (if width
         (let ((copy (%rt-call 369 data offset n width (if reversep 1 0)))
@@ -257,7 +259,9 @@
           (setq res (cons (car cur) res))
           (setq cur (cdr cur))
           (go lp))))
-    (t (%copy-vector-range seq 0 (length seq) t))))
+    (t (let ((width (%simple-vector-element-width seq)))
+         (if width (%rt-call 369 seq 0 (%hdr-data seq) width 1)
+             (%copy-vector-range seq 0 (length seq) t))))))
 
 (defun nreverse (seq)
   (cond
@@ -522,6 +526,10 @@
          (%check-vector-element (%widetag-of seq) item)
          (%rt-call 64 seq start (logand item #xff) (- e start))
          seq)
+        ((and (< start e) (bit-vector-p seq))
+         (multiple-value-bind (data offset) (%array-span-storage seq start (- e start))
+           (%rt-call 450 data offset (- e start) item))
+         seq)
         (t
          (do ((i start (+ i 1)))
              ((>= i e) seq)
@@ -628,6 +636,12 @@
                   (when width
                     (%rt-call 63 seq1 (* start1 width) seq2 (* start2 width) (* n width))
                     t))))
+          ((and (bit-vector-p seq1) (bit-vector-p seq2))
+           (multiple-value-bind (dst di) (%array-span-storage seq1 start1 n)
+             (multiple-value-bind (src si) (%array-span-storage seq2 start2 n)
+               (when (and (eq dst src) (< si di (+ si n)))
+                 (setq src (%rt-call 392 src si n) si 0))
+               (%rt-call 393 dst di src si n))))
           ((and (or (not (%otherp-wt seq1 20)) (zerop (ash (%obj-ref seq1 4) -3)))
                 (multiple-value-bind (dst di width) (%vector-range-storage seq1 start1 n)
                   (when width
@@ -955,13 +969,13 @@
                     (setq acc (%reduce-step f from-end acc v)
                           i (+ i step))))))))))
 
-(defmacro %reduce-static (fn key seq start end)
+(defmacro %reduce-static (fn key seq start end initial supplied)
   (let ((lo (gensym)) (hi (gensym)) (data (gensym))
         (cur (gensym)) (acc (gensym)) (i (gensym)))
     (flet ((keyed (value) (if key `(,key ,value) value)))
       (flet ((fold-string (ref)
-               `(let ((,acc ,(keyed `(%box-char (,ref ,data ,lo)))))
-                  (do ((,i (1+ ,lo) (1+ ,i))) ((>= ,i ,hi) ,acc)
+               `(let ((,acc ,(if supplied initial (keyed `(%box-char (,ref ,data ,lo))))))
+                  (do ((,i ,(if supplied lo `(1+ ,lo)) (1+ ,i))) ((>= ,i ,hi) ,acc)
                     (declare (fixnum ,i))
                     (setq ,acc (,fn ,acc ,(keyed `(%box-char (,ref ,data ,i)))))))))
         `(locally
@@ -972,22 +986,22 @@
                      (,cur (nthcdr ,start ,seq)))
                 (declare (fixnum ,hi))
                 (if (= ,start ,hi)
-                    (,fn)
-                    (let ((,acc ,(keyed `(%car ,cur))))
-                      (setq ,cur (%cdr ,cur))
-                      (do ((,i (1+ (the fixnum ,start)) (1+ ,i))) ((>= ,i ,hi) ,acc)
+                    ,(if supplied initial `(,fn))
+                    (let ((,acc ,(if supplied initial (keyed `(%car ,cur)))))
+                      ,@(unless supplied `((setq ,cur (%cdr ,cur))))
+                      (do ((,i ,(if supplied start `(1+ (the fixnum ,start))) (1+ ,i))) ((>= ,i ,hi) ,acc)
                         (declare (fixnum ,i))
                         (setq ,acc (,fn ,acc ,(keyed `(%car ,cur))) ,cur (%cdr ,cur)))))))
              ((stringp ,seq)
               (multiple-value-bind (,data ,lo ,hi) (%simple-string-range ,seq ,start ,end)
                 (declare (fixnum ,lo ,hi))
                 (cond ((not ,data) (locally (declare (notinline reduce))
-                                    (reduce #',fn ,seq :key ,(when key `#',key) :start ,start :end ,end)))
-                      ((= ,lo ,hi) (,fn))
+                                    (reduce #',fn ,seq :key ,(when key `#',key) :start ,start :end ,end ,@(when supplied `(:initial-value ,initial)))))
+                      ((= ,lo ,hi) ,(if supplied initial `(,fn)))
                       ((%otherp-wt ,data 9) ,(fold-string '%raw-u8-ref))
                       (t ,(fold-string '%raw-u32-ref)))))
              (t (locally (declare (notinline reduce))
-                  (reduce #',fn ,seq :key ,(when key `#',key) :start ,start :end ,end)))))))))
+                  (reduce #',fn ,seq :key ,(when key `#',key) :start ,start :end ,end ,@(when supplied `(:initial-value ,initial)))))))))))
 
 (setf (compiler-macro-function 'reduce)
       (lambda (form env)
@@ -1002,11 +1016,11 @@
                    (or (null key-form) key))
               (let* ((call (cons 'reduce (cddr form)))
                      (expanded (%sequence-keyword-call call 1 '%reduce-static
-                                                       '((:key) (:start . 0) (:end)))))
+                                                       '((:key) (:start . 0) (:end) (:initial-value)))))
                 (if (eq expanded call) form
-                    (destructuring-bind (let-name bindings (op seq key-var start end)) expanded
+                    (destructuring-bind (let-name bindings (op seq key-var start end initial)) expanded
                       `(,let-name ,(remove key-var bindings :key #'car)
-                         (,op ,fn ,key ,seq ,start ,end)))))
+                         (,op ,fn ,key ,seq ,start ,end ,initial ,(not (null initial)))))))
               form))))
 
 ;;; ============================================================================
@@ -1152,12 +1166,20 @@
         (let* ((fn (third form))
                (name (and (consp fn) (eq (car fn) 'function) (%sequence-standard-function fn)))
                (inputs (cdddr form)))
-          (if (and name (<= (length inputs) 4))
-              (let ((out (gensym)) (seqs (mapcar (lambda (x) (declare (ignore x)) (gensym)) inputs)))
-                `(let* ((,out ,(second form)) ,@(mapcar #'list seqs inputs))
+          (if (and (or name (and (consp fn) (eq (car fn) 'lambda))) (<= (length inputs) 4))
+              (let ((out (gensym)) (f (gensym)) (seqs (mapcar (lambda (x) (declare (ignore x)) (gensym)) inputs)))
+                `(let* ((,out ,(second form)) (,f ,fn) ,@(mapcar #'list seqs inputs))
                    (cond
-                     ((simple-vector-p ,out) (%map-into-simple-vector ,name ,out ,@seqs))
-                     ,@(when (= (length seqs) 1)
+                     ((and (%otherp-wt ,out 19) ,@(mapcar (lambda (s) `(%otherp-wt ,s 19)) seqs))
+                      (let ((n (min (the fixnum (%hdr-data ,out))
+                                    ,@(mapcar (lambda (s) `(the fixnum (%hdr-data ,s))) seqs))))
+                        (dotimes (i n ,out)
+                          (declare (fixnum i))
+                          (let ((value (funcall ,f ,@(mapcar (lambda (s) `(%raw-u8-ref ,s i)) seqs))))
+                            (unless (typep value '(unsigned-byte 8)) (%type-error value '(unsigned-byte 8)))
+                            (%raw-u8-set ,out i value)))))
+                     ,@(when name `(((simple-vector-p ,out) (%map-into-simple-vector ,name ,out ,@seqs))))
+                     ,@(when (and name (= (length seqs) 1))
                          (let ((src (car seqs)) (n (gensym)) (i (gensym)))
                            `(((and (vectorp ,out) (vectorp ,src))
                               (let ((,n (min (the fixnum (length ,src))
@@ -1167,7 +1189,7 @@
                                   (setf (aref ,out ,i) (,name (aref ,src ,i))))
                                 (when (array-has-fill-pointer-p ,out) (setf (fill-pointer ,out) ,n))
                                 ,out)))))
-                     (t (locally (declare (notinline map-into)) (map-into ,out ,fn ,@seqs))))))
+                     (t (locally (declare (notinline map-into)) (map-into ,out ,f ,@seqs))))))
               (%expand-binary-sequence-call form)))))
 
 (dolist (name '(every some notevery notany))
@@ -1809,6 +1831,9 @@
                (null key) (null test-not) (or (null test) (eq f #'eql) (eq f #'eq) (eq f #'char-equal))
                (%otherp seq1) (%otherp seq2))
       (let ((a (%widetag-of seq1)) (b (%widetag-of seq2)))
+        (when (and (eq a 19) (eq b 19) (not from-end) (not (eq f #'char-equal)))
+          (return-from search (%rt-call 452 seq1 start1 n seq2
+                                        (%fixnum-logior (%fixnum-ash e2 30) start2))))
         (when (and (or (eq a 9) (eq a 10)) (or (eq b 9) (eq b 10)))
           (return-from search
             (if (eq f #'char-equal)
@@ -1835,6 +1860,41 @@
                (declare (type fixnum pos))
                (when (%search-match-p seq1 seq2 pattern cur start1 pos n f key)
                  (return pos)))))))))
+
+(defmacro %search-keyed-lists (a b key test start1 end1 start2 end2)
+  (let ((lo (gensym)) (limit (gensym)) (n (gensym)) (pattern (gensym))
+        (pos (gensym)) (cur (gensym)) (i (gensym)) (p (gensym)) (q (gensym)))
+    `(if (and (listp ,a) (listp ,b))
+         (let* ((,lo (%checked-sequence-end ,start1 ,end1 (length ,a)))
+                (,n (- (the fixnum ,lo) (the fixnum ,start1)))
+                (,limit (- (the fixnum (%checked-sequence-end ,start2 ,end2 (length ,b))) ,n))
+                (,pattern (nthcdr ,start1 ,a)))
+           (declare (fixnum ,n ,limit))
+           (do ((,pos ,start2 (1+ ,pos)) (,cur (nthcdr ,start2 ,b) (cdr ,cur)))
+               ((> ,pos ,limit) nil)
+             (declare (fixnum ,pos))
+             (when (do ((,p ,pattern (cdr ,p)) (,q ,cur (cdr ,q)) (,i 0 (1+ ,i)))
+                       ((= ,i ,n) t)
+                     (declare (fixnum ,i))
+                     (unless (,test (,key (car ,p)) (,key (car ,q))) (return nil)))
+               (return ,pos))))
+         (locally (declare (notinline search))
+           (search ,a ,b :key #',key :test #',test :start1 ,start1 :end1 ,end1 :start2 ,start2 :end2 ,end2)))))
+
+(setf (compiler-macro-function 'search)
+      (lambda (form env)
+        (let* ((args (cdddr form))
+               (key (%sequence-standard-function (%literal-sequence-option :key args)))
+               (test-form (%literal-sequence-option :test args))
+               (test (if test-form (%sequence-standard-function test-form) 'eql)))
+          (if (and key test (%global-sequence-call-p key env) (%global-sequence-call-p test env))
+              (let ((exp (%sequence-keyword-call form 2 '%search-keyed-lists
+                              '((:key) (:test) (:start1 . 0) (:end1) (:start2 . 0) (:end2)))))
+                (if (eq exp form) form
+                    (destructuring-bind (op bindings (call a b k f . bounds)) exp
+                      `(,op ,(remove-if (lambda (binding) (member (car binding) (list k f))) bindings)
+                         (,call ,a ,b ,key ,test ,@bounds)))))
+              form))))
 
 ;;; ============================================================================
 ;;; Remove, Delete, Substitute, Remove-Duplicates
