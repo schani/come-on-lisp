@@ -79,7 +79,7 @@
       :fixnum->dfloat
       :df-abs :df-neg
       :fx-mul :fx-and :fx-ior :fx-xor :fx-not :fx-ash :obj-bits :fixnum-field :integer-range-p :matrix-rows :alloc-small-array :other-widetag-p
-      :fsinf :fcosf :alloc-sized-f64 :fsinh :flog1p :mv-save-all :mv-restore-all :structure-match :imadd :iadd-shifted :fmul-masked :fdiv-masked :tagged-add :tagged-sub :matrix-axis :box-known-high :simple-string-header :shift-word-left :reduce-once :extract-word-field :word-logical-imm :insert-word-field :iabs)
+      :fsinf :fcosf :alloc-sized-f64 :fsinh :flog1p :mv-save-all :mv-restore-all :structure-match :imadd :iadd-shifted :fmul-masked :fdiv-masked :tagged-add :tagged-sub :matrix-axis :box-known-high :simple-string-header :shift-word-left :reduce-once :extract-word-field :word-logical-imm :insert-word-field :iabs :fixed-to-float)
      t)
     (otherwise nil)))
 
@@ -710,7 +710,7 @@
                                          (ir-insn-aux def)))
                           candidate))
                        ((and (< depth 8) def
-                             (eq (ir-insn-op def) :call-sym) (eq (ir-insn-aux def) 'cl:-)
+                             (eq (ir-insn-op def) :call-sym) (member (ir-insn-aux def) '(cl:- cl-user::%negate))
                              (= (length (ir-insn-args def)) 2))
                         (infer (second (ir-insn-args def)) (1+ depth) seen))
                        ((and (< depth 12) def
@@ -796,7 +796,7 @@
 
 (defun ir-coerce-exact-quotients (fn)
   (unless (loop for bb across (ir-func-blocks fn) thereis
-            (find :div-generic (ir-block-insns bb) :key #'ir-insn-op))
+            (loop for i across (ir-block-insns bb) thereis (eq (ir-insn-op i) :div-generic)))
     (return-from ir-coerce-exact-quotients nil))
   (let ((counts nil) (changed nil))
     (loop for bb across (ir-func-blocks fn) do
@@ -866,6 +866,26 @@
          (and def (eq (ir-insn-op def) :const-pool)
               (eq (aref (ir-func-consts fn) (ir-insn-aux def)) format)))))
 
+(defun ir-specialize-coerced-quotients (fn)
+  ;; Float consumers must see the operands before exact division is lowered.
+  (let ((counts nil))
+    (loop for bb across (ir-func-blocks fn) do
+      (loop for use across (ir-block-insns bb)
+            when (and (eq (ir-insn-op use) :call-sym) (eq (ir-insn-aux use) 'cl:coerce)
+                      (not (ir-insn-dead-p use))) do
+        (let* ((args (cdr (ir-insn-args use)))
+               (value (first args))
+               (precision (cond ((float-coercion-p fn 'cl:coerce args 'double-float) 53)
+                                ((float-coercion-p fn 'cl:coerce args 'single-float) 24)))
+               (inputs (and precision (exact-float-quotient-operands value precision))))
+          (when inputs
+            (unless counts (setf counts (ir-use-counts fn)))
+            (when (zerop (decf (aref counts (ir-val-id value))))
+              (setf (ir-insn-dead-p (ir-val-def value)) t))
+            (setf (ir-insn-op use) :bounded-math (ir-insn-aux use) :exact-quotient
+                  (ir-insn-args use) inputs
+                  (ir-val-type (ir-insn-dst use)) (if (= precision 53) :double-float :single-float))))))))
+
 (defun vector-constructor-dimension (def)
   (when def
     (case (ir-insn-op def)
@@ -880,7 +900,8 @@
 
 (defun constructor-dimensions (fn def)
   (let ((dim (vector-constructor-dimension def)))
-    (cond (dim
+    (cond ((and def (eq (ir-insn-op def) :alloc-vector-elements)) (list (length (ir-insn-args def))))
+          (dim
            (cond ((and (ir-val-const-p dim) (integerp (ir-val-const-val dim)))
                   (list (ir-val-const-val dim)))
                  ((and (ir-val-def dim) (eq (ir-insn-op (ir-val-def dim)) :const-pool))
@@ -1110,8 +1131,19 @@
           (when new (setf (ir-block-insns bb) new)))))
     changed))
 
+(defun private-list-elements (value length counts)
+  ;; A single use of each fresh cons rules out mutation through an alias.
+  (loop repeat length
+        for def = (ir-val-def value)
+        unless (and def (eq (ir-insn-op def) :cons) (= (aref counts (ir-val-id value)) 1))
+          do (return nil)
+        collect (first (ir-insn-args def)) into items
+        do (setf value (second (ir-insn-args def)))
+        finally (return (when (and (ir-val-def value) (eq (ir-insn-op (ir-val-def value)) :const-nil))
+                          items))))
+
 (defun ir-fold-array-shapes (fn)
-  (loop for bb across (ir-func-blocks fn) do
+  (loop with counts = nil for bb across (ir-func-blocks fn) do
     (loop for insn across (ir-block-insns bb)
           for op = (ir-insn-op insn)
           for query = (if (eq op :length-generic) 'length
@@ -1119,6 +1151,12 @@
           when (and (eq op :call-sym) (ir-insn-dst insn))
             do (let ((type (constructor-array-type fn insn)))
                  (when type (setf (ir-val-type (ir-insn-dst insn)) type)))
+          when (eq op :alloc-list-vector) do
+            (let ((items (private-list-elements (first (ir-insn-args insn)) (ir-insn-aux insn)
+                                                (or counts (setf counts (ir-use-counts fn))))))
+              (when items
+                (setf (ir-insn-op insn) :alloc-vector-elements (ir-insn-args insn) items
+                      (ir-insn-aux insn) nil (ir-val-type (ir-insn-dst insn)) :simple-vector)))
           when (and (eq op :alloc-small-array) (eq (third (ir-insn-aux insn)) :scalar))
             do (fold-read-only-scalar fn insn)
           when (member query '(length array-rank array-total-size array-dimension)) do
@@ -1435,7 +1473,7 @@
                            ((and (eq sym 'cl:-) (= (length cargs) 1)
                                  (member (ir-val-type (first cargs)) '(:double-float :single-float)))
                             (setf new-ty (ir-val-type (first cargs))))
-                           ((and (eq sym 'cl:-) (= (length cargs) 1)
+                           ((and (member sym '(cl:- cl-user::%negate)) (= (length cargs) 1)
                                  (eq (ir-val-type (first cargs)) :fixnum)
                                  (ir-val-lo (first cargs)) (ir-val-hi (first cargs)))
                             (setf new-ty :integer new-lo (- (ir-val-hi (first cargs)))
@@ -2015,6 +2053,16 @@
                   changed t)))))
     changed))
 
+(defun known-float-definition-p (def)
+  (and def
+       (member (ir-insn-op def)
+               '(:const-pool :const-tagged :bounded-math :sqrt-generic
+                 :mul-generic :add-generic :sub-generic :div-generic :box-f64 :box-f32
+                 :df-add :df-sub :df-mul :df-div :df-neg :df-sqrt :df-abs
+                 :fixnum->dfloat :fixnum->sfloat :complex-part :call-sym))
+       (or (not (eq (ir-insn-op def) :call-sym))
+           (member (ir-insn-aux def) '(cl:realpart cl:sin cl:cos cl:scale-float cl:decode-float)))))
+
 (defun ir-fold-float-type-tests (fn)
   ;; Restrict the proof to operations whose result representation is known at the definition.
   (let ((changed nil))
@@ -2025,12 +2073,13 @@
              (def (and v (ir-val-def v)))
              (ty (and v (ir-val-type v))))
         (when (and def (member ty '(:single-float :double-float))
-                   (member (ir-insn-op def) '(:const-pool :const-tagged :bounded-math :sqrt-generic
-                            :mul-generic :add-generic :sub-generic :div-generic :box-f64 :box-f32
-                            :df-add :df-sub :df-mul :df-div :df-neg :df-sqrt :df-abs
-                            :fixnum->dfloat :fixnum->sfloat :complex-part :call-sym))
-                   (or (not (eq (ir-insn-op def) :call-sym))
-                       (member (ir-insn-aux def) '(cl:realpart cl:sin cl:cos cl:scale-float cl:decode-float)))
+                   (or (known-float-definition-p def)
+                       (and (eq (ir-insn-op def) :phi)
+                            (every (lambda (edge)
+                                     (let ((input (cdr edge)))
+                                       (and (eq (ir-val-type input) ty)
+                                            (known-float-definition-p (ir-val-def input)))))
+                                   (ir-insn-aux def))))
                    (member (ir-insn-op test) '(:fixnump :other-widetag-p)))
           (let ((yes (and (eq ty :double-float) (eq (ir-insn-op test) :other-widetag-p)
                           (eql (ir-insn-aux test) 4))))
@@ -2620,6 +2669,10 @@
                       (ir-insn-aux insn) (cond ((eq op :add-generic) 0) (left 2) (t 1)))
                 (return)))))))))
 
+(defun small-prime-divisor-p (n)
+  (and (typep n '(integer 2 65535))
+       (loop for p from 2 to (isqrt n) never (zerop (rem n p)))))
+
 (defun ir-specialize-ops (fn)
   "Lower generic arithmetic/array ops into unboxed i64/f64 ops whenever types allow!"
   (declare (optimize (speed 3) (safety 0)))
@@ -2649,7 +2702,7 @@
                       (:call-sym
                        (case (ir-insn-aux insn)
                          ((cl:- cl:integer-length cl:coerce cl:min cl:max cl:signum cl:sbit cl:eql cl:length cl:float cl:sin cl:cos cl:atan cl:ash
-                           cl:logand cl:logior cl:logxor cl:lognot cl:logcount cl:abs cl:rem cl:mod cl:complex col::%aset2 cl:bit col::%make-matrix col::%make-i64-init col::%make-numeric-vector cl:realpart)
+                           cl:logand cl:logior cl:logxor cl:lognot cl:logcount cl:abs cl:rem cl:mod cl:complex col::%aset2 cl:bit col::%make-matrix col::%make-i64-init col::%make-numeric-vector cl:realpart cl-user::%negate)
                           t)
                          (otherwise nil)))
                       (otherwise nil)))
@@ -2704,7 +2757,7 @@
                                                     (push-i :vlen v (list arr) nil)
                                                     v)))))
                                (checked-index idx size nil))))))
-                 (call-array-helper (name dst args)
+                 (call-helper (name dst args)
                    (let ((sym (ir-new-val fn :type :symbol)))
                      (push-i :const-pool sym nil (ir-add-const fn name))
                      (push-i :call-sym dst (cons sym args) name)))
@@ -2952,16 +3005,19 @@
                                  (d (second args))
                                  (literal (and (ir-val-const-p d) (ir-val-const-val d)))
                                  (dyadic (and literal (= 1 (logcount (abs literal)))))
-                                 (numer (if single (ensure-f32 (first args)) (ensure-f64 (first args))))
-                                 (denom (if dyadic
-                                            (let ((c (ir-new-val fn :rep (if single :f32 :f64))))
-                                              (push-i (if single :const-f32 :const-f64) c nil
-                                                      (/ (if single 1f0 1d0) literal))
-                                              c)
-                                            (if single (ensure-f32 d) (ensure-f64 d)))))
+                                 (scale (and dyadic (> literal 1) (1- (integer-length literal)))))
                             (when single (setf raw (ir-new-val fn :rep :f32 :type :single-float)))
-                            (push-i (if single (if dyadic :f32-mul :f32-div) (if dyadic :fmul :fdiv))
-                                    raw (list numer denom) nil)))
+                            (if (and scale (<= scale 64) (eq (ir-val-type (first args)) :fixnum))
+                                (push-i :fixed-to-float raw (list (ensure-i64 (first args))) scale)
+                                (let ((numer (if single (ensure-f32 (first args)) (ensure-f64 (first args))))
+                                      (denom (if dyadic
+                                                 (let ((c (ir-new-val fn :rep (if single :f32 :f64))))
+                                                   (push-i (if single :const-f32 :const-f64) c nil
+                                                           (/ (if single 1f0 1d0) literal))
+                                                   c)
+                                                 (if single (ensure-f32 d) (ensure-f64 d)))))
+                                  (push-i (if single (if dyadic :f32-mul :f32-div) (if dyadic :fmul :fdiv))
+                                          raw (list numer denom) nil)))))
                          ((:fscale-normal :fpowi)
                           (push-i aux raw (list (ensure-f64 (first args)) (ensure-i64 (second args))) nil))
                          (:fscale-product
@@ -3040,6 +3096,16 @@
                                               (:mul-generic :f32-mul) (:div-generic :f32-div))
                                     raw (list (ensure-f32 a) (ensure-f32 b)) nil)
                             (push-i :box-f32 dst (list raw) nil)))
+                         ((and (eq op :div-generic) (eq ta :fixnum) (ir-val-const-p b)
+                               (small-prime-divisor-p (ir-val-const-val b)))
+                          (push-i :prime-fixnum-quotient dst args nil))
+                         ((and (eq op :div-generic) (eq ta :fixnum) (ir-val-const-p b)
+                               (typep (ir-val-const-val b) '(integer 2 64)))
+                          (let* ((d (ir-val-const-val b))
+                                 (table (coerce (loop for r below d collect (gcd r d)) 'simple-vector))
+                                 (factors (ir-new-val fn :type :simple-vector)))
+                            (push-i :const-pool factors nil (ir-add-const fn table))
+                            (call-helper 'cl-user::%small-fixnum-ratio dst (list a b factors))))
                          ((and (not (eq op :div-generic))
                                (every (lambda (v) (type-subtypep (ir-val-type v) :integer)) args)
                                (let ((lo (ir-val-lo dst)) (hi (ir-val-hi dst)))
@@ -3352,14 +3418,6 @@
                             (:zero (push-i :copy dst (list (first cargs)) nil))
                             (:nonzero (push-i :alloc-complex dst cargs nil))
                             (otherwise (vector-push-extend insn new))))
-                         ((and (float-coercion-p fn sym cargs 'double-float)
-                               (exact-float-quotient-operands (first cargs) 53))
-                          (let* ((v (first cargs))
-                                 (inputs (ir-insn-args (ir-val-def v)))
-                                 (raw (ir-new-val fn :rep :f64 :type :double-float)))
-                            (setf (ir-insn-aux (ir-val-def v)) :exact-double-operands)
-                            (push-i :fdiv raw (mapcar #'ensure-f64 inputs) nil)
-                            (push-i :box-f64 dst (list raw) nil)))
                          ((and (member sym '(cl:min cl:max)) (= (length cargs) 2)
                                (member (ir-val-type (first cargs)) '(:single-float :double-float))
                                (eq (ir-val-type (first cargs)) (ir-val-type (second cargs))))
@@ -3367,7 +3425,7 @@
                                  (raw (ir-new-val fn :rep (if single :f32 :f64) :type type)))
                             (push-i :fextremum raw (mapcar (if single #'ensure-f32 #'ensure-f64) cargs) sym)
                             (push-i (if single :box-f32 :box-f64) dst (list raw) nil)))
-                         ((and (eq sym 'cl:-) (= (length cargs) 1)
+                         ((and (member sym '(cl:- cl-user::%negate)) (= (length cargs) 1)
                                (eq (ir-val-type (first cargs)) :fixnum)
                                (ir-val-lo (first cargs)) (> (ir-val-lo (first cargs)) +col-fixnum-min+))
                           (let ((raw (ir-new-val fn :rep :i64 :type :fixnum)))
@@ -3644,7 +3702,7 @@
                        (case (cond ((eq aux :bounded-u32) :vec-u32)
                                    ((and def (eq (ir-insn-op def) :alloc-sized-f64))
                                     :allocated-f64)
-                                   ((and def (eq (ir-insn-op def) :alloc-list-vector))
+                                   ((and def (member (ir-insn-op def) '(:alloc-list-vector :alloc-vector-elements)))
                                     :allocated-list-vector)
                                    (view :bounded-view)
                                    (t at))
@@ -3661,7 +3719,7 @@
                                              (ensure-i64 idx)
                                              (checked-index idx (word-constant len) len)))))
                          (:allocated-list-vector
-                          (let ((len (ir-insn-aux def)))
+                          (let ((len (or (ir-insn-aux def) (length (ir-insn-args def)))))
                             (push-i :svref-raw dst (list arr (checked-index idx (word-constant len) len)) nil)))
                          (:vector
                           (if (and (ir-val-def arr) (eq (ir-insn-op (ir-val-def arr)) :call-sym)
@@ -3715,7 +3773,7 @@
                           (let ((ii (vector-index arr idx aux)))
                             (push-i :aref-bchar-raw dst (list arr ii) nil)))
                          ((:vec-u64 :vec-i8 :simple-bit-vec :simple-string)
-                          (call-array-helper 'cl:aref dst args))
+                          (call-helper 'cl:aref dst args))
                          (t (vector-push-extend insn new)))))
 
                     (:aset-generic
@@ -3757,13 +3815,13 @@
                                        (push-i :unbox-f64 raw (list val) nil)
                                        (push-i :aset-f64-raw nil (list arr ii raw) nil))
                                      (push-i :aset-i32-raw nil (list arr ii (ensure-i64 val)) nil))))
-                              (t (call-array-helper 'cl-user::%checked-vector-set nil args)))))
+                              (t (call-helper 'cl-user::%checked-vector-set nil args)))))
                          ((:vec-u16 :vec-i16 :vec-u2 :vec-c128)
                           (if (specialized-store-p at val)
                               (write-specialized at arr (vector-index arr idx aux) val)
-                              (call-array-helper 'cl-user::%checked-vector-set nil args)))
+                              (call-helper 'cl-user::%checked-vector-set nil args)))
                          ((:vec-u31-header :vec-i8 :vec-u64 :simple-bit-vec :simple-string :simple-bstring)
-                          (call-array-helper 'cl-user::%checked-vector-set nil args))
+                          (call-helper 'cl-user::%checked-vector-set nil args))
                          (t (vector-push-extend insn new)))))
 
                     ;; Low-level raw-f64-ref/set also unbox cleanly!
@@ -4992,7 +5050,7 @@
                              :div-generic :sqrt-generic :float-df-generic :rem-generic
                              :alloc-sized-sv :alloc-small-string :alloc-vec :alloc-instance :alloc-symbol :alloc-ratio
                              :alloc-complex :alloc-func :rest-list :key-lookup :values
-                             :progv-bind :unwind-push :cons :box-f64 :cell-make :make-closure :call-c-divmod)
+                             :progv-bind :unwind-push :cons :box-f64 :cell-make :make-closure :call-c-divmod :alloc-vector-elements)
                             (setf local-cp nil))))
                        (when mem-alist
                          (case op
@@ -5147,7 +5205,7 @@
                          (not (and (eq (ir-insn-op insn) :mul-generic)
                                    (eq (ir-insn-aux insn) :exact-complex-operands)))
                          (not (and (eq (ir-insn-op insn) :div-generic)
-                                   (member (ir-insn-aux insn) '(:exact-double-operands :nonzero-word-divisor))))))
+                                   (eq (ir-insn-aux insn) :nonzero-word-divisor)))))
             (mark insn))))
       ;; Propagate liveness backwards through operands
       (loop while (plusp top) do
@@ -5819,7 +5877,11 @@
                                 (member (first aux) '(:fixnum :list :cons :symbol :func :instance :other))
                                 (list (ir-copy-source (first (ir-insn-args term)))
                                       (first aux))))
-                      (known (and tag (assoc tag facts :test #'equal))))
+                      (known (when tag
+                               (let ((def (ir-val-def (first tag))))
+                                 (if (and def (eq (ir-insn-op def) :cons))
+                                     (cons tag (member (second tag) '(:cons :list)))
+                                     (assoc tag facts :test #'equal))))))
                  (when known
                    (setf (ir-insn-op term) :br (ir-insn-args term) nil
                          (ir-insn-aux term) (if (cdr known) (second aux) (third aux))
@@ -5993,6 +6055,13 @@
                       (when (ir-insn-dst i) (setf (ir-val-type (ir-insn-dst i)) result)))))))))))
     prepared))
 
+(defun ir-mentions-function-p (fn names)
+  ;; Named calls intern their callee in the constant pool. Small pools are linear.
+  (let ((table (car (ir-func-const-map fn))) (pool (ir-func-consts fn)))
+    (dolist (name names)
+      (when (if table (gethash name table) (find name pool :test #'eq))
+        (return t)))))
+
 (defun optimize-ir-func (fn)
   "Run the full SSA optimization pipeline on FN and all nested sub-funcs."
   (ir-mem2reg fn)
@@ -6013,22 +6082,31 @@
   (when (ir-specialize-self-calls fn) (ir-propagate-types fn))
   (ir-eliminate-structure-checks fn)
   (when (ir-promote-instance-slots fn) (ir-propagate-types fn))
-  (when (ir-specialize-truncate-pair fn) (ir-propagate-types fn))
-  (when (ir-project-integer-products fn) (ir-propagate-types fn))
-  (when (ir-specialize-number-projections fn) (ir-propagate-types fn))
-  (when (ir-specialize-bounded-math fn) (ir-propagate-types fn))
+  (when (and (ir-mentions-function-p fn '(cl:floor cl:truncate))
+             (ir-specialize-truncate-pair fn)) (ir-propagate-types fn))
+  (when (and (ir-mentions-function-p fn '(cl:realpart cl:imagpart))
+             (ir-project-integer-products fn)) (ir-propagate-types fn))
+  (when (and (ir-mentions-function-p fn '(cl:denominator cl:imagpart))
+             (ir-specialize-number-projections fn)) (ir-propagate-types fn))
+  (when (and (ir-mentions-function-p fn '(cl:fround cl:ftruncate cl:float-sign cl:scale-float cl-user::%negate cl:atan cl:asinh cl:log cl:exp cl:expt))
+             (ir-specialize-bounded-math fn)) (ir-propagate-types fn))
   (when (ir-fold-float-type-tests fn) (ir-propagate-types fn))
-  (when (ir-specialize-double-rounding fn)
+  (when (and (ir-mentions-function-p fn '(cl:round cl:floor cl:truncate cl-user::%round-one-primary))
+             (ir-specialize-double-rounding fn))
     (ir-propagate-types fn)
     (ir-specialize-double-rounding fn))
   (ir-lower-masked-arithmetic fn)
-  (ir-split-complex-phis fn)
-  (ir-guard-complex-division fn (ir-expand-complex-doubles fn))
+  (when (loop for bb across (ir-func-blocks fn) thereis
+          (loop for i across (ir-block-insns bb) for dst = (ir-insn-dst i)
+                thereis (and dst (eq (ir-val-type dst) :complex-f64))))
+    (ir-split-complex-phis fn)
+    (ir-guard-complex-division fn (ir-expand-complex-doubles fn)))
   (ir-compare-word-fractions fn)
   (ir-local-list-structure-checks fn)
   (ir-refine-index-operations fn)
   (when (ir-lower-matrix-accesses fn) (ir-propagate-types fn))
   (ir-fuse-integer-products fn)
+  (when (ir-mentions-function-p fn '(cl:coerce)) (ir-specialize-coerced-quotients fn))
   (ir-specialize-ops fn)
   (ir-unbox-phis fn)
   (ir-dce fn)

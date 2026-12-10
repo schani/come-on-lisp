@@ -183,6 +183,14 @@
                        (%make-canonical-ratio ,n ,d))))
               form))))
 
+(defun %small-fixnum-ratio (n d factors)
+  (declare (optimize (speed 3) (safety 0)) (fixnum n d) (simple-vector factors))
+  (let ((r (the fixnum (%fixnum-rem n d))))
+    (if (zerop r) (%fixnum-div n d)
+        (let ((g (the fixnum (svref factors (abs r)))))
+          (if (= g 1) (%alloc-ratio n d)
+              (%alloc-ratio (%fixnum-div n g) (%fixnum-div d g)))))))
+
 (defun %make-canonical-ratio-general (num den)
   ;; Ensure den > 0 and reduced by gcd; return integer if den == 1.
   (when (eq den 0) (error "Division by zero"))

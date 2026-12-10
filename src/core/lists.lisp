@@ -344,14 +344,17 @@
 
 (defun tailp (object list)
   (locally
-      (declare (optimize (speed 3) (safety 0)))
+    (declare (optimize (speed 3) (safety 0)))
     (unless (listp list) (%type-error list 'list))
     (let ((cur list) (anchor list) (budget 1) (stride 1))
       (declare (fixnum budget stride))
       (do () (nil)
-        (when (eq cur object) (return-from tailp t))
-        (unless (consp cur) (return-from tailp (eql cur object)))
-        (setq cur (%cdr cur))
+        (macrolet ((scan ()
+                     `(progn
+                        (when (eq cur object) (return-from tailp t))
+                        (unless (consp cur) (return-from tailp (eql cur object)))
+                        (setq cur (%cdr cur)))))
+          (scan) (scan) (scan) (scan))
         (when (eq cur anchor) (return-from tailp nil))
         (when (zerop (decf budget))
           (setq anchor cur stride (+ stride stride) budget stride))))))

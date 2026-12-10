@@ -167,7 +167,7 @@
             (do () ((> power limit))
               (setq power (%fixnum-mul power base))
               (incf width))))
-        (when (> (integer-length n) 256)
+        (when (> (integer-length n) (if (eq base 10) 256 2048))
           (return-from %integer-string (%large-integer-string n negative base power width)))
         (do () ((fixnump n))
           (multiple-value-bind (q r) (%int-trunc n power)
