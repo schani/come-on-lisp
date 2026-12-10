@@ -28,13 +28,13 @@ Each figure is the geometric mean of COL's speed relative to SBCL, so 100% means
 
 | Suite | Benchmarks | COL speed vs. SBCL | Slowest benchmark |
 |---|---:|---:|---:|
-| `make bench` (classic programs) | 13 | 154% | 101% (mandelbrot) |
-| `benchmarks/cl-bench.lisp` (Gabriel benchmarks) | 14 | 157% | 110% (puzzle) |
-| `benchmarks/shootout.lisp` | 9 | 147% | 102% (fannkuch-redux) |
-| `benchmarks/bench-selfcompile.lisp` (total) | 1 | 132% | |
-| `benchmarks/maxima/`: compiling Maxima 5.50.0 | 1 | 417% | |
-| `benchmarks/maxima/`: Maxima test suite (15,551 tests) | 1 | 106% | |
-| `benchmarks/adversarial.lisp` | 29 | 187% | 94% (apply-list) |
+| `make bench` (classic programs) | 13 | 166% | 102% (mandelbrot) |
+| `benchmarks/cl-bench.lisp` (Gabriel benchmarks) | 14 | 160% | 111% (puzzle) |
+| `benchmarks/shootout.lisp` | 9 | 158% | 105% (fannkuch-redux) |
+| `benchmarks/bench-selfcompile.lisp` (total) | 1 | 152% | |
+| `benchmarks/maxima/`: compiling Maxima 5.50.0 | 1 | 407% | |
+| `benchmarks/maxima/`: Maxima test suite (15,551 tests) | 1 | 131% | |
+| `benchmarks/adversarial.lisp` | 29 | 198% | 94% (apply-list) |
 | `benchmarks/adversarial-rounds/` (rounds 1–6) | 1175 | 194–234% | 80%⁴ |
 
 ⁴ Excluding `seq/subseq-concatenate-100k` and `str/string-upcase-100k`, where SBCL skips most of the measured work.
