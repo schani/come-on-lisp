@@ -6556,6 +6556,17 @@
       (check (eql (read-pair doubles (copy-seq doubles)) 6d0))
       (check (eql (read-pair singles singles) 8f0)))))
 
+#+col
+(deftest unboxed-unsigned-storage-reads
+  (loop for width in '(8 16 32) for op in '(%raw-u8-ref %raw-u16-ref %raw-u32-ref)
+        for mask = (1- (ash 1 width))
+        for values = (list 0 1 (ash 1 (1- width)) mask)
+        for v = (make-array 4 :element-type (list 'unsigned-byte width) :initial-contents values)
+        for read = (compile nil `(lambda (v i) (declare (fixnum i))
+                                   (values (,op v i) (logxor (,op v i) #xff))))
+        do (loop for x in values for i from 0 do
+             (check= (multiple-value-list (funcall read v i)) (list x (logxor x #xff))))))
+
 (deftest checked-loop-conditional-access
   (flet ((scan (v start)
            (declare (type (simple-array (signed-byte 32) (*)) v))

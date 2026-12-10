@@ -2393,7 +2393,7 @@
                         :imaginary-sqrt :bounded-math :df-add :df-sub :df-mul :df-div :df-sqrt :df-abs :df-neg
                         :fixnum->dfloat :dfloat->fixnum :fixnum->sfloat
                         :fx-mul :fx-div :fx-rem :fx-and :fx-ior :fx-xor :fx-not :fx-ash
-                        :length-generic :aref-generic :aset-generic :aref-f64 :aset-f64 :integer-range-p :aref2-generic :checked-char :integer-multiply-add :integer-bit-test :checked-char-set :checked-svset)
+                        :length-generic :aref-generic :aset-generic :aref-f64 :aset-f64 :integer-range-p :aref2-generic :checked-char :integer-multiply-add :integer-bit-test :checked-char-set :checked-svset :raw-u8-ref :raw-u16-ref :raw-u32-ref)
                        t)
                       (:call (let ((def (ir-val-def (first (ir-insn-args insn)))))
                                (and def (eq (ir-insn-op def) :sym-setf-fn)
@@ -2608,6 +2608,12 @@
                                (push-i :aset-u32-raw nil (list str off (ensure-i64 code)) nil)
                                (push-i :copy dst (list val) nil))
                              (vector-push-extend insn new)))))
+                    ((:raw-u8-ref :raw-u16-ref :raw-u32-ref)
+                     (if (and (eq (ir-val-rep dst) :tagged) (eq (ir-val-type (second args)) :fixnum))
+                         (let ((raw (ir-new-val fn :rep :i64 :type :fixnum)))
+                           (push-i op raw (list (first args) (ensure-i64 (second args))) nil)
+                           (push-i :box-fixnum dst (list raw) nil))
+                         (vector-push-extend insn new)))
                     (:checked-char
                      (let* ((str (first args)) (idx (second args)) (def (ir-val-def str))
                             (literal (and def (eq (ir-insn-op def) :const-pool)
