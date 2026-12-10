@@ -8,6 +8,11 @@
 (defun possible-double-operands-p (args)
   (every (lambda (v) (type-subtypep :double-float (ir-val-type v))) args))
 
+(defun complex-scale-operand (args)
+  (let ((a (first args)) (b (second args)))
+    (cond ((and (eq (ir-val-type a) :double-float) (type-subtypep :complex-f64 (ir-val-type b))) a)
+          ((and (eq (ir-val-type b) :double-float) (type-subtypep :complex-f64 (ir-val-type a))) b))))
+
 (defun possible-double-dividend-p (args)
   (and (type-subtypep :double-float (ir-val-type (first args)))
        (or (type-subtypep :double-float (ir-val-type (second args)))
@@ -71,7 +76,8 @@
     (:alloc-sized-sv (inline-simple-vector-length args))
     ((:add-generic :sub-generic)
      (or (integer-offset-p op args) (possible-double-operands-p args)))
-    ((:mul-generic :sqrt-generic) (possible-double-operands-p args))
+    (:sqrt-generic (possible-double-operands-p args))
+    (:mul-generic (or (possible-double-operands-p args) (complex-scale-operand args)))
     (:div-generic (possible-double-dividend-p args))
     (otherwise nil)))
 
@@ -175,6 +181,19 @@
   (crosses-call-p nil)
   (live-at-landing-p nil)
   (reg-class :tagged)) ; :tagged | :i64 | :fp
+
+(defun coalesce-inserted-field (table phi update intervals)
+  ;; An adjacent read-modify-write can reuse the loop phi before the final
+  ;; back-edge update if that update is the field's sole consumer.
+  (let ((args (ir-insn-args update)))
+    (when (and (member (ir-insn-op update) '(:iadd :isub :iand :ior :ixor)) (not (member phi args)))
+      (dolist (v args)
+        (let ((def (ir-val-def v)))
+          (when (and def (eq (ir-insn-op def) :insert-word-field) (eq (first (ir-insn-args def)) phi)
+                     (eq (ir-insn-block def) (ir-insn-block update))
+                     (= (ir-insn-id update) (+ 2 (ir-insn-id def))
+                        (live-interval-end (svref intervals (ir-val-id v)))))
+            (setf (gethash v table) phi)))))))
 
 (defun compute-live-intervals (fn)
   "Assign linear instruction IDs in RPO order, compute exact block live-in/live-out
@@ -619,6 +638,7 @@
                                               (when ok
                                                 (unless backedge-coalesce
                                                   (setf backedge-coalesce (make-hash-table :test 'eq)))
+                                                (coalesce-inserted-field backedge-coalesce pdst def iv-vec)
                                                 (setf (gethash v backedge-coalesce) pdst))))))))))))))))))
               (values (sort intervals #'< :key #'live-interval-start)
                       backedge-coalesce
@@ -893,6 +913,11 @@
                                           (ir-insn-aux def))
                                          ((eq dop :nargs) +reg-nargs+)
                                          ((member dop '(:call :call-sym :call-self :call-local :values)) 0))))
+                                   (when (and def (eq (ir-insn-op def) :insert-word-field))
+                                     (let ((loc (ir-val-loc (first (ir-insn-args def)))))
+                                       (when (and (eq (car loc) :gp)
+                                                  (or (not mv-prot) (< (second loc) 1) (> (second loc) 3)))
+                                         (second loc))))
                                    (when phi-hints
                                      (let* ((pdst (gethash v phi-hints))
                                             (ploc (and pdst (ir-val-loc pdst))))

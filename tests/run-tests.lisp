@@ -6576,6 +6576,216 @@
     (let ((z (complex m least-positive-double-float)))
       (check= (/ z #c(1d0 0d0)) z))))
 
+(deftest compiled-extrema
+  (dolist (type '(fixnum single-float double-float (signed-byte 64)))
+    (let ((f (compile nil `(lambda (a b c d)
+                             (declare (type ,type a b c d))
+                             (list (min a b c d) (max a b c d))))))
+      (dolist (values (if (member type '(single-float double-float))
+                          (list (mapcar (lambda (v) (coerce v type)) '(-0d0 0d0 -0d0 0d0))
+                                (mapcar (lambda (v) (coerce v type)) '(2 -7 3 11)))
+                          (if (eq type 'fixnum) '((2 -7 3 11) (8 8 8 8))
+                              (list (list (- (ash 1 63)) 2 3 (1- (ash 1 63)))))))
+        (let ((want (list (apply #'min values) (apply #'max values)))
+              (got (apply f values)))
+          (check= got want)
+          (when (and (floatp (car got)) (zerop (car got)))
+            (check= (mapcar #'float-sign got) (mapcar #'float-sign want)))))))
+  (let ((seen nil))
+    (check-signals type-error
+      (max (progn (push 1 seen) 1) (progn (push 2 seen) :bad) (progn (push 3 seen) 2)))
+    (check= seen '(3 2 1))))
+
+(deftest compiled-character-find
+  (let ((matches (compile nil '(lambda (x) (values (find x "aλa") (find x ""))))))
+    (dolist (x '(#\a #\λ #\b 97 nil))
+      (check= (multiple-value-list (funcall matches x))
+              (list (funcall (fdefinition 'find) x "aλa") nil)))))
+
+(deftest float-accumulator-seeds
+  (dolist (type '(single-float double-float))
+    (let* ((one (coerce 1 type))
+           (fixed (compile nil `(lambda (x) (declare (type ,type x))
+                                  (loop repeat 3 sum x))))
+           (dynamic (compile nil `(lambda (n x) (declare (type ,type x))
+                                    (loop repeat n sum x))))
+           (observe (compile nil `(lambda (x) (declare (type ,type x))
+                                    (loop with a = 0 repeat 2 collect (integerp a) do (incf a x))))))
+      (check (eql (funcall fixed one) (* 3 one)))
+      (check (eql (funcall dynamic 0 one) 0))
+      (check (eql (funcall dynamic 2 one) (* 2 one)))
+      (check= (funcall observe one) '(t nil)))))
+
+(deftest precise-single-comparisons
+  (let ((compare (compile nil '(lambda (x n) (declare (single-float x) (type (signed-byte 32) n))
+                                (list (< x n) (= x n) (> x n)))))
+        (small (compile nil '(lambda (x n) (declare (single-float x) (type (unsigned-byte 12) n))
+                              (list (< x n) (= x n) (> x n))))))
+    (dolist (x (list 16777216f0 -16777216f0 0f0 -0f0 #+col (%float-from-bits #x7fc00001 1 nil)))
+      (dolist (n '(0 7 16777215 16777216 16777217 -16777217))
+        (let ((want (mapcar (lambda (op) (funcall (fdefinition op) x n)) '(< = >))))
+          (check= (funcall compare x n) want)
+          (when (<= 0 n 4095) (check= (funcall small x n) want)))))))
+
+(deftest compiled-packed-complex-arithmetic
+  (let ((f (compile nil '(lambda (v i)
+                           (declare (type (simple-array (complex double-float) (*)) v))
+                           (let* ((a (aref v i)) (b (aref v (1+ i)))
+                                  (q (/ a b)))
+                             (values (conjugate a) (* (conjugate a) b) q (/ q b)))))))
+    (dolist (parts '((3d0 2d0 -4d0 5d0) (1d0 -0d0 2d0 3d0)
+                     (1d130 -2d130 -3d130 4d130) (1d-200 2d-200 3d0 4d0)))
+      (let* ((a (complex (first parts) (second parts))) (b (complex (third parts) (fourth parts)))
+             (v (make-array 2 :element-type '(complex double-float) :initial-contents (list a b))))
+        (multiple-value-bind (conj product q qq) (funcall f v 0)
+            (flet ((generic (op &rest args) (apply (fdefinition op) args)))
+              (check= conj (generic 'conjugate a))
+              (check= product (generic '* conj b))
+              (check= q (generic '/ a b))
+              (check= qq (generic '/ q b))
+              (check= (float-sign (imagpart conj)) (float-sign (- (imagpart a))))))))
+    (dolist (step '(0 5 6 -5 -6))
+      (dolist (a '(1.125d0 -1.125d0 1.0000000000000002d0))
+        (dolist (b '(2.75d0 -2.75d0 2.7500000000000004d0))
+          (let* ((x (complex a -0d0)) (y (complex b (scale-float 2.5d0 step)))
+                 (v (make-array 2 :element-type '(complex double-float) :initial-contents (list x y))))
+            (check= (nth-value 2 (funcall f v 0)) (funcall (fdefinition '/) x y))))))
+    (let ((v (make-array 2 :element-type '(complex double-float) :initial-element #c(0d0 -0d0))))
+      (check-signals division-by-zero (funcall f v 0))
+      (check-signals type-error (funcall f v 1)))))
+
+(deftest scaled-complex-double
+  (let ((f (compile nil '(lambda (s z) (declare (double-float s)) (values (* s z) (* z s))))))
+    (dolist (s '(-2.5d0 -0d0 1d-175 1d145))
+      (dolist (z (list #c(-3d0 1.25d0) #c(1d-180 -1d-176) #c(-0d0 -0d0) #c(2/3 -1/2) #c(-2f0 1f0)))
+        (multiple-value-bind (left right) (funcall f s z)
+          (loop for value in (list left right)
+                for expected in (list (funcall (fdefinition '*) s z) (funcall (fdefinition '*) z s))
+                do (check= value expected)
+                   (check= (float-sign (realpart value)) (float-sign (realpart expected)))
+                   (check= (float-sign (imagpart value)) (float-sign (imagpart expected)))))))))
+
+(deftest tail-numeric-builtins
+  (dolist (op '(mod rem min max))
+    (let ((f (compile nil `(lambda (x y) (,op x y)))))
+      (dolist (x '(-11 0 2/3 1.25d0))
+        (dolist (y '(-3 2 1/2))
+          (check= (multiple-value-list (funcall f x y))
+                  (multiple-value-list (funcall (fdefinition op) x y))))))))
+
+(deftest compiled-word-fields
+  (dolist (field '((1 0 40) (5 9 0) (11 14 37) (17 0 17)))
+    (destructuring-bind (size from to) field
+      (let ((f (compile nil `(lambda (a b)
+                               (declare (fixnum a b))
+                               (dpb (ldb (byte ,size ,from) a) (byte ,size ,to) b)))))
+        (dolist (a (list most-negative-fixnum -3 0 1 most-positive-fixnum))
+          (dolist (b '(-999999 -1 0 1 1234567))
+            (let ((bits (mod (floor a (ash 1 from)) (ash 1 size)))
+                  (old (mod (floor b (ash 1 to)) (ash 1 size))))
+              (check= (funcall f a b) (+ b (* (- bits old) (ash 1 to)))))))))))
+
+(deftest compiled-move-word-field
+  (dolist (field '((5 2 7) (8 17 3) (3 8 9) (8 8 8)))
+    (destructuring-bind (size from to) field
+      (let ((f (compile nil `(lambda (x) (declare (fixnum x))
+                               (dpb (ldb (byte ,size ,from) x) (byte ,size ,to) x)))))
+        (dolist (x (list most-negative-fixnum -45678 0 44332211 most-positive-fixnum))
+          (check= (funcall f x) (dpb (ldb (byte size from) x) (byte size to) x)))))))
+
+(deftest loop-carried-word-fields
+  (dolist (op '(logxor logior logand + -))
+    (let ((f (compile nil `(lambda (x n)
+                             (declare (type (unsigned-byte 16) x) (type (unsigned-byte 10) n))
+                             (loop for i below n do
+                               (setf x (logand #xffff (,op (dpb (ldb (byte 5 2) x) (byte 5 9) x) i))))
+                             x))))
+      (dolist (n '(0 1 33 255))
+        (let ((x 32123))
+          (dotimes (i n)
+            (setf x (mod (funcall (fdefinition op) (dpb (ldb (byte 5 2) x) (byte 5 9) x) i) 65536)))
+          (check= (funcall f 32123 n) x))))))
+
+(deftest tail-values-list-branches
+  (let ((f (compile nil '(lambda (x)
+                           (values-list
+                            (cond ((minusp x) (multiple-value-list (values)))
+                                  ((zerop x) (multiple-value-list (values 1 2 3)))
+                                  ((oddp x) '(4 5))))))))
+    (loop for x in '(-1 0 1 2) for expected in '(nil (1 2 3) (4 5) nil) do
+      (check= (multiple-value-list (funcall f x)) expected))))
+
+(deftest mixed-double-arithmetic-chain
+  (let ((f (compile nil '(lambda (d a b)
+                           (declare (double-float d))
+                           (let ((p (* d a)))
+                             (list (+ b p) (- p b) (- b p)))))))
+    (dolist (a '(1 0.25d0 3/5 #c(2 1)))
+      (dolist (b (list most-positive-fixnum -1 -0d0 1/7 #c(2d0 -3d0)))
+        (let ((p (funcall (fdefinition '*) 0.5d0 a)))
+          (check= (funcall f 0.5d0 a b)
+                  (list (funcall (fdefinition '+) b p) (funcall (fdefinition '-) p b)
+                        (funcall (fdefinition '-) b p))))))))
+
+(deftest reduction-over-rest-arguments
+  (let ((total (compile nil '(lambda (first &optional second &rest xs)
+                               (declare (ignore first second)) (reduce #'+ xs))))
+        (maximum (compile nil '(lambda (&rest xs) (reduce #'max xs))))
+        (mixed (compile nil '(lambda (&rest xs) (when xs (setf (car xs) 10)) (reduce #'logxor xs)))))
+    (check= (funcall total nil) 0)
+    (check= (funcall total nil nil :singleton) :singleton)
+    (check= (funcall total nil nil 1 2 3 4 5 6 7 8 9 10 11) 66)
+    (check= (funcall total nil nil 3d0 1/2 -1) 2.5d0)
+    (check-signals type-error (funcall total nil nil 1 :bad))
+    (check-signals error (funcall maximum))
+    (check= (funcall maximum -8 2/3) 2/3)
+    (check= (funcall mixed 1 2 4) 12)))
+
+(deftest bounded-integer-abs
+  (let ((small (compile nil '(lambda (a b) (declare (type (signed-byte 24) a b)) (abs (- a b)))))
+        (wide (compile nil '(lambda (x) (declare (fixnum x)) (abs x)))))
+    (dolist (a '(-8388608 -6 0 8 8388607))
+      (dolist (b '(-8388608 -3 0 3 8388607))
+        (check= (funcall small a b) (if (< a b) (- b a) (- a b)))))
+    (check= (funcall wide most-negative-fixnum) (1+ most-positive-fixnum))))
+
+(deftest local-array-call-inference
+  (flet ((read-pair (a b) (+ (aref a 0) (aref b 1))))
+    (let ((singles (map '(vector single-float) #'float '(3 5)))
+          (doubles (map '(vector double-float) (lambda (v) (float v 1d0)) '(2 4))))
+      (check (eql (read-pair doubles (copy-seq doubles)) 6d0))
+      (check (eql (read-pair singles singles) 8f0)))))
+
+#+col
+(deftest unboxed-unsigned-storage-reads
+  (loop for width in '(8 16 32) for op in '(%raw-u8-ref %raw-u16-ref %raw-u32-ref)
+        for mask = (1- (ash 1 width))
+        for values = (list 0 1 (ash 1 (1- width)) mask)
+        for v = (make-array 4 :element-type (list 'unsigned-byte width) :initial-contents values)
+        for read = (compile nil `(lambda (v i) (declare (fixnum i))
+                                   (let ((x (,op v i)))
+                                     (values x (logxor x #xff) (1+ (,op v i))))))
+        do (loop for x in values for i from 0 do
+             (check= (multiple-value-list (funcall read v i)) (list x (logxor x #xff) (1+ x))))))
+
+(deftest checked-loop-conditional-access
+  (flet ((scan (v start)
+           (declare (type (simple-array (signed-byte 32) (*)) v))
+           (loop for i from (logand start 3) below 12
+                 count (and (minusp (aref v i)) (plusp (aref v (+ i 1)))))))
+    (dolist (n '(11 12 13 20))
+      (let ((v (make-array n :element-type '(signed-byte 32) :initial-element 1)))
+        (setf (aref v 2) -1)
+        (if (< n 12)
+            (check-signals type-error (scan v 0))
+            (progn
+              (check= (scan v 0) 1)
+              (check= (scan v 3) 0)
+              (setf (aref v 11) -3)
+              (if (= n 12)
+                  (check-signals type-error (scan v 0))
+                  (check= (scan v 0) 2))))))))
+
 (deftest complex-division-compiled-matches-runtime
   (flet ((local (i)
            (declare (fixnum i))
