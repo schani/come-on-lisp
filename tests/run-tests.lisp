@@ -8252,6 +8252,21 @@ ab!" out :start 1 :end 6)
   (check= (reduce #'list "abc" :key #'char-code :initial-value 0 :start 1) '((0 98) 99))
   (check-signals type-error (char-lessp #\z #\a 4)))
 
+(deftest ternary-dispatch-changes
+  (defgeneric r7-dispatch (a b c))
+  (defmethod r7-dispatch (a (b integer) (c string)) (declare (ignore a b c)) :classes)
+  (let ((fn (fdefinition 'r7-dispatch)))
+    (check= (funcall fn nil 1 "a") :classes)
+    (check= (funcall fn 3 2 "b") :classes)
+    (defmethod r7-dispatch (a (b (eql 1)) (c string)) (declare (ignore a b c)) :value)
+    (check= (funcall fn nil 1 "a") :value)
+    (check= (funcall fn nil 2 "a") :classes)
+    (remove-method fn (find-method fn nil (list (find-class t)
+                                                (col-mop:intern-eql-specializer 1)
+                                                (find-class 'string))))
+    (check= (funcall fn nil 1 "a") :classes)
+    (check-signals error (funcall fn nil 1))))
+
 (deftest bit-operation-overlapping-views
   (let* ((bits (coerce (loop for i below 265 collect (if (< (mod (* i 23) 61) 37) 1 0)) 'bit-vector))
          (a (make-array 133 :element-type 'bit :displaced-to bits :displaced-index-offset 3))
