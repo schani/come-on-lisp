@@ -586,12 +586,13 @@
 
 (setf (compiler-macro-function '*)
       (lambda (form env)
-        (let ((ratio (third form)) (a (gensym)) (b (gensym)))
-          (if (and (= (length form) 3) (%positive-integer-quotient-p ratio env))
+        (let ((ratio (third form)) (a (gensym)) (b (gensym)) (q (gensym)))
+          (if (and (= (length form) 3) (%positive-integer-quotient-p ratio env)
+                   (not (and (numberp (second form)) (not (typep (second form) 'fixnum)))))
               `(let ((,a ,(second form)) (,b ,(second ratio)))
                  (if (and (%fixnump ,a) (%fixnump ,b))
                      (%make-canonical-ratio (* (the fixnum ,a) (the fixnum ,b)) ,(third ratio))
-                     (locally (declare (notinline *)) (* ,a (/ ,b ,(third ratio))))))
+                     (let ((,q (/ ,b ,(third ratio)))) (* ,a ,q))))
               form))))
 
 (defun %comparison-compiler-macro (form env)
@@ -1085,7 +1086,7 @@
              (cond ((%fixnump ,x) (%round-rational-primary (* ,x ,n) ,d))
                    ((%otherp-wt ,x 6)
                     (%round-rational-primary (* (%obj-ref ,x 0) ,n) (* (%obj-ref ,x 1) ,d)))
-                   (t ,(%unit-round-expansion (if left `(* ,factor ,x) `(* ,x ,factor)) t)))))
+                   (t (%round-one-primary ,(if left `(* ,factor ,x) `(* ,x ,factor)))))))
         `(%round-one-primary ,arg))))
 
 (defun %round-compiler-macro (form env)
@@ -1330,7 +1331,11 @@
                                   (<= (the fixnum d) 16777216))))
         (return-from %rational-to-float
           (let ((q (%dfloat-div (%dfloat-from-fixnum n) (%dfloat-from-fixnum d))))
-            (if doublep q (%dfloat-to-sfloat q)))))))
+            (if doublep q (%dfloat-to-sfloat q)))))
+      (if (and (%fixnump n) (%fixnump d))
+          (return-from %rational-to-float (%rt-call 401 n d doublep))
+          (let ((f (%rt-call 402 n d doublep)))
+            (when f (return-from %rational-to-float f))))))
   (%ratio-to-float (abs (numerator x)) (denominator x) (if (minusp x) -1 1) doublep))
 
 (defun %ratio-to-float (n d sign doublep)
@@ -1357,8 +1362,29 @@
                    (sig (if (< shift 0)
                             (round n (ash d (- shift)))
                             (round (ash n shift) d))))
+              (when (and doublep (>= e emin) (< e bias))
+                (let ((f (%dfloat-scale-normal (%dfloat-from-fixnum sig) (- e fraction-bits))))
+                  (return-from %ratio-to-float (if (< sign 0) (%dfloat-neg f) f))))
               (+ sig (if (< e emin) 0 (ash (+ e bias -1) fraction-bits))))))
      sign doublep)))
+
+(defun %checked-fixnum-quotient (n d doublep)
+  (when (eq d 0) (error 'division-by-zero :operation '/ :operands (list n d)))
+  (%rt-call 401 n d doublep))
+
+(defun %float-quotient (n d prototype)
+  (when (and (integerp n) (integerp d) (not (zerop d)))
+    (let ((doublep (double-float-p prototype)))
+      (cond ((eq d 1) (return-from %float-quotient (float n prototype)))
+            ((and (%fixnump n) (%fixnump d))
+             (return-from %float-quotient (%rt-call 401 n d doublep)))
+            (t
+             (let ((f (%rt-call 402 n d doublep)))
+               (when f (return-from %float-quotient f)))
+             (let ((f (%ratio-to-float (abs n) (abs d) (if (eq (minusp n) (minusp d)) 1 -1) doublep)))
+               (when (<= (abs f) (if doublep most-positive-double-float most-positive-single-float))
+                 (return-from %float-quotient (if (zerop n) (float 0 prototype) f))))))))
+  (locally (declare (notinline float)) (float (/ n d) prototype)))
 
 (defun scale-float (f k)
   (unless (floatp f) (%type-error f 'float))
@@ -1490,7 +1516,7 @@
 
 (defun rational (x)
   (when (double-float-p x)
-    (let ((r (%rt-call 322 0 x)))
+    (let ((r (%rt-call 400 x)))
       (when r (return-from rational r))))
   (cond
     ((rationalp x) x)
@@ -1531,6 +1557,12 @@
   (when (and (fixnump b) (fixnump d) (<= (the fixnum b) (ash 1 60))
              (<= (the fixnum d) (ash 1 60)))
     (return-from %simplest-dyadic-interval (%small-dyadic-interval a b d closed)))
+  ;; If the reciprocal interval spans an integer, its least admissible
+  ;; integer is the smallest denominator, with numerator one.
+  (when (> (integer-length d) (* 2 (integer-length b)))
+    (multiple-value-bind (q rem) (floor d b)
+      (let ((den (if (and closed (zerop rem)) q (1+ q))))
+        (return-from %simplest-dyadic-interval (%alloc-ratio 1 den)))))
   ;; Track the continued fraction as (p*x+r)/(q*x+s).
   (let ((c d) (p 1) (r 0) (q 0) (s 1))
     (tagbody next
@@ -1538,7 +1570,9 @@
         (let* ((n (if (and closed (zerop rem)) k (1+ k)))
                (test (* n d)))
           (when (or (zerop d) (< test b) (and closed (= test b)))
-            (return-from %simplest-dyadic-interval (/ (+ (* p n) r) (+ (* q n) s)))))
+            (let ((num (+ (* p n) r)) (den (+ (* q n) s)))
+              ;; Consecutive convergents have determinant +/-1.
+              (return-from %simplest-dyadic-interval (if (= den 1) num (%alloc-ratio num den))))))
         (psetq a d c (- b (* k d)) b c d rem
                p (+ (* p k) r) r p q (+ (* q k) s) s q) (go next)))))
 
@@ -1816,6 +1850,16 @@
     (let ((r (%rt-call-f64 30 base power)))
       (when (<= 0d0 r most-positive-double-float)
         (return-from expt r))))
+  (when (and (complexp base) (double-float-p (%obj-ref base 0)) (double-float-p power)
+             (/= (the double-float power) 0d0))
+    (let ((x (the double-float (%obj-ref base 0))) (y (the double-float (%obj-ref base 1))))
+      (unless (and (= x 0d0) (= y 0d0))
+        (let* ((m (%complex-log-magnitude x y)) (angle (%rt-call-f64 21 y x))
+               (p (the double-float power)) (zero (* 0d0 p))
+               (log-radius (- (* p m) (* zero angle)))
+               (arg (+ (* p angle) (* zero m)))
+               (rad (%rt-call-f64 28 log-radius)))
+          (return-from expt (%alloc-complex (* rad (%rt-call-f64 16 arg)) (* rad (%rt-call-f64 15 arg))))))))
   (when (and (complexp base) (%fixnump power) (<= -16 (the fixnum power) 16)
              (not (eq power 0)) (rationalp (%obj-ref base 0)))
     (return-from expt (%gaussian-power (%obj-ref base 0) (%obj-ref base 1) power)))
@@ -1925,6 +1969,7 @@
       (%ret-float-like (%rt-call-f64 17 (%to-double z)) z)))
 
 (defun %sqrt-components (x y)
+  (declare (double-float x y))
   (let* ((ax (%dfloat-abs x))
          (ay (%dfloat-abs y))
          (size (max ax ay)))
@@ -1942,6 +1987,7 @@
               (values a (/ y (* 2.0d0 a))))))))
 
 (defun %inverse-circular (x y)
+  (declare (double-float x y))
   ;; Kahan's two-square-root form avoids cancellation near ±1.
   (let ((ay (%dfloat-abs y))
         (size (max (%dfloat-abs x) (%dfloat-abs y))))
@@ -2023,6 +2069,11 @@
                       (if (double-float-p x) x y)))
     ((complexp y)
      (let ((re (realpart y)))
+       (when (and (double-float-p re)
+                  (%bounded-complex-component-p re)
+                  (%bounded-complex-component-p (%obj-ref y 1)))
+         (let ((z (%atanh-double (%dfloat-neg (%obj-ref y 1)) re t)))
+           (when z (return-from atan z))))
        (multiple-value-bind (v u)
            (%atanh-components (%dfloat-neg (%to-double (imagpart y))) (%to-double re) 'atan y)
          (%complex-like u (%dfloat-neg v) re))))
@@ -2093,18 +2144,18 @@
           (declare (ignore u))
           (%complex-like (%dfloat-abs v) (float-sign y angle) re)))))
 
-(defun %atanh-double (x y)
+(defun %atanh-double (x y &optional rotate)
   (let ((ax (%dfloat-abs x)))
     (when (and (<= ax 1d150) (<= (%dfloat-abs y) 1d150))
       (let* ((minus (%dfloat-sub 1d0 ax)) (square (%raw-dfloat-mul y y))
              (distance (%dfloat-add (%raw-dfloat-mul minus minus) square)))
         ;; Near the poles, use the scaled two-distance formula.
         (when (> distance 1d-150)
-          (%alloc-complex
-           (float-sign x (%raw-dfloat-mul 0.25d0 (%rt-call-f64 383 (%raw-dfloat-div
-                                                                    (%raw-dfloat-mul 4d0 ax) distance))))
-           (%raw-dfloat-mul 0.5d0 (%rt-call-f64 21 (%dfloat-add y y)
-                                   (%dfloat-sub (%raw-dfloat-mul minus (%dfloat-add 1d0 ax)) square)))))))))
+          (let ((re (float-sign x (%raw-dfloat-mul 0.25d0 (%rt-call-f64 383 (%raw-dfloat-div
+                                                               (%raw-dfloat-mul 4d0 ax) distance)))))
+                (im (%raw-dfloat-mul 0.5d0 (%rt-call-f64 21 (%dfloat-add y y)
+                                    (%dfloat-sub (%raw-dfloat-mul minus (%dfloat-add 1d0 ax)) square)))))
+            (if rotate (%alloc-complex im (%dfloat-neg re)) (%alloc-complex re im))))))))
 
 (defun atanh (z)
   (when (and (complexp z) (double-float-p (%obj-ref z 0)))

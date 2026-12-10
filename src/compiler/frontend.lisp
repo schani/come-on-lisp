@@ -1362,12 +1362,16 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
 ;;; ============================================================================
 
 (defun primary-value-form (form env)
-  (when (and *jit-runtime-mode* (consp form) (member (car form) '(progn let let*))
-             (let ((body (if (eq (car form) 'progn) (cdr form) (cddr form))))
-               (and body (not (and (consp (car body)) (eq (caar body) 'declare))))))
-    (let* ((last (car (last form))) (primary (primary-value-form last env)))
-      (unless (eq last primary)
-        (return-from primary-value-form (append (butlast form) (list primary))))))
+  (when (and *jit-runtime-mode* (consp form) (member (car form) '(progn let let*)))
+    (let ((body (if (eq (car form) 'progn) (cdr form) (cddr form))))
+      (when (and (consp (car body)) (eq (caar body) 'declare))
+        (multiple-value-bind (decls doc forms) (split-declarations-and-body body)
+          (declare (ignore doc))
+          (setq body forms env (apply-declarations env decls))))
+      (when body
+        (let* ((last (car (last body))) (primary (primary-value-form last env)))
+          (unless (eq last primary)
+            (return-from primary-value-form (append (butlast form) (list primary))))))))
   (when (and (consp form) (eq (car form) 'multiple-value-prog1) (cdr form))
     (let ((value (gensym)))
       (return-from primary-value-form

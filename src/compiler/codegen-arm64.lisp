@@ -1702,6 +1702,7 @@ must materialize (x0=val, x6=1) before branching."
          (rt-idx (ecase op (:fsin +rt-math-sin+) (:fcos +rt-math-cos+)
                            (:fatan2 +rt-math-atan2+) (:fexp +rt-math-exp+)
                            (:flog +rt-math-log+) (:fpow +rt-math-pow+)
+                           (:fcosh col-abi::+rt-math-cosh+) (:fatan col-abi::+rt-math-atan+) (:fasinh col-abi::+rt-math-asinh+)
                            (:fsinh +rt-math-sinh+) (:flog1p col-abi::+rt-math-log1p+)
                            (:fsinf col-abi::+rt-math-sinf+) (:fcosf col-abi::+rt-math-cosf+))))
     (when (second args)
@@ -2353,10 +2354,12 @@ must materialize (x0=val, x6=1) before branching."
          (emit-add-reg buf +reg-tmp0+ +reg-tmp0+ +reg-tmp1+)
          (emit-fmov-x-to-d buf dd +reg-tmp0+)
          (store-fp-dst ctx dst dd)))
-      ((:f32->f64 :frintn :frintz)
+      ((:f32->f64 :frintn :frintz :f64->f32 :fsqrt-single)
        (let ((da (val-fp-reg ctx (first args) +fp-tmp0+))
              (dd (dst-fp-reg dst +fp-tmp0+)))
          (ecase op
+           (:fsqrt-single (col-asm::emit-fsqrt-s buf dd da))
+           (:f64->f32 (emit-fcvt-d-to-s buf dd da))
            (:f32->f64 (emit-fcvt-s-to-d buf dd da))
            (:frintn (emit-frintn-d buf dd da))
            (:frintz (emit-frintz-d buf dd da)))
@@ -2688,7 +2691,7 @@ must materialize (x0=val, x6=1) before branching."
            (:fabs  (emit-fabs-d buf dd da))
            (:fsqrt (emit-fsqrt-d buf dd da)))
          (store-fp-dst ctx dst dd)))
-      ((:fsin :fcos :fatan2 :fexp :flog :fpow :fsinf :fcosf :fsinh :flog1p)
+      ((:fsin :fcos :fatan2 :fexp :flog :fpow :fsinf :fcosf :fsinh :flog1p :fatan :fasinh :fcosh)
        (emit-libm-region ctx (lambda () (emit-libm-call ctx insn))))
       (:fsqrt-imag
        (let ((a (val-fp-reg ctx (first args) +fp-tmp0+))
@@ -6833,7 +6836,7 @@ must materialize (x0=val, x6=1) before branching."
     (when (eq x insn) (return t))))
 
 (defun libm-op-p (op)
-  (member op '(:fsin :fcos :fatan2 :fexp :flog :fpow :fsinf :fcosf :fsinh :flog1p)))
+  (member op '(:fsin :fcos :fatan2 :fexp :flog :fpow :fsinf :fcosf :fsinh :flog1p :fatan :fasinh :fcosh)))
 
 (defun quiet-fp-preparation-p (insn)
   ;; Converting a machine integer is finite in both formats. Multiplying

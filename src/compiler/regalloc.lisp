@@ -26,7 +26,7 @@
       :apply-vec :tail-apply-vec :mv-call :mv-save-all :mv-restore-all
       :float-df-generic :rem-generic
       :alloc-vec :rest-list :key-lookup :values :upcase-ascii-blocks :case-base-blocks :copy-base-to-wide
-      :progv-bind :unwind-push :throw :fsinf :fcosf :alloc-sized-f64 :long-octets= :hash-string-codes :fsinh :flog1p :call-c-divmod)
+      :progv-bind :unwind-push :throw :fsinf :fcosf :alloc-sized-f64 :long-octets= :hash-string-codes :fsinh :flog1p :call-c-divmod :fatan :fasinh :fcosh)
      t)
     (:div-generic (not (possible-double-dividend-p args)))
     (:sqrt-generic (not (possible-double-operands-p args)))
