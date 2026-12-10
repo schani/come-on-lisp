@@ -8810,6 +8810,27 @@ ab!" out :start 1 :end 6)
                              :initial-contents (loop for i below 128 collect (- i 23)))))
       (check= (funcall code v) (loop for i below n sum (expt (- i 23) 2))))))
 
+(deftest unrolled-array-load-offsets
+  (dolist (type '((signed-byte 16) (unsigned-byte 16) (signed-byte 64)))
+    (let ((v (make-array 96 :element-type type)) (w (make-array 96 :element-type type)))
+      (dotimes (i 96)
+        (setf (aref v i) (if (eq (car type) 'unsigned-byte) (+ 60000 i) (- i 70))
+              (aref w i) (1+ (* i 3))))
+      (dolist (reverse-index '(nil t))
+        (let ((g (compile nil `(lambda (a b offset)
+                                 (declare (type (simple-array ,type (96)) a b)
+                                          (type (integer 0 16) offset))
+                                 (let ((sum 0))
+                                   (declare (type (signed-byte 63) sum))
+                                   (loop for i from 4 below 68 do
+                                     (incf sum (+ (aref a i)
+                                                  (aref b ,(if reverse-index '(- 67 i) '(+ i offset))))))
+                                   sum)))))
+          (dolist (offset '(0 7 16))
+            (check= (funcall g v w offset)
+                    (loop for i from 4 below 68 sum
+                      (+ (aref v i) (aref w (if reverse-index (- 67 i) (+ i offset))))))))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

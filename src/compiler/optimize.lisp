@@ -4284,9 +4284,7 @@
               ;; Constant fold unboxed i64 ops & strength reduction
               ((:iadd :isub :imul :iand :ior :ixor)
                (let ((a (first args)) (b (second args)))
-                 (when (and (eq op :imul) (ir-val-const-p a) (not (ir-val-const-p b)))
-                   (rotatef a b)
-                   (setf (ir-insn-args insn) (list a b)))
+                 (when (and (eq op :imul) (ir-val-const-p a)) (rotatef a b))
                  (cond
                    ((and (ir-val-const-p a) (ir-val-const-p b)
                          (integerp (ir-val-const-val a)) (integerp (ir-val-const-val b)))

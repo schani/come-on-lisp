@@ -2981,7 +2981,12 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (:vector
        (when (and (eq op-sym 'cl:vector) (<= n 16) (not (env-notinline-p env op-sym)))
          (multiple-value-bind (items bb) (compile-args-list args env)
-           (values t (ir-emit fn bb :alloc-vector-elements :args items :type :simple-vector) bb))))
+           (let* ((word (emit-const-literal fn bb 8))
+                  (size (emit-const-literal fn bb n))
+                  (vec (ir-emit fn bb :alloc-vec :args (list word size word) :type :simple-vector)))
+             (loop for item in items for i from 0 do
+               (ir-emit fn bb :svset :args (list vec (emit-const-literal fn bb i) item) :has-dst nil))
+             (values t vec bb)))))
       (:%make-typed-array
        (when (and (eq op-sym 'cl-user::%make-typed-array) (= n 6))
          (let* ((dim (first args))
