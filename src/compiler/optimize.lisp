@@ -79,7 +79,7 @@
       :fixnum->dfloat
       :df-abs :df-neg
       :fx-mul :fx-and :fx-ior :fx-xor :fx-not :fx-ash :obj-bits :fixnum-field :integer-range-p :matrix-rows :alloc-small-array :other-widetag-p
-      :fsinf :fcosf :alloc-sized-f64 :fsinh :flog1p :mv-save-all :mv-restore-all :structure-match :imadd :iadd-shifted :fmul-masked :fdiv-masked :tagged-add :tagged-sub :matrix-axis :box-known-high :simple-string-header :shift-word-left :reduce-once :extract-word-field :word-logical-imm :insert-word-field :iabs)
+      :fsinf :fcosf :alloc-sized-f64 :fsinh :flog1p :mv-save-all :mv-restore-all :structure-match :imadd :iadd-shifted :fmul-masked :fdiv-masked :tagged-add :tagged-sub :matrix-axis :box-known-high :simple-string-header :shift-word-left :reduce-once :extract-word-field :word-logical-imm :insert-word-field :iabs :fixed-to-float)
      t)
     (otherwise nil)))
 
@@ -2985,16 +2985,19 @@
                                  (d (second args))
                                  (literal (and (ir-val-const-p d) (ir-val-const-val d)))
                                  (dyadic (and literal (= 1 (logcount (abs literal)))))
-                                 (numer (if single (ensure-f32 (first args)) (ensure-f64 (first args))))
-                                 (denom (if dyadic
-                                            (let ((c (ir-new-val fn :rep (if single :f32 :f64))))
-                                              (push-i (if single :const-f32 :const-f64) c nil
-                                                      (/ (if single 1f0 1d0) literal))
-                                              c)
-                                            (if single (ensure-f32 d) (ensure-f64 d)))))
+                                 (scale (and dyadic (> literal 1) (1- (integer-length literal)))))
                             (when single (setf raw (ir-new-val fn :rep :f32 :type :single-float)))
-                            (push-i (if single (if dyadic :f32-mul :f32-div) (if dyadic :fmul :fdiv))
-                                    raw (list numer denom) nil)))
+                            (if (and scale (<= scale 64) (eq (ir-val-type (first args)) :fixnum))
+                                (push-i :fixed-to-float raw (list (ensure-i64 (first args))) scale)
+                                (let ((numer (if single (ensure-f32 (first args)) (ensure-f64 (first args))))
+                                      (denom (if dyadic
+                                                 (let ((c (ir-new-val fn :rep (if single :f32 :f64))))
+                                                   (push-i (if single :const-f32 :const-f64) c nil
+                                                           (/ (if single 1f0 1d0) literal))
+                                                   c)
+                                                 (if single (ensure-f32 d) (ensure-f64 d)))))
+                                  (push-i (if single (if dyadic :f32-mul :f32-div) (if dyadic :fmul :fdiv))
+                                          raw (list numer denom) nil)))))
                          ((:fscale-normal :fpowi)
                           (push-i aux raw (list (ensure-f64 (first args)) (ensure-i64 (second args))) nil))
                          (:fscale-product

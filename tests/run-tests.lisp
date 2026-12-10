@@ -8840,6 +8840,17 @@ ab!" out :start 1 :end 6)
           (check= (numerator q) (truncate n g))
           (check= (denominator q) (truncate d g)))))))
 
+(deftest fixed-point-float-conversion
+  (dolist (prototype '(1f0 1d0))
+    (dolist (bits '(1 7 23 24 31 52 53 61))
+      (let* ((d (ash 1 bits))
+             (f (compile nil `(lambda (n) (declare (fixnum n)) (* ,prototype (/ n ,d))))))
+        (dolist (n (list 0 1 -1 57 -113 (1+ (ash 1 24)) (- (1+ (ash 1 53)))
+                         most-negative-fixnum most-positive-fixnum))
+          (let ((actual (funcall f n)))
+            (check (typep actual (type-of prototype)))
+            (check= actual (scale-float (float n prototype) (- bits)))))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

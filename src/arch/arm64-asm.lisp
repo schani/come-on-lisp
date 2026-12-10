@@ -920,6 +920,9 @@
 
 (defun emit-scvtf-s     (buf sd xn) (%emit-fp-1op buf #x9E220000 sd xn))
 (defun emit-scvtf-d     (buf dd xn) (%emit-fp-1op buf #x9E620000 dd xn))
+(defun emit-scvtf-fixed (buf rd rn fbits single-p)
+  (asm-emit32 buf (logior (if single-p #x9e020000 #x9e420000)
+                          (ash (- 64 fbits) 10) (ash rn 5) rd)))
 (defun emit-ucvtf-d     (buf dd xn) (%emit-fp-1op buf #x9E630000 dd xn))
 (defun emit-fcvtns-d    (buf xd dn) (%emit-fp-1op buf #x9E600000 xd dn))
 (defun emit-fcvtms-d    (buf xd dn) (%emit-fp-1op buf #x9E700000 xd dn))

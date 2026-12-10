@@ -2443,12 +2443,13 @@ must materialize (x0=val, x6=1) before branching."
          ;; double-float is TAG_OTHER (+11), val at untagged +8 => [ra, #-3]
          (emit-ldur-d buf dd ra -3)
          (store-fp-dst ctx dst dd)))
-      ((:i64->f64 :i64->f32)
+      ((:i64->f64 :i64->f32 :fixed-to-float)
        (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
              (dd (dst-fp-reg dst +fp-tmp0+)))
-         (if (eq op :i64->f32)
-             (emit-scvtf-s buf dd ra)
-             (emit-scvtf-d buf dd ra))
+         (case op
+           (:i64->f32 (emit-scvtf-s buf dd ra))
+           (:i64->f64 (emit-scvtf-d buf dd ra))
+           (:fixed-to-float (col-asm::emit-scvtf-fixed buf dd ra aux (eq (ir-val-rep dst) :f32))))
          (store-fp-dst ctx dst dd)))
       (:fcopysign
        (let ((sign (val-fp-reg ctx (first args) +fp-tmp0+))
@@ -7152,7 +7153,7 @@ must materialize (x0=val, x6=1) before branching."
   ;; invalid, division by zero or overflow, the traps masked by a quiet region.
   (let ((op (ir-insn-op insn)))
     (case op
-      ((:i64->f32 :i64->f64 :const-f32 :const-f64) t)
+      ((:i64->f32 :i64->f64 :const-f32 :const-f64 :fixed-to-float) t)
       ((:f32-mul :fmul)
        (let* ((args (ir-insn-args insn))
               (a (ir-val-def (first args))) (b (ir-val-def (second args)))
