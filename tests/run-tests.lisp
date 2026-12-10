@@ -3494,6 +3494,14 @@
              (multiple-value-prog1 ignored)
              v)))
     (check= (multiple-value-list (first-value (lambda () (values 1 2)) nil)) '(1)))
+  (let ((saved nil) (index 0))
+    (check= (catch 'done
+              (with-input-from-string (s "abc" :index index)
+                (setq saved s)
+                (throw 'done (read-char s))))
+            #\a)
+    (check (not (open-stream-p saved)))
+    (check= index 0))
   (let ((saved nil) (cleanups 0))
     (flet ((use (escape)
              (let ((s (make-string-input-stream "abc")))
@@ -8755,6 +8763,41 @@ ab!" out :start 1 :end 6)
       (check (eq x (aref v 1))))
     (check-signals error (funcall from-list '(1 2)))
     (check-signals error (funcall from-list '(1 2 3 4)))))
+
+(deftest equalp-cons-probes
+  (let ((h (make-hash-table :test 'equalp :size 2)))
+    (dotimes (i 80)
+      (setf (gethash (cons (list "key" i) #\a) h) i))
+    (loop for i below 80 by 2 do (check (remhash (cons (list "KEY" (float i)) #\A) h)))
+    (dotimes (i 80)
+      (check= (gethash (cons (list "Key" i) #\A) h :absent) (if (oddp i) i :absent)))
+    (setf (gethash (cons (list "keY" 1d0) #\a) h) 42)
+    (check= (hash-table-count h) 40)
+    (check= (gethash (cons (list "KEY" 1) #\A) h) 42)))
+
+(deftest radix-conversion-crossovers
+  (labels ((reference (x base)
+             (let ((n (abs x)) (digits nil))
+               (loop while (plusp n) do
+                 (multiple-value-bind (q r) (floor n base)
+                   (push (digit-char r base) digits)
+                   (setq n q)))
+               (coerce (if (minusp x) (cons #\- digits) digits) 'string))))
+    (dolist (size '(255 256 257 2047 2048 2049))
+      (loop for base from 2 to 36 do
+        (dolist (x (list (+ (ash 1 (1- size)) base) (- (1- (ash 1 size)))))
+          (check (string= (write-to-string x :base base :radix nil) (reference x base))))))))
+
+(deftest tailp-chunk-boundaries
+  (loop for n from 1 to 17 do
+    (let* ((list (loop for i below n collect i)) (last (last list)))
+      (loop for cell on list do (check (tailp cell list)))
+      (setf (cdr last) 3/7)
+      (check (tailp 3/7 list))
+      (check (not (tailp nil list)))
+      (setf (cdr last) (nthcdr (floor n 2) list))
+      (check (tailp last list))
+      (check (not (tailp (list nil) list))))))
 
 (deftest bounded-loop-trip-counts
   (dolist (n '(0 1 3 4 7 8 11 12 15 16 17 128))

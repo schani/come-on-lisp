@@ -448,17 +448,16 @@
 (defmacro with-input-from-string ((var string &key index (start 0) end) &body body)
   (multiple-value-bind (decls doc forms) (%split-decls body)
     (declare (ignore doc))
-    (if index
-        `(let ((,var (make-string-input-stream ,string ,start ,end)))
-           ,@decls
-           (unwind-protect
-                (multiple-value-prog1 (progn ,@forms)
-                  (setf ,index (file-position ,var)))
-             (close ,var)))
-        `(let ((,var (make-string-input-stream ,string ,start ,end)))
-           ,@decls
-           (unwind-protect (progn ,@forms)
-             (close ,var))))))
+    (let ((stream (gensym "STREAM-")))
+      `(let* ((,stream (make-string-input-stream ,string ,start ,end))
+              (,var ,stream))
+         ,@decls
+         (unwind-protect
+              ,(if index
+                   `(multiple-value-prog1 (progn ,@forms)
+                      (setf ,index (file-position ,stream)))
+                   `(progn ,@forms))
+           (%set-stream-open-p ,stream nil))))))
 
 (defmacro with-output-to-string ((var &optional string-form &key (element-type ''character)) &body body)
   (multiple-value-bind (decls doc forms) (%split-decls body)

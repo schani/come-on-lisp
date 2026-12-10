@@ -1207,17 +1207,21 @@
                   ((eq tag 10) (%ht-probe-equal-wstring ,key ,keys ,mask)))))))
 
 (defmacro %ht-inline-equalp-key-p (key)
-  `(or (and (simple-vector-p ,key) (> (the fixnum (%hdr-data ,key)) 0)
+  `(or (consp ,key)
+       (and (simple-vector-p ,key) (> (the fixnum (%hdr-data ,key)) 0)
             (not (characterp (%svref ,key 0))))
        (and (%otherp-wt ,key 20) (not (eq (%hdr-data ,key) 1)))))
 
-(defun %ht-probe-equalp-array (key keys mask)
+(defun %ht-probe-equalp-key (key keys mask)
   (declare (optimize (speed 3) (safety 0)) (fixnum mask))
-  (if (simple-vector-p key)
-      (%ht-equal-probe-loop %ht-probe-equalp-array (%equalp-hash-simple-vector key 6)
-        (if (simple-vector-p k) (%ht-equalp-simple-vectors key k) (equalp key k)))
-      (%ht-equal-probe-loop %ht-probe-equalp-array (%equalp-hash-array key 6)
-        (and (%otherp-wt k 20) (%ht-equalp-array-headers key k)))))
+  (cond ((consp key)
+         (%ht-equal-probe-loop %ht-probe-equalp-key (%equalp-hash key 6)
+           (and (consp k) (%ht-equalp-cons key k))))
+        ((simple-vector-p key)
+         (%ht-equal-probe-loop %ht-probe-equalp-key (%equalp-hash-simple-vector key 6)
+           (if (simple-vector-p k) (%ht-equalp-simple-vectors key k) (equalp key k))))
+        (t (%ht-equal-probe-loop %ht-probe-equalp-key (%equalp-hash-array key 6)
+             (and (%otherp-wt k 20) (%ht-equalp-array-headers key k))))))
 
  (defun col::%gethash3 (key ht default)
    (declare (optimize (speed 3) (safety 0)))
@@ -1271,7 +1275,7 @@
             (setq idx (%fixnum-logand (1+ idx) mask))
             (go probe-number))))
      (when (and (eq test 'equalp) (%ht-inline-equalp-key-p key))
-       (let ((slot (%ht-probe-equalp-array key keys (%obj-ref ht 8))))
+       (let ((slot (%ht-probe-equalp-key key keys (%obj-ref ht 8))))
          (return-from col::%gethash3
            (if (>= (the fixnum slot) 0) (values (%svref (%obj-ref ht 4) slot) t)
                (values default nil)))))
@@ -1423,8 +1427,8 @@
 
 (%define-ht-structural-setter %ht-set-equal-key
   (%ht-probe-equal-key key ht (%obj-ref ht 3) mask t))
-(%define-ht-structural-setter %ht-set-equalp-array
-  (%ht-probe-equalp-array key (%obj-ref ht 3) mask))
+(%define-ht-structural-setter %ht-set-equalp-key
+  (%ht-probe-equalp-key key (%obj-ref ht 3) mask))
 
 (defun col::%ht-set (val key ht)
   (declare (optimize (speed 3) (safety 0)))
@@ -1464,7 +1468,7 @@
         (cond ((and (eq test 'equal) (not (%obj-ref ht 10)))
                (%ht-set-equal-key val key ht))
               ((and (eq test 'equalp) (%ht-inline-equalp-key-p key) (not (%obj-ref ht 10)))
-               (%ht-set-equalp-array val key ht))
+               (%ht-set-equalp-key val key ht))
               (t (%ht-set-general val key ht))))))
 
 (defun %ht-set-general (val key ht)
