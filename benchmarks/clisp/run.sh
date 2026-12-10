@@ -8,7 +8,7 @@ impls=${IMPLS:-"clisp col"}
 case " $impls " in *" col "*) make all ;; esac
 case " $impls " in *" clisp "*) clisp --version >"$out/clisp-version.txt";; esac
 if [[ $# == 0 ]]; then
-  set -- run-benchmarks cl-bench shootout adversarial round{1..6} maxima
+  set -- run-benchmarks cl-bench shootout adversarial round{1..7} maxima
 fi
 status=0
 report=()
@@ -26,7 +26,7 @@ for suite do
         done
       done
       continue ;;
-    round[1-6]) src=benchmarks/adversarial-rounds/$suite.lisp ;;
+    round[1-7]) src=benchmarks/adversarial-rounds/$suite.lisp ;;
     run-benchmarks|cl-bench|shootout|adversarial) src=benchmarks/$suite.lisp ;;
     *) echo "Unknown suite: $suite" >&2; exit 2 ;;
   esac
@@ -35,7 +35,7 @@ for suite do
     clisp -Efile UTF-8 -Eterminal UTF-8 -ansi -q -q -norc -c "$src" -o "$fas" >"$out/fasl/$suite.log" 2>&1 ;;
   esac
   cats=all
-  case $suite in round5|round6)
+  case $suite in round5|round6|round7)
     cats=$(sed -En 's/^\([a-zA-Z0-9-]+ "([a-z0-9]+)\/.*/\1/p' "$src" | sort -u) ;;
   esac
   for cat in $cats; do

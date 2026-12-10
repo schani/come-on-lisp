@@ -9,7 +9,7 @@ from statistics import geometric_mean
 
 BENCH = Path(__file__).resolve().parents[1]
 SUITES = ["run-benchmarks", "cl-bench", "shootout", "adversarial",
-          *(f"round{i}" for i in range(1, 7)), "maxima"]
+          *(f"round{i}" for i in range(1, 8)), "maxima"]
 DECL = re.compile(r'\((?:bench-run|run-clb|run-sho|defadv|defbench|row5|series6|data6-row|d6-row|text-row6)\s+"([^"]+)"')
 TIMED = re.compile(r"^  (.+?)\s+([0-9.]+) ms\b")
 RESULT = re.compile(r"^RESULT (\S+) ([0-9.]+|ERROR) (.*)")
