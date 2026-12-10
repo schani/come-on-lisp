@@ -866,6 +866,26 @@
          (and def (eq (ir-insn-op def) :const-pool)
               (eq (aref (ir-func-consts fn) (ir-insn-aux def)) format)))))
 
+(defun ir-specialize-coerced-quotients (fn)
+  ;; Float consumers must see the operands before exact division is lowered.
+  (let ((counts nil))
+    (loop for bb across (ir-func-blocks fn) do
+      (loop for use across (ir-block-insns bb)
+            when (and (eq (ir-insn-op use) :call-sym) (eq (ir-insn-aux use) 'cl:coerce)
+                      (not (ir-insn-dead-p use))) do
+        (let* ((args (cdr (ir-insn-args use)))
+               (value (first args))
+               (precision (cond ((float-coercion-p fn 'cl:coerce args 'double-float) 53)
+                                ((float-coercion-p fn 'cl:coerce args 'single-float) 24)))
+               (inputs (and precision (exact-float-quotient-operands value precision))))
+          (when inputs
+            (unless counts (setf counts (ir-use-counts fn)))
+            (when (zerop (decf (aref counts (ir-val-id value))))
+              (setf (ir-insn-dead-p (ir-val-def value)) t))
+            (setf (ir-insn-op use) :bounded-math (ir-insn-aux use) :exact-quotient
+                  (ir-insn-args use) inputs
+                  (ir-val-type (ir-insn-dst use)) (if (= precision 53) :double-float :single-float))))))))
+
 (defun vector-constructor-dimension (def)
   (when def
     (case (ir-insn-op def)
@@ -3398,14 +3418,6 @@
                             (:zero (push-i :copy dst (list (first cargs)) nil))
                             (:nonzero (push-i :alloc-complex dst cargs nil))
                             (otherwise (vector-push-extend insn new))))
-                         ((and (float-coercion-p fn sym cargs 'double-float)
-                               (exact-float-quotient-operands (first cargs) 53))
-                          (let* ((v (first cargs))
-                                 (inputs (ir-insn-args (ir-val-def v)))
-                                 (raw (ir-new-val fn :rep :f64 :type :double-float)))
-                            (setf (ir-insn-aux (ir-val-def v)) :exact-double-operands)
-                            (push-i :fdiv raw (mapcar #'ensure-f64 inputs) nil)
-                            (push-i :box-f64 dst (list raw) nil)))
                          ((and (member sym '(cl:min cl:max)) (= (length cargs) 2)
                                (member (ir-val-type (first cargs)) '(:single-float :double-float))
                                (eq (ir-val-type (first cargs)) (ir-val-type (second cargs))))
@@ -5193,7 +5205,7 @@
                          (not (and (eq (ir-insn-op insn) :mul-generic)
                                    (eq (ir-insn-aux insn) :exact-complex-operands)))
                          (not (and (eq (ir-insn-op insn) :div-generic)
-                                   (member (ir-insn-aux insn) '(:exact-double-operands :nonzero-word-divisor))))))
+                                   (eq (ir-insn-aux insn) :nonzero-word-divisor)))))
             (mark insn))))
       ;; Propagate liveness backwards through operands
       (loop while (plusp top) do
@@ -6090,6 +6102,7 @@
   (ir-refine-index-operations fn)
   (when (ir-lower-matrix-accesses fn) (ir-propagate-types fn))
   (ir-fuse-integer-products fn)
+  (when (ir-mentions-function-p fn '(cl:coerce)) (ir-specialize-coerced-quotients fn))
   (ir-specialize-ops fn)
   (ir-unbox-phis fn)
   (ir-dce fn)
