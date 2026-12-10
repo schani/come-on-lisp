@@ -8831,6 +8831,15 @@ ab!" out :start 1 :end 6)
                     (loop for i from 4 below 68 sum
                       (+ (aref v i) (aref w (if reverse-index (- 67 i) (+ i offset))))))))))))
 
+(deftest exact-fixnum-quotients-by-constants
+  (dolist (d '(2 3 4 6 8 9 25 27 32 59 63 64 65 127 65521))
+    (let ((divide (compile nil `(lambda (n) (declare (fixnum n)) (/ n ,d)))))
+      (dolist (n (append (list most-negative-fixnum most-positive-fixnum)
+                         (loop for i from (- (* 2 d)) to (* 2 d) by (max 1 (floor d 20)) collect i)))
+        (let ((q (funcall divide n)) (g (gcd n d)))
+          (check= (numerator q) (truncate n g))
+          (check= (denominator q) (truncate d g)))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

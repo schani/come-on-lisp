@@ -2649,6 +2649,10 @@
                       (ir-insn-aux insn) (cond ((eq op :add-generic) 0) (left 2) (t 1)))
                 (return)))))))))
 
+(defun small-prime-divisor-p (n)
+  (and (typep n '(integer 2 65535))
+       (loop for p from 2 to (isqrt n) never (zerop (rem n p)))))
+
 (defun ir-specialize-ops (fn)
   "Lower generic arithmetic/array ops into unboxed i64/f64 ops whenever types allow!"
   (declare (optimize (speed 3) (safety 0)))
@@ -2733,7 +2737,7 @@
                                                     (push-i :vlen v (list arr) nil)
                                                     v)))))
                                (checked-index idx size nil))))))
-                 (call-array-helper (name dst args)
+                 (call-helper (name dst args)
                    (let ((sym (ir-new-val fn :type :symbol)))
                      (push-i :const-pool sym nil (ir-add-const fn name))
                      (push-i :call-sym dst (cons sym args) name)))
@@ -3069,6 +3073,16 @@
                                               (:mul-generic :f32-mul) (:div-generic :f32-div))
                                     raw (list (ensure-f32 a) (ensure-f32 b)) nil)
                             (push-i :box-f32 dst (list raw) nil)))
+                         ((and (eq op :div-generic) (eq ta :fixnum) (ir-val-const-p b)
+                               (small-prime-divisor-p (ir-val-const-val b)))
+                          (push-i :prime-fixnum-quotient dst args nil))
+                         ((and (eq op :div-generic) (eq ta :fixnum) (ir-val-const-p b)
+                               (typep (ir-val-const-val b) '(integer 2 64)))
+                          (let* ((d (ir-val-const-val b))
+                                 (table (coerce (loop for r below d collect (gcd r d)) 'simple-vector))
+                                 (factors (ir-new-val fn :type :simple-vector)))
+                            (push-i :const-pool factors nil (ir-add-const fn table))
+                            (call-helper 'cl-user::%small-fixnum-ratio dst (list a b factors))))
                          ((and (not (eq op :div-generic))
                                (every (lambda (v) (type-subtypep (ir-val-type v) :integer)) args)
                                (let ((lo (ir-val-lo dst)) (hi (ir-val-hi dst)))
@@ -3744,7 +3758,7 @@
                           (let ((ii (vector-index arr idx aux)))
                             (push-i :aref-bchar-raw dst (list arr ii) nil)))
                          ((:vec-u64 :vec-i8 :simple-bit-vec :simple-string)
-                          (call-array-helper 'cl:aref dst args))
+                          (call-helper 'cl:aref dst args))
                          (t (vector-push-extend insn new)))))
 
                     (:aset-generic
@@ -3786,13 +3800,13 @@
                                        (push-i :unbox-f64 raw (list val) nil)
                                        (push-i :aset-f64-raw nil (list arr ii raw) nil))
                                      (push-i :aset-i32-raw nil (list arr ii (ensure-i64 val)) nil))))
-                              (t (call-array-helper 'cl-user::%checked-vector-set nil args)))))
+                              (t (call-helper 'cl-user::%checked-vector-set nil args)))))
                          ((:vec-u16 :vec-i16 :vec-u2 :vec-c128)
                           (if (specialized-store-p at val)
                               (write-specialized at arr (vector-index arr idx aux) val)
-                              (call-array-helper 'cl-user::%checked-vector-set nil args)))
+                              (call-helper 'cl-user::%checked-vector-set nil args)))
                          ((:vec-u31-header :vec-i8 :vec-u64 :simple-bit-vec :simple-string :simple-bstring)
-                          (call-array-helper 'cl-user::%checked-vector-set nil args))
+                          (call-helper 'cl-user::%checked-vector-set nil args))
                          (t (vector-push-extend insn new)))))
 
                     ;; Low-level raw-f64-ref/set also unbox cleanly!
