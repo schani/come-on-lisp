@@ -1,8 +1,8 @@
 # COL versus GNU CLISP
 
-COL met the 0.80× target on **1,223 of 1,223 comparable rows**. GNU CLISP could not run 19 of the 1,242 workloads as specified. The lowest ratio was **1.063×** on `num2/isqrt-bignum-2k`.
+COL is faster than compiled CLISP on **1,475 of 1,475 comparable rows**. GNU CLISP could not run 19 workloads as specified. The lowest ratio was **1.047×** on `strings7/capitalise-word-region`.
 
-Apple M2 Max, 96 GB, macOS 26.7.3. GNU CLISP 2.49.92 (2018-02-18), Homebrew revision 1. SBCL 2.6.9. Pre-optimization COL revision `0c128a8`. Measured December 9, 2026.
+Apple M2 Max, 96 GB, macOS 26.7.3. GNU CLISP 2.49.92 (2018-02-18), Homebrew revision 1. SBCL 2.6.9. COL revision `abcf681`. Measured December 10, 2026; the Maxima row was measured December 9, 2026 at `0c128a8` plus the CLISP-round fixes.
 
 ## Suite geomeans
 
@@ -10,23 +10,25 @@ Each ratio divides the shortest compiled CLISP elapsed time by the shortest COL 
 
 | Suite | Paired rows | Expected | Geomean |
 |---|---:|---:|---:|
-| run-benchmarks | 13 | 13 | 113.14× |
-| cl-bench | 14 | 14 | 28.74× |
-| shootout | 9 | 9 | 101.64× |
-| adversarial | 29 | 29 | 51.93× |
-| round1 | 120 | 121 | 49.61× |
-| round2 | 182 | 185 | 34.34× |
-| round3 | 261 | 265 | 38.11× |
-| round4 | 202 | 205 | 32.39× |
-| round5 | 189 | 197 | 36.55× |
-| round6 | 202 | 202 | 49.29× |
+| run-benchmarks | 13 | 13 | 79.11× |
+| cl-bench | 14 | 14 | 26.73× |
+| shootout | 9 | 9 | 103.95× |
+| adversarial | 29 | 29 | 46.93× |
+| round1 | 120 | 121 | 44.54× |
+| round2 | 182 | 185 | 30.26× |
+| round3 | 261 | 265 | 31.44× |
+| round4 | 202 | 205 | 27.73× |
+| round5 | 189 | 197 | 28.10× |
+| round6 | 202 | 202 | 34.24× |
+| round7 | 252 | 252 | 41.07× |
 | maxima | 2 | 2 | 7.49× |
 
 ## Rows below 1.05×
 
 | Suite | Row | CLISP ms | COL ms | Ratio |
 |---|---|---:|---:|---:|
-| — | No rows below 1.05× | — | — | — |
+| round7 | `strings7/capitalise-word-region` | 18.415 | 17.595 | 1.047× |
+| round3 | `io3/directory-and-namestring` | 2.574 | 2.457 | 1.048× |
 
 ## Baseline misses
 

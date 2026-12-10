@@ -28,18 +28,18 @@ Each figure is the geometric mean of COL's speed relative to SBCL, so 100% means
 
 | Suite | Benchmarks | COL speed vs. SBCL | Slowest benchmark |
 |---|---:|---:|---:|
-| `make bench` (classic programs) | 13 | 166% | 102% (mandelbrot) |
-| `benchmarks/cl-bench.lisp` (Gabriel benchmarks) | 14 | 160% | 111% (puzzle) |
-| `benchmarks/shootout.lisp` | 9 | 158% | 105% (fannkuch-redux) |
-| `benchmarks/bench-selfcompile.lisp` (total) | 1 | 152% | |
-| `benchmarks/maxima/`: compiling Maxima 5.50.0 | 1 | 407% | |
-| `benchmarks/maxima/`: Maxima test suite (15,551 tests) | 1 | 131% | |
-| `benchmarks/adversarial.lisp` | 29 | 198% | 94% (apply-list) |
-| `benchmarks/adversarial-rounds/` (rounds 1–6) | 1175 | 194–234% | 80%⁴ |
+| `make bench` (classic programs) | 13 | 160% | 102% (mandelbrot) |
+| `benchmarks/cl-bench.lisp` (Gabriel benchmarks) | 14 | 159% | 106% (puzzle) |
+| `benchmarks/shootout.lisp` | 9 | 157% | 100% (mandelbrot) |
+| `benchmarks/bench-selfcompile.lisp` (total) | 1 | 160% | |
+| `benchmarks/maxima/`: compiling Maxima 5.50.0 | 1 | 447% | |
+| `benchmarks/maxima/`: Maxima test suite (15,551 tests) | 1 | 128% | |
+| `benchmarks/adversarial.lisp` | 29 | 198% | 95% (2d-fixnum-aref) |
+| `benchmarks/adversarial-rounds/` (rounds 1–7) | 1427 | 242–288% | 89%⁴ |
 
-⁴ Excluding `seq/subseq-concatenate-100k` and `str/string-upcase-100k`, where SBCL skips most of the measured work.
+⁴ Excluding `seq/subseq-concatenate-100k` and `str/string-upcase-100k`, where SBCL skips most of the measured work. The OS-bound rows `stream5/ub8-partial-seek-roundtrip` and `thread5/condition-ping-pong` vary by up to 50% between runs; their best times are ahead of SBCL.
 
-Against compiled GNU CLISP 2.49.92, COL is faster on all 1,223 benchmarks CLISP can run (slowest: 106%, bignum `isqrt`); see [`benchmarks/clisp/`](benchmarks/clisp/README.md).
+Against compiled GNU CLISP 2.49.92, COL is faster on all 1,475 benchmarks CLISP can run (slowest: 105%, `strings7/capitalise-word-region`); see [`benchmarks/clisp/`](benchmarks/clisp/README.md).
 
 The adversarial rounds are micro-benchmarks written specifically to find operations where COL loses to SBCL; each round's losses were then fixed. Run one with `--load benchmarks/adversarial-rounds/round3.lisp`; `--eval '(defvar *adv-only* "hash3/")'` before it selects benchmarks by name.
 

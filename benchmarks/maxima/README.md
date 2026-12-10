@@ -10,9 +10,9 @@ Each trial starts from a fresh extraction of the same patched release. Elapsed t
 
 | Lisp | Compile (s) | Suite (s) | Passed | Failed | Expected failures |
 |---|---:|---:|---:|---:|---:|
-| COL | 3.574 | 27.568 | 15,444 | 0 | 107 |
-| SBCL 2.6.9 | 14.536 | 36.155 | 15,444 | 0 | 107 |
-| SBCL / COL | 4.067× | 1.311× | | | |
+| COL | 4.124 | 30.604 | 15,444 | 0 | 107 |
+| SBCL 2.6.9 | 18.435 | 39.248 | 15,444 | 0 | 107 |
+| SBCL / COL | 4.471× | 1.282× | | | |
 
 Both implementations produced the same outcomes across all 15,551 tests in both trials.
 
