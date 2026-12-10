@@ -4149,6 +4149,30 @@
     (check= (logxor (sxhash 'multiple-value-bind) (sxhash n))
             (logxor (funcall #'sxhash 'multiple-value-bind) (funcall #'sxhash n)))))
 
+(deftest exact-radix-ranges
+  (dolist (base '(2 3 4 7 8 10 16 17 32 36))
+    (dolist (len '(11 12 38 39 511 512 513 1023 1024 1025))
+      (let ((digits (make-string len :element-type 'base-char)) (n 0))
+        (dotimes (i len)
+          (let ((d (if (zerop i) 1 (mod (+ (* i 13) 7) base))))
+            (setf (char digits i) (digit-char d base) n (+ (* n base) d))))
+        (check= (write-to-string (- n) :base base :radix nil) (concatenate 'string "-" digits))
+        (dolist (type '(simple-base-string (simple-array character (*))))
+          (let ((text (coerce (concatenate 'string "  -" digits "!") type)))
+            (check= (multiple-value-list (parse-integer text :radix base :start 1 :junk-allowed t))
+                    (list (- n) (+ len 3)))
+            (check (handler-case (progn (parse-integer text :radix base) nil) (parse-error () t)))))
+        (let ((*read-base* base))
+          (check= (read-from-string (concatenate 'string digits "/10")) (/ n base)))))))
+
+(deftest large-radix-division
+  (dolist (bits '(16383 16384 16385 32770))
+    (let* ((b (ash 1 bits))
+           (d (+ b (ash b -2) (ash 1 (floor bits 2)) 1)))
+      (dolist (q (list (1- b) (+ (ash b 4) 19) (ash 1 (ceiling bits 2))))
+        (dolist (r (list 0 1 (1- d)))
+          (check= (multiple-value-list (%radix-divmod (+ (* q d) r) d)) (list q r)))))))
+
 (deftest exact-ratio-integer-powers
   (dolist (q (list -1/3 1/5 -6/7 9/5 (/ (- (1+ (ash 1 307))) (ash 1 201))))
     (dolist (power '(-5 -4 -1 0 1 2 3 6))

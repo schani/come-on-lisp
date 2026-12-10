@@ -2899,6 +2899,7 @@
     (set-u64 rt (* 8 col-abi::+rt-math-log1p+) (got-addr "_log1p"))
     (set-u64 rt (* 8 +rt-boole+) (func-addr rt-boole))
     (set-u64 rt (* 8 +rt-write-byte-field+) (func-addr rt-write-byte-field))
+    (set-u64 rt (* 8 +rt-parse-digits+) (func-addr rt-parse-digits))
     (set-u64 rt (* 8 +rt-parse-radix-chunk+) (func-addr rt-parse-radix-chunk))
     (set-u64 rt (* 8 +rt-bignum-length+) (func-addr rt-bignum-length))
     (set-u64 rt (* 8 +rt-logcount+) (func-addr rt-logcount))

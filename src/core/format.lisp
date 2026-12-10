@@ -25,7 +25,7 @@
 (defun %fmt-int-string (n base colon-p at-p commachar commainterval)
   (when (and (not colon-p) (not at-p))
     (return-from %fmt-int-string
-      (if (eq base 10) (%int-to-bstring n) (%integer-string n base))))
+      (%integer-string n base)))
   (when (and colon-p (fixnump n))
     (let ((interval (or commainterval 3))
           (code (char-code (or commachar #\,))))
@@ -475,12 +475,12 @@
                         (progn
                           (%fmt-write-word (svref tens q) stream)
                           (write-char #\- stream)
-                          (say r ord)))))
+                          (%fmt-write-word (svref (if ord ord-ones ones) r) stream)))))
                  (t
                   (let* ((q (%fixnum-div k 100))
                          (r (- k (* q 100))))
                     (declare (fixnum q r))
-                    (say q nil)
+                    (%fmt-write-word (svref ones q) stream)
                     (if (= r 0)
                         (%fmt-write-word (if ord " hundredth" " hundred") stream)
                         (progn
