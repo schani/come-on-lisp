@@ -2281,6 +2281,27 @@
                  (%fixnum-ash ,packed -5))
                (%fixnum-logand ,packed 15)))))
 
+(defun %parse-digit-range (string start end radix)
+  (declare (optimize (speed 3) (safety 0)) (fixnum start end radix))
+  (let ((count (- end start)))
+    (declare (fixnum count))
+    (if (or (<= count 512) (eq (%fixnum-logand radix (1- radix)) 0))
+        (%rt-call 410 string start end radix)
+        (let* ((half (%fixnum-ash count -1)) (mid (- end half))
+               (high (%parse-digit-range string start mid radix)))
+          (when high
+            (let ((low (%parse-digit-range string mid end radix)))
+              (when low (+ (* high (expt radix half)) low))))))))
+
+(defun %parse-simple-integer (string start end radix)
+  (declare (optimize (speed 3) (safety 0)) (fixnum start end radix))
+  (if (or (<= (- end start) 11) (and (<= radix 10) (<= (- end start) 18)))
+      (%rt-call 429 string start end radix)
+      (let* ((c (if (%otherp-wt string 9) (%raw-u8-ref string start) (%raw-u32-ref string start)))
+             (neg (eq c 45))
+             (n (%parse-digit-range string (if (or neg (eq c 43)) (1+ start) start) end radix)))
+        (if (and neg n) (- n) n))))
+
 (defun parse-integer (string &key (start 0) end (radix 10) junk-allowed)
   (%parse-integer-range string start end radix junk-allowed))
 
@@ -2301,11 +2322,15 @@
                         (+ start (%fixnum-logand packed 15))))))
           (let ((pair (%rt-call 378 string start e radix)))
             (when pair (return-from %parse-integer-range (values (car pair) (cdr pair))))))
-        (let ((result (%rt-call 124 string start e radix)))
-          (when result (return-from %parse-integer-range (values result e)))
-          (when (and (%otherp-wt string 9) (eq radix 10) (<= 19 (- e start) 38))
-            (let ((n (%rt-call 321 string start e)))
-              (when n (return-from %parse-integer-range (values n e)))))))))
+        (let* ((count (- e start))
+               (result (cond ((> count 38) (%parse-simple-integer string start e radix))
+                             ((and (%otherp-wt string 9) (eq radix 10) (>= count 19))
+                              (or (%rt-call 321 string start e) (%rt-call 429 string start e radix)))
+                             (t (%rt-call 429 string start e radix)))))
+          (when result (return-from %parse-integer-range (values result e)))))))
+  (%parse-integer-checked string start end radix junk-allowed))
+
+(defun %parse-integer-checked (string start end radix junk-allowed)
   (unless (stringp string) (%type-error string 'string))
   (unless (and (integerp radix) (>= radix 2) (<= radix 36))
     (%type-error radix '(integer 2 36)))
@@ -2333,6 +2358,17 @@
              (cond
                ((char= c #\+) (setq i (+ i 1)))
                ((char= c #\-) (setq sign -1 i (+ i 1))))))
+         (when (> (- e i) 38)
+           (let ((from i))
+             (do () ((or (= i e) (not (digit-char-p (char string i) radix))))
+               (incf i))
+             (when (< from i)
+               (setq got-digit t
+                     acc (if (or (%otherp-wt string 9) (%otherp-wt string 10))
+                             (%parse-digit-range string from i radix)
+                             (%parse-digit-range (coerce (subseq string from i) 'simple-string)
+                                                 0 (- i from) radix))))
+             (go after)))
        digits
          (when (>= i e) (go after))
          (let ((d (digit-char-p (char string i) radix)))
@@ -2344,7 +2380,7 @@
        after)
       (unless got-digit
         (if junk-allowed
-            (return-from %parse-integer-range (values nil i))
+            (return-from %parse-integer-checked (values nil i))
             (error 'parse-error)))
       (unless junk-allowed
         (tagbody

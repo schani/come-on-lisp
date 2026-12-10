@@ -495,13 +495,13 @@
 
 (defun ir-phi-induction-range (bb phi-insn)
   "Soundly compute (values lo hi) for a monotonic induction :phi bounded by BB's loop test,
-   or a shrinking right-shift :phi (step = (ash dst -c), c > 0)."
+   or a shrinking integer quotient or right shift."
   (let ((dst (ir-insn-dst phi-insn))
         (pairs (ir-insn-aux phi-insn)))
     (unless (= (length pairs) 2)
       (return-from ir-phi-induction-range (values nil nil)))
     ;; Identify init edge vs step edge: (+ dst c), (- dst c), or (ash dst -c)
-    (let ((init-v nil) (step-pred nil) (step-c nil) (rshift-p nil))
+    (let ((init-v nil) (step-pred nil) (step-c nil) (shrinking nil))
       (dolist (pair pairs)
         (let* ((v (cdr pair))
                (def (and v (ir-val-def v))))
@@ -521,23 +521,27 @@
                   (let ((c (ir-val-const-val a0)))
                     (when (and (/= c 0) (<= -1048576 c 1048576))
                       (setf step-pred (car pair) step-c c)))))))
-            ((and def (eq (ir-insn-op def) :call-sym) (eq (ir-insn-aux def) 'cl:ash)
+            ((and def (eq (ir-insn-op def) :call-sym) (member (ir-insn-aux def) '(cl:ash cl:floor))
                   (= (length (cdr (ir-insn-args def))) 2))
              (let* ((cargs (cdr (ir-insn-args def)))
                     (a0 (first cargs))
                     (a1 (second cargs)))
                (when (and (eq (ir-copy-source a0) dst) (ir-val-const-p a1)
                           (integerp (ir-val-const-val a1))
-                          (< (ir-val-const-val a1) 0))
-                 (setf step-pred (car pair) rshift-p t)))))))
+                          (if (eq (ir-insn-aux def) 'cl:ash)
+                              (< (ir-val-const-val a1) 0) (> (ir-val-const-val a1) 1)))
+                 (setf step-pred (car pair) shrinking (ir-insn-aux def))))))))
       (unless step-pred (return-from ir-phi-induction-range (values nil nil)))
       (dolist (pair pairs)
         (unless (eq (car pair) step-pred)
           (setf init-v (cdr pair))))
       (let ((ilo (and init-v (ir-val-lo init-v)))
             (ihi (and init-v (ir-val-hi init-v))))
-        (when rshift-p
-          ;; Arithmetic right shift shrinks toward 0 (non-neg) or -1 (neg): always stays in bounds!
+        (when shrinking
+          (when (and (eq shrinking 'cl:floor)
+                     (not (and init-v (type-subtypep (ir-val-type init-v) :integer))))
+            (return-from ir-phi-induction-range (values nil nil)))
+          ;; Floor division by a positive integer preserves this interval.
           (cond
             ((and ilo ihi)
              (return-from ir-phi-induction-range
@@ -2031,14 +2035,22 @@
       (let ((insns (ir-block-insns bb)))
         (loop for i below (1- (length insns))
               for call = (aref insns i) for rem = (aref insns (1+ i)) do
-          (when (and (eq (ir-insn-op call) :call-sym) (eq (ir-insn-aux call) 'cl:truncate)
+          (when (and (eq (ir-insn-op call) :call-sym) (member (ir-insn-aux call) '(cl:floor cl:truncate))
                      (= (length (ir-insn-args call)) 3)
                      (eq (ir-insn-op rem) :mv-ref) (eql (ir-insn-aux rem) 1)
                      (< (+ i 2) (length insns))
                      (not (member (ir-insn-op (aref insns (+ i 2))) '(:mv-ref :mv-save-all :mv-count :br))))
             (let* ((args (cdr (ir-insn-args call))) (a (first args)) (b (second args)))
               (when (and (eq (ir-val-type a) :fixnum) (eq (ir-val-type b) :fixnum)
-                         (ir-val-const-p b) (not (member (ir-val-const-val b) '(-1 0))))
+                         (ir-val-const-p b) (not (member (ir-val-const-val b) '(-1 0)))
+                         (or (eq (ir-insn-aux call) 'cl:truncate)
+                             (and (ir-val-lo a) (>= (ir-val-lo a) 0) (plusp (ir-val-const-val b)))))
+                (when (and (ir-val-lo a) (>= (ir-val-lo a) 0) (ir-val-hi a)
+                           (plusp (ir-val-const-val b)))
+                  (setf (ir-val-lo (ir-insn-dst call)) 0
+                        (ir-val-hi (ir-insn-dst call)) (floor (ir-val-hi a) (ir-val-const-val b))
+                        (ir-val-lo (ir-insn-dst rem)) 0
+                        (ir-val-hi (ir-insn-dst rem)) (1- (ir-val-const-val b))))
                 (setf (ir-insn-op call) :fx-div (ir-insn-args call) args (ir-insn-aux call) nil
                       (ir-insn-op rem) :fx-rem (ir-insn-args rem) args (ir-insn-aux rem) nil
                       changed t)))))))
@@ -3087,7 +3099,16 @@
                             (iop (ecase op (:fx-mul :imul) (:fx-div :idiv) (:fx-rem :irem)
                                            (:fx-and :iand) (:fx-ior :ior) (:fx-xor :ixor)))
                             (ires (ir-new-val fn :rep :i64 :type :fixnum)))
-                       (push-i iop ires (list ia ib) nil)
+                       (let* ((a (first args)) (b (second args))
+                              (d (and (ir-val-const-p b) (ir-val-const-val b))))
+                         (if (and (member op '(:fx-div :fx-rem)) (typep d '(integer 2 *))
+                                  (ir-val-lo a) (<= 0 (ir-val-lo a)) (ir-val-hi a)
+                                  (< (* d (ir-val-hi a)) (ash 1 64)))
+                             (let ((q (if (eq op :fx-div) ires (ir-new-val fn :rep :i64 :type :fixnum))))
+                               ;; The reciprocal error is below 1/d throughout A's range.
+                               (push-i :umulh q (list ia (word-constant (ceiling (ash 1 64) d))) nil)
+                               (when (eq op :fx-rem) (push-i :imsub ires (list q ib ia) nil)))
+                             (push-i iop ires (list ia ib) nil)))
                        (push-i :box-fixnum dst (list ires) nil)))
                     (:fx-not
                      (let* ((ia (ensure-i64 (first args)))
