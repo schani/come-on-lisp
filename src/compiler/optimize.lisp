@@ -3540,6 +3540,11 @@
                    (let* ((src (first args)) (def (ir-val-def src)))
                      (when (and def (not (ir-insn-dead-p def)) (eq (ir-insn-op def) :unbox-f64))
                        (substitute-value insn dst (first (ir-insn-args def))))))
+                  (:sbit-ref
+                   (let ((def (ir-val-def (second args))))
+                     (when (and def (eq (ir-insn-op def) :box-fixnum))
+                       (setf (ir-insn-args insn) (list* (first args) (first (ir-insn-args def)) (cddr args))
+                             changed t))))
                   (:svref
                    (let* ((idx (second args)) (def (and idx (ir-val-def idx))))
                      (when (and def (not (ir-insn-dead-p def)) (eq (ir-insn-op def) :box-fixnum))
