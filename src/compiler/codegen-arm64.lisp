@@ -7398,6 +7398,7 @@ must materialize (x0=val, x6=1) before branching."
                                     (null (ir-val-loc (ir-insn-dst i)))))))
                 (push (cons latch (cons term exit)) (cg-ctx-loop-tests ctx))
                 (setf entry-edge (loop-entry-successor term bb previous)))))
+          (when (ir-block-safepoint-p bb) (col-asm::asm-align buf 32))
           (asm-bind-label buf (ir-block-asm-label bb))
           ;; In entry block when x0..x6 are not saved to stack, sanitize :opt-arg regs in-place
           ;; and emit all register :arg/:opt-arg/:nargs moves in parallel!
