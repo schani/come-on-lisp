@@ -130,7 +130,7 @@
    #:emit-add-reg #:emit-adds-reg #:emit-sub-reg #:emit-subs-reg
    #:emit-adc #:emit-adcs #:emit-sbc #:emit-sbcs
    #:emit-add-shifted #:emit-sub-shifted
-   #:emit-cmp-imm #:emit-cmp-reg #:emit-ccmp-reg #:emit-cmn-imm #:emit-tst-reg #:emit-tst-imm
+   #:emit-cmp-imm #:emit-cmp-reg #:emit-ccmp-reg #:emit-ccmp-imm #:emit-cmn-imm #:emit-tst-reg #:emit-tst-imm
    #:emit-neg #:emit-negs
    #:emit-mul #:emit-madd #:emit-msub #:emit-smulh #:emit-umulh #:emit-sdiv #:emit-udiv #:emit-clz
    #:emit-and-reg #:emit-orr-reg #:emit-eor-reg #:emit-bic-reg #:emit-mvn

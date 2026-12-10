@@ -2667,6 +2667,22 @@
       (remove-method #'t-cache-builtin method)))
   (check= (t-cache-builtin-call :changed) :other))
 
+(deftest clos-polymorphic-call-site-redefinition
+  (let ((name (gensym)) (a (make-instance 't-left)) (b (make-instance 't-right)))
+    (unwind-protect
+         (progn
+           (eval `(defgeneric ,name (x)))
+           (eval `(defmethod ,name ((x t-left)) (values :left 1)))
+           (eval `(defmethod ,name ((x t-right)) (values :right 2)))
+           (let ((call (compile nil `(lambda (x) (,name x)))))
+             (check= (mapcar call (list a b a b)) '(:left :right :left :right))
+             (eval `(defmethod ,name ((x t-left)) (values :updated 3)))
+             (check= (multiple-value-list (funcall call a)) '(:updated 3))
+             (check= (multiple-value-list (funcall call b)) '(:right 2))
+             (setf (symbol-function name) (lambda (x) (values :new x)))
+             (check= (multiple-value-list (funcall call a)) (list :new a))))
+      (fmakunbound name))))
+
 #+col
 (deftest clos-value-dependent-applicability
   (let* ((gf #'t-eql-dispatch)
@@ -7944,6 +7960,222 @@ ab!" out :start 1 :end 6)
     (check= *gensym-counter* 101))
   (dolist (n (list most-positive-fixnum (1+ most-positive-fixnum) (ash 1 100)))
     (check= (symbol-name (gensym n)) (format nil "G~D" n))))
+
+(deftest product-carries
+  (dolist (n '(2 47 48 95 96 97))
+    (let* ((a (ash 1 (* 64 n))) (b (ash 1 (- (* 64 n) 5)))
+           (expected (+ (ash b (* 64 n)) (- a) (- b) 1)))
+      (check= (* (1- a) (1- b)) expected)
+      (check= (* (- 1 a) (1- b)) (- expected)))))
+
+(deftest division-row-borrows
+  (let ((state 38643))
+    (labels ((magnitude (n)
+               (loop with x = 1 repeat n
+                     do (setf state (ldb (byte 64 0) (+ (* state 6364136223846793005) 1))
+                              x (+ (ash x 64) state))
+                     finally (return x))))
+      (loop for n from 2 to 12 do
+        (let ((d (magnitude n)) (q (magnitude (+ n 2))))
+          (dolist (r (list 0 1 (1- d)))
+            (let ((x (+ (* d q) r)))
+              (check= (multiple-value-list (truncate x d)) (list q r))
+              (check= (multiple-value-list (truncate (- x) d)) (list (- q) (- r))))))))))
+
+(deftest hash-fixnum-home-and-collisions
+  (let ((ht (make-hash-table :test 'eql :size 16)))
+    (loop for k in '(0 32 64 -1) do (setf (gethash k ht) k))
+    (setf (gethash 32 ht) nil)
+    (remhash 0 ht)
+    (check= (multiple-value-list (gethash 32 ht :absent)) '(nil t))
+    (check= (multiple-value-list (gethash 64 ht :absent)) '(64 t))
+    (check= (multiple-value-list (gethash 0 ht :absent)) '(:absent nil))))
+
+(deftest plist-tail-mutation
+  (let* ((sym (gensym)) (key (gensym))
+         (plist (loop for i below 20 append (list i i))))
+    (dotimes (n 9)
+      (let ((prefix (loop repeat n append (list key :other))))
+        (setf (symbol-plist sym) (append prefix (list nil :found)))
+        (check= (get sym nil) :found)
+        (setf (symbol-plist sym) prefix)
+        (check (null (get sym nil)))
+        (check (null (get sym :absent)))))
+    (setf (symbol-plist sym) plist)
+    #+col (col:gc)
+    (check (null (get sym key)))
+    (setf (cdr (last plist)) (list key :late))
+    (check= (get sym key) :late)
+    (setf (cddr plist) (list key :early))
+    (check= (get sym key) :early)
+    (setf (cadr (cddr plist)) nil)
+    (check (null (get sym key :missing)))))
+
+(deftest checked-list-return
+  (dolist (op '(car cdr))
+    (let ((fn (compile nil `(lambda (x) (if (,op x) (values x :present) :empty)))))
+      (check= (multiple-value-list (funcall fn nil)) '(:empty))
+      (check= (multiple-value-list (funcall fn '(a b))) '((a b) :present))
+      (check (handler-case (progn (funcall fn 12) nil)
+               (type-error (c) (eql (type-error-datum c) 12)))))))
+
+(deftest tested-null-returns
+  (let ((f (compile nil '(lambda (x)
+                           (let ((empty (null x)))
+                             (if x (values x empty) (values empty x)))))))
+    (check= (multiple-value-list (funcall f nil)) '(t nil))
+    (check= (multiple-value-list (funcall f 0)) '(0 nil))))
+
+(deftest return-registers
+  (let ((fn (compile nil '(lambda (f a b c d e)
+                            (multiple-value-bind (p q r s u) (funcall f c b e a d)
+                              (values s r q p u))))))
+    (check= (multiple-value-list (funcall fn 'values 1 2 3 4 5)) '(1 5 2 3 4))
+    (check= (multiple-value-list (funcall fn (lambda (&rest xs) (declare (ignore xs)) (values))
+                                           1 2 3 4 5)) '(nil nil nil nil nil))))
+
+(deftest bounded-array-loop
+  (let ((fn (compile nil '(lambda (v start end)
+                            (declare (type (simple-array fixnum (*)) v) (fixnum start end))
+                            (loop for i of-type fixnum from start below end
+                                  do (setf (aref v i) i))))))
+    (dolist (n '(0 1 63 64 65 128))
+      (let ((v (make-array n :element-type 'fixnum :initial-element -1)))
+        (funcall fn v 0 n)
+        (check (loop for i below n always (= (aref v i) i)))))
+    (let ((v (make-array 3 :element-type 'fixnum :initial-element -1)))
+      (check (handler-case (progn (funcall fn v 1 5) nil) (error () t)))
+      (check-equalp v #(-1 1 2)))))
+
+#+col
+(deftest ceiling-shift-runtime
+  (let ((big (1+ (ash 1 137))))
+    (dolist (n (list big (- big)))
+      (dolist (k '(1 64 137 193))
+        (check= (%rt-call 510 n (- k)) (ceiling n (ash 1 k)))))))
+
+(deftest low-bits-and-word-shifts
+  (let ((low (compile nil '(lambda (x width) (logand x (1- (ash 1 width)))))))
+    (dolist (x (list 0 -1 17 (- (ash 1 126)) (+ (ash 1 409) (ash 1 238) 123)))
+      (dolist (n '(0 1 61 62 63 64 65 128 405 409 410 448 2048 2049))
+        (check= (funcall low x n) (mod x (expt 2 n)))
+        (check= (ash x (- n)) (floor x (expt 2 n)))))
+    (check= (funcall low -12 -3) -12)
+    (check (handler-case (progn (funcall low :bad 0) nil)
+             (type-error (c) (eq (type-error-datum c) :bad))))))
+
+(deftest fixnum-left-shift-limbs
+  (let ((shift (compile nil '(lambda (value count) (ash value count))))
+        (scale 1))
+    (dotimes (k 2050)
+      (when (member k '(0 1 31 61 62 63 64 65 127 128 129 2047 2048 2049))
+        (dolist (x (list 0 1 -1 3 -5 most-negative-fixnum most-positive-fixnum))
+          (check= (funcall shift x k) (* x scale))))
+      (setf scale (* scale 2)))))
+
+(deftest nil-cons-symbol-predicates
+  (let ((fn (compile nil '(lambda (x) (list (consp x) (symbolp x))))))
+    (check= (mapcar fn (list nil t (cons nil nil) 42 #\A "string"))
+            '((nil t) (nil t) (t nil) (nil nil) (nil nil) (nil nil)))))
+
+(deftest dominated-tags-and-cons-loads
+  (let ((f (compile nil '(lambda (x change)
+                           (if (symbolp x)
+                               (list (symbolp x) (consp x))
+                               (when (consp x)
+                                 (let ((old (cdr x)))
+                                   (when change (funcall change x))
+                                   (list (consp x) old (cdr x)))))))))
+    (check= (funcall f nil nil) '(t nil))
+    (check= (funcall f (cons :a 1) nil) '(t 1 1))
+    (check= (funcall f (cons :a 1) (lambda (x) (rplacd x 2))) '(t 1 2))))
+
+(deftest boxed-fixnum-arithmetic
+  (dolist (op '(+ -))
+    (let ((f (compile nil `(lambda (x y)
+                             (declare (fixnum x y))
+                             (the fixnum (,op x y))))))
+      (dolist (x (list most-negative-fixnum -9 0 9 most-positive-fixnum))
+        (dolist (y '(-1 0 1))
+          (let ((expected (funcall op x y)))
+            (when (typep expected 'fixnum)
+              (check= (multiple-value-list (funcall f x y)) (list expected)))))))))
+
+(deftest boxed-fixnum-immediate
+  (let ((f (compile nil '(lambda (x up)
+                           (declare (fixnum x))
+                           (if up (the fixnum (+ x 2047)) (the fixnum (- x 2047)))))))
+    (check= (funcall f (- most-positive-fixnum 2047) t) most-positive-fixnum)
+    (check= (funcall f (+ most-negative-fixnum 2047) nil) most-negative-fixnum))
+  (let ((f (compile nil '(lambda (x)
+                           (declare (fixnum x))
+                           (if (< x 0) (the fixnum (+ x 1)) (the fixnum (- x 1)))))))
+    (dolist (x (list most-negative-fixnum -1 0 1 most-positive-fixnum))
+      (check= (funcall f x) (if (minusp x) (1+ x) (1- x))))))
+
+(deftest last-cons-runs
+  (dotimes (n 10)
+    (let* ((proper (make-list n)) (dotted (nconc (copy-list proper) :end)))
+      (when proper
+        (check (eq (last proper) (nthcdr (1- n) proper)))
+        (check (eq (last dotted) (nthcdr (1- n) dotted))))
+      (check (null (last nil))))))
+
+(deftest numeric-guarded-return
+  (let ((fn (compile nil '(lambda (x y) (if (< x y) x (list x y))))))
+    (dolist (x (list -1 3/2 7.25d0 (ash 1 80)))
+      (dolist (y '(0 2 9))
+        (check= (multiple-value-list (funcall fn x y)) (list (if (< x y) x (list x y))))))
+    (check (handler-case (progn (funcall fn :x 1) nil) (type-error () t)))))
+
+#+col
+(deftest moved-symbol-call-targets
+  (let* ((a (gensym)) (b (gensym)) (f (lambda (x) (values x :same)))
+         (caller (compile nil `(lambda (x) (,a x)))))
+    (setf (symbol-function a) f (symbol-function b) f (get a :alias) b)
+    (col:gc)
+    (check (eq (symbol-function a) (symbol-function (get a :alias))))
+    (check= (multiple-value-list (funcall caller 3)) '(3 :same))
+    (setf (symbol-function a) (lambda () :changed))
+    (check (handler-case (progn (funcall caller 3) nil) (program-error () t)))
+    (check= (funcall a) :changed)
+    (check= (multiple-value-list (funcall b 4)) '(4 :same))))
+
+#+col
+(deftest systems-long-mask-branch
+  (let ((col-rt::*sys-vars* nil)
+        (col-rt::*sys-defs*
+          (list (list :fun 'entry '(a)
+                      (list (list* 'when '(logand a 1) (make-list 8300 :initial-element '(incf a 2))) 'a))))
+        (path (format nil "/tmp/col-test-system-branch-~D" (col:getpid))))
+    (unwind-protect
+         (multiple-value-bind (layout size) (col-rt::sys-link-and-write-macho path 'entry)
+           (with-open-file (in path :element-type '(unsigned-byte 8))
+             (let ((bytes (make-array size :element-type '(unsigned-byte 8))))
+               (file-position in (getf layout :text-off))
+               (read-sequence bytes in)
+               (let* ((code (%rt-jit-alloc-code bytes #() nil)) (f (col:make-sap (%raw-u64-ref code 0))))
+                 (check= (col:ffi-call f :int '(:int) '(2)) 2)
+                 (check= (col:ffi-call f :int '(:int) '(1)) 16601)))))
+      (when (probe-file path) (delete-file path)))))
+
+#+col
+(deftest systems-leaf-branches
+  (let ((ctx (col-rt::make-sys-ctx)))
+    (col-rt::sys-compile-fun ctx 'entry '(a b)
+      '((col-rt::stack-buf data 16
+          (col-rt::set-u64 data 0 a)
+          (col-rt::set-u64 data 8 b)
+          (let ((i 0))
+            (when (and (/= a 0) (or (= b 0) (= (incf i) 1))) (incf a 3))
+            (when (logand a 8) (setq a (+ a (col-rt::shl a 1))))
+            (+ a (col-rt::u64 data (col-rt::shl i 3)))))))
+    (let* ((code (%rt-jit-alloc-code (col-asm:asm-finalize (col-rt::sys-ctx-buf ctx)) #() nil))
+           (f (col:make-sap (%raw-u64-ref code 0))))
+      (check= (col:ffi-call f :int '(:int :int) '(0 8)) 0)
+      (check= (col:ffi-call f :int '(:int :int) '(4 0)) 11)
+      (check= (col:ffi-call f :int '(:int :int) '(4 8)) 15)
+      (check= (col:ffi-call f :int '(:int :int) '(5 1)) 25))))
 
 ;;; Summary
 ;;; ----------------------------------------------------------------------------

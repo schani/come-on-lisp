@@ -672,6 +672,22 @@
        (case (ir-insn-op def)
          ((:const-nil :const-t :const-tagged :const-i64) t))))
 
+(defun outgoing-register-hints (fn)
+  (let ((hints (make-array (ir-func-next-val-id fn) :initial-element nil)))
+    (loop for bb across (ir-func-blocks fn) do
+      (loop for insn across (ir-block-insns bb)
+            for op = (ir-insn-op insn) for args = (ir-insn-args insn)
+            do (multiple-value-bind (values limit)
+                   (case op
+                     ((:call-sym :tail-call-sym :call :tail-call) (values (cdr args) 6))
+                     ((:call-self :tail-call-self :call-local :tail-call-local) (values args 6))
+                     ((:values :ret-mv) (values args 4))
+                     (:ret (values args 1))
+                     (t (values nil 0)))
+                 (loop for value in values for r below limit
+                       do (setf (svref hints (ir-val-id value)) r)))))
+    hints))
+
 (defun allocate-gp-intervals (fn intervals &optional backedge-coalesce val-uses phi-hints)
   "Unified Linear Scan for BOTH :tagged and :i64 GP intervals.
    Caller-saved x0..x15 are shared; callee-saved x19..x21 are strictly :tagged,
@@ -684,6 +700,7 @@
                        (when (or (eq rc :tagged) (eq rc :i64))
                          (push iv acc))))))
          (pinned-active nil)
+         (outgoing (outgoing-register-hints fn))
          (free-caller    (list 8 9 10 11 12 13 0 1 2 3 4 5 7))
          (free-ct        (list 19 20 21 22))
          (free-cu        (list 23))
@@ -874,15 +891,18 @@
                                          ((and (or (eq dop :arg) (eq dop :opt-arg))
                                                (< (the fixnum (ir-insn-aux def)) 6))
                                           (ir-insn-aux def))
-                                         ((eq dop :nargs)
-                                          +reg-nargs+))))
+                                         ((eq dop :nargs) +reg-nargs+)
+                                         ((member dop '(:call :call-sym :call-self :call-local :values)) 0))))
                                    (when phi-hints
                                      (let* ((pdst (gethash v phi-hints))
                                             (ploc (and pdst (ir-val-loc pdst))))
                                        (when (and ploc (eq (car ploc) :gp))
                                          (let ((r (the fixnum (cadr ploc))))
                                            (when (or (not mv-prot) (< r 1) (> r 3))
-                                             r)))))))
+                                             r)))))
+                                   (let ((r (svref outgoing (ir-val-id v))))
+                                     (when (and r (not crosses) (or (not mv-prot) (zerop r) (> r 3)))
+                                       r))))
                      (chosen nil))
                 (cond
                   (crosses

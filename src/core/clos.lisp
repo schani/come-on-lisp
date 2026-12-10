@@ -3081,7 +3081,7 @@
                          when (eq mode :layout) append
                          (list `(%instancep ,a) `(eq (%inst-layout ,a) (%svref ,entry ,i)))))
            (current `(and (eq (%svref ,entry 0) *clos-dispatch-generation*) (eq (%svref ,entry 1) ,fn)))
-           (tests (append (cdr current) checks))
+           (tests (append checks (cdr current)))
            (match `(and ,@tests))
            (first-miss (gensym)) (matched (gensym))
            (miss `(if (and ,@(loop for a in args for mode in modes when (eq mode :layout)
@@ -3101,7 +3101,7 @@
                             (cond ((null ,value) (%builtin-dispatch-miss ,table ,fn ,object))
                                   ((functionp ,value) (funcall ,value ,object))
                                   (t ,value)))
-                         `(funcall (%svref ,entry 4) ,@args))))))
+                         `(funcall (the function (%svref ,entry 4)) ,@args))))))
       (when (and captured-function (null role)) (return-from %expand-gf-call form))
       (when (and (null role) (not (every (lambda (m) (functionp (%inst-ref m 9))) methods)))
         (return-from %expand-gf-call form))

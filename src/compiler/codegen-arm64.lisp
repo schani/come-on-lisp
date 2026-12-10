@@ -75,7 +75,9 @@
       (and (not (and dst (equal (ir-val-loc dst) '(:gp 13))))
            (or (member op '(:arg :opt-arg :nargs :copy :const-pool :const-nil :const-t
                             :const-tagged :car :cdr :check-list :eq :nullp :consp :symbolp :fixnump
-                            :br :br-cmp :br-tag :cond-br :phi :ret))
+                            :const-i64 :box-fixnum :unbox-fixnum :iadd :isub :imul :iand :ior :ixor
+                            :tagged-add :tagged-sub :br :br-cmp :br-mask :br-tag :cond-br :phi :ret))
+               (and (eq op :ret-mv) (<= (length (ir-insn-args insn)) 1))
                (and (eq op :tail-call-sym) (<= (length (cdr (ir-insn-args insn))) 6)))))))
 
 (defun compute-frame-layout (fn &optional shared-buf)
@@ -669,17 +671,23 @@
 
 (defun emit-guarded-return (ctx)
   ;; A predicate on incoming registers can return before saving a frame.
-  ;; Bypass only argument loads, immediate constants and fixnum unboxing.
+  ;; A type mismatch must enter the framed path before it can signal.
   (let* ((fn (cg-ctx-fn ctx)) (buf (cg-ctx-buf ctx)) (entry (ir-func-entry-block fn))
-         (term (ir-block-last entry)) (op (ir-insn-op term)) (aux (ir-insn-aux term)))
+         (term (ir-block-last entry)) (op (ir-insn-op term)) (aux (ir-insn-aux term))
+         (load (and (eq op :cond-br) (ir-val-def (first (ir-insn-args term)))))
+         (source (and load (member (ir-insn-op load) '(:car :cdr)) (first (ir-insn-args load))))
+         (check (and source (ir-val-def source) (eq (ir-insn-op (ir-val-def source)) :check-list)
+                     (ir-val-def source)))
+         (list-arg (let ((arg (if check (first (ir-insn-args check)) source)))
+                     (and arg (entry-value-p arg) arg))))
     (when (and (not (ir-func-has-varargs-p fn)) (null (ir-block-preds entry))
                (not (ir-block-safepoint-p entry))
                (or (eq op :cond-br)
-                   (and (eq op :br-cmp) (member (car aux) '(:= :/= :< :<= :> :>=)))
+                   (and (member op '(:br-cmp :br-cmp-generic)) (member (car aux) '(:= :/= :< :<= :> :>=)))
                    (and (eq op :br-tag) (member (car aux) '(:cons :symbol :list :fixnum))))
-               (every (if (eq op :br-cmp) #'entry-compare-value-p #'entry-value-p) (ir-insn-args term))
+               (or list-arg (every (if (eq op :br-cmp) #'entry-compare-value-p #'entry-value-p) (ir-insn-args term)))
                (loop for i across (ir-block-insns entry) always
-                 (or (eq i term) (ir-insn-dead-p i)
+                 (or (eq i term) (ir-insn-dead-p i) (and list-arg (or (eq i load) (eq i check)))
                      (member (ir-insn-op i) '(:arg :const-nil :const-t :const-tagged :const-i64 :unbox-fixnum)))))
       (let ((yes (if (eq op :cond-br) (car aux) (second aux)))
             (no (if (eq op :cond-br) (cdr aux) (third aux))))
@@ -690,21 +698,42 @@
                  (single (and wrapper (eq (ir-insn-op wrapper) :values)
                               (= (length (ir-insn-args wrapper)) 1) wrapper))
                  (result (if single (first (ir-insn-args single)) v)))
-            (when (and (eq (ir-insn-op ret) :ret) (not (ir-block-safepoint-p fast))
+            (when (and (or (eq (ir-insn-op ret) :ret)
+                           (and (eq (ir-insn-op ret) :ret-mv) (= (length (ir-insn-args ret)) 1)))
+                       (not (ir-block-safepoint-p fast))
                        result (entry-value-p result)
                        (loop for i across (ir-block-insns fast) always
                          (or (eq i ret) (eq i single) (ir-insn-dead-p i)
                              (member (ir-insn-op i) '(:const-nil :const-t :const-tagged)))))
-              (let* ((a (entry-value-reg buf (first (ir-insn-args term)) 14))
-                     (slow (asm-make-label buf))
+              (let* ((slow (asm-make-label buf))
+                     (left (first (ir-insn-args term)))
+                     (right (second (ir-insn-args term)))
+                     (tagged (and (eq op :br-cmp) (eq (ir-insn-op (ir-val-def left)) :unbox-fixnum)
+                                  (or (eq (ir-insn-op (ir-val-def right)) :unbox-fixnum)
+                                      (and (eq (ir-insn-op (ir-val-def right)) :const-i64)
+                                           (typep (ir-insn-aux (ir-val-def right)) '(signed-byte 63))))))
+                     (a (if list-arg
+                            (let ((r (entry-value-reg buf list-arg 14)))
+                              (when check
+                                (emit-and-imm buf 16 r +tag-mask+)
+                                (emit-cmp-imm buf 16 +tag-cons+)
+                                (emit-b-cond buf +cc-ne+ slow))
+                              (emit-ldur buf 14 r (if (eq (ir-insn-op load) :car) -3 5))
+                              14)
+                            (entry-value-reg buf (if tagged (first (ir-insn-args (ir-val-def left))) left) 14)))
                      (cc (case op
-                           (:br-cmp
-                            (let* ((v (second (ir-insn-args term))) (rhs (ir-val-def v))
+                           ((:br-cmp :br-cmp-generic)
+                            (let* ((rhs (ir-val-def right))
                                    (imm (and (member (ir-insn-op rhs) '(:const-i64 :const-tagged))
-                                             (ir-insn-aux rhs))))
-                              (if (typep imm '(integer 0 4095))
-                                  (emit-cmp-imm buf a imm)
-                                  (emit-cmp-reg buf a (entry-value-reg buf v 15))))
+                                             (if tagged (box-fixnum (ir-insn-aux rhs)) (ir-insn-aux rhs)))))
+                              (when (eq op :br-cmp-generic)
+                                (emit-tbnz buf a 0 slow)
+                                (unless (and imm (evenp imm))
+                                  (emit-tbnz buf (entry-value-reg buf right 15) 0 slow)))
+                              (cond ((typep imm '(unsigned-byte 12)) (emit-cmp-imm buf a imm))
+                                    (imm (emit-mov-imm buf 15 imm) (emit-cmp-reg buf a 15))
+                                    (t (emit-cmp-reg buf a (entry-value-reg buf
+                                                             (if tagged (first (ir-insn-args rhs)) right) 15)))))
                             (cmp-op-to-arm64-cc (car aux)))
                            (:cond-br (emit-cmp-reg buf a +reg-nil+) +cc-ne+)
                            (:br-tag
@@ -719,7 +748,8 @@
                 (emit-mov-imm buf +reg-nargs+ 1)
                 (emit-ret buf)
                 (asm-bind-label buf slow)
-                (setf (cg-ctx-guarded-entry-edge ctx) (cons term (if (eq fast yes) no yes)))
+                (unless (or list-arg (eq op :br-cmp-generic))
+                  (setf (cg-ctx-guarded-entry-edge ctx) (cons term (if (eq fast yes) no yes))))
                 (return)))))))))
 
 (defun emit-prologue (ctx)
@@ -819,8 +849,7 @@
         (if (cg-ctx-code-in-x24-p ctx)
             (emit-ldur buf +reg-cur-fn+ +reg-fn+ 11)
             (emit-mov-reg buf +reg-cur-fn+ +reg-fn+))
-        ;; Save callee-saved tagged GP regs (x19..x21)
-        (emit-st-fp-list buf (cg-ctx-callee-tagged-offs ctx))
+        (emit-st-fp-list buf (append (cg-ctx-callee-tagged-offs ctx) (cg-ctx-callee-unboxed-offs ctx)))
         ;; Initialize tagged spill slots to NIL so GC never sees garbage!
         (let ((ntsp (ir-func-n-tagged-spills fn))
               (base (cg-ctx-tagged-spill-base ctx))
@@ -843,8 +872,7 @@
                   (emit-st-fp buf i (+ off 8))
                   (emit-st-fp buf (1+ i) off))))
           (emit-st-fp buf +reg-nargs+ (cg-ctx-nargs-save-off ctx)))
-        ;; Save callee-saved unboxed GP (x22..x23) and FP (d8..d15)
-        (emit-st-fp-list buf (cg-ctx-callee-unboxed-offs ctx))
+        ;; Save callee-saved FP registers.
         (emit-st-fp-list buf (cg-ctx-callee-fp-offs ctx) t)))))
 
 (defun mv-producer-op-p (op)
@@ -1006,10 +1034,8 @@ must materialize (x0=val, x6=1) before branching."
 (defun emit-pop-frame (ctx)
   (unless (cg-ctx-leaf-p ctx)
     (let ((buf (cg-ctx-buf ctx)))
-      ;; Restore the same register pairs saved by the prologue.
       (emit-ld-fp-list buf (cg-ctx-callee-fp-offs ctx) t)
-      (emit-ld-fp-list buf (cg-ctx-callee-unboxed-offs ctx))
-      (emit-ld-fp-list buf (cg-ctx-callee-tagged-offs ctx))
+      (emit-ld-fp-list buf (append (cg-ctx-callee-tagged-offs ctx) (cg-ctx-callee-unboxed-offs ctx)))
       (emit-ldur buf +reg-cur-fn+ +reg-fp+ -16)
       (emit-mov-sp buf +reg-sp+ +reg-fp+)
       (emit-ldp-post buf +reg-fp+ +reg-lr+ +reg-sp+ 16))))
@@ -1025,10 +1051,11 @@ must materialize (x0=val, x6=1) before branching."
 ;;; Helper: Emit Global Symbol Call (for slow paths & :call-sym)
 ;;; ============================================================================
 
-(defun emit-load-global-function (ctx sym)
+(defun emit-load-global-function (ctx sym &optional loaded)
   (let* ((buf (cg-ctx-buf ctx)) (fn (cg-ctx-fn ctx)) (idx (ir-add-const fn sym)))
-    (emit-load-const ctx +reg-fn+ idx)
-    (emit-ldur buf +reg-fn+ +reg-fn+ 9)
+    (unless loaded
+      (emit-load-const ctx +reg-fn+ idx)
+      (emit-ldur buf +reg-fn+ +reg-fn+ 9))
     (when (and (>= (ir-func-safety fn) 1) (not (eq sym 'cl-user::%undefined-function-error)))
       (let ((error-label (asm-make-label buf)) (resume (asm-make-label buf))
             (err-idx (ir-add-const fn 'cl-user::%undefined-function-error)))
@@ -1266,9 +1293,9 @@ must materialize (x0=val, x6=1) before branching."
   ;; NIL has the cons lowtag and is a symbol. Combine the tag and identity tests.
   (let ((cons-p (eq kind :cons)))
     (emit-and-imm buf +reg-tmp0+ ra +tag-mask+)
-    (emit-cmp-imm buf +reg-tmp0+ (if cons-p +tag-cons+ +tag-symbol+))
-    (emit-ccmp-reg buf ra +reg-nil+ 4 (if cons-p +cc-eq+ +cc-ne+))
-    (if cons-p +cc-ne+ +cc-eq+)))
+    (emit-cmp-reg buf ra +reg-nil+)
+    (emit-ccmp-imm buf +reg-tmp0+ (if cons-p +tag-cons+ +tag-symbol+) (if cons-p 0 4) +cc-ne+)
+    +cc-eq+))
 
 (defun emit-nonfinite-branch (buf value target)
   (emit-fmov-d-to-x buf +reg-tmp0+ value)
@@ -2413,9 +2440,11 @@ must materialize (x0=val, x6=1) before branching."
                (store-gp-dst ctx dst rd)))))
       ((:tagged-add :tagged-sub)
        (let ((a (val-gp-reg ctx (first args) +reg-tmp0+))
-             (b (val-gp-reg ctx (second args) +reg-tmp1+))
              (rd (dst-gp-reg dst +reg-tmp0+)))
-         (if (eq op :tagged-add) (emit-add-reg buf rd a b) (emit-sub-reg buf rd a b))
+         (if (second args)
+             (funcall (if (eq op :tagged-add) #'emit-add-reg #'emit-sub-reg)
+                      buf rd a (val-gp-reg ctx (second args) +reg-tmp1+))
+             (funcall (if (eq op :tagged-add) #'emit-add-imm #'emit-sub-imm) buf rd a aux))
          (store-gp-dst ctx dst rd)))
       (:iadd-shifted
        (let ((a (val-gp-reg ctx (first args) +reg-tmp0+))
@@ -5849,16 +5878,22 @@ must materialize (x0=val, x6=1) before branching."
 
       (:call-sym
        (let* ((call-args (cdr args))
-              (sb (emit-setup-call-args ctx call-args))
               (done (and (member aux '(cl:truncate cl:floor)) (= (length call-args) 2)
                          (every (lambda (v) (type-subtypep (ir-val-type v) :integer)) call-args)
-                         (asm-make-label buf))))
+                         (asm-make-label buf)))
+              (early (and (not done) (<= (length call-args) 6) (not (list-call-slot aux (length call-args)))
+                          (notany (lambda (v) (equal (ir-val-loc v) '(:gp 7))) call-args)))
+              (sb (progn
+                    (when early
+                      (emit-load-const ctx +reg-fn+ (ir-add-const fn aux))
+                      (emit-ldur buf +reg-fn+ +reg-fn+ 9))
+                    (emit-setup-call-args ctx call-args))))
          (when done
            (let ((fallback (asm-make-label buf)))
              (emit-integer-divmod buf (eq aux 'cl:floor) fallback done)
              (asm-bind-label buf fallback)))
          (unless (list-call-slot aux (length call-args)) (emit-mov-imm buf +reg-nargs+ (length call-args)))
-         (emit-named-call-target ctx aux (length call-args))
+         (if early (emit-load-global-function ctx aux t) (emit-named-call-target ctx aux (length call-args)))
          (emit-named-call-entry buf aux (length call-args))
          (emit-blr buf +reg-tmp0+)
          (when done (asm-bind-label buf done))
@@ -5918,16 +5953,19 @@ must materialize (x0=val, x6=1) before branching."
               ((eq op :tail-call)
                (unless (type-subtypep (ir-val-type (first args)) :function)
                  (emit-coerce-fn-reg ctx))))
-            ;; Pop our frame cleanly and B/BR!
-            (emit-pop-frame ctx)
             (cond
-              ((eq op :tail-call-self)
-               (emit-b buf (ir-func-asm-fast-entry-label fn)))
-              ((eq op :tail-call-local)
-               (emit-b buf (ir-func-asm-fast-entry-label aux)))
+              ((or (eq op :tail-call-self) (eq op :tail-call-local))
+               (emit-pop-frame ctx)
+               (emit-b buf (ir-func-asm-fast-entry-label (if (eq op :tail-call-self) fn aux))))
+              ((and (eq op :tail-call-sym) (list-call-slot aux (length call-args)))
+               (emit-pop-frame ctx)
+               (emit-named-call-entry buf aux (length call-args))
+               (emit-br buf +reg-tmp0+))
               (t
-               (emit-named-call-entry buf (and (eq op :tail-call-sym) aux) (length call-args))
-               (emit-br buf +reg-tmp0+))))
+               ;; Load the target while restoring independent frame slots.
+               (emit-ldur buf 14 +reg-fn+ (- +func-entry+ +tag-func+))
+               (emit-pop-frame ctx)
+               (emit-br buf 14))))
            ((eq op :tail-call)
             ;; > 6 args indirect tail call: push stack args, then parallel-move x7 + x0..x5 together!
             (let* ((n (length call-args))
@@ -7072,19 +7110,21 @@ must materialize (x0=val, x6=1) before branching."
                (< (ir-block-rpo-num (ir-insn-block (ir-val-def limit))) (ir-block-rpo-num header))
                (every (lambda (insn) (or (eq insn term) (eq (ir-insn-op insn) :phi)))
                       (ir-block-insns header)))
-      (let ((body nil) (budget 24))
+      (let ((body nil) (budget 24) (checked nil))
         (loop for bb = (if (eq (first test) :<) (second test) (third test)) then (ir-insn-aux end)
               for end = (ir-block-last bb) until (eq bb header) do
           (unless (and (= (length (ir-block-preds bb)) 1)
                        (eq (ir-insn-op end) :br) (not (member bb body))
                        (not (minusp (decf budget (length (ir-block-insns bb)))))
                        (every (lambda (insn)
-                                (member (ir-insn-op insn)
+                                (or (and (eq (ir-insn-op insn) :check-array-axis)
+                                         (eq (ir-insn-aux insn) :raw) (setf checked t))
+                                    (member (ir-insn-op insn)
                                         '(:br :iadd :isub :imul :const-i64 :iand :ior :ixor
                                           :aref-f64-raw :aset-f64-raw :aref-i64-raw :aset-i64-raw
                                           :aref-f32-raw :aset-f32-raw :word-ref-indexed :word-set-indexed
                                           :vector-data-address :vector-word-offset
-                                          :fadd :fsub :fmul :fdiv :f32-add :f32-sub :f32-mul :f32-div :i64->f64)))
+                                          :fadd :fsub :fmul :fdiv :f32-add :f32-sub :f32-mul :f32-div :i64->f64))))
                               (ir-block-insns bb)))
             (return-from emit-counted-loop-chunk))
           (push bb body))
@@ -7097,6 +7137,22 @@ must materialize (x0=val, x6=1) before branching."
                    (back (car body)) (blocks (nreverse body)))
               ;; Both operands fit signed 63 bits, so their difference fits 64.
               (emit-sub-reg buf 14 (val-gp-reg ctx limit 14) (val-gp-reg ctx i 17))
+              (when checked
+                ;; A short counted loop can finish between polls. All array
+                ;; accesses keep their checks and execute in source order.
+                (let ((repeat (asm-make-label buf)))
+                  (emit-sub-imm buf 14 14 1)
+                  (emit-cmp-imm buf 14 63)
+                  (emit-b-cond buf +cc-hi+ scalar)
+                  (asm-bind-label buf repeat)
+                  (dolist (bb blocks)
+                    (loop for insn across (ir-block-insns bb) unless (eq (ir-insn-op insn) :br)
+                          do (emit-insn ctx bb insn)))
+                  (emit-phi-moves-for-edge ctx back header)
+                  (emit-cmp-reg buf (val-gp-reg ctx i 14) (val-gp-reg ctx limit 17))
+                  (emit-b-cond buf +cc-lt+ repeat)
+                  (asm-bind-label buf scalar)
+                  (return-from emit-counted-loop-chunk)))
               (emit-cmp-imm buf 14 4)
               (emit-b-cond buf +cc-lt+ scalar)
               (dotimes (lane 4)
@@ -7124,12 +7180,18 @@ must materialize (x0=val, x6=1) before branching."
       ;; Emit prologue
       (emit-prologue ctx)
       ;; Emit basic blocks in RPO order!
-      (let ((nblocks (length blocks)))
+      (let* ((edge (cg-ctx-guarded-entry-edge ctx))
+             (fast (and edge (find-if (lambda (bb)
+                                        (and (not (eq bb (cdr edge)))
+                                             (equal (ir-block-preds bb) (list entry-bb))))
+                                      (ir-block-succs entry-bb))))
+             (blocks (if fast (remove fast blocks) blocks))
+             (nblocks (length blocks)))
         (declare (type fixnum nblocks))
         (loop for bi fixnum from 0 below nblocks
               for bb = (aref blocks bi)
               for previous = (and (plusp bi) (aref blocks (1- bi)))
-              for latch = (and previous (ir-block-safepoint-p bb) (short-loop-latch blocks bb previous))
+              for latch = (and previous (ir-block-safepoint-p bb) (short-loop-latch (ir-func-blocks fn) bb previous))
               for entry-edge = nil do
           (setf (cg-ctx-next-bb ctx)
                 (if (< (1+ bi) nblocks) (aref blocks (1+ bi)) nil))

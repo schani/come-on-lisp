@@ -2146,7 +2146,7 @@
               (let ((x (gensym)) (k (gensym)) (big (gensym)) (a (gensym)))
                 `(let* ((,x ,(second neg)) (,big (%otherp-wt ,x 5))
                         (,a (if ,big ,x (- ,x))) (,k ,(third shift)))
-                   (or (and ,big (%fixnump ,k) (< (the fixnum ,k) 0) (%rt-call 509 ,a ,k))
+                   (or (and ,big (%fixnump ,k) (< (the fixnum ,k) 0) (%rt-call 510 ,a ,k))
                        (- (ash (if ,big (- ,a) ,a) ,k)))))
               form))))
 
@@ -2175,6 +2175,19 @@
       -1))
 
 (defun %logand-compiler-macro (form env)
+  (let* ((mask (third form))
+         (shift (and (consp mask) (eq (car mask) '1-) (= (length mask) 2) (second mask))))
+    (when (and (= (length form) 3) (consp shift) (eq (car shift) 'ash) (= (length shift) 3)
+               (eql (second shift) 1) (%numeric-inline-p 'ash env) (%numeric-inline-p '1- env))
+      (let ((x (gensym)) (width (gensym)) (m (gensym)))
+        (return-from %logand-compiler-macro
+          `(let ((,x ,(second form)) (,width ,(third shift)))
+             (or (and (%fixnump ,width) (<= 0 (the fixnum ,width) 2048)
+                      (if (<= (the fixnum ,width) 62)
+                          (if (%fixnump ,x) (%fixnum-field ,width 0 ,x)
+                              (%rt-call 463 ,x ,width 0))
+                          (%rt-call 376 ,x ,width 0 0)))
+                 (let ((,m (1- (ash 1 ,width)))) (logand ,x ,m))))))))
   (when (and (= (length form) 3) (%numeric-inline-p 'truncate env))
     (let* ((left (second form)) (right (third form))
            (mask (if (integerp left) left right)) (arg (if (integerp left) right left)))

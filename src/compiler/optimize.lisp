@@ -3465,7 +3465,8 @@
                    (let ((source (first args)))
                      (when (and (ir-val-def source)
                                 (member (ir-insn-op (ir-val-def source))
-                                        '(:box-fixnum :box-s64 :box-u64 :box-f64 :box-f32))
+                                        '(:arg :copy :car :cdr :check-list :const-pool :const-tagged
+                                          :const-nil :const-t :box-fixnum :box-s64 :box-u64 :box-f64 :box-f32))
                                 (eq (ir-val-rep dst) (ir-val-rep source))
                                 (type-subtypep (ir-val-type source) (ir-val-type dst)))
                        (substitute-value insn dst source))))
@@ -4242,9 +4243,9 @@
                    (:matrix-axis (pack2 31 (canon-id (first args)) (ir-insn-aux insn)))
                    (:simple-string-header (pack1 32 (canon-id (car args))))
                    (:simple-vector-limit (pack1 25 (canon-id (car args))))
-                   (:check-list (pack1 24 (canon-id (car args))))
+                   (:check-list (pack1 24 (canon-id (ir-copy-source (car args)))))
                    (:integer-low-word (pack1 26 (canon-id (car args))))
-                   (:unbox-fixnum (pack1 1 (canon-id (car args))))
+                   (:unbox-fixnum (pack1 1 (canon-id (ir-copy-source (car args)))))
                    (:unbox-f64    (pack1 2 (canon-id (car args))))
                    (:i64->f64     (pack1 3 (canon-id (car args))))
                    (:f64->i64     (pack1 (ecase (ir-insn-aux insn) ((nil) 4) (:floor 27) (:round 28))
@@ -4283,6 +4284,13 @@
                    (:fsub (pack2 22 (canon-id (car args)) (canon-id (cadr args))))
                    (:fdiv (pack2 23 (canon-id (car args)) (canon-id (cadr args))))
                    (t nil))))
+             (read-only-arm-p (bb parent)
+               (and (equal (ir-block-preds bb) (list parent))
+                    (not (ir-block-safepoint-p bb))
+                    (loop for i across (ir-block-insns bb)
+                          always (member (ir-insn-op i)
+                                         '(:phi :copy :car :cdr :check-list :const-nil :const-t
+                                           :const-tagged :eq :br :cond-br :br-cmp :br-tag)))))
              (walk (bb mem-in known-lists indices)
                (let ((added nil)
                      (f64-added nil)
@@ -4362,7 +4370,7 @@
                                         has-repl t)
                                   (push (cons idx dst) local-cp))))
                            ((or (eq op :car) (eq op :cdr))
-                            (let* ((cid (canon-id (car (ir-insn-args insn))))
+                            (let* ((cid (canon-id (ir-copy-source (car (ir-insn-args insn)))))
                                    (mkey (if (eq op :cdr) (logior (ash cid 1) 1) (ash cid 1)))
                                    (prev nil))
                               (declare (type fixnum cid mkey))
@@ -4405,7 +4413,11 @@
                      (let* ((vec (ir-block-insns bb))
                             (term (and sole-pred-p (plusp (length vec)) (aref vec (1- (length vec)))))
                             (aux (and term (ir-insn-aux term))))
-                       (walk child (if sole-pred-p mem-alist nil)
+                       (walk child (and mem-alist
+                                        (or sole-pred-p
+                                            (and (not (ir-block-safepoint-p child))
+                                                 (every (lambda (p) (or (eq p bb) (read-only-arm-p p bb))) preds)))
+                                        mem-alist)
                              (if (and term (eq (ir-insn-op term) :br-tag)
                                       (member (first aux) '(:list :cons)) (eq child (second aux)))
                                  (cons (canon-id (ir-copy-source (car (ir-insn-args term)))) known-lists)
@@ -5106,6 +5118,99 @@
                 (when edge (setf (car edge) join)))))
           (ir-compute-dominators fn))))))
 
+(defun ir-fold-dominated-tags (fn)
+  ;; A tag test on an SSA value stays true (or false) across calls. A
+  ;; single incoming edge records which outcome dominates the child.
+  (let ((changed nil))
+    (labels ((walk (bb facts)
+               (let* ((term (ir-block-last bb))
+                      (aux (and term (ir-insn-aux term)))
+                      (tag (and term (eq (ir-insn-op term) :br-tag)
+                                (member (first aux) '(:fixnum :list :cons :symbol :func :instance :other))
+                                (list (ir-copy-source (first (ir-insn-args term)))
+                                      (first aux))))
+                      (known (and tag (assoc tag facts :test #'equal))))
+                 (when known
+                   (setf (ir-insn-op term) :br (ir-insn-args term) nil
+                         (ir-insn-aux term) (if (cdr known) (second aux) (third aux))
+                         changed t))
+                 (dolist (child (ir-block-dom-children bb))
+                   (walk child
+                         (if (and tag (not (eq (second aux) (third aux)))
+                                  (equal (ir-block-preds child) (list bb))
+                                  (member child (list (second aux) (third aux)))
+                                  (not (find :unwind-push (ir-block-insns bb) :key #'ir-insn-op)))
+                             (acons tag (eq child (second aux)) facts)
+                             facts))))))
+      (walk (ir-func-entry-block fn) nil))
+    (when changed
+      (ir-compute-dominators fn)
+      (loop for bb across (ir-func-blocks fn) do
+        (loop for insn across (ir-block-insns bb) while (eq (ir-insn-op insn) :phi) do
+          (setf (ir-insn-aux insn)
+                (remove-if-not (lambda (edge) (member (car edge) (ir-block-preds bb)))
+                               (ir-insn-aux insn))))))))
+
+(defun ir-fold-boxed-sums (fn)
+  ;; Keep final fixnum sums tagged when the raw result has no other use.
+  (let ((counts nil) (changed nil))
+    (loop for bb across (ir-func-blocks fn) do
+      (loop for insn across (ir-block-insns bb) when (eq (ir-insn-op insn) :box-fixnum) do
+        (let* ((raw (first (ir-insn-args insn))) (def (ir-val-def raw)))
+          (when (and def (eq (ir-insn-block def) bb) (member (ir-insn-op def) '(:iadd :isub)))
+            (destructuring-bind (x y) (ir-insn-args def)
+              (let* ((left (ir-val-def x)) (right (ir-val-def y))
+                     (imm (and right (eq (ir-insn-op right) :const-i64)
+                               (typep (ir-insn-aux right) '(unsigned-byte 11)) (ir-insn-aux right))))
+                (when (and left (or imm (eq (ir-insn-block left) bb)) (eq (ir-insn-op left) :unbox-fixnum)
+                           (or imm (and right (eq (ir-insn-block right) bb) (eq (ir-insn-op right) :unbox-fixnum))))
+                  (unless counts (setf counts (ir-use-counts fn)))
+                  (when (and (= (aref counts (ir-val-id raw)) 1) (or imm (= (aref counts (ir-val-id x)) 1))
+                             (or imm (= (aref counts (ir-val-id y)) 1)))
+                    (setf (ir-insn-op insn) (if (eq (ir-insn-op def) :iadd) :tagged-add :tagged-sub)
+                          (ir-insn-args insn) (if imm (list (first (ir-insn-args left)))
+                                                  (list (first (ir-insn-args left)) (first (ir-insn-args right))))
+                          (ir-insn-aux insn) (when imm (* 2 imm))
+                          changed t)))))))))
+    (when changed (ir-dce fn))))
+
+(defun ir-fold-return-values (fn)
+  ;; RET-MV writes the result registers once, at the return itself.
+  (loop for bb across (ir-func-blocks fn)
+        for insns = (ir-block-insns bb) for n = (length insns)
+        when (>= n 2) do
+          (let ((ret (aref insns (1- n))) (producer (aref insns (- n 2))))
+            (when (and (eq (ir-insn-op ret) :ret) (eq (ir-insn-op producer) :values)
+                       (ir-insn-dst producer) (eq (first (ir-insn-args ret)) (ir-insn-dst producer)))
+              (setf (ir-insn-op ret) :ret-mv
+                    (ir-insn-args ret) (ir-insn-args producer)
+                    (ir-insn-dead-p producer) t)
+              (ir-compact-block bb)))))
+
+(defun ir-fold-tested-null-returns (fn)
+  ;; A return reached only through the test of X knows (NULL X) exactly.
+  (let ((changed nil))
+    (loop for bb across (ir-func-blocks fn)
+          for pred = (first (ir-block-preds bb))
+          for branch = (and pred (ir-block-last pred))
+          for ret = (ir-block-last bb)
+          when (and branch (null (cdr (ir-block-preds bb))) (eq (ir-insn-op branch) :cond-br)
+                    (member (ir-insn-op ret) '(:ret :ret-mv))
+                    (not (find :unwind-push (ir-block-insns pred) :key #'ir-insn-op))) do
+            (let* ((edges (ir-insn-aux branch)) (false-edge (eq bb (cdr edges)))
+                   (x (first (ir-insn-args branch))))
+              (when (and (not (eq (car edges) (cdr edges))) (or false-edge (eq bb (car edges))))
+                (dolist (arg (ir-insn-args ret))
+                  (let ((def (ir-val-def arg)))
+                    (when (and def (eq (ir-insn-op def) :nullp) (eq x (first (ir-insn-args def))))
+                      (let* ((v (ir-new-val fn :type (if false-edge :symbol :null)))
+                             (k (%make-ir-insn (if false-edge :const-t :const-nil) v nil nil bb)))
+                        (ir-insert-before-term bb k)
+                        (setf (ir-val-def v) k (ir-val-const-p v) t (ir-val-const-val v) false-edge
+                              (ir-insn-args ret) (substitute v arg (ir-insn-args ret))
+                              changed t))))))))
+    (when changed (ir-dce fn))))
+
 (defun optimize-ir-func (fn)
   "Run the full SSA optimization pipeline on FN and all nested sub-funcs."
   (ir-mem2reg fn)
@@ -5142,14 +5247,18 @@
   (ir-cancel-box-unbox fn)
   (ir-licm fn)
   (ir-gvn fn)
+  (ir-fold-dominated-tags fn)
   (ir-select-integer-diamonds fn)
   (ir-select-word-adds fn)
   (ir-dce fn)
+  (ir-fold-return-values fn)
+  (ir-fold-tested-null-returns fn)
   (ir-unroll-short-loops fn)
   (loop for bb across (ir-func-blocks fn) do
     (share-vector-offsets fn bb)
     (share-vector-offsets fn bb t))
   (ir-sink-exit-boxes fn)
+  (ir-fold-boxed-sums fn)
   (ir-specialize-single-value-calls fn)
   ;; Recurse into nested closures and lifted local functions!
   (dolist (sf (ir-func-sub-funcs fn))

@@ -127,15 +127,18 @@
 
 ;; Callee-saved registers available for locals (10 fast registers!)
 (defparameter *local-regs* #(19 20 21 22 23 24 25 26 27 28))
+;; x0 holds the expression result. Incoming x1..x7 already occupy their slots.
+(defparameter *leaf-local-regs* #(8 1 2 3 4 5 6 7 12 13 14 15))
 
 ;; Caller-saved scratch registers for expression evaluation:
-;; x9..x15 (7 scratch regs). x16, x17 reserved for addressing/calls. x18 NEVER touched!
+;; x9..x11 for intermediates, x16 and x17 for addressing and calls. x18 is reserved.
 
 (defstruct fn-env
   name
   ctx
   (var-locs (make-hash-table :test 'eq)) ; var -> (:reg r) | (:slot off) | (:buf off)
   (slot-vars nil)         ; deterministic list of spilled local var names
+  (local-regs *local-regs*)
   (n-reg-locals 0)
   (n-slot-locals 0)
   (buf-allocs nil)        ; list of (name offset size)
@@ -150,10 +153,10 @@
 (defun fn-alloc-local (env name)
   (unless (gethash name (fn-env-var-locs env))
     (let ((nr (fn-env-n-reg-locals env)))
-      (if (< nr (length *local-regs*))
+      (if (< nr (length (fn-env-local-regs env)))
           (progn
             (setf (gethash name (fn-env-var-locs env))
-                  (cons :reg (aref *local-regs* nr)))
+                  (cons :reg (aref (fn-env-local-regs env) nr)))
             (incf (fn-env-n-reg-locals env)))
           (let ((idx (fn-env-n-slot-locals env)))
             (setf (gethash name (fn-env-var-locs env))
@@ -201,7 +204,7 @@
   ;;   [x29 - 8 .. x29 - 8*n_reg_locals]   saved callee-saved regs
   ;;   next: spilled scalar slots (8 bytes each, in deterministic declaration order)
   ;;   next: 16-byte aligned stack-bufs
-  (let ((off (* 8 (fn-env-n-reg-locals env))))
+  (let ((off (if (eq (fn-env-local-regs env) *local-regs*) (* 8 (fn-env-n-reg-locals env)) 0)))
     (dolist (k (reverse (fn-env-slot-vars env)))
       (incf off 8)
       (setf (gethash k (fn-env-var-locs env)) (cons :slot off)))
@@ -360,10 +363,63 @@
     (loop for i from (1- save-count) downto 0 do
       (emit-pop1 buf i))))
 
+(defun sys-local-reg (env expr)
+  (let ((loc (and (symbolp expr) (not (nth-value 1 (gethash expr *sys-consts*)))
+                  (gethash expr (fn-env-var-locs env)))))
+    (when (eq (car loc) :reg) (cdr loc))))
+
+(defun sys-read-reg (env expr scratch)
+  (or (sys-local-reg env expr)
+      (progn (sys-emit-expr env expr scratch) scratch)))
+
+(defun sys-binary-regs (env a b)
+  (let ((r (sys-local-reg env a)))
+    (cond ((atom b) (values (sys-read-reg env a 9) (sys-read-reg env b 10)))
+          ((and r (sys-call-free-value-p b)) (values r (sys-read-reg env b 10)))
+          (t (sys-emit-pair env a b 9 10) (values 9 10)))))
+
+(defun sys-compare (env a b)
+  (let ((buf (sys-ctx-buf (fn-env-ctx env))))
+    (if (typep b '(unsigned-byte 12))
+        (emit-cmp-imm buf (sys-read-reg env a 9) b)
+        (multiple-value-bind (ra rb) (sys-binary-regs env a b)
+          (emit-cmp-reg buf ra rb)))))
+
+(defun sys-assign (env name value)
+  (let ((r (and (sys-call-free-value-p value) (sys-local-reg env name))))
+    (sys-emit-expr env value (or r 9))
+    (unless r (emit-store-var env 9 name))))
+
+(defun sys-discard (env form)
+  (case (and (consp form) (car form))
+    (setq (loop for (name value) on (cdr form) by #'cddr do (sys-assign env name value)))
+    ((incf decf)
+     (let ((name (second form)))
+       (sys-assign env name (list (if (eq (car form) 'incf) '+ '-) name (or (third form) 1)))))
+    (t (sys-emit-expr env form 9))))
+
 (defun sys-emit-cond-branch (env test target-label branch-if-true)
   "Emit comparison + conditional branch for TEST."
   (let ((buf (sys-ctx-buf (fn-env-ctx env))))
     (cond
+      ((and (consp test) (member (car test) '(= /=)) (eql (third test) 0))
+       (sys-emit-cond-branch env (second test) target-label (if (eq (car test) '=) (not branch-if-true) branch-if-true)))
+      ((and (consp test) (eq (car test) 'logand) (= (length test) 3)
+            (integerp (third test)) (col-asm::encode-logical-imm64 (third test)))
+       (let ((r (sys-read-reg env (second test) 9)) (mask (third test)))
+         (if (and (plusp mask) (= (logcount mask) 1))
+             (funcall (if branch-if-true #'emit-tbnz #'emit-tbz) buf r (1- (integer-length mask)) target-label)
+             (progn (emit-tst-imm buf r mask)
+                    (emit-b-cond buf (if branch-if-true +cc-ne+ +cc-eq+) target-label)))))
+      ((and (consp test) (member (car test) '(and or)))
+       (let* ((short-true (eq (car test) 'or))
+              (fall (unless (eq short-true branch-if-true) (asm-make-label buf))))
+         (loop for (arg . rest) on (cdr test)
+               do (sys-emit-cond-branch env arg (if rest (or fall target-label) target-label)
+                                        (if rest short-true branch-if-true)))
+         (when (and (null (cdr test)) (eq branch-if-true (eq (car test) 'and)))
+           (emit-b buf target-label))
+         (when fall (asm-bind-label buf fall))))
       ((and (consp test) (eq (car test) 'not))
        (sys-emit-cond-branch env (second test) target-label (not branch-if-true)))
       ((and (consp test)
@@ -380,8 +436,7 @@
                     (u<= (if branch-if-true +cc-ls+ +cc-hi+))
                     (u>  (if branch-if-true +cc-hi+ +cc-ls+))
                     (u>= (if branch-if-true +cc-hs+ +cc-lo+)))))
-         (sys-emit-pair env (second test) (third test) 9 10)
-         (emit-cmp-reg buf 9 10)
+         (sys-compare env (second test) (third test))
          (emit-b-cond buf cc target-label)))
       ((and (consp test) (member (car test) '(f64< f64<= f64=)))
        (let* ((op (car test))
@@ -395,10 +450,8 @@
          (emit-fcmp-d buf 0 1)
          (emit-b-cond buf cc target-label)))
       (t
-       (sys-emit-expr env test 9)
-       (if branch-if-true
-           (emit-cbnz buf 9 target-label)
-           (emit-cbz buf 9 target-label))))))
+       (let ((r (sys-read-reg env test 9)))
+         (if branch-if-true (emit-cbnz buf r target-label) (emit-cbz buf r target-label)))))))
 
 (defun sys-emit-expr (env expr dst)
   (let* ((ctx (fn-env-ctx env))
@@ -432,17 +485,11 @@
             (if (null args)
                 (emit-mov-imm buf dst 0)
                 (loop for tail on args do
-                  (sys-emit-expr env (car tail) (if (cdr tail) 9 dst)))))
+                  (if (cdr tail) (sys-discard env (car tail)) (sys-emit-expr env (car tail) dst)))))
 
            ((let let*)
             (dolist (b (first args))
-              (if (consp b)
-                  (progn
-                    (sys-emit-expr env (second b) 9)
-                    (emit-store-var env 9 (first b)))
-                  (progn
-                    (emit-mov-imm buf 9 0)
-                    (emit-store-var env 9 b))))
+              (if (consp b) (sys-assign env (first b) (second b)) (sys-assign env b 0)))
             (sys-emit-expr env (cons 'progn (cdr args)) dst))
 
            (stack-buf
@@ -578,46 +625,29 @@
             (emit-cset buf dst +cc-eq+))
 
            ;; Arithmetic & bitwise (n-ary +, logior, logand supported for convenience)
-           (+
-            (cond
-              ((null args) (emit-mov-imm buf dst 0))
-              ((= (length args) 1) (sys-emit-expr env (first args) dst))
-              ((> (length args) 2)
-               (sys-emit-expr env `(+ (+ ,(first args) ,(second args)) ,@(cddr args)) dst))
-              (t
-               (sys-emit-pair env (first args) (second args) 9 10)
-               (emit-add-reg buf dst 9 10))))
-
-           (-
-            (if (= (length args) 1)
-                (progn
-                  (sys-emit-expr env (first args) 9)
-                  (emit-neg buf dst 9))
-                (progn
-                  (sys-emit-pair env (first args) (second args) 9 10)
-                  (emit-sub-reg buf dst 9 10))))
-
-           (*
-            (cond
-              ((null args) (emit-mov-imm buf dst 1))
-              ((= (length args) 1) (sys-emit-expr env (first args) dst))
-              ((> (length args) 2)
-               (sys-emit-expr env `(* (* ,(first args) ,(second args)) ,@(cddr args)) dst))
-              (t
-               (sys-emit-pair env (first args) (second args) 9 10)
-               (emit-mul buf dst 9 10))))
-
-           (umulh
-            (sys-emit-pair env (first args) (second args) 9 10)
-            (emit-umulh buf dst 9 10))
-
-           (sdiv
-            (sys-emit-pair env (first args) (second args) 9 10)
-            (emit-sdiv buf dst 9 10))
-
-           (udiv
-            (sys-emit-pair env (first args) (second args) 9 10)
-            (emit-udiv buf dst 9 10))
+           ((+ - * logand logior logxor umulh sdiv udiv)
+            (let ((a (first args)) (b (second args)))
+              (cond ((and (null args) (member op '(+ *)))
+                     (emit-mov-imm buf dst (if (eq op '*) 1 0)))
+                    ((and (null (cdr args)) (member op '(+ - *)))
+                     (if (eq op '-)
+                         (emit-neg buf dst (sys-read-reg env a 9))
+                         (sys-emit-expr env a dst)))
+                    ((and (cddr args) (member op '(+ * logand logior)))
+                     (sys-emit-expr env `(,op (,op ,a ,b) ,@(cddr args)) dst))
+                    ((and (member op '(+ -)) (typep b '(unsigned-byte 12)))
+                     (funcall (if (eq op '+) #'emit-add-imm #'emit-sub-imm)
+                              buf dst (sys-read-reg env a 9) b))
+                    ((and (member op '(logand logior logxor)) (integerp b)
+                          (col-asm::encode-logical-imm64 b))
+                     (funcall (ecase op (logand #'emit-and-imm) (logior #'emit-orr-imm) (logxor #'emit-eor-imm))
+                              buf dst (sys-read-reg env a 9) b))
+                    (t
+                     (multiple-value-bind (ra rb) (sys-binary-regs env a b)
+                       (funcall (ecase op (+ #'emit-add-reg) (- #'emit-sub-reg) (* #'emit-mul)
+                                    (logand #'emit-and-reg) (logior #'emit-orr-reg) (logxor #'emit-eor-reg)
+                                    (umulh #'emit-umulh) (sdiv #'emit-sdiv) (udiv #'emit-udiv))
+                                buf dst ra rb))))))
 
            (srem
             (sys-emit-pair env (first args) (second args) 9 10)
@@ -629,58 +659,16 @@
             (emit-udiv buf 11 9 10)
             (emit-msub buf dst 11 10 9))
 
-           (logand
-            (if (> (length args) 2)
-                (sys-emit-expr env `(logand (logand ,(first args) ,(second args)) ,@(cddr args)) dst)
-                (progn
-                  (sys-emit-pair env (first args) (second args) 9 10)
-                  (emit-and-reg buf dst 9 10))))
+           (lognot (emit-mvn buf dst (sys-read-reg env (first args) 9)))
+           (clz (emit-clz buf dst (sys-read-reg env (first args) 9)))
 
-           (logior
-            (if (> (length args) 2)
-                (sys-emit-expr env `(logior (logior ,(first args) ,(second args)) ,@(cddr args)) dst)
-                (progn
-                  (sys-emit-pair env (first args) (second args) 9 10)
-                  (emit-orr-reg buf dst 9 10))))
-
-           (logxor
-            (sys-emit-pair env (first args) (second args) 9 10)
-            (emit-eor-reg buf dst 9 10))
-
-           (lognot
-            (sys-emit-expr env (first args) 9)
-            (emit-mvn buf dst 9))
-
-           (shl
+           ((shl lsr asr)
             (if (integerp (second args))
-                (progn
-                  (sys-emit-expr env (first args) 9)
-                  (emit-lsl-imm buf dst 9 (logand (second args) 63)))
-                (progn
-                  (sys-emit-pair env (first args) (second args) 9 10)
-                  (emit-lsl-reg buf dst 9 10))))
-
-           (lsr
-            (if (integerp (second args))
-                (progn
-                  (sys-emit-expr env (first args) 9)
-                  (emit-lsr-imm buf dst 9 (logand (second args) 63)))
-                (progn
-                  (sys-emit-pair env (first args) (second args) 9 10)
-                  (emit-lsr-reg buf dst 9 10))))
-
-           (asr
-            (if (integerp (second args))
-                (progn
-                  (sys-emit-expr env (first args) 9)
-                  (emit-asr-imm buf dst 9 (logand (second args) 63)))
-                (progn
-                  (sys-emit-pair env (first args) (second args) 9 10)
-                  (emit-asr-reg buf dst 9 10))))
-
-           (clz
-            (sys-emit-expr env (first args) 9)
-            (emit-clz buf dst 9))
+                (funcall (ecase op (shl #'emit-lsl-imm) (lsr #'emit-lsr-imm) (asr #'emit-asr-imm))
+                         buf dst (sys-read-reg env (first args) 9) (logand (second args) 63))
+                (multiple-value-bind (ra rb) (sys-binary-regs env (first args) (second args))
+                  (funcall (ecase op (shl #'emit-lsl-reg) (lsr #'emit-lsr-reg) (asr #'emit-asr-reg))
+                           buf dst ra rb))))
 
            ;; Comparisons producing 0/1
            ((= /= < <= > >= u< u<= u> u>=)
@@ -688,23 +676,24 @@
                         (= +cc-eq+) (/= +cc-ne+)
                         (< +cc-lt+) (<= +cc-le+) (> +cc-gt+) (>= +cc-ge+)
                         (u< +cc-lo+) (u<= +cc-ls+) (u> +cc-hi+) (u>= +cc-hs+))))
-              (sys-emit-pair env (first args) (second args) 9 10)
-              (emit-cmp-reg buf 9 10)
+              (sys-compare env (first args) (second args))
               (emit-cset buf dst cc)))
 
            ;; Memory reads
            ((u64 u32 s32 u16 u8)
-            (let ((kind (ecase op (u64 :u64) (u32 :u32) (s32 :s32) (u16 :u16) (u8 :u8)))
-                  (off (or (second args) 0)))
-              (sys-emit-expr env (first args) 9)
-              (if (integerp off)
-                  (emit-load-mem-off buf dst 9 off env 10 kind)
-                  (progn
-                    (emit-push1 buf 9)
-                    (sys-emit-expr env off 10)
-                    (emit-pop1 buf 9)
-                    (emit-add-reg buf 16 9 10)
-                    (emit-load-mem-off buf dst 16 0 env 10 kind)))))
+            (let* ((base (first args)) (off (or (second args) 0))
+                   (kind (ecase op (u64 :u64) (u32 :u32) (s32 :s32) (u16 :u16) (u8 :u8)))
+                   (reg (sys-local-reg env base)))
+              (cond ((integerp off) (emit-load-mem-off buf dst (sys-read-reg env base 9) off env 10 kind))
+                    ((and reg (eq op 'u64) (consp off) (eq (car off) 'shl) (eql (third off) 3)
+                          (sys-call-free-value-p (second off)))
+                     (emit-ldr-reg-lsl3 buf dst reg (sys-read-reg env (second off) 10)))
+                    ((and reg (sys-call-free-value-p off))
+                     (emit-load-mem-off buf dst reg off env 10 kind))
+                    (t
+                     (sys-emit-pair env base off 9 10)
+                     (emit-add-reg buf 16 9 10)
+                     (emit-load-mem-off buf dst 16 0 env 10 kind)))))
 
            ;; Memory writes: (set-u64 base off val)
            ((set-u64 set-u32 set-u8)
@@ -847,9 +836,17 @@
 ;;; Function Compiler & Whole-Program Linker
 ;;; ============================================================================
 
+(defun sys-contains-call-p (form)
+  (and (consp form)
+       (or (member (car form) '(call got-call indirect-call got-call-var1))
+           (sys-contains-call-p (car form))
+           (sys-contains-call-p (cdr form)))))
+
 (defun sys-compile-fun (ctx name params body)
   (let* ((buf (sys-ctx-buf ctx))
+         (leaf (not (sys-contains-call-p body)))
          (env (make-fn-env :name name :ctx ctx
+                           :local-regs (if leaf *leaf-local-regs* *local-regs*)
                            :ret-label (asm-make-label buf))))
     ;; Bind parameters as first locals
     (dolist (p params)
@@ -866,7 +863,7 @@
     (emit-mov-sp buf 29 31)
     (emit-sub-sp-const buf (fn-env-frame-size env))
     ;; Save used callee-saved regs x19..x28
-    (loop for i from 0 below (fn-env-n-reg-locals env) by 2
+    (loop for i from 0 below (if leaf 0 (fn-env-n-reg-locals env)) by 2
           for reg = (aref *local-regs* i)
           if (< (1+ i) (fn-env-n-reg-locals env))
             do (emit-stp buf (aref *local-regs* (1+ i)) reg 29 (- (* 8 (+ i 2))))
@@ -881,7 +878,7 @@
 
     ;; Epilogue
     (asm-bind-label buf (fn-env-ret-label env))
-    (loop for i from 0 below (fn-env-n-reg-locals env) by 2
+    (loop for i from 0 below (if leaf 0 (fn-env-n-reg-locals env)) by 2
           for reg = (aref *local-regs* i)
           if (< (1+ i) (fn-env-n-reg-locals env))
             do (emit-ldp buf (aref *local-regs* (1+ i)) reg 29 (- (* 8 (+ i 2))))
@@ -908,9 +905,10 @@
   (let ((imm12 (ash byte-off -3)))
     (logior #xF9400000 (ash (logand imm12 #xFFF) 10) (ash (logand rn 31) 5) (logand rt 31))))
 
-(defun sys-link-and-write-macho (output-path entry-fn-name &key (ident "col"))
+(defun sys-link-and-write-macho (output-path entry-fn-name &key (ident "col") far-branches)
   "Compile all registered defsysvar/defsysasm/defsysfun into a signed Mach-O executable."
   (let ((ctx (make-sys-ctx)))
+    (setf (asm-buf-far-tbz-p (sys-ctx-buf ctx)) far-branches)
     ;; 1. Allocate all global __DATA variables (16-byte aligned)
     (dolist (v *sys-vars*)
       (let* ((name (car v))
@@ -934,11 +932,14 @@
          (sys-compile-fun ctx (second def) (third def) (fourth def)))))
 
     ;; 3. Finalize internal ARM64 branches
-    (let* ((text-bytes (asm-finalize (sys-ctx-buf ctx)))
+    (let* ((text-bytes (asm-finalize (sys-ctx-buf ctx) (not far-branches)))
            (data-vec (sys-ctx-data-bytes ctx))
            (data-bytes (make-array (length data-vec) :element-type '(unsigned-byte 8)))
            (imports (nreverse (copy-list (sys-ctx-got-list ctx))))
            (entry-off (gethash entry-fn-name (sys-ctx-fn-offsets ctx))))
+      (unless text-bytes
+        (return-from sys-link-and-write-macho
+          (sys-link-and-write-macho output-path entry-fn-name :ident ident :far-branches t)))
       (unless entry-off
         (error "sys-compiler: entry function ~S not defined" entry-fn-name))
       (dotimes (i (length data-vec))

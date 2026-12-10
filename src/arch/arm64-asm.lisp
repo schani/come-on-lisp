@@ -541,6 +541,9 @@
 (defun emit-ccmp-reg (buf rn rm nzcv cond-code)
   (asm-emit32 buf (logior #xFA400000 (ash rm 16) (ash cond-code 12) (ash rn 5) nzcv)))
 
+(defun emit-ccmp-imm (buf rn imm nzcv cond-code)
+  (asm-emit32 buf (logior #xFA400800 (ash imm 16) (ash cond-code 12) (ash rn 5) nzcv)))
+
 (defun emit-cmp-reg (buf rn rm)
   (declare (optimize (speed 3) (safety 0)) (type fixnum rn rm))
   (asm-emit32 buf (logior #xEB00001F (ash (logand rm 31) 16) (ash (logand rn 31) 5))))

@@ -1379,7 +1379,9 @@
                             (return-from ,done (values ,d nil))))
                         (setq ,i (%fixnum-logand (+ ,i 1) ,mask))
                         (go ,probe))))
-                 (col::%gethash3 ,k ,table ,d)))))
+                 (if (%fixnump ,k)
+                     (%gethash-fixnum ,k ,table ,d)
+                     (col::%gethash3 ,k ,table ,d))))))
       form))
 
 (setf (compiler-macro-function 'gethash) #'%gethash-compiler-macro)
