@@ -20,6 +20,7 @@
                  "runtime/trampolines.lisp"
                  "runtime/gc.lisp"
                  "runtime/bignum.lisp"
+                 "runtime/float.lisp"
                  "runtime/hashtables.lisp"
                  "runtime/os.lisp"
                  "runtime/ffi-threads.lisp"

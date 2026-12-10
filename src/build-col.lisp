@@ -25,6 +25,7 @@
     "src/runtime/trampolines.lisp"
     "src/runtime/gc.lisp"
     "src/runtime/bignum.lisp"
+    "src/runtime/float.lisp"
     "src/runtime/hashtables.lisp"
     "src/runtime/os.lisp"
     "src/runtime/ffi-threads.lisp"
