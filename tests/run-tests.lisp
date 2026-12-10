@@ -8212,6 +8212,13 @@ ab!" out :start 1 :end 6)
         (check= (read-sequence buf in :start 5) 5)))))
 
 (deftest displaced-plane-and-push
+  (let* ((v (make-array 1 :element-type 'fixnum :adjustable t :fill-pointer 0))
+         (back (make-array 3 :element-type 'fixnum :initial-element 0)))
+    (check= (vector-push 4 v) 0)
+    (check= (vector-push-extend 6 v) 1)
+    (adjust-array v 2 :displaced-to back :displaced-index-offset 1 :fill-pointer 0)
+    (check= (vector-push 8 v) 0)
+    (check= (aref back 1) 8))
   (let* ((v (make-array 4 :element-type 'bit :adjustable t :fill-pointer 0))
          (back (make-array 16 :element-type 'bit :initial-element 0)))
     (adjust-array v 4 :displaced-to back :displaced-index-offset 5)
