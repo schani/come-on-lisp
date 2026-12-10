@@ -4157,6 +4157,10 @@
             (logxor (funcall #'sxhash 'multiple-value-bind) (funcall #'sxhash n)))))
 
 (deftest exact-radix-ranges
+  (loop for code from 8 to 14 do
+    (let* ((s (coerce (list #\x (code-char code) #\5 #\!) 'simple-base-string))
+           (result (multiple-value-list (parse-integer s :start 1 :junk-allowed t))))
+      (check= result (if (member code '(9 10 12 13)) '(5 3) '(nil 1)))))
   (check= (multiple-value-list (read-from-string "" nil :end)) '(:end 0))
   (check= (multiple-value-list (read-from-string "#x7f rest" t)) '(127 5))
   (check= (multiple-value-list (read-from-string "  3/5 x" t nil :start 2 :preserve-whitespace t))

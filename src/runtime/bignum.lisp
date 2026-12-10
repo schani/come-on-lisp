@@ -3810,7 +3810,7 @@
           (i 0) (acc 0) (neg 0))
      (while (u< i end)
        (let ((c (u8 src i)))
-         (unless (or (= c 32) (= c 9) (= c 10) (= c 13) (= c 12))
+         (unless (or (= c 32) (and (u<= (- c 9) 4) (/= c 11)))
            (when (or (= c 45) (= c 43))
              (setq neg (= c 45))
              (incf i 1))
