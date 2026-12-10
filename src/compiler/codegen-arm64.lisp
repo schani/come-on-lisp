@@ -40,6 +40,7 @@
   next-bb
   mv-phis
   mv-edge-mat
+  use-counts
   loop-tests)
 
 (defun ir-func-uses-consts-p (fn)
@@ -1876,6 +1877,58 @@ must materialize (x0=val, x6=1) before branching."
               (emit-insn ctx block i))))
       (emit-phi-moves-for-edge ctx latch header))))
 
+(defun emit-complex-range-branch (ctx args inside outside)
+  ;; Fall through on SIMD success. The scalar checks cover a wider exponent
+  ;; range and exact quotients with a zero imaginary numerator.
+  (let ((buf (cg-ctx-buf ctx)))
+    (destructuring-bind (ar ai br bi) args
+      (labels ((bits (v r) (emit-fmov-d-to-x buf r (val-fp-reg ctx v +fp-tmp0+)))
+               (normal (r)
+                 (emit-ubfm buf +reg-tmp0+ r 52 62)
+                 (emit-sub-imm buf +reg-tmp0+ +reg-tmp0+ #x310)
+                 (emit-cmp-imm buf +reg-tmp0+ (- #x4ee #x310)))
+               (extended ()
+                 (dolist (v (list ar br bi))
+                   (bits v +reg-tmp0+) (normal +reg-tmp0+)
+                   (emit-b-cond buf +cc-hi+ outside))
+                 (bits ai 14) (normal 14)
+                 (emit-b-cond buf +cc-ls+ inside)
+                 (emit-lsl-imm buf 14 14 1)
+                 (emit-cbnz buf 14 outside)
+                 ;; With a zero imaginary numerator the runtime rounds an exact ratio.
+                 ;; 21-bit significands give exact products. Denominator exponents
+                 ;; within five positions give a squared norm of at most 53 bits.
+                 (bits ar 14) (bits br 15)
+                 (emit-orr-reg buf 14 14 15)
+                 (bits bi +reg-tmp1+)
+                 (emit-orr-reg buf 14 14 +reg-tmp1+)
+                 (emit-tst-imm buf 14 #xffffffff)
+                 (emit-b-cond buf +cc-ne+ outside)
+                 (emit-ubfm buf 15 15 52 62)
+                 (emit-ubfm buf +reg-tmp1+ +reg-tmp1+ 52 62)
+                 (emit-sub-reg buf 15 15 +reg-tmp1+)
+                 (emit-add-imm buf 15 15 5)
+                 (emit-cmp-imm buf 15 10)
+                 (emit-b-cond buf +cc-hi+ outside)
+                 (emit-b buf inside)))
+        (if (every (lambda (v) (eq (car (ir-val-loc v)) :fp)) args)
+            (let ((slow (asm-make-label buf)))
+              ;; Pack the four high halfwords, then check biased exponents
+              ;; #x380..#x47f in parallel, ignoring signs and fraction bits.
+              (flet ((high-words (rd a b)
+                       (asm-emit32 buf (logior #x0e805800 rd (ash (second (ir-val-loc a)) 5)
+                                              (ash (second (ir-val-loc b)) 16))))) ; UZP2 .2S
+                (high-words 30 ar ai)
+                (high-words 31 br bi))
+              (asm-emit32 buf #x0e5f5bde) ; uzp2 v30.4h, v30.4h, v31.4h
+              (asm-emit32 buf #x0f06a51f) ; movi v31.4h, #xc8, lsl #8
+              (asm-emit32 buf #x0e7f87de) ; add v30.4h, v30.4h, v31.4h
+              (emit-fmov-d-to-x buf +reg-tmp0+ 30)
+              (emit-tst-imm buf +reg-tmp0+ #x7000700070007000)
+              (emit-b-cond buf +cc-ne+ slow)
+              (push (lambda () (asm-bind-label buf slow) (extended)) (cg-ctx-cold-stubs ctx)))
+            (extended))))))
+
 (defun emit-insn (ctx bb insn)
   (declare (optimize (speed 3) (safety 0)))
   (let* ((fn (cg-ctx-fn ctx))
@@ -2917,57 +2970,16 @@ must materialize (x0=val, x6=1) before branching."
          (emit-fcsel-d buf rd +fp-tmp1+ rd +cc-gt+)
          (store-fp-dst ctx dst rd)))
       (:bounded-complex-components
-       (destructuring-bind (ar ai br bi) args
-         (let ((outside (asm-make-label buf)) (inside (asm-make-label buf))
-               (done (asm-make-label buf)) (rd (dst-gp-reg dst +reg-tmp0+)))
-           (flet ((bits (v r) (emit-fmov-d-to-x buf r (val-fp-reg ctx v +fp-tmp0+)))
-                  (normal (r)
-                    (emit-ubfm buf +reg-tmp0+ r 52 62)
-                    (emit-sub-imm buf +reg-tmp0+ +reg-tmp0+ #x310)
-                    (emit-cmp-imm buf +reg-tmp0+ (- #x4ee #x310))))
-             (when (every (lambda (v) (eq (car (ir-val-loc v)) :fp)) args)
-               ;; Pack the four high halfwords, then check biased exponents
-               ;; #x380..#x47f in parallel, ignoring signs and fraction bits.
-               (flet ((high-words (rd a b)
-                        (asm-emit32 buf (logior #x0e805800 rd (ash (second (ir-val-loc a)) 5)
-                                               (ash (second (ir-val-loc b)) 16))))) ; UZP2 .2S
-                 (high-words 30 ar ai)
-                 (high-words 31 br bi))
-               (asm-emit32 buf #x0e5f5bde) ; uzp2 v30.4h, v30.4h, v31.4h
-               (asm-emit32 buf #x0f06a51f) ; movi v31.4h, #xc8, lsl #8
-               (asm-emit32 buf #x0e7f87de) ; add v30.4h, v30.4h, v31.4h
-               (emit-fmov-d-to-x buf +reg-tmp0+ 30)
-               (emit-tst-imm buf +reg-tmp0+ #x7000700070007000)
-               (emit-b-cond buf +cc-eq+ inside))
-             (dolist (v (list ar br bi))
-               (bits v +reg-tmp0+) (normal +reg-tmp0+)
-               (emit-b-cond buf +cc-hi+ outside))
-             (bits ai 14) (normal 14)
-             (emit-b-cond buf +cc-ls+ inside)
-             (emit-lsl-imm buf 14 14 1)
-             (emit-cbnz buf 14 outside)
-             ;; With a zero imaginary numerator the runtime rounds an exact ratio.
-             ;; 21-bit significands give exact products. Denominator exponents
-             ;; within five positions give a squared norm of at most 53 bits.
-             (bits ar 14) (bits br 15)
-             (emit-orr-reg buf 14 14 15)
-             (bits bi +reg-tmp1+)
-             (emit-orr-reg buf 14 14 +reg-tmp1+)
-             (emit-tst-imm buf 14 #xffffffff)
-             (emit-b-cond buf +cc-ne+ outside)
-             (emit-ubfm buf 15 15 52 62)
-             (emit-ubfm buf +reg-tmp1+ +reg-tmp1+ 52 62)
-             (emit-sub-reg buf 15 15 +reg-tmp1+)
-             (emit-add-imm buf 15 15 5)
-             (emit-cmp-imm buf 15 10)
-             (emit-b-cond buf +cc-hi+ outside))
-           (asm-bind-label buf inside)
-           (emit-ldr-imm buf rd +reg-thread+ +th-t+)
-           (emit-b buf done)
-           (asm-bind-label buf outside)
-           (emit-mov-reg buf rd +reg-nil+)
-           (asm-bind-label buf done)
-           (store-gp-dst ctx dst rd))))
+       (let ((outside (asm-make-label buf)) (inside (asm-make-label buf))
+             (done (asm-make-label buf)) (rd (dst-gp-reg dst +reg-tmp0+)))
+         (emit-complex-range-branch ctx args inside outside)
+         (asm-bind-label buf inside)
+         (emit-ldr-imm buf rd +reg-thread+ +th-t+)
+         (emit-b buf done)
+         (asm-bind-label buf outside)
+         (emit-mov-reg buf rd +reg-nil+)
+         (asm-bind-label buf done)
+         (store-gp-dst ctx dst rd)))
       (:fextremum
        (let ((a (val-fp-reg ctx (first args) +fp-tmp0+))
              (b (val-fp-reg ctx (second args) +fp-tmp1+))
@@ -7180,6 +7192,16 @@ must materialize (x0=val, x6=1) before branching."
         (cond
           ((or (ir-insn-dead-p insn) (and handled-entry-args (%insn-in-list-p insn handled-entry-args)))
            (incf ii))
+          ((and (eq (ir-insn-op insn) :bounded-complex-components) (= (+ ii 2) ninsns)
+                (let* ((term (ir-block-last bb)) (aux (ir-insn-aux term)) (v (ir-insn-dst insn)))
+                  (and (eq (ir-insn-op term) :cond-br) (eq v (first (ir-insn-args term)))
+                       (= (aref (or (cg-ctx-use-counts ctx)
+                                    (setf (cg-ctx-use-counts ctx) (ir-use-counts fn))) (ir-val-id v)) 1)
+                       (not (fn-phi-moves fn bb (car aux))) (not (fn-phi-moves fn bb (cdr aux))))))
+           (let* ((aux (ir-insn-aux (ir-block-last bb))) (yes (car aux)) (no (cdr aux)))
+             (emit-complex-range-branch ctx (ir-insn-args insn) (ir-block-asm-label yes) (ir-block-asm-label no))
+             (unless (eq yes (cg-ctx-next-bb ctx)) (emit-b buf (ir-block-asm-label yes))))
+           (incf ii 2))
           ((and (eq (ir-insn-op insn) :aref-complex-part) (< (1+ ii) ninsns)
                 (let ((next (aref insns (1+ ii))))
                   (and (eq (ir-insn-op next) :aref-complex-part)

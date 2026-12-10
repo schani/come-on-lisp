@@ -8851,6 +8851,19 @@ ab!" out :start 1 :end 6)
             (check (typep actual (type-of prototype)))
             (check= actual (scale-float (float n prototype) (- bits)))))))))
 
+(deftest complex-division-range-branches
+  (let ((parts (compile nil '(lambda (a b)
+                               (declare (type (complex double-float) a b))
+                               (let ((q (/ a b))) (values (realpart q) (imagpart q)))))))
+    (dolist (a '(#c(3d0 -2d0) #c(4d0 0d0) #c(-3d0 -0d0) #c(1d90 1d-70)))
+      (dolist (b '(#c(2d0 3d0) #c(1d0 0d0) #c(1d80 -1d80) #c(1d-10 2d-15)))
+        (let ((reference (funcall (symbol-function '/) a b)))
+          (multiple-value-bind (re im) (funcall parts a b)
+            (check= re (realpart reference))
+            (check= im (imagpart reference))))))
+    (check (handler-case (progn (funcall parts #c(2d0 -1d0) #c(0d0 0d0)) nil)
+             (arithmetic-error () t)))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
