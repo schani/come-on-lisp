@@ -665,6 +665,11 @@
     (dolist (bits '(63 64 65 95 96 127 128 129 191 257 1023 4032 4096 4160 32768))
       (let* ((p (ash 1 bits)) (scale (1+ (ash 1 (floor bits 2)))))
         (dolist (pair (list (list (1- p) (1+ p)) (list p (- p 1)) (list p p)
+                            (list (* (+ p 3) scale) (* (+ p 4) scale))
+                            (list (* p 105) (* p 63)) (list (ash p 10) (* p 3))
+                            (list (* 2 scale) (ash 1 (+ bits 13)))
+                            (list (1- (* 293 scale)) (ash scale 7))
+                            (list (1+ (* 293 scale)) (ash scale 7))
                             (list (* 89 scale) (* 55 scale)) (list (* 257 p) 0)))
           (destructuring-bind (a b) pair
             (let ((g (reference a b)))
@@ -4143,6 +4148,47 @@
   (let ((n (expt 2 90)))
     (check= (logxor (sxhash 'multiple-value-bind) (sxhash n))
             (logxor (funcall #'sxhash 'multiple-value-bind) (funcall #'sxhash n)))))
+
+(deftest exact-ratio-integer-powers
+  (dolist (q (list -1/3 1/5 -6/7 9/5 (/ (- (1+ (ash 1 307))) (ash 1 201))))
+    (dolist (power '(-5 -4 -1 0 1 2 3 6))
+      (let ((reference 1))
+        (dotimes (i (abs power)) (setf reference (* reference q)))
+        (check= (expt q power) (if (minusp power) (/ reference) reference))))
+    (dolist (n (list -1 0 1 4 (ash 1 127)))
+      (let ((x (* n (denominator q))) (y (numerator q)) (d (denominator q)))
+        (check= (+ n q) (/ (+ x y) d))
+        (check= (- n q) (/ (- x y) d))
+        (check= (- q n) (/ (- y x) d))))))
+
+(deftest exact-integer-round-and-mod
+  (dolist (bits '(1 61 62 63 64 65 127 128 511))
+    (dolist (step '(-1 0 1))
+      (let ((d (+ (ash 1 bits) step)))
+        (dolist (factor '(-3 -2 -1 0 1 2 3))
+          (dolist (offset '(-1 0 1))
+            (let ((n (+ (* factor d) (truncate d 2) offset)))
+              (dolist (divisor (list d (- d)))
+                (multiple-value-bind (q r) (floor n divisor)
+                  (check= (mod n divisor) r)
+                  (let ((cmp (- (* 2 (abs r)) d)))
+                    (when (or (plusp cmp) (and (zerop cmp) (oddp q))) (incf q))
+                    (check= (multiple-value-list (round n divisor))
+                            (list q (- n (* q divisor))))))))))))))
+
+(deftest short-products-and-wide-fields
+  (loop for n from 1 to 10 do
+    (loop for m from 1 to 10 do
+      (let* ((p (ash 1 (* 64 n))) (q (ash 1 (* 64 m)))
+             (x (- p 3)) (y (- q 5))
+             (product (+ (ash p (* 64 m)) (- (* 5 p)) (- (* 3 q)) 15)))
+        (check= (* x y) product)
+        (check= (* (- x) y) (- product)))))
+  (let ((x (- (ash 1 5000) (ash 1 157) 1)))
+    (dolist (n (list x (- x) (- (ash x 130))))
+      (dolist (pos '(0 63 64 65 128 130 255 4911 5000))
+        (dolist (width '(1 64 65 2048 2049 3073))
+          (check= (ldb (byte width pos) n) (mod (floor n (ash 1 pos)) (ash 1 width))))))))
 
 (deftest exact-quotient-fast-paths
   (dolist (n (list -9 -3 0 1 9 most-positive-fixnum (expt 2 100) 5/7 1.5d0))
