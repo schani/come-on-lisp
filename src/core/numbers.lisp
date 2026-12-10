@@ -291,6 +291,13 @@
         (return-from %add2
           (%alloc-complex (+ (the single-float ar) (the single-float br))
                           (+ (the single-float (%obj-ref a 1)) (the single-float (%obj-ref b 1))))))))
+  (cond ((ratiop a)
+         (cond ((integerp b) (return-from %add2 (%add-integer-ratio b a + nil)))
+               ((ratiop b)
+                (return-from %add2
+                  (or (%rt-call 411 a b 2)
+                      (%add-rationals (%obj-ref a 0) (%obj-ref a 1) (%obj-ref b 0) (%obj-ref b 1) nil))))))
+        ((and (integerp a) (ratiop b)) (return-from %add2 (%add-integer-ratio a b + t))))
   (unless (numberp a) (%type-error a 'number))
   (unless (numberp b) (%type-error b 'number))
   (cond
@@ -305,12 +312,6 @@
     ((or (single-float-p a) (single-float-p b))
      (let ((x (%to-single a)) (y (%to-single b)))
        (+ (the single-float x) (the single-float y))))
-    ;; Ratio + Rational
-    ((and (integerp a) (ratiop b)) (%add-integer-ratio a b + t))
-    ((and (ratiop a) (integerp b)) (%add-integer-ratio b a + nil))
-    ((and (ratiop a) (ratiop b))
-     (or (%rt-call 411 a b 2)
-         (%add-rationals (%obj-ref a 0) (%obj-ref a 1) (%obj-ref b 0) (%obj-ref b 1) nil)))
     (t (error "+: invalid numeric arguments ~S ~S" a b))))
 
 (defun %negate-float (f)
@@ -324,6 +325,11 @@
      (%dfloat-sub a b))
     ((and (integerp a) (integerp b))
      (%int-sub a b))
+    ((and (integerp a) (ratiop b)) (%add-integer-ratio a b - t))
+    ((and (ratiop a) (integerp b)) (%add-integer-ratio b a - nil))
+    ((and (ratiop a) (ratiop b))
+     (or (%rt-call 411 a b 3)
+         (%add-rationals (%obj-ref a 0) (%obj-ref a 1) (%obj-ref b 0) (%obj-ref b 1) t)))
     ((and (complexp a) (complexp b) (double-float-p (%obj-ref a 0)) (double-float-p (%obj-ref b 0)))
      (%alloc-complex (%dfloat-sub (%obj-ref a 0) (%obj-ref b 0))
                      (%dfloat-sub (%obj-ref a 1) (%obj-ref b 1))))
@@ -335,11 +341,6 @@
     ((or (single-float-p a) (single-float-p b))
      (let ((x (%to-single a)) (y (%to-single b)))
        (- (the single-float x) (the single-float y))))
-    ((and (integerp a) (ratiop b)) (%add-integer-ratio a b - t))
-    ((and (ratiop a) (integerp b)) (%add-integer-ratio b a - nil))
-    ((and (ratiop a) (ratiop b))
-     (or (%rt-call 411 a b 3)
-         (%add-rationals (%obj-ref a 0) (%obj-ref a 1) (%obj-ref b 0) (%obj-ref b 1) t)))
     (t (unless (numberp a) (%type-error a 'number))
        (%type-error b 'number))))
 
@@ -387,6 +388,9 @@
               (return-from %mul2 (%make-canonical-ratio (+ (* x x) (* y y)) (* d d))))))))
       ((and (or (eq a-wt 6) (eq b-wt 6))
             (or (eq a-wt 6) (%fixnump a)) (or (eq b-wt 6) (%fixnump b)))
+       (cond ((eq a 1) (return-from %mul2 b))
+             ((eq b 1) (return-from %mul2 a))
+             ((or (eq a 0) (eq b 0)) (return-from %mul2 0)))
        (let ((product (%rt-call 382 a b)))
          (when product (return-from %mul2 product))))
       ((and (eq b-wt 4) (%fixnump a))
@@ -813,9 +817,11 @@
     (dolist (n integers acc)
       (unless (integerp n) (%type-error n 'integer))
       (let ((an (abs n)))
-        (setq acc (if (or (= acc 0) (= an 0))
-                      0
-                      (* (%int-trunc-q acc (%int-gcd acc an)) an)))))))
+        (setq acc (cond ((eq acc 1) an)
+                        ((or (eq acc 0) (eq an 0)) 0)
+                        ((eq an 1) acc)
+                        (t (let ((g (%int-gcd acc an)))
+                             (* (if (eq g 1) acc (%int-trunc-q acc g)) an)))))))))
 
 ;;; ============================================================================
 ;;; Division & Rounding: TRUNCATE, FLOOR, CEILING, ROUND, MOD, REM

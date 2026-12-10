@@ -4185,6 +4185,24 @@
         (check= (- n q) (/ (- x y) d))
         (check= (- q n) (/ (- y x) d))))))
 
+(deftest exact-rational-cross-products
+  (flet ((verify (value n d)
+           (let ((g (abs n)) (r (abs d)))
+             (do () ((zerop r)) (psetq g r r (rem g r)))
+             (when (minusp d) (setq g (- g)))
+             (check= (numerator value) (truncate n g))
+             (check= (denominator value) (truncate d g)))))
+    (let ((xs (list 0 1 -1 3 -7/2 9/5 27/10 -33/25 (/ (1+ (ash 1 62)) 7)
+                    (/ (- (ash 1 126)) 5) (/ 23 (1+ (ash 1 128))))))
+      (dolist (a xs)
+        (dolist (b xs)
+          (let ((an (numerator a)) (ad (denominator a))
+                (bn (numerator b)) (bd (denominator b)))
+            (verify (+ a b) (+ (* an bd) (* ad bn)) (* ad bd))
+            (verify (- a b) (- (* an bd) (* ad bn)) (* ad bd))
+            (verify (* a b) (* an bn) (* ad bd))
+            (unless (zerop b) (verify (/ a b) (* an bd) (* ad bn)))))))))
+
 (deftest floor-constant-multiple-values
   (flet ((split (n) (multiple-value-list (floor n 23))))
     (dolist (n (list most-negative-fixnum most-positive-fixnum -46 -45 -1 0 1 22 23

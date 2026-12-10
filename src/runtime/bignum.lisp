@@ -2295,6 +2295,11 @@
                             (setq bn (u64 b 8)))
                           (when (and (= an bn) (call bn-gcd-lehmer a b an))
                             (continue))
+                          (when (= an bn)
+                            (let* ((off (shl (- an 1) 3)) (top (u64 bp off)))
+                              (when (or (< top 0) (u< (u64 ap off) (shl top 1)))
+                                (set-u64 a 8 (call sub-mag ap ap an bp bn))
+                                (continue))))
                           ;; A single quotient limb may still cancel most of the
                           ;; dividend. Keep quotient storage apart from the remainder.
                           (call div-mag ap an bp bn
@@ -3385,7 +3390,9 @@
             (when (or (/= (umulh ax ay) 0) (u> an +fixnum-max+)
                       (/= (umulh ad bd) 0) (u> den +fixnum-max+))
               (return (u64 th +th-nil+)))))
-      (let ((g den) (r (urem an den)))
+      (let* ((g den)
+             (factor (cond ((u>= op 4) an) ((= ad 1) ax) ((= bd 1) ay) (t an)))
+             (r (if (u< factor den) factor (urem factor den))))
         (while (/= r 0) (let ((next (urem g r))) (setq g r r next)))
         (unless (= g 1) (setq an (udiv an g) den (udiv den g)))
         (let ((num (shl (if negative (- 0 an) an) 1)))
