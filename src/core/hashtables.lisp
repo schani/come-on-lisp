@@ -886,7 +886,7 @@
 (defmacro %strong-hash-table-empty-p (table)
   `(eq (%obj-ref ,table 1) 0))
 
-(defmacro %advance-strong-hash-cursor (keys end index)
+(defmacro %advance-strong-hash-cursor (keys end index &optional string-keys)
   (let ((next (gensym)) (done (gensym)) (key (gensym)))
     `(block ,done
        (tagbody
@@ -894,7 +894,8 @@
           (when (>= ,index ,end) (return-from ,done nil))
           (let ((,key (%svref ,keys ,index)))
             (incf ,index)
-            (unless (or (eq ,key (%make-unused)) (eq ,key (%make-deleted)))
+            (when ,(if string-keys `(%otherp ,key)
+                       `(not (or (eq ,key (%make-unused)) (eq ,key (%make-deleted)))))
               (return-from ,done t)))
           (go ,next)))))
 
