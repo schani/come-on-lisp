@@ -1111,6 +1111,11 @@
                     (setq n (ash n (- e p)) den d))
                   (dolist (a (list n (- n)))
                     (check= (float (/ a den) proto) (reference a den p proto)))))))))
+      (let ((power (compile nil '(lambda (x) (declare (type (integer 1 4096) x))
+                                   (expt (/ (+ x 0.25d0) 7d0) 0.625d0)))))
+        (dolist (x '(1 2 53 4096))
+          (check= (funcall power x)
+                  (locally (declare (notinline expt)) (expt (/ (+ x 0.25d0) 7d0) 0.625d0)))))
       (check= (float-sign (funcall small 0 -5)) 1f0)
       (check (handler-case (progn (funcall small 3 0) nil) (division-by-zero () t))))))
 
