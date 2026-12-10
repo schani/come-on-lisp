@@ -6563,9 +6563,10 @@
         for values = (list 0 1 (ash 1 (1- width)) mask)
         for v = (make-array 4 :element-type (list 'unsigned-byte width) :initial-contents values)
         for read = (compile nil `(lambda (v i) (declare (fixnum i))
-                                   (values (,op v i) (logxor (,op v i) #xff))))
+                                   (let ((x (,op v i)))
+                                     (values x (logxor x #xff) (1+ (,op v i))))))
         do (loop for x in values for i from 0 do
-             (check= (multiple-value-list (funcall read v i)) (list x (logxor x #xff))))))
+             (check= (multiple-value-list (funcall read v i)) (list x (logxor x #xff) (1+ x))))))
 
 (deftest checked-loop-conditional-access
   (flet ((scan (v start)

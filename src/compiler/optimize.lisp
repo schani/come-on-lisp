@@ -2393,7 +2393,7 @@
                         :imaginary-sqrt :bounded-math :df-add :df-sub :df-mul :df-div :df-sqrt :df-abs :df-neg
                         :fixnum->dfloat :dfloat->fixnum :fixnum->sfloat
                         :fx-mul :fx-div :fx-rem :fx-and :fx-ior :fx-xor :fx-not :fx-ash
-                        :length-generic :aref-generic :aset-generic :aref-f64 :aset-f64 :integer-range-p :aref2-generic :checked-char :integer-multiply-add :integer-bit-test :checked-char-set :checked-svset :raw-u8-ref :raw-u16-ref :raw-u32-ref)
+                        :length-generic :aref-generic :aset-generic :aref-f64 :aset-f64 :integer-range-p :aref2-generic :checked-char :integer-multiply-add :integer-bit-test :checked-char-set :checked-svset)
                        t)
                       (:call (let ((def (ir-val-def (first (ir-insn-args insn)))))
                                (and def (eq (ir-insn-op def) :sym-setf-fn)
@@ -2608,12 +2608,6 @@
                                (push-i :aset-u32-raw nil (list str off (ensure-i64 code)) nil)
                                (push-i :copy dst (list val) nil))
                              (vector-push-extend insn new)))))
-                    ((:raw-u8-ref :raw-u16-ref :raw-u32-ref)
-                     (if (and (eq (ir-val-rep dst) :tagged) (eq (ir-val-type (second args)) :fixnum))
-                         (let ((raw (ir-new-val fn :rep :i64 :type :fixnum)))
-                           (push-i op raw (list (first args) (ensure-i64 (second args))) nil)
-                           (push-i :box-fixnum dst (list raw) nil))
-                         (vector-push-extend insn new)))
                     (:checked-char
                      (let* ((str (first args)) (idx (second args)) (def (ir-val-def str))
                             (literal (and def (eq (ir-insn-op def) :const-pool)
@@ -3612,13 +3606,13 @@
 (defun ir-cancel-box-unbox (fn)
   "Eliminate redundant (unbox (box x)) -> x and (unbox (const ...)) -> const-raw."
   (declare (optimize (speed 3) (safety 0)))
-  (let ((changed t) (needs-compaction nil) (repl nil))
+  (let ((changed t) (needs-compaction nil) (repl nil) (counts nil))
     (flet ((substitute-value (insn dst value)
              (unless repl (setq repl (make-array (ir-func-next-val-id fn) :initial-element nil)))
              (setf (svref repl (ir-val-id dst)) value
                    (ir-insn-dead-p insn) t needs-compaction t changed t)))
       (loop while changed do
-        (setf changed nil repl nil)
+        (setf changed nil repl nil counts nil)
         (loop for bb across (ir-func-blocks fn) do
           (loop for insn across (ir-block-insns bb)
               if (ir-insn-dead-p insn) do (setf needs-compaction t)
@@ -3666,6 +3660,12 @@
                                      (and (eq (ir-val-type src) :fixnum)
                                           (member (ir-insn-op def) '(:box-s64 :box-u64)))))
                         (substitute-value insn dst (first (ir-insn-args def))))
+                       ;; A shared tagged result still needs its original representation.
+                       ((and def (eq (ir-val-def src) def)
+                             (member (ir-insn-op def) '(:raw-u8-ref :raw-u16-ref :raw-u32-ref))
+                             (= 1 (aref (or counts (setf counts (ir-use-counts fn))) (ir-val-id src))))
+                        (setf (ir-val-rep src) :i64)
+                        (substitute-value insn dst src))
                        ((and (ir-val-const-p src) (integerp (ir-val-const-val src)))
                         (setf (ir-insn-op insn) :const-i64
                               (ir-insn-args insn) nil
@@ -3694,10 +3694,10 @@
                    (let* ((src (first args)) (def (ir-val-def src)))
                      (when (and def (not (ir-insn-dead-p def)) (eq (ir-insn-op def) :unbox-f64))
                        (substitute-value insn dst (first (ir-insn-args def))))))
-                  (:svref
+                  ((:svref :raw-u8-ref :raw-u16-ref :raw-u32-ref)
                    (let* ((idx (second args)) (def (and idx (ir-val-def idx))))
                      (when (and def (not (ir-insn-dead-p def)) (eq (ir-insn-op def) :box-fixnum))
-                       (setf (ir-insn-op insn) :svref-raw
+                       (setf (ir-insn-op insn) (if (eq op :svref) :svref-raw op)
                              (ir-insn-args insn) (list (first args) (first (ir-insn-args def)))
                              changed t))))
                   (:svset
