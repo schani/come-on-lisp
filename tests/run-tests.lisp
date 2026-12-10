@@ -6376,6 +6376,35 @@
     (let ((z (complex m least-positive-double-float)))
       (check= (/ z #c(1d0 0d0)) z))))
 
+(deftest compiled-character-find
+  (let ((matches (compile nil '(lambda (x) (values (find x "aλa") (find x ""))))))
+    (dolist (x '(#\a #\λ #\b 97 nil))
+      (check= (multiple-value-list (funcall matches x))
+              (list (funcall (fdefinition 'find) x "aλa") nil)))))
+
+(deftest tail-values-list-branches
+  (let ((f (compile nil '(lambda (x)
+                           (values-list
+                            (cond ((minusp x) (multiple-value-list (values)))
+                                  ((zerop x) (multiple-value-list (values 1 2 3)))
+                                  ((oddp x) '(4 5))))))))
+    (loop for x in '(-1 0 1 2) for expected in '(nil (1 2 3) (4 5) nil) do
+      (check= (multiple-value-list (funcall f x)) expected))))
+
+(deftest reduction-over-rest-arguments
+  (let ((total (compile nil '(lambda (first &optional second &rest xs)
+                               (declare (ignore first second)) (reduce #'+ xs))))
+        (maximum (compile nil '(lambda (&rest xs) (reduce #'max xs))))
+        (mixed (compile nil '(lambda (&rest xs) (when xs (setf (car xs) 10)) (reduce #'logxor xs)))))
+    (check= (funcall total nil) 0)
+    (check= (funcall total nil nil :singleton) :singleton)
+    (check= (funcall total nil nil 1 2 3 4 5 6 7 8 9 10 11) 66)
+    (check= (funcall total nil nil 3d0 1/2 -1) 2.5d0)
+    (check-signals type-error (funcall total nil nil 1 :bad))
+    (check-signals error (funcall maximum))
+    (check= (funcall maximum -8 2/3) 2/3)
+    (check= (funcall mixed 1 2 4) 12)))
+
 (deftest complex-division-compiled-matches-runtime
   (flet ((local (i)
            (declare (fixnum i))
