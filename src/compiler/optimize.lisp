@@ -796,7 +796,7 @@
 
 (defun ir-coerce-exact-quotients (fn)
   (unless (loop for bb across (ir-func-blocks fn) thereis
-            (find :div-generic (ir-block-insns bb) :key #'ir-insn-op))
+            (loop for i across (ir-block-insns bb) thereis (eq (ir-insn-op i) :div-generic)))
     (return-from ir-coerce-exact-quotients nil))
   (let ((counts nil) (changed nil))
     (loop for bb across (ir-func-blocks fn) do
@@ -6024,6 +6024,13 @@
                       (when (ir-insn-dst i) (setf (ir-val-type (ir-insn-dst i)) result)))))))))))
     prepared))
 
+(defun ir-mentions-function-p (fn names)
+  ;; Named calls intern their callee in the constant pool. Small pools are linear.
+  (let ((table (car (ir-func-const-map fn))) (pool (ir-func-consts fn)))
+    (dolist (name names)
+      (when (if table (gethash name table) (find name pool :test #'eq))
+        (return t)))))
+
 (defun optimize-ir-func (fn)
   "Run the full SSA optimization pipeline on FN and all nested sub-funcs."
   (ir-mem2reg fn)
@@ -6044,17 +6051,25 @@
   (when (ir-specialize-self-calls fn) (ir-propagate-types fn))
   (ir-eliminate-structure-checks fn)
   (when (ir-promote-instance-slots fn) (ir-propagate-types fn))
-  (when (ir-specialize-truncate-pair fn) (ir-propagate-types fn))
-  (when (ir-project-integer-products fn) (ir-propagate-types fn))
-  (when (ir-specialize-number-projections fn) (ir-propagate-types fn))
-  (when (ir-specialize-bounded-math fn) (ir-propagate-types fn))
+  (when (and (ir-mentions-function-p fn '(cl:floor cl:truncate))
+             (ir-specialize-truncate-pair fn)) (ir-propagate-types fn))
+  (when (and (ir-mentions-function-p fn '(cl:realpart cl:imagpart))
+             (ir-project-integer-products fn)) (ir-propagate-types fn))
+  (when (and (ir-mentions-function-p fn '(cl:denominator cl:imagpart))
+             (ir-specialize-number-projections fn)) (ir-propagate-types fn))
+  (when (and (ir-mentions-function-p fn '(cl:fround cl:ftruncate cl:float-sign cl:scale-float cl-user::%negate cl:atan cl:asinh cl:log cl:exp cl:expt))
+             (ir-specialize-bounded-math fn)) (ir-propagate-types fn))
   (when (ir-fold-float-type-tests fn) (ir-propagate-types fn))
-  (when (ir-specialize-double-rounding fn)
+  (when (and (ir-mentions-function-p fn '(cl:round cl:floor cl:truncate cl-user::%round-one-primary))
+             (ir-specialize-double-rounding fn))
     (ir-propagate-types fn)
     (ir-specialize-double-rounding fn))
   (ir-lower-masked-arithmetic fn)
-  (ir-split-complex-phis fn)
-  (ir-guard-complex-division fn (ir-expand-complex-doubles fn))
+  (when (loop for bb across (ir-func-blocks fn) thereis
+          (loop for i across (ir-block-insns bb) for dst = (ir-insn-dst i)
+                thereis (and dst (eq (ir-val-type dst) :complex-f64))))
+    (ir-split-complex-phis fn)
+    (ir-guard-complex-division fn (ir-expand-complex-doubles fn)))
   (ir-compare-word-fractions fn)
   (ir-local-list-structure-checks fn)
   (ir-refine-index-operations fn)

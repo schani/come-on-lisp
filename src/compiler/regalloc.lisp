@@ -195,6 +195,29 @@
                         (live-interval-end (svref intervals (ir-val-id v)))))
             (setf (gethash v table) phi)))))))
 
+(defun order-live-intervals (intervals use-counts end-position calls)
+  ;; Instruction positions are consecutive even numbers. Visit start buckets
+  ;; backwards, keeping the next strictly later call for each interval.
+  (let* ((last (1+ (ash end-position -1)))
+         (buckets (make-array (1+ last) :initial-element nil))
+         (next-call most-positive-fixnum)
+         (ordered nil))
+    (declare (fixnum last next-call) (simple-vector buckets intervals)
+             (type (simple-array (signed-byte 64) (*)) use-counts))
+    (dotimes (id (length intervals))
+      (let* ((iv (svref intervals id)) (def (and iv (ir-val-def (live-interval-val iv)))))
+        (when (and iv (>= (live-interval-end iv) 0)
+                   (not (and (zerop (aref use-counts id)) def
+                             (member (ir-insn-op def) '(:const-nil :const-t :const-tagged :const-i64 :const-pool)))))
+          (let ((start (live-interval-start iv)))
+            (push iv (svref buckets (if (= start most-positive-fixnum) last (ash start -1))))))))
+    (loop for k of-type fixnum downfrom last to 0 for bucket = (svref buckets k) do
+      (dolist (iv bucket)
+        (when (< next-call (live-interval-end iv)) (setf (live-interval-crosses-call-p iv) t)))
+      (when bucket (setf ordered (nconc bucket ordered)))
+      (when (and calls (= (* 2 k) (the fixnum (car calls)))) (setf next-call (pop calls))))
+    ordered))
+
 (defun compute-live-intervals (fn)
   "Assign linear instruction IDs in RPO order, compute exact block live-in/live-out
    using pruned global-only flat bitsets (filtering out block-local SSA values!),
@@ -448,10 +471,7 @@
                             (when (>= i bidx) (setf last (max last i)))))))))))))
 
         ;; 3. Build [start, end] interval for every ir-val using flat iv-vec!
-        (let* ((iv-vec (make-array nvals :initial-element nil))
-               (call-vec (coerce (nreverse call-positions) 'simple-vector))
-               (ncalls (length call-vec)))
-          (declare (type fixnum ncalls))
+        (let ((iv-vec (make-array nvals :initial-element nil)))
           (labels ((get-iv (vid)
                      (declare (type fixnum vid))
                      (or (svref iv-vec vid)
@@ -537,34 +557,8 @@
                            (dolist (a args) (extend-id (ir-val-id a) p p))))))))))
 
             ;; 4. Collect intervals and safe back-edge phi coalescing pairs!
-            (let ((intervals nil)
+            (let ((intervals (order-live-intervals iv-vec val-uses pos call-positions))
                   (backedge-coalesce nil))
-              (dotimes (vid nvals)
-                (let ((iv (svref iv-vec vid)))
-                  (when (and iv (>= (live-interval-end iv) 0))
-                    (let* ((val (live-interval-val iv))
-                           (def (ir-val-def val)))
-                      (unless (and (= (aref val-uses vid) 0)
-                                   def
-                                   (member (ir-insn-op def)
-                                           '(:const-nil :const-t :const-tagged :const-i64 :const-pool)))
-                        (when (> ncalls 0)
-                          (let ((s (live-interval-start iv))
-                                (e (live-interval-end iv))
-                                (lo 0)
-                                (hi ncalls))
-                            (declare (type fixnum s e lo hi))
-                            ;; Find first call-pos strictly > s
-                            (loop while (< lo hi) do
-                              (let ((mid (ash (+ lo hi) -1)))
-                                (declare (type fixnum mid))
-                                (if (<= (the fixnum (svref call-vec mid)) s)
-                                    (setf lo (+ mid 1))
-                                    (setf hi mid))))
-                            (when (and (< lo ncalls)
-                                       (< (the fixnum (svref call-vec lo)) e))
-                              (setf (live-interval-crosses-call-p iv) t))))
-                        (push iv intervals))))))
               ;; Identify back-edge phi updates that can safely share pdst's physical register
               ;; even when pdst's linear interval extends past pred-bb into a loop exit!
               (when (> nw 0)
@@ -640,7 +634,7 @@
                                                   (setf backedge-coalesce (make-hash-table :test 'eq)))
                                                 (coalesce-inserted-field backedge-coalesce pdst def iv-vec)
                                                 (setf (gethash v backedge-coalesce) pdst))))))))))))))))))
-              (values (sort intervals #'< :key #'live-interval-start)
+              (values intervals
                       backedge-coalesce
                       val-uses (nreverse alloc-sites) (nreverse cold-sites)))))))))
 
