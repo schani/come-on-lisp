@@ -8,6 +8,11 @@
 (defun possible-double-operands-p (args)
   (every (lambda (v) (type-subtypep :double-float (ir-val-type v))) args))
 
+(defun complex-scale-operand (args)
+  (let ((a (first args)) (b (second args)))
+    (cond ((and (eq (ir-val-type a) :double-float) (type-subtypep :complex-f64 (ir-val-type b))) a)
+          ((and (eq (ir-val-type b) :double-float) (type-subtypep :complex-f64 (ir-val-type a))) b))))
+
 (defun possible-double-dividend-p (args)
   (and (type-subtypep :double-float (ir-val-type (first args)))
        (or (type-subtypep :double-float (ir-val-type (second args)))
@@ -71,7 +76,8 @@
     (:alloc-sized-sv (inline-simple-vector-length args))
     ((:add-generic :sub-generic)
      (or (integer-offset-p op args) (possible-double-operands-p args)))
-    ((:mul-generic :sqrt-generic) (possible-double-operands-p args))
+    (:sqrt-generic (possible-double-operands-p args))
+    (:mul-generic (or (possible-double-operands-p args) (complex-scale-operand args)))
     (:div-generic (possible-double-dividend-p args))
     (otherwise nil)))
 

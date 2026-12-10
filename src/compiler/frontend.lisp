@@ -2442,6 +2442,18 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                 :type (if vs (ir-val-type (first vs)) :null))
                      bb))))
       ;; ---- Arithmetic Builtins (Specialized by Optimizer when types known, Fast-Path otherwise!) ----
+      ((:min :max)
+       (when (and (>= n 2) (member op-sym '(cl:min cl:max)) (not (eq (ir-func-name fn) op-sym)))
+         (multiple-value-bind (vs bb) (compile-args-list args env)
+           (let ((sym (emit-const-literal fn bb op-sym)) (acc (first vs)))
+             (dolist (x (cdr vs))
+               (setf acc (ir-emit fn bb :call-sym :args (list sym acc x) :aux op-sym :type :real)))
+             (values t acc bb)))))
+      ((:mod :rem)
+       (when (and tail-p (= n 2) (member op-sym '(cl:mod cl:rem)) (not (eq (ir-func-name fn) op-sym)))
+         (multiple-value-bind (vs bb) (compile-args-list args env)
+           (let ((sym (emit-const-literal fn bb op-sym)))
+             (values t (ir-emit fn bb :call-sym :args (cons sym vs) :aux op-sym :type :real) bb)))))
       (:+
        (cond
          ((= n 0) (values t (emit-const-literal fn (comp-env-cur-bb env) 0) (comp-env-cur-bb env)))
