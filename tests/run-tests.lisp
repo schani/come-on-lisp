@@ -8509,6 +8509,13 @@ ab!" out :start 1 :end 6)
 
 (deftest dominated-tags-and-cons-loads
   (let ((f (compile nil '(lambda (x change)
+                           (let ((cell (cons x nil)))
+                             (funcall change cell)
+                             (cond ((symbolp cell) :symbol)
+                                   ((consp cell) (values (car cell) (cdr cell)))))))))
+    (check= (multiple-value-list (funcall f 1 (lambda (c) (rplaca c :new) (rplacd c 2))))
+            '(:new 2)))
+  (let ((f (compile nil '(lambda (x change)
                            (if (symbolp x)
                                (list (symbolp x) (consp x))
                                (when (consp x)

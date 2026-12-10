@@ -5877,7 +5877,11 @@
                                 (member (first aux) '(:fixnum :list :cons :symbol :func :instance :other))
                                 (list (ir-copy-source (first (ir-insn-args term)))
                                       (first aux))))
-                      (known (and tag (assoc tag facts :test #'equal))))
+                      (known (when tag
+                               (let ((def (ir-val-def (first tag))))
+                                 (if (and def (eq (ir-insn-op def) :cons))
+                                     (cons tag (member (second tag) '(:cons :list)))
+                                     (assoc tag facts :test #'equal))))))
                  (when known
                    (setf (ir-insn-op term) :br (ir-insn-args term) nil
                          (ir-insn-aux term) (if (cdr known) (second aux) (third aux))
