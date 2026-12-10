@@ -129,6 +129,10 @@
     (macrolet ((get-code (s i) `(%raw-u8-ref table (%raw-u8-ref ,s ,i))))
       (%hash-string-codes get-code :folded))))
 
+(defun %hash-wide-string (s)
+  (let ((n (the fixnum (%hdr-data s))))
+    (if (>= n 128) (%hash-wide-codes s 0 n) (%rt-call 454 s n))))
+
 (defun %hash-string (s ci-p)
   (declare (optimize (speed 3) (safety 0)))
   (let ((wt (%widetag-of s))
@@ -137,9 +141,7 @@
     (cond
       ((= wt 9) (if ci-p (%hash-bstring-ci s) (%hash-bstring s)))
       ((= wt 10)
-       (cond (ci-p (%hash-string-codes %raw-u32-ref t))
-             ((>= n 128) (%hash-wide-codes s 0 n))
-             (t (%hash-string-codes %raw-u32-ref nil))))
+       (if ci-p (%hash-string-codes %raw-u32-ref t) (%hash-wide-string s)))
       (t
        (macrolet ((get-code (s i) `(%unbox-char (char ,s ,i))))
          (cond (ci-p (%hash-string-codes get-code t))
@@ -199,6 +201,7 @@
       (let ((tag (%widetag-of ,element)))
         (declare (fixnum tag))
         (cond ((= tag +wt-simple-base-string+) (%hash-bstring ,element))
+              ((= tag +wt-simple-string+) (%hash-wide-string ,element))
               ((= tag +wt-double-float+) (%hash-double-bits ,element))
               (t (%sxhash-depth ,element ,depth)))))
      (t (%sxhash-depth ,element ,depth))))
@@ -287,6 +290,7 @@
                                         (case (%widetag-of ,obj)
                                           (5 (return-from ,done (%rt-call 132 ,obj)))
                                           (9 ,obj)
+                                          (10 (return-from ,done (%hash-wide-string ,obj)))
                                           (11 (return-from ,done (%simple-bit-hash ,obj (the fixnum (%hdr-data ,obj)))))))
                                        ((and ,obj (symbolp ,obj)) (%sym-name ,obj)))))
                           (cond ((null ,string) (%sxhash-depth ,obj 6))
@@ -569,6 +573,7 @@
         (return-from %ht-hash (%equalp-hash-simple-vector key 6)))
       (unless (eq test 'equalp)
         (case tag
+          (10 (return-from %ht-hash (%hash-wide-string key)))
           (4 (return-from %ht-hash (%hash-double-bits key)))
           (5 (return-from %ht-hash (%hash-bignum key)))
           (6 (return-from %ht-hash (%hash-number-pair key)))
@@ -588,7 +593,11 @@
   (tagbody
    next
      (let ((x (car a)) (y (car b)))
-       (unless (or (eq x y) (and (not (%fixnump x)) (equal x y)))
+       (unless (or (eq x y)
+                   (cond ((%fixnump x) nil)
+                         ((consp x) (and (consp y) (%ht-equal-cons x y)))
+                         ((and (%otherp-wt x 10) (%otherp-wt y 10)) (%simple-string-data-equal x y 10))
+                         (t (equal x y))))
          (return-from %ht-equal-cons nil)))
      (setq a (cdr a) b (cdr b))
      (when (eq a b) (return-from %ht-equal-cons t))
@@ -1119,7 +1128,7 @@
   (declare (optimize (speed 3) (safety 0)) (fixnum mask))
   (let* ((n (the fixnum (%hdr-data key)))
          (bytes (%fixnum-ash n 2))
-         (hash (let ((s key)) (%hash-string-codes %raw-u32-ref nil))))
+         (hash (%rt-call 454 key n)))
     (declare (fixnum bytes hash))
     (%ht-equal-probe-loop %ht-probe-equal-wstring hash
       (if (%otherp-wt k 10)
@@ -1598,6 +1607,17 @@
   (declare (optimize (speed 3) (safety 1)) (ignore default))
   (unless (and (%otherp ht) (= (%widetag-of ht) 21)) (%type-error ht 'hash-table))
   (col::%ht-set val key ht))
+
+(defun col::%ht-inc-dec (key ht default delta subtractp)
+  (when (and (%otherp-wt ht 21) (eq (%obj-ref ht 0) 'equal) (null (%obj-ref ht 10)))
+    (let ((slot (%ht-probe-equal-key key ht (%obj-ref ht 3) (%obj-ref ht 8))))
+      (when (and slot (>= (the fixnum slot) 0))
+        (let* ((vals (%obj-ref ht 4)) (old (%svref vals slot)))
+          (when (and (fixnump old) (fixnump delta))
+            (return-from col::%ht-inc-dec
+              (%svset vals slot (if subtractp (- old delta) (+ old delta)))))))))
+  (let ((old (gethash key ht default)))
+    (setf (gethash key ht) (if subtractp (- old delta) (+ old delta)))))
 
 (defun col::%ht-push (item key ht)
   (declare (optimize (speed 3) (safety 0)))
