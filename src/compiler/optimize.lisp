@@ -710,7 +710,7 @@
                                          (ir-insn-aux def)))
                           candidate))
                        ((and (< depth 8) def
-                             (eq (ir-insn-op def) :call-sym) (eq (ir-insn-aux def) 'cl:-)
+                             (eq (ir-insn-op def) :call-sym) (member (ir-insn-aux def) '(cl:- cl-user::%negate))
                              (= (length (ir-insn-args def)) 2))
                         (infer (second (ir-insn-args def)) (1+ depth) seen))
                        ((and (< depth 12) def
@@ -880,7 +880,8 @@
 
 (defun constructor-dimensions (fn def)
   (let ((dim (vector-constructor-dimension def)))
-    (cond (dim
+    (cond ((and def (eq (ir-insn-op def) :alloc-vector-elements)) (list (length (ir-insn-args def))))
+          (dim
            (cond ((and (ir-val-const-p dim) (integerp (ir-val-const-val dim)))
                   (list (ir-val-const-val dim)))
                  ((and (ir-val-def dim) (eq (ir-insn-op (ir-val-def dim)) :const-pool))
@@ -1110,8 +1111,19 @@
           (when new (setf (ir-block-insns bb) new)))))
     changed))
 
+(defun private-list-elements (value length counts)
+  ;; A single use of each fresh cons rules out mutation through an alias.
+  (loop repeat length
+        for def = (ir-val-def value)
+        unless (and def (eq (ir-insn-op def) :cons) (= (aref counts (ir-val-id value)) 1))
+          do (return nil)
+        collect (first (ir-insn-args def)) into items
+        do (setf value (second (ir-insn-args def)))
+        finally (return (when (and (ir-val-def value) (eq (ir-insn-op (ir-val-def value)) :const-nil))
+                          items))))
+
 (defun ir-fold-array-shapes (fn)
-  (loop for bb across (ir-func-blocks fn) do
+  (loop with counts = nil for bb across (ir-func-blocks fn) do
     (loop for insn across (ir-block-insns bb)
           for op = (ir-insn-op insn)
           for query = (if (eq op :length-generic) 'length
@@ -1119,6 +1131,12 @@
           when (and (eq op :call-sym) (ir-insn-dst insn))
             do (let ((type (constructor-array-type fn insn)))
                  (when type (setf (ir-val-type (ir-insn-dst insn)) type)))
+          when (eq op :alloc-list-vector) do
+            (let ((items (private-list-elements (first (ir-insn-args insn)) (ir-insn-aux insn)
+                                                (or counts (setf counts (ir-use-counts fn))))))
+              (when items
+                (setf (ir-insn-op insn) :alloc-vector-elements (ir-insn-args insn) items
+                      (ir-insn-aux insn) nil (ir-val-type (ir-insn-dst insn)) :simple-vector)))
           when (and (eq op :alloc-small-array) (eq (third (ir-insn-aux insn)) :scalar))
             do (fold-read-only-scalar fn insn)
           when (member query '(length array-rank array-total-size array-dimension)) do
@@ -1435,7 +1453,7 @@
                            ((and (eq sym 'cl:-) (= (length cargs) 1)
                                  (member (ir-val-type (first cargs)) '(:double-float :single-float)))
                             (setf new-ty (ir-val-type (first cargs))))
-                           ((and (eq sym 'cl:-) (= (length cargs) 1)
+                           ((and (member sym '(cl:- cl-user::%negate)) (= (length cargs) 1)
                                  (eq (ir-val-type (first cargs)) :fixnum)
                                  (ir-val-lo (first cargs)) (ir-val-hi (first cargs)))
                             (setf new-ty :integer new-lo (- (ir-val-hi (first cargs)))
@@ -2015,6 +2033,16 @@
                   changed t)))))
     changed))
 
+(defun known-float-definition-p (def)
+  (and def
+       (member (ir-insn-op def)
+               '(:const-pool :const-tagged :bounded-math :sqrt-generic
+                 :mul-generic :add-generic :sub-generic :div-generic :box-f64 :box-f32
+                 :df-add :df-sub :df-mul :df-div :df-neg :df-sqrt :df-abs
+                 :fixnum->dfloat :fixnum->sfloat :complex-part :call-sym))
+       (or (not (eq (ir-insn-op def) :call-sym))
+           (member (ir-insn-aux def) '(cl:realpart cl:sin cl:cos cl:scale-float cl:decode-float)))))
+
 (defun ir-fold-float-type-tests (fn)
   ;; Restrict the proof to operations whose result representation is known at the definition.
   (let ((changed nil))
@@ -2025,12 +2053,13 @@
              (def (and v (ir-val-def v)))
              (ty (and v (ir-val-type v))))
         (when (and def (member ty '(:single-float :double-float))
-                   (member (ir-insn-op def) '(:const-pool :const-tagged :bounded-math :sqrt-generic
-                            :mul-generic :add-generic :sub-generic :div-generic :box-f64 :box-f32
-                            :df-add :df-sub :df-mul :df-div :df-neg :df-sqrt :df-abs
-                            :fixnum->dfloat :fixnum->sfloat :complex-part :call-sym))
-                   (or (not (eq (ir-insn-op def) :call-sym))
-                       (member (ir-insn-aux def) '(cl:realpart cl:sin cl:cos cl:scale-float cl:decode-float)))
+                   (or (known-float-definition-p def)
+                       (and (eq (ir-insn-op def) :phi)
+                            (every (lambda (edge)
+                                     (let ((input (cdr edge)))
+                                       (and (eq (ir-val-type input) ty)
+                                            (known-float-definition-p (ir-val-def input)))))
+                                   (ir-insn-aux def))))
                    (member (ir-insn-op test) '(:fixnump :other-widetag-p)))
           (let ((yes (and (eq ty :double-float) (eq (ir-insn-op test) :other-widetag-p)
                           (eql (ir-insn-aux test) 4))))
@@ -2649,7 +2678,7 @@
                       (:call-sym
                        (case (ir-insn-aux insn)
                          ((cl:- cl:integer-length cl:coerce cl:min cl:max cl:signum cl:sbit cl:eql cl:length cl:float cl:sin cl:cos cl:atan cl:ash
-                           cl:logand cl:logior cl:logxor cl:lognot cl:logcount cl:abs cl:rem cl:mod cl:complex col::%aset2 cl:bit col::%make-matrix col::%make-i64-init col::%make-numeric-vector cl:realpart)
+                           cl:logand cl:logior cl:logxor cl:lognot cl:logcount cl:abs cl:rem cl:mod cl:complex col::%aset2 cl:bit col::%make-matrix col::%make-i64-init col::%make-numeric-vector cl:realpart cl-user::%negate)
                           t)
                          (otherwise nil)))
                       (otherwise nil)))
@@ -3367,7 +3396,7 @@
                                  (raw (ir-new-val fn :rep (if single :f32 :f64) :type type)))
                             (push-i :fextremum raw (mapcar (if single #'ensure-f32 #'ensure-f64) cargs) sym)
                             (push-i (if single :box-f32 :box-f64) dst (list raw) nil)))
-                         ((and (eq sym 'cl:-) (= (length cargs) 1)
+                         ((and (member sym '(cl:- cl-user::%negate)) (= (length cargs) 1)
                                (eq (ir-val-type (first cargs)) :fixnum)
                                (ir-val-lo (first cargs)) (> (ir-val-lo (first cargs)) +col-fixnum-min+))
                           (let ((raw (ir-new-val fn :rep :i64 :type :fixnum)))
@@ -3644,7 +3673,7 @@
                        (case (cond ((eq aux :bounded-u32) :vec-u32)
                                    ((and def (eq (ir-insn-op def) :alloc-sized-f64))
                                     :allocated-f64)
-                                   ((and def (eq (ir-insn-op def) :alloc-list-vector))
+                                   ((and def (member (ir-insn-op def) '(:alloc-list-vector :alloc-vector-elements)))
                                     :allocated-list-vector)
                                    (view :bounded-view)
                                    (t at))
@@ -3661,7 +3690,7 @@
                                              (ensure-i64 idx)
                                              (checked-index idx (word-constant len) len)))))
                          (:allocated-list-vector
-                          (let ((len (ir-insn-aux def)))
+                          (let ((len (or (ir-insn-aux def) (length (ir-insn-args def)))))
                             (push-i :svref-raw dst (list arr (checked-index idx (word-constant len) len)) nil)))
                          (:vector
                           (if (and (ir-val-def arr) (eq (ir-insn-op (ir-val-def arr)) :call-sym)
@@ -4255,7 +4284,9 @@
               ;; Constant fold unboxed i64 ops & strength reduction
               ((:iadd :isub :imul :iand :ior :ixor)
                (let ((a (first args)) (b (second args)))
-                 (when (and (eq op :imul) (ir-val-const-p a)) (rotatef a b))
+                 (when (and (eq op :imul) (ir-val-const-p a) (not (ir-val-const-p b)))
+                   (rotatef a b)
+                   (setf (ir-insn-args insn) (list a b)))
                  (cond
                    ((and (ir-val-const-p a) (ir-val-const-p b)
                          (integerp (ir-val-const-val a)) (integerp (ir-val-const-val b)))
@@ -4992,7 +5023,7 @@
                              :div-generic :sqrt-generic :float-df-generic :rem-generic
                              :alloc-sized-sv :alloc-small-string :alloc-vec :alloc-instance :alloc-symbol :alloc-ratio
                              :alloc-complex :alloc-func :rest-list :key-lookup :values
-                             :progv-bind :unwind-push :cons :box-f64 :cell-make :make-closure :call-c-divmod)
+                             :progv-bind :unwind-push :cons :box-f64 :cell-make :make-closure :call-c-divmod :alloc-vector-elements)
                             (setf local-cp nil))))
                        (when mem-alist
                          (case op

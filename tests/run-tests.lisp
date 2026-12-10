@@ -8728,6 +8728,45 @@ ab!" out :start 1 :end 6)
     (check= prefix (subseq bits 0 71))
     (check= suffix (subseq bits 204))))
 
+(deftest compiled-numeric-negation-and-joins
+  (let ((neg (compile nil '(lambda (x) (declare (type fixnum x)) (- x))))
+        (power (compile nil '(lambda (x k) (expt x (- (1+ (logand k 7)))))))
+        (join (compile nil '(lambda (n x) (declare (double-float x))
+                              (let ((sum -0d0))
+                                (dotimes (i n) (incf sum x))
+                                (values (typep sum 'double-float) (float-sign sum) (round sum)))))))
+    (check= (funcall neg most-negative-fixnum) (1+ most-positive-fixnum))
+    (dolist (base '(-2d0 0.5d0 2d0))
+      (dotimes (k 8) (check= (funcall power base k) (/ 1d0 (expt base (1+ k))))))
+    (check= (multiple-value-list (funcall join 0 1d0)) '(t -1d0 0))
+    (check= (multiple-value-list (funcall join 3 0.5d0)) '(t 1d0 2))))
+
+(deftest vector-construction-from-conses
+  (let* ((from-list (compile nil '(lambda (l) (make-array 3 :initial-contents l))))
+         (make (compile nil '(lambda (x) (make-array 3 :initial-contents (list x x x)))))
+         (x (list 'first)) (a (funcall make x)) (b (funcall make x)) (l (list 0 1 2)))
+    (check (not (eq a b)))
+    (check (eq (aref b 1) x))
+    (setf (aref a 0) 'other)
+    (check (eq (aref b 0) x))
+    (setf (second l) x)
+    (let ((v (funcall from-list l)))
+      (setf (second l) 'other)
+      (check (eq x (aref v 1))))
+    (check-signals error (funcall from-list '(1 2)))
+    (check-signals error (funcall from-list '(1 2 3 4)))))
+
+(deftest bounded-loop-trip-counts
+  (dolist (n '(0 1 3 4 7 8 11 12 15 16 17 128))
+    (let* ((code (compile nil `(lambda (a)
+                                 (declare (type (simple-array (signed-byte 16) (128)) a))
+                                 (let ((s 0))
+                                   (declare (type (signed-byte 48) s))
+                                   (dotimes (i ,n s) (incf s (* (aref a i) (aref a i))))))))
+           (v (make-array 128 :element-type '(signed-byte 16)
+                             :initial-contents (loop for i below 128 collect (- i 23)))))
+      (check= (funcall code v) (loop for i below n sum (expt (- i 23) 2))))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

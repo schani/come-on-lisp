@@ -5796,6 +5796,18 @@ must materialize (x0=val, x6=1) before branching."
                (emit-blr buf +reg-tmp1+)
                (store-gp-dst ctx dst 0)))))
 
+      (:alloc-vector-elements
+       (let ((rd (dst-gp-reg dst +reg-tmp0+)) (n (length args)))
+         (emit-inline-alloc ctx (* 8 (1+ n)) (fn-live-tagged-mask fn insn)
+           (lambda (ptr)
+             (emit-mov-imm buf +reg-tmp0+ (make-hdr +wt-simple-vector+ n))
+             (emit-str-imm buf +reg-tmp0+ ptr 0)
+             (loop for (a b) on args by #'cddr for offset from 8 by 16
+                   for r = (val-gp-reg ctx a 14) do
+                     (if b (emit-stp buf r (val-gp-reg ctx b 15) ptr offset)
+                         (emit-str-imm buf r ptr offset)))
+             (emit-add-imm buf rd ptr +tag-other+)))
+         (store-gp-dst ctx dst rd)))
       (:alloc-list-vector
        (let ((source (first args))
              (rd (dst-gp-reg dst +reg-tmp0+))
@@ -6675,7 +6687,13 @@ must materialize (x0=val, x6=1) before branching."
              (emit-mov-imm buf +reg-nargs+ 1))))
        (let ((test (cdr (assoc bb (cg-ctx-loop-tests ctx)))))
          (cond (test
-                (let ((next (cg-ctx-next-bb ctx)) (exit (cdr test)))
+                (let ((next (cg-ctx-next-bb ctx)) (exit (second test)) (blocks (third test)))
+                  (when blocks
+                    (dotimes (lane 3)
+                      (dolist (block blocks)
+                        (loop for i across (ir-block-insns block) unless (eq (ir-insn-op i) :br)
+                              do (emit-insn ctx block i)))
+                      (emit-phi-moves-for-edge ctx bb aux)))
                   (setf (cg-ctx-next-bb ctx) exit)
                   (emit-insn ctx aux (car test))
                   (setf (cg-ctx-next-bb ctx) next)
@@ -7352,6 +7370,37 @@ must materialize (x0=val, x6=1) before branching."
                    (:> (if (> a b) yes no)) (:<= (if (<= a b) yes no))
                    (:= (if (= a b) yes no)) (:/= (if (/= a b) yes no))))))))
 
+(defun fixed-count-unroll-body (ctx header entry latch term body)
+  (let* ((i (first (ir-insn-args term))) (limit (second (ir-insn-args term)))
+         (phi (ir-val-def i))
+         (edges (and phi (eq (ir-insn-op phi) :phi) (eq (ir-insn-block phi) header) (ir-insn-aux phi)))
+         (start (cdr (assoc entry edges))) (update (cdr (assoc latch edges)))
+         (step (and update (ir-val-def update))))
+    (when (and (null (cg-ctx-mv-edge-mat ctx)) (eq (ir-val-rep i) :i64)
+               (member (first (ir-insn-aux term)) '(:< :>=))
+               (eq body (if (eq (first (ir-insn-aux term)) :<)
+                            (second (ir-insn-aux term)) (third (ir-insn-aux term))))
+               start (ir-val-const-p start) (ir-val-const-p limit)
+               (typep (ir-val-const-val start) '(signed-byte 62))
+               (typep (ir-val-const-val limit) '(signed-byte 62))
+               (let ((n (- (ir-val-const-val limit) (ir-val-const-val start))))
+                 (and (>= n 4) (zerop (mod n 4))))
+               step (eq (ir-insn-op step) :iadd) (eq i (first (ir-insn-args step)))
+               (ir-val-const-p (second (ir-insn-args step)))
+               (eql 1 (ir-val-const-val (second (ir-insn-args step)))))
+      (loop with blocks = nil with budget = 16
+            for bb = body then (ir-insn-aux end) for end = (ir-block-last bb) do
+              (unless (and (= (length (ir-block-preds bb)) 1) (eq (ir-insn-op end) :br)
+                           (not (minusp (decf budget (length (ir-block-insns bb)))))
+                           (every (lambda (insn)
+                                    (member (ir-insn-op insn)
+                                            '(:br :iadd :isub :imul :imadd :const-i64 :iand :ior :ixor
+                                              :aref-subword :aref-f64-raw :aref-i64-raw :fadd :fsub :fmul)))
+                                  (ir-block-insns bb)))
+                (return nil))
+              (push bb blocks)
+              (when (eq bb latch) (return (nreverse blocks)))))))
+
 (defun emit-counted-loop-chunk (ctx header term)
   ;; Four straight-line iterations share a bound check and a safepoint.
   ;; Keep the original loop for the final zero to three iterations.
@@ -7462,7 +7511,8 @@ must materialize (x0=val, x6=1) before branching."
                            (or (eq i term) (eq (ir-insn-op i) :phi)
                                (and (eq (ir-insn-op i) :const-i64)
                                     (null (ir-val-loc (ir-insn-dst i)))))))
-                (push (cons latch (cons term exit)) (cg-ctx-loop-tests ctx))
+                (push (list latch term exit (fixed-count-unroll-body ctx bb previous latch term body))
+                      (cg-ctx-loop-tests ctx))
                 (setf entry-edge (loop-entry-successor term bb previous)))))
           (when (and (ir-block-safepoint-p bb)
                      (some (lambda (block)

@@ -71,7 +71,7 @@
       :df-sqrt :df-abs :df-neg
       :alloc-small-string :alloc-instance :alloc-symbol :alloc-ratio :alloc-complex :alloc-func :short-list-vector
       :alloc-wide-string-for-overwrite
-      :rest-list :call-c-f64 :alloc-small-array :alloc-list-vector :alloc-narrow-integer :f64-round-integer :box-known-high)
+      :rest-list :call-c-f64 :alloc-small-array :alloc-list-vector :alloc-narrow-integer :f64-round-integer :box-known-high :alloc-vector-elements)
      t)
     (:alloc-sized-sv (inline-simple-vector-length args))
     ((:add-generic :sub-generic)
