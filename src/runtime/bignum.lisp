@@ -2218,6 +2218,16 @@
       (incf i 1))
     1))
 
+(defsysfun bn-gcd-drop-zero-limbs (mag other-low)
+  (let* ((p (u64 mag 0)) (n (u64 mag 8))
+         (mask (- (logand other-low (- 0 other-low)) 1)))
+    ;; Dropping a zero limb must preserve the other operand's power of two.
+    (while (and (= (u64 p 0) 0) (= (logand (u64 p 8) mask) 0))
+      (incf p 8)
+      (decf n 1))
+    (set-u64 mag 0 p)
+    (set-u64 mag 8 n)))
+
 (defsysfun rt-bignum-gcd (th av bv)
   (stack-buf ma 32
     (stack-buf mb 32
@@ -2269,6 +2279,8 @@
                   (set-u64 b 0 (+ y skip))
                   (set-u64 a 8 (- na (lsr skip 3)))
                   (set-u64 b 8 (- nb (lsr skip 3)))
+                  (when (= (u64 p skip) 0) (call bn-gcd-drop-zero-limbs a (u64 q skip)))
+                  (when (= (u64 q skip) 0) (call bn-gcd-drop-zero-limbs b (u64 p skip)))
                   (stack-buf small-quotient 16
                     (while 1
                       (let ((ap (u64 a 0))
