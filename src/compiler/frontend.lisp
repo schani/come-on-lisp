@@ -5371,7 +5371,17 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                 (multiple-value-bind (decls doc body-forms)
                     (split-declarations-and-body body)
                   (declare (ignore doc))
-                  (multiple-value-bind (v0 cur-bb) (compile-form val-form env nil)
+                  (multiple-value-bind (v0 cur-bb)
+                      (if (and *jit-runtime-mode* (= (length vars) 2) (consp val-form)
+                               (eq (car val-form) 'cl:floor) (= (length val-form) 3)
+                               (typep (third val-form) '(integer 2 #x3fffffffffffffff))
+                               (standard-call-name '(function cl:floor) env))
+                          ;; Preserve the pair for range specialization after loop SSA construction.
+                          (multiple-value-bind (vs bb) (compile-args-list (cdr val-form) env)
+                            (let ((sym (emit-const-literal fn bb 'cl:floor)))
+                              (values (ir-emit fn bb :call-sym :args (cons sym vs) :aux 'cl:floor
+                                               :type :integer) bb)))
+                          (compile-form val-form env nil))
                     (let ((vals (list v0))
                           (single (single-valued-numeric-result-p v0)))
                       (loop for i from 1 below (length vars) do

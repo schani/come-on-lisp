@@ -4185,6 +4185,28 @@
         (check= (- n q) (/ (- x y) d))
         (check= (- q n) (/ (- y x) d))))))
 
+(deftest floor-constant-multiple-values
+  (flet ((split (n) (multiple-value-list (floor n 23))))
+    (dolist (n (list most-negative-fixnum most-positive-fixnum -46 -45 -1 0 1 22 23
+                     (1- (ash 1 30)) (ash 1 30) (1+ (ash 1 30)) 3/7))
+      (let ((q (truncate n 23)))
+        (when (minusp (- n (* 23 q))) (decf q))
+        (check= (split n) (list q (- n (* q 23)))))))
+  (flet ((bounded (x)
+           (let ((n (logand x #xffffff)))
+             (declare (type (unsigned-byte 24) n))
+             (multiple-value-bind (q r) (floor n 23) (list q r)))))
+    (dolist (x '(-1 0 22 23 24 46 16777214))
+      (let ((n (logand x #xffffff)))
+        (check= (bounded x) (list (truncate n 23) (rem n 23))))))
+  (dolist (start '(918321 -84741 -1/3 100.5d0))
+    (let ((n start) (ref start))
+      (dotimes (i 9)
+        (multiple-value-bind (q r) (floor n 7)
+          (check= r (- ref (* 7 q)))
+          (setq n q ref (floor ref 7)))
+        (check= n ref)))))
+
 (deftest exact-integer-round-and-mod
   (dolist (bits '(1 61 62 63 64 65 127 128 511))
     (dolist (step '(-1 0 1))
