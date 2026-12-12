@@ -785,7 +785,20 @@
           (%subst-tree new tree node (not (funcall f (funcall k node)))))
         (%subst-tree new tree node (not (funcall f node))))))
 
-(dolist (name '(subst-if subst-if-not))
+(defmacro %nsubst-tree (new tree node matches)
+  (let ((walk (gensym)))
+    `(labels ((,walk (,node)
+                (declare (optimize (speed 3)))
+                (cond
+                  (,matches ,new)
+                  ((consp ,node)
+                   (rplaca ,node (,walk (%car ,node)))
+                   (rplacd ,node (,walk (%cdr ,node)))
+                   ,node)
+                  (t ,node))))
+       (,walk ,tree))))
+
+(dolist (name '(subst-if subst-if-not nsubst-if nsubst-if-not))
   (setf (compiler-macro-function name)
         (lambda (form env)
           (declare (ignore env))
@@ -793,38 +806,37 @@
                  (lam (cond ((and (consp fn) (eq (car fn) 'lambda)) fn)
                             ((and (consp fn) (eq (car fn) 'function)
                                   (consp (cadr fn)) (eq (caadr fn) 'lambda))
-                             (cadr fn)))))
-            (if (and lam (= (length form) 4))
-                (let ((new (gensym)) (node (gensym)))
+                             (cadr fn))))
+                 (std (unless lam (%sequence-standard-function fn))))
+            (if (and (or lam std) (= (length form) 4))
+                (let* ((new (gensym)) (node (gensym))
+                       (op (if (member (car form) '(subst-if subst-if-not))
+                               '%subst-tree '%nsubst-tree))
+                       (call (if lam `(,lam ,node) `(,std ,node)))
+                       (neg (member (car form) '(subst-if-not nsubst-if-not))))
                   `(let ((,new ,(second form)))
-                     (%subst-tree ,new ,(fourth form) ,node
-                       ,(if (eq (car form) 'subst-if) `(,lam ,node) `(not (,lam ,node))))))
+                     (,op ,new ,(fourth form) ,node
+                       ,(if neg `(not ,call) call))))
                 form)))))
 
 (defun nsubst (new old tree &key key test test-not)
-  (labels ((rec (tr)
-             (cond
-               ((%satisfies-test old tr test test-not key) new)
-               ((consp tr)
-                (rplaca tr (rec (car tr)))
-                (rplacd tr (rec (cdr tr)))
-                tr)
-               (t tr))))
-    (rec tree)))
+  (if (or key test test-not)
+      (%nsubst-tree new tree node (%satisfies-test old node test test-not key))
+      (%nsubst-tree new tree node (eql old node))))
 
 (defun nsubst-if (new pred tree &key key)
-  (labels ((rec (tr)
-             (cond
-               ((funcall pred (if key (funcall key tr) tr)) new)
-               ((consp tr)
-                (rplaca tr (rec (car tr)))
-                (rplacd tr (rec (cdr tr)))
-                tr)
-               (t tr))))
-    (rec tree)))
+  (let ((f (%coerce-fn pred)))
+    (if key
+        (let ((k (%coerce-fn key)))
+          (%nsubst-tree new tree node (funcall (the function f) (funcall (the function k) node))))
+        (%nsubst-tree new tree node (funcall (the function f) node)))))
 
 (defun nsubst-if-not (new pred tree &key key)
-  (nsubst-if new (complement pred) tree :key key))
+  (let ((f (%coerce-fn pred)))
+    (if key
+        (let ((k (%coerce-fn key)))
+          (%nsubst-tree new tree node (not (funcall (the function f) (funcall (the function k) node)))))
+        (%nsubst-tree new tree node (not (funcall (the function f) node))))))
 
 (defun %alist-atoms-only-p (alist)
   (declare (optimize (speed 3) (safety 0)))
@@ -1347,67 +1359,169 @@
 ;;; ============================================================================
 
 (defun %mapcar1 (fn list)
+  (declare (optimize (speed 3) (safety 0)))
   (let ((f (if (functionp fn) fn (%coerce-fn fn))))
-    (if (null list)
-        nil
-        (let* ((head (cons (funcall f (car list)) nil))
-               (tail head)
-               (cur (cdr list)))
-          (tagbody
-           lp
-             (when (null cur) (return-from %mapcar1 head))
-             (let ((nc (cons (funcall f (car cur)) nil)))
-               (rplacd tail nc)
-               (setq tail nc)
-               (setq cur (cdr cur)))
-             (go lp))))))
+    (cond
+      ((null list) nil)
+      ((not (consp list)) (%type-error list 'list))
+      (t
+       (let* ((head (cons (funcall (the function f) (%car list)) nil))
+              (tail head)
+              (cur (%cdr list)))
+         (tagbody
+          lp
+            (when (null cur) (return-from %mapcar1 head))
+            (unless (consp cur) (%type-error cur 'list))
+            (let ((nc (cons (funcall (the function f) (%car cur)) nil)))
+              (rplacd tail nc)
+              (setq tail nc)
+              (setq cur (%cdr cur)))
+            (go lp)))))))
+
+(defun %mapcar1-complement (fn list)
+  (declare (optimize (speed 3) (safety 0)))
+  (let ((f (if (functionp fn) fn (%coerce-fn fn))))
+    (cond
+      ((null list) nil)
+      ((not (consp list)) (%type-error list 'list))
+      (t
+       (let* ((head (cons (not (funcall (the function f) (%car list))) nil))
+              (tail head)
+              (cur (%cdr list)))
+         (tagbody
+          lp
+            (when (null cur) (return-from %mapcar1-complement head))
+            (unless (consp cur) (%type-error cur 'list))
+            (let ((nc (cons (not (funcall (the function f) (%car cur))) nil)))
+              (rplacd tail nc)
+              (setq tail nc)
+              (setq cur (%cdr cur)))
+            (go lp)))))))
+
+(defun %mapcar2 (fn list1 list2)
+  (declare (optimize (speed 3) (safety 0)))
+  (let ((f (if (functionp fn) fn (%coerce-fn fn))))
+    (cond
+      ((or (null list1) (null list2)) nil)
+      (t
+       (unless (consp list1) (%type-error list1 'list))
+       (unless (consp list2) (%type-error list2 'list))
+       (let* ((head (cons (funcall (the function f) (%car list1) (%car list2)) nil))
+              (tail head)
+              (a (%cdr list1))
+              (b (%cdr list2)))
+         (tagbody
+          lp
+            (when (or (null a) (null b)) (return-from %mapcar2 head))
+            (unless (consp a) (%type-error a 'list))
+            (unless (consp b) (%type-error b 'list))
+            (let ((nc (cons (funcall (the function f) (%car a) (%car b)) nil)))
+              (rplacd tail nc)
+              (setq tail nc)
+              (setq a (%cdr a) b (%cdr b)))
+            (go lp)))))))
 
 (defun mapcar (fn list &rest more-lists)
-  (if (null more-lists)
-      (%mapcar1 fn list)
-      (let ((f (if (functionp fn) fn (%coerce-fn fn)))
-            (head (cons nil nil))
-            (lists (cons list more-lists)))
-          (let ((tail head))
-            (tagbody
-             lp2
-               (let ((args nil) (p lists) (next-ls nil))
-                 (tagbody
-                  al
-                    (when (null p) (go call))
-                    (when (null (car p)) (return-from mapcar (cdr head)))
-                    (push (car (car p)) args)
-                    (push (cdr (car p)) next-ls)
-                    (setq p (cdr p))
-                    (go al)
-                  call)
-                 (let ((nc (cons (apply f (nreverse args)) nil)))
-                   (rplacd tail nc)
-                   (setq tail nc)
-                   (setq lists (nreverse next-ls))))
-               (go lp2))))))
+  (cond
+    ((null more-lists) (%mapcar1 fn list))
+    ((null (cdr more-lists)) (%mapcar2 fn list (car more-lists)))
+    (t
+     (let ((f (if (functionp fn) fn (%coerce-fn fn)))
+           (head (cons nil nil))
+           (lists (cons list more-lists)))
+       (let ((tail head))
+         (tagbody
+          lp2
+            (let ((args nil) (p lists) (next-ls nil))
+              (tagbody
+               al
+                 (when (null p) (go call))
+                 (when (null (car p)) (return-from mapcar (cdr head)))
+                 (push (car (car p)) args)
+                 (push (cdr (car p)) next-ls)
+                 (setq p (cdr p))
+                 (go al)
+               call)
+              (let ((nc (cons (apply f (nreverse args)) nil)))
+                (rplacd tail nc)
+                (setq tail nc)
+                (setq lists (nreverse next-ls))))
+            (go lp2)))))))
+
+(setf (compiler-macro-function 'mapcar)
+      (lambda (form env)
+        (let ((fn (second form)))
+          (if (and (= (length form) 3)
+                   (consp fn) (eq (car fn) 'complement)
+                   (consp (cdr fn)) (null (cddr fn))
+                   (or (null env)
+                       (and (consp env) (eq (car env) :%col-env)
+                            (not (assoc 'complement (third env)))
+                            (not (member 'complement (second env))))))
+              (let* ((inner (second fn))
+                     (std (%sequence-standard-function inner)))
+                (if (and std
+                         (member std '(null not atom consp listp numberp integerp
+                                       floatp realp rationalp complexp characterp
+                                       symbolp keywordp stringp vectorp arrayp
+                                       functionp zerop plusp minusp evenp oddp
+                                       car cdr 1+ 1- abs identity))
+                         (or (null env)
+                             (and (consp env) (eq (car env) :%col-env)
+                                  (not (assoc std (third env)))
+                                  (not (member std (second env))))))
+                    (let ((lst (gensym)) (head (gensym)) (tail (gensym))
+                          (cur (gensym)) (nc (gensym)))
+                      `(locally (declare (optimize (speed 3) (safety 0)))
+                         (let ((,lst ,(third form)))
+                           (cond
+                             ((null ,lst) nil)
+                             ((not (consp ,lst)) (%type-error ,lst 'list))
+                             (t
+                              (let* ((,head (cons (not (,std (%car ,lst))) nil))
+                                     (,tail ,head)
+                                     (,cur (%cdr ,lst)))
+                                (tagbody
+                                 lp
+                                   (when (null ,cur) (go done))
+                                   (unless (consp ,cur) (%type-error ,cur 'list))
+                                   (let ((,nc (cons (not (,std (%car ,cur))) nil)))
+                                     (rplacd ,tail ,nc)
+                                     (setq ,tail ,nc ,cur (%cdr ,cur)))
+                                   (go lp)
+                                 done)
+                                ,head))))))
+                    `(%mapcar1-complement ,inner ,(third form))))
+              form))))
 
 (defun mapc (fn list &rest more-lists)
-  (let ((f (%coerce-fn fn)))
-    (if (null more-lists)
-        (dolist (x list list)
-          (funcall f x))
-        (let ((lists (cons list more-lists)))
-          (tagbody
-           lp
-             (let ((args nil) (p lists) (next-ls nil))
-               (tagbody
-                al
-                  (when (null p) (go call))
-                  (when (null (car p)) (return-from mapc list))
-                  (push (car (car p)) args)
-                  (push (cdr (car p)) next-ls)
-                  (setq p (cdr p))
-                  (go al)
-                call)
-               (apply f (nreverse args))
-               (setq lists (nreverse next-ls)))
-             (go lp))))))
+  (let ((f (if (functionp fn) fn (%coerce-fn fn))))
+    (cond
+      ((null more-lists)
+       (dolist (x list list)
+         (funcall (the function f) x)))
+      ((null (cdr more-lists))
+       (do ((a list (cdr a))
+            (b (car more-lists) (cdr b)))
+           ((or (null a) (null b)) list)
+         (funcall (the function f) (car a) (car b))))
+      (t
+       (let ((lists (cons list more-lists)))
+         (tagbody
+          lp
+            (let ((args nil) (p lists) (next-ls nil))
+              (tagbody
+               al
+                 (when (null p) (go call))
+                 (when (null (car p)) (return-from mapc list))
+                 (push (car (car p)) args)
+                 (push (cdr (car p)) next-ls)
+                 (setq p (cdr p))
+                 (go al)
+               call)
+              (apply f (nreverse args))
+              (setq lists (nreverse next-ls)))
+            (go lp)))))))
 
 (defun maplist (fn list &rest more-lists)
   (locally (declare (optimize (speed 3) (safety 0)))
