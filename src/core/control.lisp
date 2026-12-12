@@ -172,14 +172,138 @@
                      ((eq item '&optional) (setq mode :opt))
                      ((or (eq item '&rest) (eq item '&body)) (setq mode :rest))
                      ((eq item '&key)
-                      (setq mode :key)
-                      (setq bindings
-                            (append bindings
-                                    (list (list (gensym "KEYS-")
-                                                `(%check-keyword-arguments
-                                                  ,tail-var ',(%destructuring-keywords (cdr cur))
-                                                  'destructuring-bind
-                                                  ,(not (null (member '&allow-other-keys (cdr cur))))))))))
+                      (setq cur (cdr cur))
+                      (let ((key-specs nil)
+                            (aok-p nil))
+                        (tagbody
+                         klp
+                           (when (not (consp cur)) (go kdn))
+                           (let ((kitem (car cur)))
+                             (cond
+                               ((eq kitem '&allow-other-keys)
+                                (setq aok-p t)
+                                (setq cur (cdr cur))
+                                (go kdn))
+                               ((eq kitem '&aux)
+                                (go kdn))
+                               (t
+                                (let* ((spec (if (consp kitem) (car kitem) kitem))
+                                       (init (if (consp kitem) (car (cdr kitem)) nil))
+                                       (supp (if (and (consp kitem) (cdr (cdr kitem))) (car (cdr (cdr kitem))) nil))
+                                       (var (if (consp spec) (car (cdr spec)) spec))
+                                       (kw (if (consp spec)
+                                               (car spec)
+                                               (intern (symbol-name var) "KEYWORD")))
+                                       (raw-v (gensym "KV-"))
+                                       (found-v (gensym "KF-")))
+                                  (push (list kw var init supp raw-v found-v) key-specs))
+                                (setq cur (cdr cur))
+                                (go klp))))
+                         kdn)
+                        (setq key-specs (nreverse key-specs))
+                        (let* ((aok-v (unless aok-p (gensym "KAOK-")))
+                               (saw-aok-v (unless aok-p (gensym "KSAOK-")))
+                               (unk-v (unless aok-p (gensym "KUNK-")))
+                               (unk-p-v (unless aok-p (gensym "KUNKP-")))
+                               (p-v (gensym "KP-"))
+                               (r-v (gensym "KR-"))
+                               (k-v (gensym "KK-"))
+                               (lp-lbl (gensym "KLP-"))
+                               (dn-lbl (gensym "KDN-"))
+                               (kw-groups nil)
+                               (has-aok-param nil))
+                          ;; Emit storage bindings for each key's raw value & found flag
+                          (dolist (ks key-specs)
+                            (let* ((kw (car ks))
+                                   (t1 (cdr (cdr (cdr (cdr ks)))))
+                                   (raw-v (car t1))
+                                   (found-v (car (cdr t1))))
+                              (when (eq kw :allow-other-keys)
+                                (setq has-aok-param t))
+                              (setq bindings (append bindings (list (list raw-v nil) (list found-v nil))))
+                              (let ((grp nil)
+                                    (gp kw-groups))
+                                (tagbody
+                                 glp
+                                   (when (null gp) (go gdn))
+                                   (when (eq (car (car gp)) kw)
+                                     (setq grp (car gp))
+                                     (go gdn))
+                                   (setq gp (cdr gp))
+                                   (go glp)
+                                 gdn)
+                                (if grp
+                                    (rplacd grp (append (cdr grp) (list (cons raw-v found-v))))
+                                    (setq kw-groups (append kw-groups (list (list kw (cons raw-v found-v)))))))))
+                          (unless aok-p
+                            (setq bindings
+                                  (append bindings
+                                          (list (list aok-v nil)
+                                                (list saw-aok-v nil)
+                                                (list unk-v nil)
+                                                (list unk-p-v nil)))))
+                          ;; Emit single-pass plist validation & keyword capture loop
+                          (let ((key-clauses nil))
+                            (dolist (grp kw-groups)
+                              (let ((kw (car grp))
+                                    (pairs (cdr grp))
+                                    (actions nil))
+                                (dolist (pr pairs)
+                                  (push `(unless ,(cdr pr)
+                                           (setq ,(car pr) (car (the cons ,r-v)) ,(cdr pr) t))
+                                        actions))
+                                (when (and (not aok-p) (eq kw :allow-other-keys))
+                                  (push `(unless ,saw-aok-v
+                                           (setq ,saw-aok-v t ,aok-v (car (the cons ,r-v))))
+                                        actions))
+                                (push `((eq ,k-v ',kw) ,@(nreverse actions)) key-clauses)))
+                            (setq key-clauses (nreverse key-clauses))
+                            (setq bindings
+                                  (append bindings
+                                          (list (list (gensym "KSCAN-")
+                                                      `(let ((,p-v ,tail-var))
+                                                         (tagbody
+                                                          ,lp-lbl
+                                                            (when (null ,p-v) (go ,dn-lbl))
+                                                            (unless (consp ,p-v) (%key-odd-error 'destructuring-bind))
+                                                            (let ((,r-v (cdr (the cons ,p-v))))
+                                                              (unless (consp ,r-v) (%key-odd-error 'destructuring-bind))
+                                                              (let ((,k-v (car (the cons ,p-v))))
+                                                                (cond
+                                                                  ,@key-clauses
+                                                                  ,@(unless aok-p
+                                                                      (append
+                                                                       (unless has-aok-param
+                                                                         `(((eq ,k-v :allow-other-keys)
+                                                                            (unless ,saw-aok-v
+                                                                              (setq ,saw-aok-v t ,aok-v (car (the cons ,r-v)))))))
+                                                                       `((t (unless ,unk-p-v
+                                                                              (setq ,unk-v ,k-v ,unk-p-v t))))))))
+                                                              (setq ,p-v (cdr (the cons ,r-v))))
+                                                            (go ,lp-lbl)
+                                                          ,dn-lbl)
+                                                         ,@(unless aok-p
+                                                             `((when (and ,unk-p-v (not ,aok-v))
+                                                                 (%key-unknown-error 'destructuring-bind ,unk-v))))))))))
+                          ;; Bind user keyword variables & supplied-p flags in declaration order
+                          (dolist (ks key-specs)
+                            (let* ((k1 (cdr ks))
+                                   (var (car k1))
+                                   (k2 (cdr k1))
+                                   (init (car k2))
+                                   (k3 (cdr k2))
+                                   (supp (car k3))
+                                   (k4 (cdr k3))
+                                   (raw-v (car k4))
+                                   (found-v (car (cdr k4))))
+                              (if (and (null init) (null supp))
+                                  (setq bindings (append bindings (%destructure-bindings var raw-v)))
+                                  (progn
+                                    (setq bindings (append bindings (%destructure-bindings var `(if ,found-v ,raw-v ,init))))
+                                    (when supp
+                                      (setq bindings (append bindings (list (list supp found-v))))))))))
+                        (setq mode :after-key)
+                        (go lp)))
                      ((eq item '&allow-other-keys) (setq mode :aok))
                      ((eq item '&aux)
                       (when (member mode '(:req :opt))
@@ -188,10 +312,10 @@
                    (setq cur (cdr cur))
                    (go lp))
                   ((eq mode :req)
-                   (let ((elt-expr `(%destructuring-car ,tail-var)))
+                   (let ((elt-expr `(if (consp ,tail-var) (car (the cons ,tail-var)) (%destructuring-car ,tail-var))))
                      (setq bindings (append bindings (%destructure-bindings item elt-expr))))
                    (let ((nt (gensym "DST-")))
-                     (setq bindings (append bindings (list (list nt `(cdr ,tail-var)))))
+                     (setq bindings (append bindings (list (list nt `(cdr (the cons ,tail-var))))))
                      (setq tail-var nt))
                    (setq cur (cdr cur))
                    (go lp))
