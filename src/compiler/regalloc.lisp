@@ -1534,9 +1534,11 @@
                                  (when (or (gethash (car pair) body) (eq (car pair) pre))
                                    (let ((nv (gethash (cdr pair) repl-ht)))
                                      (when nv (setf (cdr pair) nv)))))
-                               (loop for cell on (ir-insn-args insn) do
-                                 (let ((nv (gethash (car cell) repl-ht)))
-                                   (when nv (setf (car cell) nv)))))))
+                               (let ((args (ir-insn-args insn)))
+                                 (when (some (lambda (a) (gethash a repl-ht)) args)
+                                   (setf (ir-insn-args insn)
+                                         (mapcar (lambda (a) (or (gethash a repl-ht) a))
+                                                 args)))))))
                        body)))))))
           (when modified
             (ir-compute-rpo fn))))))))

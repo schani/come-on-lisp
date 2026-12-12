@@ -2940,22 +2940,30 @@
 
 (defun %reader-site-miss (table fn obj shared)
   (let* ((lay (%inst-layout obj))
-         (idx (%fixnum-ash (%fixnum-logand (%obj-bits lay) 63) 1))
+         (len (%hdr-data table))
          (cell (cons nil nil))
          (res (%call-site-miss cell fn '(:layout) :reader (list obj) shared)))
     (when (car cell)
-      (%svset table (%fixnum-logior idx 1) (%svref table idx))
-      (%svset table idx (car cell)))
+      (cond ((= len 128)
+             (let ((idx (%fixnum-logand (%obj-bits lay) 126)))
+               (%svset table (%fixnum-logior idx 1) (%svref table idx))
+               (%svset table idx (car cell))))
+            ((= len 64)
+             (%svset table (%fixnum-logand (%obj-bits lay) 63) (car cell)))))
     res))
 
 (defun %writer-site-miss (table fn val obj shared)
   (let* ((lay (%inst-layout obj))
-         (idx (%fixnum-ash (%fixnum-logand (%obj-bits lay) 63) 1))
+         (len (%hdr-data table))
          (cell (cons nil nil))
          (res (%call-site-miss cell fn '(:ignored :layout) :writer (list val obj) shared)))
     (when (car cell)
-      (%svset table (%fixnum-logior idx 1) (%svref table idx))
-      (%svset table idx (car cell)))
+      (cond ((= len 128)
+             (let ((idx (%fixnum-logand (%obj-bits lay) 126)))
+               (%svset table (%fixnum-logior idx 1) (%svref table idx))
+               (%svset table idx (car cell))))
+            ((= len 64)
+             (%svset table (%fixnum-logand (%obj-bits lay) 63) (car cell)))))
     res))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
@@ -3100,21 +3108,30 @@
 (defun %layout-tuple-miss2 (site fn a b)
   (let* ((l0 (%inst-layout a))
          (l1 (%inst-layout b))
-         (index (%fixnum-ash (%fixnum-logand (%fixnum-logxor (%fixnum-ash (%obj-bits l0) -2) (%obj-bits l1)) 63) 1))
+         (len (%hdr-data site))
          (entry (%layout-tuple-entry fn (list a b))))
     (when entry
-      (%svset site (%fixnum-logior index 1) (%svref site index))
-      (%svset site index entry))
+      (cond ((= len 128)
+             (let ((index (%fixnum-logand (%fixnum-logxor (%fixnum-ash (%obj-bits l0) -3) (%obj-bits l1)) 126)))
+               (%svset site (%fixnum-logior index 1) (%svref site index))
+               (%svset site index entry)))
+            ((= len 64)
+             (let ((index (%fixnum-logand (%fixnum-logxor (%fixnum-ash (%obj-bits l0) -2) (%obj-bits l1)) 63)))
+               (%svset site index entry)))))
     (if entry
         (let ((payload (%svref entry 2)))
           (if (consp payload) (car payload) (funcall (the function payload) a b)))
         (funcall fn a b))))
 
 (defun %layout-tuple-miss (site index fn &rest args)
-  (let ((entry (%layout-tuple-entry fn args)))
+  (let ((entry (%layout-tuple-entry fn args))
+        (len (%hdr-data site)))
     (when entry
-      (%svset site (%fixnum-logior index 1) (%svref site index))
-      (%svset site index entry))
+      (cond ((and (= len 128) (>= index 0) (< (%fixnum-logior index 1) 128))
+             (%svset site (%fixnum-logior index 1) (%svref site index))
+             (%svset site index entry))
+            ((and (>= index 0) (< index len))
+             (%svset site index entry))))
     (if entry
         (let ((payload (%svref entry 2)))
           (if (consp payload) (car payload) (apply (the function payload) args)))
@@ -3122,33 +3139,36 @@
 
 (defun %expand-layout-tuple-site (name forms)
   (let* ((args (loop for f in forms collect (gensym))) (fn (gensym)) (site (gensym))
-         (layouts (loop for a in args collect (gensym))) (index (gensym)) (entry (gensym)) (payload (gensym))
+         (layouts (loop for a in args collect (gensym))) (index (gensym))
+         (entry (gensym)) (payload (gensym)) (gen (gensym)) (exit (gensym))
          (hash-expr
            (reduce (lambda (h l)
-                     `(%fixnum-logxor (%fixnum-ash ,h -2) (%obj-bits ,l)))
+                     `(%fixnum-logxor (%fixnum-ash ,h -3) (%obj-bits ,l)))
                    (cdr layouts)
                    :initial-value `(%obj-bits ,(car layouts))))
          (match-cond
-           `(and ,entry (eq (%svref ,entry 0) *clos-dispatch-generation*)
-                 (eq (%svref ,entry 1) ,fn)
-                 ,@(loop for l in layouts for i from 3 collect `(eq ,l (%svref ,entry ,i)))))
+           `(and ,@(loop for l in layouts for i from 3 collect `(eq ,l (%svref ,entry ,i)))
+                 (eq (%svref ,entry 0) ,gen)
+                 (eq (%svref ,entry 1) ,fn)))
          (hit-body
            `(let ((,payload (%svref ,entry 2)))
               (if (functionp ,payload) (funcall (the function ,payload) ,@args) (car ,payload)))))
     `(let* (,@(mapcar #'list args forms) (,fn (function ,name)))
        (if (and ,@(loop for a in args collect `(%instancep ,a)))
            (let* (,@(loop for l in layouts for a in args collect `(,l (%inst-layout ,a)))
-                  (,site (load-time-value (make-array 128 :initial-element nil)))
-                  (,index (%fixnum-ash (%fixnum-logand ,hash-expr 63) 1))
+                  (,gen *clos-dispatch-generation*)
+                  (,site (load-time-value (make-array 128 :initial-element (make-array ,(+ 3 (length args)) :initial-element nil))))
+                  (,index (%fixnum-logand ,hash-expr 126))
                   (,entry (%svref ,site ,index)))
-             (if ,match-cond
-                 ,hit-body
-                 (let ((,entry (%svref ,site (%fixnum-logior ,index 1))))
-                   (if ,match-cond
-                       ,hit-body
-                       ,(if (= (length args) 2)
-                            `(%layout-tuple-miss2 ,site ,fn ,@args)
-                            `(%layout-tuple-miss ,site ,index ,fn ,@args))))))
+             (block ,exit
+               (unless ,match-cond
+                 (setq ,entry (%svref ,site (%fixnum-logior ,index 1)))
+                 (unless ,match-cond
+                   (return-from ,exit
+                     ,(if (= (length args) 2)
+                          `(%layout-tuple-miss2 ,site ,fn ,@args)
+                          `(%layout-tuple-miss ,site ,index ,fn ,@args)))))
+               ,hit-body))
            (funcall ,fn ,@args)))))
 
 (defun %site-dispatch-modes (gf)
@@ -3363,30 +3383,33 @@
       (when (and (null role) (not (every (lambda (m) (functionp (%inst-ref m 9))) methods)))
         (return-from %expand-gf-call form))
       (when role
-        (let ((lay (gensym "LAY")) (tbl (gensym "TBL")) (idx (gensym "IDX")))
+        (let ((lay (gensym "LAY")) (tbl (gensym "TBL")) (idx (gensym "IDX"))
+              (gen (gensym "GEN")) (eslots (gensym "ESLOTS")))
           (let ((entry-check
-                  `(and ,entry
-                        (eq (%svref ,entry ,(if (eq role :writer) 3 2)) ,lay)
-                        (eq (%svref ,entry 0) *clos-dispatch-generation*)
+                  `(and (eq (%svref ,entry ,(if (eq role :writer) 3 2)) ,lay)
+                        (eq (%svref ,entry 0) ,gen)
                         (eq (%svref ,entry 1) ,fn)
-                        (eq (%inst-ref ,object 1) (%svref ,entry 5)))))
+                        (eq ,eslots (%svref ,entry 5)))))
             (return-from %expand-gf-call
               `(let* (,@(when indirect `((,fn ,(or captured-function `(function ,name)))))
                        ,@(mapcar #'list args forms)
                        ,@(unless indirect `((,fn (function ,name)))))
                  (if (%instancep ,object)
                      (let* ((,lay (%inst-layout ,object))
-                            (,tbl (load-time-value (make-array 128 :initial-element nil)))
-                            (,idx (%fixnum-ash (%fixnum-logand (%obj-bits ,lay) 63) 1))
+                            (,eslots (%inst-ref ,object 1))
+                            (,gen *clos-dispatch-generation*)
+                            (,tbl (load-time-value (make-array 128 :initial-element (make-array 6 :initial-element nil))))
+                            (,idx (%fixnum-logand (%obj-bits ,lay) 126))
                             (,entry (%svref ,tbl ,idx)))
-                       (if ,entry-check
-                           ,hit
-                           (let ((,entry (%svref ,tbl (%fixnum-logior ,idx 1))))
-                             (if ,entry-check
-                                 ,hit
-                                 ,(if (eq role :writer)
-                                      `(%writer-site-miss ,tbl ,fn ,(first args) ,object ,shared)
-                                      `(%reader-site-miss ,tbl ,fn ,object ,shared))))))
+                       (block ,exit
+                         (unless ,entry-check
+                           (setq ,entry (%svref ,tbl (%fixnum-logior ,idx 1)))
+                           (unless ,entry-check
+                             (return-from ,exit
+                               ,(if (eq role :writer)
+                                    `(%writer-site-miss ,tbl ,fn ,(first args) ,object ,shared)
+                                    `(%reader-site-miss ,tbl ,fn ,object ,shared)))))
+                         ,hit))
                      (funcall ,fn ,@args)))))))
       `(let* (,@(when indirect `((,fn ,(or captured-function `(function ,name)))))
                ,@(mapcar #'list args forms)

@@ -430,8 +430,10 @@
                   (if (eq (ir-insn-op insn) :phi)
                       (dolist (pair (ir-insn-aux insn))
                         (when (eq (cdr pair) p) (setf (cdr pair) phi-v)))
-                      (loop for cell on (ir-insn-args insn) do
-                        (when (eq (car cell) p) (setf (car cell) phi-v)))))))
+                      (let ((args (ir-insn-args insn)))
+                        (when (member p args :test #'eq)
+                          (setf (ir-insn-args insn)
+                                (mapcar (lambda (a) (if (eq a p) phi-v a)) args))))))))
             (push phi param-phis)))
         (setf param-phis (nreverse param-phis))
         ;; Insert phis at front of loop-hdr
@@ -2999,7 +3001,7 @@
                          (ok (ir-emit fn bb :f32-scale-normal-p :args (list raw-x raw-k) :type :symbol))
                          (f-raw (ir-emit fn fast :f32-scale-normal :args (list raw-x raw-k) :rep :f32 :type :single-float))
                          (f-box (ir-emit fn fast :box-f32 :args (list f-raw) :type :single-float))
-                         (s-res (ir-emit fn slow :call-sym :args (ir-insn-args call) :aux 'cl:scale-float :type :single-float))
+                         (s-res (ir-emit fn slow :call-sym :args (copy-list (ir-insn-args call)) :aux 'cl:scale-float :type :single-float))
                          (dst (ir-insn-dst call))
                          (phi (%make-ir-insn :phi dst nil (list (cons fast f-box) (cons slow s-res)) join)))
                     (setf (ir-val-type dst) :single-float
@@ -3023,7 +3025,7 @@
                          (fs-box (when mv2
                                    (let ((fs-raw (ir-emit fn fast :f32-decode-sign :args (list raw-x) :rep :f32 :type :single-float)))
                                      (ir-emit fn fast :box-f32 :args (list fs-raw) :type :single-float))))
-                         (sm (ir-emit fn slow :call-sym :args (ir-insn-args call) :aux 'cl:decode-float :type :single-float))
+                         (sm (ir-emit fn slow :call-sym :args (copy-list (ir-insn-args call)) :aux 'cl:decode-float :type :single-float))
                          (se (when mv1 (ir-emit fn slow :mv-ref :args (list sm) :aux 1 :type :fixnum)))
                          (ss (when mv2 (ir-emit fn slow :mv-ref :args (list sm) :aux 2 :type :single-float)))
                          (dst-m (ir-insn-dst call))
@@ -4892,12 +4894,12 @@
               ((and (eq op :iand) (typep mask '(integer 1)) (= (logand mask (1+ mask)) 0)
                     d (member (ir-insn-op d) '(:ishr-imm :iushr-imm))
                     (<= 0 (ir-insn-aux d) (- 64 (integer-length mask))))
-               (setf (ir-insn-op i) :extract-word-field (ir-insn-args i) (ir-insn-args d)
+               (setf (ir-insn-op i) :extract-word-field (ir-insn-args i) (copy-list (ir-insn-args d))
                      (ir-insn-aux i) (list (ir-insn-aux d) (integer-length mask))))
               ((and (eq op :iand) (eql mask #xffffffff) d (eq (ir-insn-op d) :iadd))
-               (setf (ir-insn-op i) :iadd32 (ir-insn-args i) (ir-insn-args d) (ir-insn-aux i) nil))
+               (setf (ir-insn-op i) :iadd32 (ir-insn-args i) (copy-list (ir-insn-args d)) (ir-insn-aux i) nil))
               ((and (eq op :iand) (eql mask #xffffffff) d (eq (ir-insn-op d) :isub))
-               (setf (ir-insn-op i) :isub32 (ir-insn-args i) (ir-insn-args d) (ir-insn-aux i) nil))
+               (setf (ir-insn-op i) :isub32 (ir-insn-args i) (copy-list (ir-insn-args d)) (ir-insn-aux i) nil))
               ((and (eq op :iand) (eql mask #xffffffff) d (eq (ir-insn-op d) :ior))
                (destructuring-bind (s1 s2) (ir-insn-args d)
                  (let* ((d1 (ir-val-def s1)) (d2 (ir-val-def s2))
@@ -5233,38 +5235,38 @@
                             (when (ir-val-const-p (first operands))
                               (setf operands (reverse operands))))
                           (setf (ir-insn-op insn) (if masked :br-mask :br-cmp)
-                                (ir-insn-args insn) operands
+                                (ir-insn-args insn) (copy-list operands)
                                 (ir-insn-aux insn) (list test then-bb else-bb))))
                        (:eq
                         (setf (ir-insn-op insn) :br-cmp
-                              (ir-insn-args insn) (ir-insn-args def)
+                              (ir-insn-args insn) (copy-list (ir-insn-args def))
                               (ir-insn-aux insn) (list := then-bb else-bb)))
                        (:fixnump
                         (setf (ir-insn-op insn) :br-tag
-                              (ir-insn-args insn) (ir-insn-args def)
+                              (ir-insn-args insn) (copy-list (ir-insn-args def))
                               (ir-insn-aux insn) (list :fixnum then-bb else-bb)))
                        (:consp
                         (setf (ir-insn-op insn) :br-tag
-                              (ir-insn-args insn) (ir-insn-args def)
+                              (ir-insn-args insn) (copy-list (ir-insn-args def))
                               (ir-insn-aux insn) (list :cons then-bb else-bb)))
                        (:listp
                         (setf (ir-insn-op insn) :br-tag
-                              (ir-insn-args insn) (ir-insn-args def)
+                              (ir-insn-args insn) (copy-list (ir-insn-args def))
                               (ir-insn-aux insn) (list :list then-bb else-bb)))
                        (:symbolp
                         (setf (ir-insn-op insn) :br-tag
-                              (ir-insn-args insn) (ir-insn-args def)
+                              (ir-insn-args insn) (copy-list (ir-insn-args def))
                               (ir-insn-aux insn) (list :symbol then-bb else-bb)))
                        ((:funcp :instancep :otherp)
                         (setf (ir-insn-op insn) :br-tag
-                              (ir-insn-args insn) (ir-insn-args def)
+                              (ir-insn-args insn) (copy-list (ir-insn-args def))
                               (ir-insn-aux insn) (list (ecase (ir-insn-op def)
                                                          (:funcp :func)
                                                          (:instancep :instance)
                                                          (:otherp :other))
                                                        then-bb else-bb)))
                        ((:subtag-eq :other-widetag-p)
-                        (setf (ir-insn-op insn) :br-tag (ir-insn-args insn) (ir-insn-args def)
+                        (setf (ir-insn-op insn) :br-tag (ir-insn-args insn) (copy-list (ir-insn-args def))
                               (ir-insn-aux insn) (list (if (eq (ir-insn-op def) :subtag-eq) :subtag :widetag)
                                                        then-bb else-bb (ir-insn-aux def))))
                        ((:cmp-generic :fcmp-bool)
@@ -5274,7 +5276,7 @@
                                      (and (>= pos 0) (eq (aref (ir-block-insns bb) pos) def))))
                           (setf (ir-insn-op insn) (if (eq (ir-insn-op def) :fcmp-bool)
                                                       :br-fcmp :br-cmp-generic)
-                                (ir-insn-args insn) (ir-insn-args def)
+                                (ir-insn-args insn) (copy-list (ir-insn-args def))
                                 (ir-insn-aux insn) (list (ir-insn-aux def) then-bb else-bb)
                                 (ir-insn-dead-p def) t)
                           (dolist (np nullp-chain)

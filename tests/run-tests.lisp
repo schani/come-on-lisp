@@ -10242,6 +10242,40 @@ ab!" out :start 1 :end 6)
       (when (probe-file src) (delete-file src))
       (when (probe-file fasl) (delete-file fasl)))))
 
+(deftest loop-split-shared-args-and-wide-reader
+  ;; Regression test: loop-invariant splitting must not mutate shared IR arg lists
+  ;; across instructions outside the loop (previously broke wide-string fast path in
+  ;; %READ-STRING-RANGE when :BR-TAG inside a loop shared args with :OTHER-WIDETAG-P in BB0).
+  (let* ((wide (concatenate 'string "#x-" "123456789ABCDEF0123456789ABCDEF0"))
+         (base (make-array (length wide) :element-type 'base-char :initial-contents wide)))
+    (check= (read-from-string wide) (- #x123456789ABCDEF0123456789ABCDEF0))
+    (check= (read-from-string base) (- #x123456789ABCDEF0123456789ABCDEF0))
+    #+col
+    (let ((orig (symbol-function 'make-string-input-stream))
+          (fallback-calls 0))
+      (unwind-protect
+           (progn
+             (setf (symbol-function 'make-string-input-stream)
+                   (lambda (&rest args) (incf fallback-calls) (apply orig args)))
+             (check= (read-from-string wide) (- #x123456789ABCDEF0123456789ABCDEF0))
+             (check= (read-from-string base) (- #x123456789ABCDEF0123456789ABCDEF0))
+             (check= fallback-calls 0))
+        (setf (symbol-function 'make-string-input-stream) orig))))
+  ;; Exercise 2-way CLOS inline cache with sentinel entries and redefinition
+  (eval '(progn
+           (defclass lss-a () ((v :initarg :v :accessor lss-v)))
+           (defclass lss-b (lss-a) ((w :initarg :w :accessor lss-w)))
+           (defgeneric lss-mix (x y))
+           (defmethod lss-mix ((x lss-a) (y lss-a)) (+ (lss-v x) (lss-v y)))
+           (defmethod lss-mix ((x (eql :k)) (y lss-a)) (+ 100 (lss-v y)))
+           (defun lss-run (a b) (list (lss-mix a b) (lss-mix b a) (lss-mix :k b)))))
+  (let ((a (make-instance 'lss-a :v 3))
+        (b (make-instance 'lss-b :v 7 :w 11)))
+    (check= (funcall 'lss-run a b) '(10 10 107))
+    (check= (funcall 'lss-run a b) '(10 10 107))
+    (eval '(defmethod lss-mix ((x lss-b) (y lss-a)) (+ (lss-w x) (lss-v y))))
+    (check= (funcall 'lss-run a b) '(10 14 107))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
