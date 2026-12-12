@@ -156,10 +156,12 @@
 (row9 "hash9/sxhash-doubles-and-ratios" 4000
   (let ((hd (sxhash (svref *h9-doubles* s)))
         (hr (sxhash (svref *h9-ratios* s))))
+    (setq *adv-sink* (logxor hd hr))
     (if (and (integerp hd) (integerp hr) (>= hd 0) (>= hr 0)) (+ 1 s) 0)))
 
 (row9 "hash9/sxhash-fixnum-loop" 10000
   (let ((h (sxhash (+ (* s 1009) 17))))
+    (setq *adv-sink* h)
     (if (and (integerp h) (>= h 0)) s 0)))
 
 (row9 "hash9/maphash-sparse-post-clrhash" 60
