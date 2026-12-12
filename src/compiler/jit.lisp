@@ -387,8 +387,21 @@
             (funcall (jit-compile-lambda nil `(lambda () ,expanded))))))))
 
 #+col
+(defun jit-eval-progn (forms)
+  (if (null forms)
+      nil
+      (let ((cur forms))
+        (tagbody
+         lp
+           (when (null (cdr cur))
+             (return-from jit-eval-progn (jit-eval-form (car cur))))
+           (jit-eval-form (car cur))
+           (setq cur (cdr cur))
+           (go lp)))))
+
+#+col
 (defun jit-eval-form (form)
-  "Evaluate FORM using the native ARM64 JIT compiler."
+  "Evaluate FORM, directly interpreting simple forms and JIT-compiling complex ones."
   (cond
     ;; Fast paths for trivial atoms
     ((null form) nil)
@@ -405,6 +418,13 @@
            (args (cdr form)))
        (case op
          (quote (first args))
+
+         (function
+          (if (and (consp args) (null (cdr args))
+                   (cl-user::%valid-function-name-p (car args)))
+              (fdefinition (car args))
+              (funcall (jit-compile-lambda nil `(lambda () ,form)))))
+
          ((let let* macrolet symbol-macrolet flet)
           (when (and (member op '(let let*)) (null *macrolet-definition-env*)
                      (eq *macroexpand-hook* #'funcall))
@@ -413,21 +433,90 @@
           (jit-eval-lexical form))
 
          (progn
-          (if (null args)
-              nil
-              (let ((cur args))
-                (tagbody
-                 lp
-                   (when (null (cdr cur))
-                     (return-from jit-eval-form (jit-eval-form (car cur))))
-                   (jit-eval-form (car cur))
-                   (setq cur (cdr cur))
-                   (go lp)))))
+          (jit-eval-progn args))
+
+         (if
+          (if (and (consp args) (consp (cdr args))
+                   (or (null (cddr args)) (and (consp (cddr args)) (null (cdddr args)))))
+              (if (jit-eval-form (car args))
+                  (jit-eval-form (cadr args))
+                  (when (cddr args) (jit-eval-form (caddr args))))
+              (funcall (jit-compile-lambda nil `(lambda () ,form)))))
+
+         (cond
+          (if (and (eq *macroexpand-hook* #'funcall)
+                   (do ((p args (cdr p))) ((null p) t)
+                     (unless (and (consp p) (consp (car p))) (return nil))))
+              (do ((p args (cdr p))) ((null p) nil)
+                (let* ((clause (car p))
+                       (test (car clause))
+                       (body (cdr clause)))
+                  (cond
+                    ((eq test t)
+                     (return (if body (jit-eval-progn body) t)))
+                    ((null body)
+                     (let ((v (jit-eval-form test)))
+                       (when v (return v))))
+                    ((jit-eval-form test)
+                     (return (jit-eval-progn body))))))
+              (jit-eval-form (cl:macroexpand-1 form))))
+
+         (when
+          (if (and (eq *macroexpand-hook* #'funcall) (consp args))
+              (when (jit-eval-form (car args))
+                (jit-eval-progn (cdr args)))
+              (jit-eval-form (cl:macroexpand-1 form))))
+
+         (unless
+          (if (and (eq *macroexpand-hook* #'funcall) (consp args))
+              (unless (jit-eval-form (car args))
+                (jit-eval-progn (cdr args)))
+              (jit-eval-form (cl:macroexpand-1 form))))
+
+         (and
+          (if (eq *macroexpand-hook* #'funcall)
+              (if (null args)
+                  t
+                  (do ((p args (cdr p)))
+                      ((null (cdr p)) (jit-eval-form (car p)))
+                    (unless (jit-eval-form (car p)) (return nil))))
+              (jit-eval-form (cl:macroexpand-1 form))))
+
+         (or
+          (if (eq *macroexpand-hook* #'funcall)
+              (if (null args)
+                  nil
+                  (do ((p args (cdr p)))
+                      ((null (cdr p)) (jit-eval-form (car p)))
+                    (let ((v (jit-eval-form (car p))))
+                      (when v (return v)))))
+              (jit-eval-form (cl:macroexpand-1 form))))
+
+         (case
+          (if (and (eq *macroexpand-hook* #'funcall)
+                   (consp args)
+                   (do ((p (cdr args) (cdr p))) ((null p) t)
+                     (unless (and (consp p) (consp (car p))
+                                  (or (null (cdr p))
+                                      (not (or (eq (caar p) t) (eq (caar p) 'otherwise)))))
+                       (return nil))))
+              (let ((key (jit-eval-form (car args))))
+                (do ((p (cdr args) (cdr p))) ((null p) nil)
+                  (let* ((clause (car p))
+                         (keys (car clause))
+                         (body (cdr clause)))
+                    (when (cond
+                            ((or (eq keys t) (eq keys 'otherwise)) t)
+                            ((null keys) nil)
+                            ((consp keys) (member key keys :test #'eql))
+                            (t (eql key keys)))
+                      (return (jit-eval-progn body))))))
+              (jit-eval-form (cl:macroexpand-1 form))))
 
          (eval-when
           (let ((sits (first args)))
             (when (or (member :execute sits) (member 'eval sits))
-              (jit-eval-form (cons 'progn (cdr args))))))
+              (jit-eval-progn (cdr args)))))
 
          (declaim (jit-declaim-rt args))
 
@@ -481,12 +570,36 @@
               fname)))
 
          (otherwise
-          (multiple-value-bind (exp expanded) (cl:macroexpand-1 form)
-            (if expanded
-                (jit-eval-form exp)
-                ;; Compile arbitrary expression as a 0-arg native ARM64 thunk and call it!
-                (let ((thunk (jit-compile-lambda nil `(lambda () ,form))))
-                  (funcall thunk))))))))))
+          (if (and (symbolp op) (not (special-operator-p op)) (not (macro-function op)))
+              (let ((fn (cl-user::%sym-fn op)))
+                (if (cl-user::%unboundp fn)
+                    (funcall (jit-compile-lambda nil `(lambda () ,form)))
+                    (cond
+                      ((null args) (funcall fn))
+                      ((not (consp args)) (funcall (jit-compile-lambda nil `(lambda () ,form))))
+                      ((null (cdr args))
+                       (funcall fn (jit-eval-form (car args))))
+                      ((not (consp (cdr args))) (funcall (jit-compile-lambda nil `(lambda () ,form))))
+                      ((null (cddr args))
+                       (funcall fn (jit-eval-form (car args)) (jit-eval-form (cadr args))))
+                      ((not (consp (cddr args))) (funcall (jit-compile-lambda nil `(lambda () ,form))))
+                      ((null (cdddr args))
+                       (funcall fn (jit-eval-form (car args)) (jit-eval-form (cadr args))
+                                (jit-eval-form (caddr args))))
+                      ((and (consp (cdddr args)) (null (cddddr args)))
+                       (funcall fn (jit-eval-form (car args)) (jit-eval-form (cadr args))
+                                (jit-eval-form (caddr args)) (jit-eval-form (cadddr args))))
+                      ((do ((p args (cdr p))) ((null p) t) (unless (consp p) (return nil)))
+                       (let ((ev nil))
+                         (dolist (a args) (push (jit-eval-form a) ev))
+                         (apply fn (nreverse ev))))
+                      (t (funcall (jit-compile-lambda nil `(lambda () ,form)))))))
+              (multiple-value-bind (exp expanded) (cl:macroexpand-1 form)
+                (if expanded
+                    (jit-eval-form exp)
+                    ;; Compile arbitrary expression as a 0-arg native ARM64 thunk and call it!
+                    (let ((thunk (jit-compile-lambda nil `(lambda () ,form))))
+                      (funcall thunk)))))))))))
 
 #+col
 (defun jit-disassemble (fn-designator)
