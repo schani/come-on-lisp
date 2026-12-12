@@ -97,7 +97,7 @@
 
 (defgeneric close (stream &key abort))
 (defmethod close ((stream stream) &key abort)
-  (funcall *%builtin-close* stream :abort abort))
+  (%close-builtin stream abort))
 (defmethod close ((stream col-gray::fundamental-stream) &key abort)
   (declare (ignore abort))
   (let ((was-open (slot-value stream '%open-p)))
