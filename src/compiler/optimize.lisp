@@ -6270,27 +6270,52 @@
 ;;; ============================================================================
 
 (defun ir-save-values-on-edges (fn)
-  ;; Save before parallel phi moves and representation changes can clobber
-  ;; the secondary-value registers. Merge the saved vectors at the join.
-  (loop for bb across (ir-func-blocks fn) do
-    (let* ((save (find-if (lambda (insn) (not (eq (ir-insn-op insn) :phi)))
-                          (ir-block-insns bb)))
-           (phi (and save (eq (ir-insn-op save) :mv-save-all)
-                     (ir-val-def (first (ir-insn-args save))))))
-      (when (and phi (eq (ir-insn-op phi) :phi) (eq (ir-insn-block phi) bb)
-                 (every (lambda (pair) (block-ends-with-br-to-p (car pair) bb))
-                        (ir-insn-aux phi)))
-        (let ((inputs nil))
-          (dolist (pair (ir-insn-aux phi))
-            (let* ((pred (car pair))
-                   (vec (ir-new-val fn :type (ir-val-type (ir-insn-dst save))))
-                   (insn (%make-ir-insn :mv-save-all vec (list (cdr pair)) (ir-insn-aux save) pred)))
-              (setf (ir-val-def vec) insn)
-              (ir-insert-before-term pred insn)
-              (push (cons pred vec) inputs)))
-          (setf (ir-insn-op save) :phi
-                (ir-insn-args save) nil
-                (ir-insn-aux save) (nreverse inputs)))))))
+  ;; Save or extract secondary values before parallel phi moves and representation
+  ;; changes can clobber x0..x3/x6/mv_buf. Walk in reverse RPO order so nested
+  ;; joins push saves/extractions all the way up to their producing branches.
+  (let ((blocks (ir-func-blocks fn)))
+    (loop for bi from (1- (length blocks)) downto 0
+          for bb = (aref blocks bi) do
+      (let* ((insns (ir-block-insns bb))
+             (n (length insns))
+             (first-non-phi (position-if (lambda (insn) (not (eq (ir-insn-op insn) :phi))) insns)))
+        (when first-non-phi
+          (let* ((first-insn (aref insns first-non-phi))
+                 (fop (ir-insn-op first-insn))
+                 (phi (and (member fop '(:mv-save-all :mv-ref :mv-count))
+                           (ir-val-def (first (ir-insn-args first-insn))))))
+            (when (and phi (eq (ir-insn-op phi) :phi) (eq (ir-insn-block phi) bb)
+                       (every (lambda (pair)
+                                (and (< (ir-block-rpo-num (car pair)) (ir-block-rpo-num bb))
+                                     (block-ends-with-br-to-p (car pair) bb)))
+                              (ir-insn-aux phi)))
+              (let ((consumers nil))
+                (if (eq fop :mv-save-all)
+                    (setf consumers (list first-insn))
+                    ;; Collect all contiguous :mv-ref / :mv-count consumers of the same phi
+                    ;; immediately after the block's :phi instructions (keeping all phis contiguous).
+                    (loop for k from first-non-phi below n
+                          for ins = (aref insns k)
+                          for op = (ir-insn-op ins)
+                          while (and (member op '(:mv-ref :mv-count))
+                                     (eq (ir-val-def (first (ir-insn-args ins))) phi))
+                          do (push ins consumers)
+                          finally (setf consumers (nreverse consumers))))
+                (dolist (cons-insn consumers)
+                  (let ((inputs nil)
+                        (cop (ir-insn-op cons-insn))
+                        (caux (ir-insn-aux cons-insn))
+                        (cty (ir-val-type (ir-insn-dst cons-insn))))
+                    (dolist (pair (ir-insn-aux phi))
+                      (let* ((pred (car pair))
+                             (val (ir-new-val fn :type cty))
+                             (insn (%make-ir-insn cop val (list (cdr pair)) caux pred)))
+                        (setf (ir-val-def val) insn)
+                        (ir-insert-before-term pred insn)
+                        (push (cons pred val) inputs)))
+                    (setf (ir-insn-op cons-insn) :phi
+                          (ir-insn-args cons-insn) nil
+                          (ir-insn-aux cons-insn) (nreverse inputs))))))))))))
 
 (defun ir-sink-exit-boxes (fn)
   ;; Move a box or pure exit-only op used only in a shallower block to its first use there.

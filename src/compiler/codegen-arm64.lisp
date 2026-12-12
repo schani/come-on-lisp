@@ -50,7 +50,7 @@
     (loop for insn across (ir-block-insns bb) do
       (unless (ir-insn-dead-p insn)
         (case (ir-insn-op insn)
-          ((:const-pool :struct-layout :tail-call-sym :tail-call-self :tail-call-local
+          ((:const-pool :struct-layout :tail-call-sym :tail-call-self :tail-call-local :throw
             :check-structure :structure-match :structure-match-cell :select-struct-i64 :require-structure-match :stringp :sym-case-probe)
            (return-from ir-func-uses-consts-p t))))))
   nil)
@@ -93,7 +93,8 @@
          (varargs (ir-func-needs-arg-save-p fn))
          (uses-consts (if (ir-func-is-local-p fn)
                           (ir-func-uses-consts-p fn)
-                          (> (length (ir-func-consts fn)) 0)))
+                          (or (> (length (ir-func-consts fn)) 0)
+                              (ir-func-uses-consts-p fn))))
          (needs-pool (or uses-consts (ir-func-has-cold-stubs-p fn)))
          (needs-frame (or (ir-func-has-calls-p fn)
                           (ir-func-has-allocs-p fn)

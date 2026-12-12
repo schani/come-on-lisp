@@ -6297,7 +6297,7 @@
          (progn
            (with-open-file (out path :element-type '(unsigned-byte 8)
                                 :direction :output :if-exists :supersede)
-             (map nil (lambda (ch) (write-byte (char-code ch) out)) "COLFASL2"))
+             (map nil (lambda (ch) (write-byte (char-code ch) out)) "COLFASL3"))
            (check (handler-case (progn (col-comp::jit-load-fasl path) nil) (error () t))))
       (delete-file path))))
 
@@ -10098,6 +10098,149 @@ ab!" out :start 1 :end 6)
       (check= (imagpart q2) -0.25d0))
     (check (handler-case (progn (funcall f-rc 1.0d0 #C(0.0d0 0.0d0)) nil)
              (division-by-zero () t)))))
+
+(deftest round8-conformance-regressions
+  ;; 1. TYPECASE / ETYPECASE mutating keyform variable inside MULTIPLE-VALUE-LIST & MULTIPLE-VALUE-BIND
+  (let ((f1 (compile nil '(lambda ()
+                            (let ((x #*01))
+                              (and (equal (multiple-value-list
+                                            (typecase x
+                                              (string (setq x 'string) (values 'string 0))
+                                              (cons (setq x 'cons) (values 'cons 1))
+                                              (array (setq x 'array) (values 'array 2))
+                                              (t (setq x 't) (values 't 9))))
+                                          '(array 2))
+                                   (eq x 'array))))))
+        (f2 (compile nil '(lambda ()
+                            (let ((x #*01))
+                              (and (equal (multiple-value-list
+                                            (etypecase x
+                                              (string (setq x 'string) (values 'string 0))
+                                              (cons (setq x 'cons) (values 'cons 1))
+                                              (array (setq x 'array) (values 'array 2))))
+                                          '(array 2))
+                                   (eq x 'array))))))
+        (f3 (compile nil '(lambda ()
+                            (let ((x #*01))
+                              (multiple-value-bind (a b)
+                                  (typecase x
+                                    (string (setq x 'string) (values 'string 0))
+                                    (cons (setq x 'cons) (values 'cons 1))
+                                    (array (setq x 'array) (values 'array 2))
+                                    (t (setq x 't) (values 't 9)))
+                                (list a b x)))))))
+    (check (funcall f1))
+    (check (funcall f2))
+    (check= (funcall f3) '(array 2 array)))
+
+  ;; 2. Circular and dotted lists in FIND / FIND-IF / FIND-IF-NOT / POSITION / POSITION-IF / POSITION-IF-NOT
+  (let ((cyc (list 'a 'b)))
+    (setf (cddr cyc) cyc)
+    (let ((pref (cons 'p0 (cons 'p1 cyc))))
+      (dolist (seq (list cyc pref))
+        (check-signals type-error (find 'item seq))
+        (check-signals type-error (find 99 seq :test #'=))
+        (check-signals type-error (find "x" seq :test #'equal))
+        (check-signals type-error (find 'item seq :key #'identity :test #'eq))
+        (check-signals type-error (find "x" seq :key #'identity :test #'equal))
+        (check-signals type-error (find-if (constantly nil) seq))
+        (check-signals type-error (find-if-not (constantly t) seq))
+        (check-signals type-error (position 'item seq))
+        (check-signals type-error (position 'item seq :start 200))
+        (check-signals type-error (position-if (constantly nil) seq))
+        (check-signals type-error (position-if (constantly nil) seq :start 200))
+        (check-signals type-error (position-if-not (constantly t) seq)))))
+
+  ;; 3. GET-PROPERTIES on dotted/odd plists + arity checks on safety-0-body CL functions
+  (dolist (bad (list '(a 1 b 2 c . d) '(a 1 . d) '(a 1 c) 'atom))
+    (check (handler-case (progn (get-properties bad '(x y)) nil)
+             (type-error (c)
+               (not (typep (type-error-datum c) (type-error-expected-type c)))))))
+  (check-signals program-error (funcall (symbol-function 'get-properties)))
+  (check-signals program-error (funcall (symbol-function 'get-properties) nil))
+  (check-signals program-error (funcall (symbol-function 'get-properties) nil nil nil))
+  (check-signals program-error (funcall (symbol-function 'equalp)))
+  (check-signals program-error (funcall (symbol-function 'equalp) nil))
+  (check-signals program-error (funcall (symbol-function 'equalp) nil nil nil))
+  (check-signals program-error (funcall (symbol-function 'maplist)))
+  (check-signals program-error (funcall (symbol-function 'maplist) #'identity))
+  (check-signals program-error (funcall (symbol-function 'mapl)))
+  (check-signals program-error (funcall (symbol-function 'mapl) #'identity))
+  (check-signals program-error (funcall (symbol-function 'mapcan)))
+  (check-signals program-error (funcall (symbol-function 'mapcan) #'identity))
+
+  ;; 4. Contified LABELS implicit BLOCK (RETURN-FROM <fn-name>)
+  (let ((f1 (compile nil '(lambda () (labels ((z () (return-from z 4))) (z)))))
+        (f2 (compile nil '(lambda (n)
+                            (labels ((a (k) (if (<= k 0) (return-from a 'done) (b (1- k))))
+                                     (b (k) (if (= k 1) (return-from b 'one) (a (1- k)))))
+                              (a n))))))
+    (check= (funcall f1) 4)
+    (check= (funcall f2 0) 'done)
+    (check= (funcall f2 2) 'one)
+    (check= (funcall f2 3) 'done))
+
+  ;; 5. First-class #'CALL-NEXT-METHOD alongside replacement (CALL-NEXT-METHOD args...)
+  (eval '(progn
+           (defvar *r8c-cnm-methods* nil)
+           (setq *r8c-cnm-methods* nil)
+           (defgeneric r8c-cnm-gf (mode object))
+           (defmethod r8c-cnm-gf (mode (object t))
+             (if (eq mode 'store) (push #'call-next-method *r8c-cnm-methods*)
+                 (if (eq mode 'list) (list 't) (cons (list 't) (funcall mode)))))
+           (defmethod r8c-cnm-gf (mode (object number))
+             (if (eq mode 'store) (progn (push #'call-next-method *r8c-cnm-methods*) (call-next-method))
+                 (if (eq mode 'list) (cons 'number (call-next-method))
+                     (cons (cons 'number (call-next-method 'list object)) (funcall mode)))))
+           (defmethod r8c-cnm-gf (mode (object integer))
+             (if (eq mode 'store) (progn (push #'call-next-method *r8c-cnm-methods*) (call-next-method))
+                 (if (eq mode 'list) (cons 'integer (call-next-method))
+                     (cons (cons 'integer (call-next-method 'list object)) (funcall mode)))))))
+  (funcall 'r8c-cnm-gf 'store 3)
+  (multiple-value-bind (t-cnm num-cnm int-cnm) (values-list (symbol-value '*r8c-cnm-methods*))
+    (declare (ignore t-cnm))
+    (check= (funcall 'r8c-cnm-gf
+                     (lambda () (funcall num-cnm (lambda () (funcall int-cnm (lambda () nil) 5)) 5))
+                     5)
+            '((integer number t) (t) (number t))))
+
+  ;; 6. 2-arg double-float FLOOR opposite-sign remainder accuracy
+  (check= (multiple-value-list (floor 6.050106800286075d-21 -1.187392681676287d-21))
+          '(-6 -1.0742492897716469d-21))
+
+  ;; 7. Inline-proclaimed functions whose macros expand into closures must not lose lexical bindings
+  (eval '(progn
+           (defmacro r8c-thunk-wrap (expr) `(lambda () ,expr))
+           (declaim (inline r8c-inline-loop r8c-inline-thunk))
+           (defun r8c-inline-loop (start end)
+             (loop :for i := start :then (1+ i) :until (>= i end) :collect i))
+           (defun r8c-inline-thunk (text)
+             (r8c-thunk-wrap (concatenate 'string text "!")))
+           (defun r8c-call-inlines (start end text)
+             (list (r8c-inline-loop start end) (funcall (r8c-inline-thunk text))))))
+  (check= (funcall 'r8c-call-inlines 2 5 "hi") '((2 3 4) "hi!"))
+
+  ;; 8. COMPILE-FILE of (eval-when (:compile-toplevel :load-toplevel :execute) (defstruct ...))
+  ;;    exercises leaf :struct-layout inside load-time-value with 0 prior constants + FASL ABI v3
+  #+col
+  (let* ((src "/tmp/col-test-r8c-struct.lisp")
+         (fasl (compile-file-pathname src)))
+    (unwind-protect
+         (progn
+           (with-open-file (out src :direction :output :if-exists :supersede)
+             (write-line "(eval-when (:compile-toplevel :load-toplevel :execute) (defstruct r8c-fasl-st slot))" out)
+             (write-line "(defparameter *r8c-fasl-st* #.(make-r8c-fasl-st :slot 99))" out))
+           (compile-file src)
+           (load fasl)
+           (check= (funcall 'r8c-fasl-st-slot (symbol-value '*r8c-fasl-st*)) 99)
+           ;; Verify stale COLFASL2 magic is rejected
+           (with-open-file (out fasl :direction :output :element-type '(unsigned-byte 8)
+                                     :if-exists :supersede)
+             (map nil (lambda (c) (write-byte (char-code c) out)) "COLFASL2")
+             (write-byte 0 out))
+           (check-signals file-error (load fasl)))
+      (when (probe-file src) (delete-file src))
+      (when (probe-file fasl) (delete-file fasl)))))
 
 ;;; Summary
 ;;; ----------------------------------------------------------------------------

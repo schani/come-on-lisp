@@ -519,8 +519,8 @@
             (return nil)))))))
 
 (defun equalp (x y)
-  (declare (optimize (speed 3) (safety 0)))
-  (cond
+  (locally (declare (optimize (speed 3) (safety 0)))
+    (cond
     ((eq x y) t)
     ((and (%instancep x) (%instancep y))
      (%structure-equalp x y))
@@ -606,7 +606,7 @@
     ((and (consp x) (consp y))
      (and (equalp (%car x) (%car y))
           (equalp (%cdr x) (%cdr y))))
-    (t nil)))
+    (t nil))))
 
 ;;; ============================================================================
 ;;; Symbols & Properties

@@ -1084,7 +1084,7 @@
                    (,is-df (%otherp-wt ,x 4)))
               (if ,is-df
                   (let ((,qest (%dfloat-div (the double-float ,x) ,d)))
-                    (if (< (%dfloat-abs ,qest) 4503599627370496.0d0)
+                    (if (and (>= ,qest 0.0d0) (< ,qest 4503599627370496.0d0))
                         (let* ((,q (%dfloat-floor-fixnum ,qest))
                                (,r (%dfloat-sub (the double-float ,x)
                                                 (%dfloat-mul (%dfloat-from-fixnum ,q) ,d))))
@@ -1190,7 +1190,7 @@
              (not (= (the double-float divisor) 0.0d0))
              (<= (%dfloat-abs (the double-float divisor)) most-positive-double-float))
     (let ((qest (%dfloat-div (the double-float number) (the double-float divisor))))
-      (when (< (%dfloat-abs qest) 4503599627370496.0d0)
+      (when (and (>= qest 0.0d0) (< qest 4503599627370496.0d0))
         (let* ((q (%dfloat-floor-fixnum qest))
                (r (%dfloat-sub (the double-float number)
                                (%dfloat-mul (%dfloat-from-fixnum q) (the double-float divisor)))))
