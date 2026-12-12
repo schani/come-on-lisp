@@ -2,6 +2,7 @@
 /build/
 *.cfasl
 *.cfasl2
+*.cfasl3
 *.fasl
 *.o
 *.dylib

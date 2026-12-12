@@ -1,5 +1,5 @@
-;;;; Come On Lisp — Native Binary FASL (.cfasl2) Compiler & Loader
-;;;; Format: "COLFASL2" magic + stream of top-level ops with full object graph sharing/circularity,
+;;;; Come On Lisp — Native Binary FASL (.cfasl3) Compiler & Loader
+;;;; Format: "COLFASL3" magic + stream of top-level ops with full object graph sharing/circularity,
 ;;;; ARM64 compiled-units, load-time-value, structs, arrays, hash tables, pathnames, Unicode strings.
 
 (in-package #:col-comp)
@@ -654,7 +654,7 @@
        (error "LOAD FASL: unknown object tag ~D at offset ~D" tag (- (fasl-reader-pos fr) 1))))))
 
 ;;; ============================================================================
-;;; COMPILE-FILE Driver (Native ARM64 -> .cfasl2)
+;;; COMPILE-FILE Driver (Native ARM64 -> .cfasl3)
 ;;; ============================================================================
 
 #+col
@@ -922,8 +922,8 @@
          (warnings-p nil)
          (failure-p nil)
          (fw (make-fasl-writer)))
-    ;; Write 8-byte magic header "COLFASL2"
-    (dolist (b '(67 79 76 70 65 83 76 50))
+    ;; Write 8-byte magic header "COLFASL3"
+    (dolist (b '(67 79 76 70 65 83 76 51))
       (fw-u8 fw b))
     (when verbose
       (format t "~&; Compiling ~A~%" (namestring in-true)))

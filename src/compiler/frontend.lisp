@@ -57,13 +57,59 @@
          (if (>= a limit) limit
              (+ a (inline-tree-size (cdr form) (- limit a))))))))
 
-(defun inline-body-contains-closure-p (form)
-  (cond
-    ((atom form) nil)
-    ((eq (car form) 'quote) nil)
-    ((member (car form) '(lambda function flet labels)) t)
-    (t (or (inline-body-contains-closure-p (car form))
-           (inline-body-contains-closure-p (cdr form))))))
+(defun inline-body-contains-closure-p (form &optional (budget 256))
+  "Return T if FORM (after macroexpansion) contains any closure, local function,
+   macrolet, unwind-protect, nonlocal exit, or exceeds BUDGET AST nodes."
+  (let ((rem budget))
+    (labels ((walk-list (forms)
+               (dolist (f forms nil)
+                 (when (walk f) (return t))))
+             (walk (f)
+               (when (<= (decf rem) 0) (return-from walk t))
+               (cond
+                 ((atom f) nil)
+                 ((consp (car f))
+                  (or (eq (caar f) 'lambda)
+                      (walk (car f))
+                      (walk-list (cdr f))))
+                 (t
+                  (let* ((op (car f))
+                         (kw (and (symbolp op) (sym-kw op))))
+                    (case kw
+                      ((:quote :declare) nil)
+                      ((:lambda :flet :labels :macrolet :symbol-macrolet
+                        :unwind-protect :catch :throw :progv :load-time-value)
+                       t)
+                      (:function
+                       (consp (second f)))
+                      ((:let :let*)
+                       (or (dolist (b (second f) nil)
+                             (when (and (consp b) (walk (second b))) (return t)))
+                           (walk-list (cddr f))))
+                      (:setq
+                       (loop for (nil v) on (cdr f) by #'cddr
+                             thereis (walk v)))
+                      (:block
+                       (walk-list (cddr f)))
+                      (:return-from
+                       (and (cddr f) (walk (third f))))
+                      (:the
+                       (walk (third f)))
+                      (:tagbody
+                       (dolist (item (cdr f) nil)
+                         (when (and (consp item) (walk item)) (return t))))
+                      (:multiple-value-bind
+                       (or (walk (third f)) (walk-list (cdddr f))))
+                      ((:progn :locally :if :multiple-value-prog1 :multiple-value-call)
+                       (walk-list (cdr f)))
+                      (otherwise
+                       (multiple-value-bind (exp expanded)
+                           (handler-case (col-macroexpand f nil)
+                             (error () (values f nil)))
+                         (if expanded
+                             (walk exp)
+                             (walk-list (cdr f)))))))))))
+      (walk form))))
 
 (defun ftype-return-compiler-type (op)
   (let ((ft (and (symbolp op) (gethash op *compile-ftypes*))))
@@ -90,7 +136,7 @@
                                 (not (gethash p *compile-specials*))))
                          ll)
                   (< (inline-tree-size body-forms 200) 200)
-                  (not (inline-body-contains-closure-p body-forms)))
+                  (not (some #'inline-body-contains-closure-p body-forms)))
          (let ((special-param nil))
            (dolist (d decls)
              (when (and (consp d) (eq (car d) 'special)
@@ -4769,7 +4815,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
         (seen-call nil))
     (dolist (fd fdefs)
       (let ((fname (first fd)) (ll (second fd)))
-        (unless (and (symbolp fname) (not (null fname)) (listp ll))
+        (unless (and (symbolp fname) (not (null fname)) (listp ll)
+                     (not (and *escaping-blocks* (gethash fname *escaping-blocks*))))
           (return-from tail-contifiable-labels-p nil))
         (let ((seen-p nil))
           (dolist (p ll)
@@ -5273,7 +5320,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                                              :vars (append (nreverse pvars)
                                                                            (comp-env-vars decl-env)))))
                                        (multiple-value-bind (rv ebb)
-                                           (compile-progn fd-forms fd-env t)
+                                           (compile-form (list* 'cl:block (first fd) fd-forms) fd-env t)
                                          (unless (ir-block-terminated-p ebb)
                                            (ir-emit fn ebb :ret :args (list rv) :has-dst nil))))))))
                              (values body-res body-end)))))
@@ -5978,6 +6025,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                              ;; 2c. Inline (declaim (inline fn)) user defuns hygienically!
                              ((and (symbolp op)
                                    (not (eq op (ir-func-name fn)))
+                                   (not (env-notinline-p env op))
                                    (not (member op *inlining-stack*))
                                    (< (length *inlining-stack*) 6)
                                    (gethash op *compile-inlines*)
@@ -6020,7 +6068,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                     (setf (comp-env-vars inline-env) vars)
                                     (when idecls
                                       (setf inline-env (apply-declarations inline-env idecls)))
-                                    (let ((*inlining-stack* (cons op *inlining-stack*)))
+                                    (let ((*inlining-stack* (cons op *inlining-stack*))
+                                          (*captured-vars* nil)
+                                          (*escaping-blocks* nil)
+                                          (*escaping-tags* nil))
                                       (multiple-value-bind (rv rbb)
                                           (compile-form iform inline-env tail-p)
                                         (when (and rv (not (eq ft-ret :top))
