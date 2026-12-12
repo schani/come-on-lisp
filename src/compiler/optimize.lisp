@@ -1762,7 +1762,7 @@
                 (when (and hi (< hi 61)) (ash 1 (max hi 0)))))))
          (:fatan (and (double-absolute-bound (first args) (1+ depth)) 2))
          (:flog 746)
-         ((:fasinh :fneg) (double-absolute-bound (first args) (1+ depth)))
+         ((:fasinh :fneg :f32-neg :f32-abs) (double-absolute-bound (first args) (1+ depth)))
          (:fcopysign (double-absolute-bound (second args) (1+ depth)))
          (:fexp (let ((a (double-absolute-bound (first args) (1+ depth))))
                   (when (and a (< a 32)) (ash 1 (* 2 (ceiling a))))))))
@@ -7391,12 +7391,14 @@
   (let ((changed nil))
     (labels ((const-int (v)
                (and v (ir-val-const-p v) (integerp (ir-val-const-val v)) (ir-val-const-val v)))
-             (step-delta (v base)
+             (step-delta (v base &optional visited)
                (let ((v (ir-copy-source v)))
                  (cond
                    ((eq v base) (values 0 0 t))
+                   ((member v visited :test #'eq) nil)
                    (t
-                    (let ((d (ir-val-def v)))
+                    (let ((d (ir-val-def v))
+                          (next-visited (cons v visited)))
                       (when d
                         (case (ir-insn-op d)
                           ((:add-generic :iadd)
@@ -7413,12 +7415,12 @@
                           (:phi
                            (let ((dlo 0) (dhi 0) (ok t))
                              (dolist (p (ir-insn-aux d))
-                               (multiple-value-bind (lo hi hit) (step-delta (cdr p) base)
+                               (multiple-value-bind (lo hi hit) (step-delta (cdr p) base next-visited)
                                  (if hit
                                      (setf dlo (min dlo lo) dhi (max dhi hi))
                                      (setf ok nil))))
                              (when ok (values dlo dhi t))))
-                          (:copy (step-delta (first (ir-insn-args d)) base))))))))))
+                          (:copy (step-delta (first (ir-insn-args d)) base next-visited))))))))))
       (loop for h across (ir-func-blocks fn)
             when (and (plusp (ir-block-loop-depth h)) (= (length (ir-block-preds h)) 2)) do
               (let* ((hrpo (ir-block-rpo-num h))
