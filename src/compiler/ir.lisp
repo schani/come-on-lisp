@@ -100,7 +100,19 @@
   (live-tagged-at-insn nil)   ; lazy (eq ht): insn -> bitmask of live tagged GP regs
   (cold-live-regs nil)        ; lazy (eq ht): cold-stub insn -> (tagged-gp unboxed-gp fp)
   (asm-entry-label nil)
-  (asm-fast-entry-label nil))
+  (asm-fast-entry-label nil)
+  (asm-body-label nil)
+  (minimal-frame-p nil))
+
+(defun local-extra-reg-args-p (fn)
+  "Return T if FN is a non-escaping fixed-arity local function passing args 6..9 in x8..x11."
+  (and (ir-func-is-local-p fn)
+       (not (ir-func-has-varargs-p fn))
+       (<= 7 (ir-func-min-args fn) 10)))
+
+(defun local-arg-gp-reg (idx)
+  (declare (type fixnum idx))
+  (if (< idx 6) idx (+ idx 2))) ; 0..5 -> x0..x5, 6..9 -> x8..x11
 
 (defun mv-preserving-op-p (op)
   (member op '(:unwind-pop :unbind-special :restore-bind-sp :nop)))
