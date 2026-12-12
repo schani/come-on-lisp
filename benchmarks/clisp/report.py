@@ -9,13 +9,14 @@ from statistics import geometric_mean
 
 BENCH = Path(__file__).resolve().parents[1]
 SUITES = ["run-benchmarks", "cl-bench", "shootout", "adversarial",
-          *(f"round{i}" for i in range(1, 8)), "maxima"]
-DECL = re.compile(r'\((?:bench-run|run-clb|run-sho|defadv|defbench|row5|series6|data6-row|d6-row|text-row6|row7)\s+"([^"]+)"')
+          *(f"round{i}" for i in range(1, 9)), "maxima"]
+DECL = re.compile(r'\((?:bench-run|run-clb|run-sho|defadv|defbench|row5|series6|data6-row|d6-row|text-row6|row7|row8)\s+"([^"]+)"')
 TIMED = re.compile(r"^  (.+?)\s+([0-9.]+) ms\b")
 RESULT = re.compile(r"^RESULT (\S+) ([0-9.]+|ERROR) (.*)")
 UNSUPPORTED_FLOATS = {
     "number5/decode-subnormal": "CLISP's least positive double is normalized, so its input is never subnormal",
     "number5/float-sign-negative-zero": "CLISP reads -0.0d0 as positive zero",
+    "float8/ratio-subnormal-to-float": "CLISP's least positive double is normalized, so subnormal ratios underflow",
 }
 NA = {
     "str2/write-string-to-string-stream": "CLISP's string stream cannot grow its buffer to 6,553,600 characters",
