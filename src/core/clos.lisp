@@ -59,7 +59,8 @@
 (defvar *clos-dispatch-generation* (list nil))
 
 (defun %invalidate-call-sites ()
-  (setq *clos-dispatch-generation* (list nil)))
+  (setq *clos-dispatch-generation* (list nil))
+  (incf *type-system-generation*))
 
 (defun %invalidate-constructors ()
   (incf *clos-constructor-generation*)
@@ -296,10 +297,12 @@
 
 (defun %register-direct-subclass (super sub)
   (unless (member sub (%cls-subclasses super) :test #'eq)
-    (%svset super 12 (cons sub (%cls-subclasses super)))))
+    (%svset super 12 (cons sub (%cls-subclasses super)))
+    (%invalidate-call-sites)))
 
 (defun %unregister-direct-subclass (super sub)
-  (%svset super 12 (remove sub (%cls-subclasses super) :test #'eq)))
+  (%svset super 12 (remove sub (%cls-subclasses super) :test #'eq))
+  (%invalidate-call-sites))
 
 ;;; ============================================================================
 ;;; Bootstrap Built-in & Metaobject Class Hierarchy
@@ -874,21 +877,26 @@
                            (return-from ,done ,(missing)))))
                    (setq ,entry (%refresh-slot-site ,cls ,name ,cache t
                                                     ,(when (member operation '(:read :write)) obj)
-                                                    ',(if (eq operation :write) 'setf 'slot-value)))
+                                                    ',(ecase operation
+                                                        (:write 'setf)
+                                                        (:exists :exists)
+                                                        ((:read :boundp :makunbound) 'slot-value))))
                    ,@(when (member operation '(:read :write))
                        `((when (and ,entry (eq (%svref ,entry 1) :missing))
                            (when (eq (%inst-ref ,obj 1) (%svref ,entry 2))
                              (return-from ,done ,(missing)))
                            (setq ,entry nil))))))
                (when ,entry
-                 (let ((,layout (%svref ,entry 1)) (,index (%svref ,entry 2)))
-                   (cond ((%fixnump ,index)
-                          (if (minusp (the fixnum ,index))
-                              ,(if (eq operation :makunbound) nil `(return-from ,done ,(access t)))
-                              (when (eq (%inst-ref ,obj 1) ,layout)
-                                (return-from ,done ,(access nil)))))
-                         ((eq (%inst-ref ,obj 1) ,layout)
-                          (return-from ,done ,(access-class))))))))
+                 ,@(if (eq operation :exists)
+                       `((return-from ,done (not (eq (%svref ,entry 2) :absent))))
+                       `((let ((,layout (%svref ,entry 1)) (,index (%svref ,entry 2)))
+                           (cond ((%fixnump ,index)
+                                  (if (minusp (the fixnum ,index))
+                                      ,(if (eq operation :makunbound) nil `(return-from ,done ,(access t)))
+                                      (when (eq (%inst-ref ,obj 1) ,layout)
+                                        (return-from ,done ,(access nil)))))
+                                 ((eq (%inst-ref ,obj 1) ,layout)
+                                  (return-from ,done ,(access-class))))))))))
            (locally (declare (notinline slot-value slot-boundp slot-exists-p slot-makunbound))
              ,(ecase operation
                 (:write `(funcall #'(setf slot-value) ,value ,obj ,name))
@@ -1421,9 +1429,11 @@
                  (or (= (%hdr-data cls) 7)
                      (and (> (%hdr-data cls) 9) (eq (%svref cls 9) :%structure-lineage))))
         (let ((index (position name (%svref cls 2) :test #'eq)))
-          (when index
-            ;; Negative locations refer to inline structure storage.
-            (setf (car site) (vector cls (%svref cls 5) (lognot index))))))))
+          (cond (index
+                 ;; Negative locations refer to inline structure storage.
+                 (setf (car site) (vector cls (%svref cls 5) (lognot index))))
+                ((eq operation :exists)
+                 (setf (car site) (vector cls (%svref cls 5) :absent))))))))
   (let* ((table (cdr site)) (bucket (%fixnum-logand (%cls-id cls) 31))
          (first (car site))
          (entry (if (and first (eq (%svref first 0) cls)) first (and table (%svref table bucket))))
@@ -1437,6 +1447,8 @@
       (setq entry (cond (idx (vector cls layout idx))
                         ((let ((cell (gethash name (%cls-class-slots cls))))
                            (when cell (vector cls layout cell))))
+                        ((eq operation :exists)
+                         (vector cls layout :absent))
                         (object
                          (%missing-slot-entry cls layout object name operation))))
       (when entry
@@ -1523,7 +1535,7 @@
            (svec (%alloc-vec 8 nslots 8))
            (inst (if (%clos-subclassp cls *class-method*)
                      (%allocate-method cls svec)
-                     (%alloc-instance cls 2))))
+                     (%alloc-instance cls 3))))
       (dotimes (i nslots)
         (%svset svec i *%clos-unbound-slot*))
       (%inst-set inst 0 svec)
@@ -1739,7 +1751,7 @@
     (when (eq (third plan) :generic) (return-from %try-standard-constructor nil))
     (let* ((layout (car plan)) (n (length layout))
            (slots (%alloc-vec 8 n 8))
-           (inst (%alloc-instance cls 2)))
+           (inst (%alloc-instance cls 3)))
       (dotimes (i n) (%svset slots i *%clos-unbound-slot*))
       (do ((ops (third plan) (cdr ops)) (p initargs (cddr p))) ((null ops))
         (dolist (i (car ops)) (%svset slots i (cadr p))))
@@ -1771,6 +1783,24 @@
           (setq entry (vector generation class slots indices (fourth plan)))
           (setf (car site) entry))))
     (when (and (not *%clos-custom-svuc-p*) (%svref entry 3)) entry)))
+
+(defun %no-next-init-method (&rest args)
+  (error "No next method for ~S" args))
+
+(defun %emit-positional-key-bindings (method keys arg-vars)
+  (let ((bindings nil))
+    (loop for p in (cdr (member '&key (%inst-ref method 5)))
+          until (eq p '&allow-other-keys)
+          do (let* ((var (if (consp p) (first p) p))
+                    (key (if (consp var) (car var) (intern (symbol-name var) *keyword-package*)))
+                    (index (position key keys)))
+               (push (if index
+                         (nth index arg-vars)
+                         (and (consp p) (second p)))
+                     bindings)
+               (when (and (consp p) (third p))
+                 (push (not (null index)) bindings))))
+    (nreverse bindings)))
 
 (defun %compile-slot-constructor (name class keys)
   (unless (and class (%cls-finalized-p class)
@@ -1825,7 +1855,9 @@
         (cond ((member m (cdr protocol)) (setq primary t))
               ((equal (%inst-ref m 2) '(:before)) (push m init-befores))
               ((equal (%inst-ref m 2) '(:after)) (push m afters))
-              ((and (equal (%inst-ref m 2) '(:around)) (consp (%inst-ref m 9))) (push m arounds))
+              ((and (equal (%inst-ref m 2) '(:around))
+                    (or (consp (%inst-ref m 9)) (functionp (%inst-ref m 11))))
+               (push m arounds))
               (t (return-from %compile-slot-constructor nil))))
       (unless primary (return-from %compile-slot-constructor nil)))
     (let ((has-befores (or init-befores befores)))
@@ -1859,60 +1891,130 @@
                   (t
                    (unless (or has-befores arounds)
                      (push `(%svset ,slots ,location *%clos-unbound-slot*) writes))))))))
-      (unless (every (lambda (k) (assoc k (%cls-initargs class))) keys)
-        (return-from %compile-slot-constructor nil))
-      (when arounds
-        (when (or has-befores shared-afters afters) (return-from %compile-slot-constructor nil))
-        (let* ((primary
-                 (eval `(lambda (,obj ,actual ,originalp)
-                          (if (and (eq *clos-dispatch-generation* ',*clos-dispatch-generation*)
-                                   (%instancep ,obj) (eq (%inst-layout ,obj) ',class)
-                                   (eq (%inst-ref ,obj 1) ',layout) (not *%clos-custom-svuc-p*)
-                                   (or ,originalp (%constructor-key-match-p ',keys ,actual)))
-                              (let ((,slots (%inst-ref ,obj 0))
-                                    ,@(loop for a in args for i from 1 by 2 collect `(,a (nth ,i ,actual))))
-                                ,@(nreverse writes) ,@(nreverse shared) ,@(nreverse deferred) ,obj)
-                              (apply #'shared-initialize ,obj t ,actual)))))
-               (initialize (dolist (m arounds primary)
-                             (setq primary (funcall (cdr (%inst-ref m 9)) m primary)))))
-          (return-from %compile-slot-constructor
-            (eval `(lambda ,supplied
-                     (let* (,@defaults)
-                       ,(let ((body `(let ((,slots (%alloc-vec 8 ,n 8)) (,obj (%alloc-instance ',class 2)))
-                                       ,@(loop for i below n collect `(%svset ,slots ,i *%clos-unbound-slot*))
-                                       (%inst-set ,obj 0 ,slots)
-                                       (%inst-set ,obj 1 ',layout)
-                                       (%svset ',class 18 t)
-                                       (funcall ',initialize ,obj (list ,@plist) t)
-                                       ,obj)))
-                          (if dynamic-def-inits
-                              `(if (and (eq *clos-dispatch-generation* ',*clos-dispatch-generation*)
-                                        (eq (%svref ',class 5) ',layout) (not *%clos-custom-svuc-p*))
-                                   ,body
-                                   (locally (declare (notinline make-instance))
-                                     (make-instance ',class ,@plist)))
-                              body))))))))
+      ;; Validate initargs against both slot initargs AND applicable method keywords!
+      (let ((allowed-keys (mapcar #'car (%cls-initargs class)))
+            (allow-others nil))
+        (dolist (m (append init-befores afters arounds befores shared-afters))
+          (multiple-value-bind (mkeys aok) (%method-keywords m)
+            (when aok (setq allow-others t))
+            (setq allowed-keys (union mkeys allowed-keys))))
+        (unless (or allow-others (every (lambda (k) (member k allowed-keys :test #'eq)) keys))
+          (return-from %compile-slot-constructor nil)))
       (flet ((call-init-method (m)
                (let ((pos-fn (%inst-ref m 11))
                      (factory (%inst-ref m 9)))
                  (cond
-                   ((and (functionp pos-fn)
-                         (let ((tail (cdr (member '&key (%inst-ref m 5)))))
-                           (every (lambda (x) (eq x '&allow-other-keys)) tail)))
-                    `(funcall ',pos-fn nil nil ,obj))
+                   ((functionp pos-fn)
+                    `(funcall ',pos-fn #'%no-next-init-method nil ,obj ,@(%emit-positional-key-bindings m keys args)))
                    ((functionp factory)
                     `(funcall ',(funcall factory m nil) ,obj ,@plist))
                    (t
-                    `(funcall ',(%inst-ref m 8) (list ,obj ,@plist) nil))))))
+                    `(funcall ',(%inst-ref m 8) (list ,obj ,@plist) nil)))))
+             (call-shared-method (m)
+               (let ((pos-fn (%inst-ref m 11))
+                     (factory (%inst-ref m 9)))
+                 (cond
+                   ((functionp pos-fn)
+                    `(funcall ',pos-fn #'%no-next-init-method nil ,obj t ,@(%emit-positional-key-bindings m keys args)))
+                   ((functionp factory)
+                    `(funcall ',(funcall factory m nil) ,obj t ,@plist))
+                   (t
+                    `(funcall ',(%inst-ref m 8) (list ,obj t ,@plist) nil))))))
+        (when arounds
+          (when (every (lambda (m) (functionp (%inst-ref m 11))) arounds)
+            (let* ((core-init `(progn ,@(nreverse writes) ,@(nreverse shared) ,@(nreverse deferred)))
+                   (core-body
+                     `(progn
+                        ,@(loop for m in (reverse init-befores) collect (call-init-method m))
+                        ,@(loop for m in (reverse befores) collect (call-shared-method m))
+                        ,(if has-befores
+                             `(if (and (eq (%inst-layout ,obj) ',class) (eq (%svref ',class 5) ',layout)
+                                       (eq (%inst-ref ,obj 0) ,slots) (not *%clos-custom-svuc-p*))
+                                  ,core-init
+                                  (%default-shared-initialize ,obj t (list ,@plist)))
+                             core-init)
+                        ,@(loop for m in shared-afters collect (call-shared-method m))
+                        ,@(loop for m in afters collect (call-init-method m))
+                        ,obj))
+                   (rev-ib (reverse init-befores))
+                   (full-primary
+                     (lambda (inst &rest rest-args)
+                       (dolist (m rev-ib) (apply (%inst-ref m 4) inst rest-args))
+                       (multiple-value-prog1
+                           (apply #'shared-initialize inst t rest-args)
+                         (dolist (m afters) (apply (%inst-ref m 4) inst rest-args)))))
+                   (chain-expr core-body)
+                   (full-next full-primary))
+              (dolist (m arounds)
+                (let ((inner chain-expr)
+                      (fn-next full-next)
+                      (a0 (gensym)) (p0 (gensym)) (more (gensym)))
+                  (setq chain-expr
+                        `(funcall ',(%inst-ref m 11)
+                           (lambda (&optional (,a0 nil ,p0) &rest ,more)
+                             (if ,p0
+                                 (%call-method-next ',m ',fn-next (list ,obj ,@plist) (cons ,a0 ,more))
+                                 ,inner))
+                           t ,obj ,@(%emit-positional-key-bindings m keys args)))
+                  (when (functionp (%inst-ref m 9))
+                    (setq full-next (funcall (%inst-ref m 9) m fn-next)))))
+              (let ((body `(let ((,slots (%alloc-vec 8 ,n 8)) (,obj (%alloc-instance ',class 3)))
+                             ,@(loop for i below n collect `(%svset ,slots ,i *%clos-unbound-slot*))
+                             (%inst-set ,obj 0 ,slots)
+                             (%inst-set ,obj 1 ',layout)
+                             (%svset ',class 18 t)
+                             ,chain-expr
+                             ,obj)))
+                (return-from %compile-slot-constructor
+                  (eval `(lambda ,supplied
+                           (let* (,@defaults)
+                             ,(if dynamic-def-inits
+                                  `(if (and (eq *clos-dispatch-generation* ',*clos-dispatch-generation*)
+                                            (eq (%svref ',class 5) ',layout) (not *%clos-custom-svuc-p*))
+                                       ,body
+                                       (locally (declare (notinline make-instance))
+                                         (make-instance ',class ,@plist)))
+                                  body))))))))
+          (when (or has-befores shared-afters afters
+                    (not (every (lambda (m) (consp (%inst-ref m 9))) arounds)))
+            (return-from %compile-slot-constructor nil))
+          (let* ((primary
+                   (eval `(lambda (,obj ,actual ,originalp)
+                            (if (and (eq *clos-dispatch-generation* ',*clos-dispatch-generation*)
+                                     (%instancep ,obj) (eq (%inst-layout ,obj) ',class)
+                                     (eq (%inst-ref ,obj 1) ',layout) (not *%clos-custom-svuc-p*)
+                                     (or ,originalp (%constructor-key-match-p ',keys ,actual)))
+                                (let ((,slots (%inst-ref ,obj 0))
+                                      ,@(loop for a in args for i from 1 by 2 collect `(,a (nth ,i ,actual))))
+                                  ,@(nreverse writes) ,@(nreverse shared) ,@(nreverse deferred) ,obj)
+                                (apply #'shared-initialize ,obj t ,actual)))))
+                 (initialize (dolist (m arounds primary)
+                               (setq primary (funcall (cdr (%inst-ref m 9)) m primary)))))
+            (return-from %compile-slot-constructor
+              (eval `(lambda ,supplied
+                       (let* (,@defaults)
+                         ,(let ((body `(let ((,slots (%alloc-vec 8 ,n 8)) (,obj (%alloc-instance ',class 3)))
+                                         ,@(loop for i below n collect `(%svset ,slots ,i *%clos-unbound-slot*))
+                                         (%inst-set ,obj 0 ,slots)
+                                         (%inst-set ,obj 1 ',layout)
+                                         (%svset ',class 18 t)
+                                         (funcall ',initialize ,obj (list ,@plist) t)
+                                         ,obj)))
+                            (if dynamic-def-inits
+                                `(if (and (eq *clos-dispatch-generation* ',*clos-dispatch-generation*)
+                                          (eq (%svref ',class 5) ',layout) (not *%clos-custom-svuc-p*))
+                                     ,body
+                                     (locally (declare (notinline make-instance))
+                                       (make-instance ',class ,@plist)))
+                                body))))))))
         (let ((construct
-                `(let ((,slots (%alloc-vec 8 ,n 8)) (,obj (%alloc-instance ',class 2)))
+                `(let ((,slots (%alloc-vec 8 ,n 8)) (,obj (%alloc-instance ',class 3)))
                    ,@(when has-befores `((dotimes (,i ,n) (%svset ,slots ,i *%clos-unbound-slot*))))
                    (%inst-set ,obj 0 ,slots)
                    (%inst-set ,obj 1 ',layout)
                    (%svset ',class 18 t)
                    ,@(loop for m in (reverse init-befores) collect (call-init-method m))
-                   ,@(loop for m in (reverse befores)
-                           collect `(funcall ',(%inst-ref m 8) (list ,obj t ,@plist) nil))
+                   ,@(loop for m in (reverse befores) collect (call-shared-method m))
                    ,(let ((initialize `(progn ,@(nreverse writes) ,@(nreverse shared) ,@(nreverse deferred))))
                       (if has-befores
                           `(if (and (eq (%inst-layout ,obj) ',class) (eq (%svref ',class 5) ',layout)
@@ -1920,8 +2022,7 @@
                                ,initialize
                                (%default-shared-initialize ,obj t (list ,@plist)))
                           initialize))
-                   ,@(loop for m in shared-afters
-                           collect `(funcall ',(%inst-ref m 8) (list ,obj t ,@plist) nil))
+                   ,@(loop for m in shared-afters collect (call-shared-method m))
                    ,@(loop for m in afters collect (call-init-method m))
                    ,obj)))
           (eval `(lambda ,supplied
@@ -1998,7 +2099,7 @@
                                   (,slots (if (= (%hdr-data (%svref ,plan 2)) ,(length keys))
                                               (%alloc-vec 8 ,(length keys) 8)
                                               (%alloc-vec 8 (%hdr-data (%svref ,plan 2)) 8)))
-                                  (,inst (%alloc-instance ,cls 2)))
+                                  (,inst (%alloc-instance ,cls 3)))
                              (unless (= (%hdr-data ,slots) ,(length keys))
                                (dotimes (i (%hdr-data ,slots)) (%svset ,slots i *%clos-unbound-slot*)))
                              ,@(when condition-call
@@ -2089,7 +2190,7 @@
                      (or (%cached-change-class-plan old-cls new-cls)
                          (%compute-change-class-plan old-cls new-cls)))))
       (when plan
-        (let* ((old-copy (%alloc-instance old-cls 2))
+        (let* ((old-copy (%alloc-instance old-cls 3))
                (old-slots (%inst-ref real 0)) (sources (%svref plan 3))
                (slots (%alloc-vec 8 (%hdr-data sources) 8)))
           (%inst-set old-copy 0 old-slots)
@@ -2110,7 +2211,7 @@
     (let* ((old-svec (%ensure-instance-up-to-date real inst))
            (old-copy-svec (%alloc-vec 8 (length old-svec) 8))
            (old-method-p (%clos-subclassp old-cls *class-method*))
-           (old-copy (%alloc-instance old-cls (if old-method-p 12 2))))
+           (old-copy (%alloc-instance old-cls (if old-method-p 12 3))))
       (when (and (%clos-subclassp new-cls *class-method*) (not old-method-p))
         (error "Cannot change ~S into a method" inst))
       (when old-method-p
@@ -2402,21 +2503,39 @@
       (when (and gf (not (%svref gf 7)) (null (%svref gf 6)) (%standard-discriminator-p gf))
         *clos-dispatch-generation*))))
 
+(defun %fast-next-check-info (method)
+  (when method
+    (let ((gf (%gf-desc-of (%inst-ref method 6))))
+      (when (and gf (not (%svref gf 7)) (%standard-discriminator-p gf))
+        (let ((tables (%svref gf 6))
+              (mask 0))
+          (declare (fixnum mask))
+          (when tables
+            (dotimes (i (min (length tables) 60))
+              (when (%svref tables i)
+                (setq mask (%fixnum-logior mask (%fixnum-ash 1 i))))))
+          (values *clos-dispatch-generation* mask))))))
+
 (defun %call-method-next (method next args new-args)
   (let ((gf (if method (%inst-ref method 6) *%clos-current-gf*)))
     (cond ((null next) (apply #'no-next-method gf method (or new-args args)))
           ((functionp next)
            (let ((desc (and gf (%gf-desc-of gf))))
-             (unless (and desc (not (%svref desc 7)) (null (%svref desc 6))
+             (unless (and desc (not (%svref desc 7))
                           (%standard-discriminator-p desc)
-                          (let ((nreq (%svref desc 1)))
+                          (let ((nreq (%svref desc 1))
+                                (tables (%svref desc 6)))
                             (do ((a args (cdr a)) (b new-args (cdr b)) (i 0 (+ i 1)))
                                 ((= i nreq) t)
                               (when (or (null a) (null b)) (return nil))
                               (let ((x (car a)) (y (car b)))
                                 (unless (or (eq x y)
-                                            (and (%fixnump x) (%fixnump y))
-                                            (eq (%dispatch-class x) (%dispatch-class y)))
+                                            (and (or (null tables)
+                                                     (null (%svref tables i))
+                                                     (and (not (%eql-spec-table-hit-p (%svref tables i) x))
+                                                          (not (%eql-spec-table-hit-p (%svref tables i) y))))
+                                                 (or (and (%fixnump x) (%fixnump y))
+                                                     (eq (%dispatch-class x) (%dispatch-class y)))))
                                   (return nil))))))
                (unless (equal (compute-applicable-methods gf args)
                               (compute-applicable-methods gf new-args))
@@ -3178,34 +3297,144 @@
           ((every (lambda (m) (eq (nth i (%inst-ref m 3)) *class-t*)) (%svref gf 2)) :ignored)
           (t :class))))
 
-(defun %positional-keyword-chain (methods arity keys)
-  (let ((params (loop repeat arity collect (gensym))) (values (loop for k in keys collect (gensym)))
-        (keyword-params (loop for k in keys collect (gensym)))
-        (next nil) (full-next nil))
-    (unless (and (every (lambda (m) (and (%inst-ref m 11)
-                                          (or (null (%inst-ref m 2))
-                                              (equal (%inst-ref m 2) '(:around))))) methods)
-                 (some (lambda (m) (null (%inst-ref m 2))) methods))
-      (return-from %positional-keyword-chain nil))
-    (let ((ll (append params (loop for k in keyword-params for v in values append (list k v)))))
-      (dolist (m (reverse (append (remove-if-not (lambda (m) (%inst-ref m 2)) methods)
-                                  (remove-if (lambda (m) (%inst-ref m 2)) methods))) next)
-        (let ((bindings nil))
-          (loop for p in (cdr (member '&key (%inst-ref m 5))) until (eq p '&allow-other-keys) do
-            (let* ((var (if (consp p) (first p) p))
-                   (key (if (consp var) (car var) (intern (symbol-name var) *keyword-package*)))
-                   (index (position key keys)))
-              (push (if index (nth index values) (and (consp p) (second p))) bindings)
-              (when (and (consp p) (third p)) (push (not (null index)) bindings))))
-          (setq next
-                (eval `(lambda ,ll
-                         (funcall ',(%inst-ref m 11)
-                           (lambda (&rest more)
-                             ,(let ((fallback `(%call-method-next ',m ',full-next (list ,@ll) more)))
-                                (if next `(if more ,fallback (funcall ',next ,@ll))
-                                    fallback)))
-                           ,(not (null next)) ,@params ,@(nreverse bindings)))))
-          (setq full-next (funcall (%inst-ref m 9) m full-next)))))))
+(defun %positional-keyword-effective-method (gf methods keys)
+  (let* ((arity (%svref gf 1))
+         (spec (or (%svref gf 13) '(standard)))
+         (mc-name (car spec))
+         (definition (gethash mc-name *clos-method-combinations*))
+         (params (loop repeat arity collect (gensym "ARG")))
+         (values (loop for k in keys collect (gensym "VAL")))
+         (keyword-params (loop for k in keys collect (gensym "KW")))
+         (ll (append params (loop for k in keyword-params for v in values append (list k v))))
+         (total-arity (length ll)))
+    (unless (and definition (every (lambda (m) (functionp (%inst-ref m 11))) methods))
+      (return-from %positional-keyword-effective-method nil))
+    (labels ((wrap-chain (chain-methods init-pos init-full)
+               (let ((next init-pos) (full-next init-full))
+                 (dolist (m (reverse chain-methods) (values next full-next))
+                   (let* ((bindings (%emit-positional-key-bindings m keys values))
+                          (cur-next next)
+                          (cur-full full-next)
+                          (call-form
+                            (cond
+                              ((null cur-next)
+                               (let ((more (gensym)))
+                                 `(lambda (&rest ,more)
+                                    (%call-method-next ',m nil (list ,@ll) ,more))))
+                              ((<= total-arity 9)
+                               (let* ((nvars (loop repeat total-arity collect (gensym "NA")))
+                                      (pvars (loop repeat total-arity collect (gensym "NP")))
+                                      (extra (gensym "EX"))
+                                      (opt-ll (loop for nv in nvars for pv in pvars collect (list nv nil pv)))
+                                      (req-nvars (subseq nvars 0 arity))
+                                      (kw-nvars (loop for p on (nthcdr arity nvars) by #'cddr collect (car p)))
+                                      (reconstruct
+                                        `(cond
+                                           ((not ,(first pvars)) nil)
+                                           (,(car (last pvars)) (list* ,@nvars ,extra))
+                                           (t (let ((acc nil))
+                                                ,@(loop for nv in (reverse nvars) for pv in (reverse pvars)
+                                                        collect `(when ,pv (push ,nv acc)))
+                                                acc)))))
+                                 `(lambda (&optional ,@opt-ll &rest ,extra)
+                                    (cond
+                                      ((not ,(first pvars)) (funcall ',cur-next ,@ll))
+                                      ((and ,(car (last pvars)) (null ,extra)
+                                            (eq ',*clos-dispatch-generation* *clos-dispatch-generation*)
+                                            ,@(loop for old in params for new in req-nvars collect `(eq ,old ,new))
+                                            ,@(loop for k in keys for kn in kw-nvars collect `(eq ,kn ',k)))
+                                       (funcall ',cur-next ,@nvars))
+                                      (t (%call-method-next ',m ',cur-full (list ,@ll) ,reconstruct))))))
+                              (t
+                               (let ((a0 (gensym)) (p0 (gensym)) (more (gensym)))
+                                 `(lambda (&optional (,a0 nil ,p0) &rest ,more)
+                                    (if ,p0
+                                        (%call-method-next ',m ',cur-full (list ,@ll) (cons ,a0 ,more))
+                                        (funcall ',cur-next ,@ll))))))))
+                     (setq next
+                           (eval `(lambda ,ll
+                                    (declare (ignorable ,@keyword-params))
+                                    (funcall ',(%inst-ref m 11)
+                                             ,call-form
+                                             ,(not (null cur-next))
+                                             ,@params ,@bindings))))
+                     (setq full-next (funcall (%inst-ref m 9) m cur-full)))))))
+      (cond
+        ((eq (car definition) :short)
+         (let ((arounds nil) (primaries nil) (operator (third definition)))
+           (unless (or (member operator '(+ and append list max min nconc or progn))
+                       (and (symbolp operator) (fboundp operator)
+                            (not (special-operator-p operator)) (not (macro-function operator))))
+             (return-from %positional-keyword-effective-method nil))
+           (dolist (m methods)
+             (let ((q (%inst-ref m 2)))
+               (cond ((equal q '(:around)) (push m arounds))
+                     ((equal q (list mc-name)) (push m primaries))
+                     (t (return-from %positional-keyword-effective-method nil)))))
+           (unless primaries (return-from %positional-keyword-effective-method nil))
+           (setq arounds (nreverse arounds))
+           (unless (eq (second spec) :most-specific-last)
+             (setq primaries (nreverse primaries)))
+           (let* ((pcalls (loop for m in primaries collect
+                                `(funcall ',(%inst-ref m 11) #'%no-next-init-method nil
+                                          ,@params ,@(%emit-positional-key-bindings m keys values))))
+                  (core-form
+                    (cond
+                      ((and (fourth definition) (null (cdr pcalls))) (car pcalls))
+                      ((and (member operator '(min max)) (cddr pcalls))
+                       (let ((vars (loop for c in pcalls collect (gensym))))
+                         `(let ,(mapcar #'list vars pcalls)
+                            ,(reduce (lambda (a b) (list operator a b)) vars))))
+                      (t `(,operator ,@pcalls))))
+                  (core-pos (eval `(lambda ,ll (declare (ignore ,@keyword-params)) ,core-form))))
+             (if arounds
+                 (let ((core-full (%effective-method-function
+                                   gf (remove-if (lambda (m) (equal (%inst-ref m 2) '(:around))) methods))))
+                   (nth-value 0 (wrap-chain arounds core-pos core-full)))
+                 core-pos))))
+        ((eq mc-name 'standard)
+         (let ((arounds nil) (befores nil) (primaries nil) (afters nil))
+           (dolist (m methods)
+             (let ((q (%inst-ref m 2)))
+               (cond ((null q) (push m primaries))
+                     ((equal q '(:around)) (push m arounds))
+                     ((equal q '(:before)) (push m befores))
+                     ((equal q '(:after)) (push m afters))
+                     (t (return-from %positional-keyword-effective-method nil)))))
+           (unless primaries (return-from %positional-keyword-effective-method nil))
+           (setq arounds (nreverse arounds)
+                 befores (remove-if (lambda (m) (%inst-ref m 10)) (nreverse befores))
+                 primaries (nreverse primaries)
+                 afters (remove-if (lambda (m) (%inst-ref m 10)) (nreverse afters)))
+           (multiple-value-bind (core-pos core-full) (wrap-chain primaries nil nil)
+             (when (or befores afters)
+               (let ((rev-afters (reverse afters))
+                     (inner-pos core-pos)
+                     (inner-full core-full))
+                 (setq core-pos
+                       (eval `(lambda ,ll
+                                (declare (ignorable ,@keyword-params))
+                                ,@(loop for m in befores collect
+                                        `(funcall ',(%inst-ref m 11) #'%no-next-init-method nil
+                                                  ,@params ,@(%emit-positional-key-bindings m keys values)))
+                                ,(if rev-afters
+                                     `(multiple-value-prog1
+                                          (funcall ',inner-pos ,@ll)
+                                        ,@(loop for m in rev-afters collect
+                                                `(funcall ',(%inst-ref m 11) #'%no-next-init-method nil
+                                                          ,@params ,@(%emit-positional-key-bindings m keys values))))
+                                     `(funcall ',inner-pos ,@ll)))))
+                 (let ((bfns (mapcar (lambda (m) (funcall (%inst-ref m 9) m nil)) befores))
+                       (afns (mapcar (lambda (m) (funcall (%inst-ref m 9) m nil)) rev-afters)))
+                   (setq core-full
+                         (lambda (&rest call-args)
+                           (dolist (bf bfns) (apply bf call-args))
+                           (multiple-value-prog1 (apply inner-full call-args)
+                             (dolist (af afns) (apply af call-args))))))))
+             (if arounds
+                 (nth-value 0 (wrap-chain arounds core-pos core-full))
+                 core-pos))))
+        (t nil)))))
 
 (defun %fill-method-site (fn args modes keys dispatch-keys)
   (let ((gf (%gf-desc-of fn)) (generation *clos-dispatch-generation*) (emf fn))
@@ -3222,8 +3451,8 @@
                                 (some (lambda (m)
                                         (multiple-value-bind (allowed aok) (%method-keywords m)
                                           (or aok (member key allowed)))) methods)) keys))))
-            (setq emf (or (and known-keys (equal (%svref gf 13) '(standard))
-                               (%positional-keyword-chain methods (%svref gf 1) keys))
+            (setq emf (or (and known-keys
+                               (%positional-keyword-effective-method gf methods keys))
                           (%effective-method-function gf methods)))
             (unless (or (%svref gf 10) known-keys)
               (setq emf (%checked-effective-method gf methods emf)))))))
@@ -3297,6 +3526,8 @@
             ((and (= (length forms) 2) (svref gf 10) (svref gf 6)
                   (equal (svref gf 13) '(standard))
                   (not (member (%method-slot-role (car methods)) '(:reader :writer)))
+                  (not (every (lambda (m) (eq (first (%inst-ref m 3)) *class-t*)) methods))
+                  (not (every (lambda (m) (eq (second (%inst-ref m 3)) *class-t*)) methods))
                   (every (lambda (tb) (not (%eql-table-has-instance-p tb))) (svref gf 6)))
              (return-from %expand-gf-call (%expand-layout-tuple-site name forms)))
             ((and (= (length forms) 1) (svref gf 6)
@@ -3962,7 +4193,15 @@
         (t (and (%cnm-direct-only-p (car form))
                 (walk-list (cdr form)))))))
 
-  (defun %expand-direct-cnm (call-args method next orig-args generation)
+  (defun %symbol-referenced-p (sym form)
+    (cond
+      ((eq form sym) t)
+      ((atom form) nil)
+      ((eq (car form) 'quote) nil)
+      (t (or (%symbol-referenced-p sym (car form))
+             (%symbol-referenced-p sym (cdr form))))))
+
+  (defun %expand-direct-cnm (call-args method next orig-args generation eql-mask)
     (cond
       ((null call-args)
        `(if (functionp ,next)
@@ -3972,10 +4211,11 @@
        (let ((nvars (loop for a in call-args collect (gensym "CNM-ARG-"))))
          `(let ,(mapcar #'list nvars call-args)
             (if (and (eq ,generation *clos-dispatch-generation*)
-                     ,@(loop for old in orig-args for new in nvars collect
+                     ,@(loop for old in orig-args for new in nvars for i from 0 collect
                              `(or (eq ,old ,new)
-                                  (and (%fixnump ,old) (%fixnump ,new))
-                                  (eq (%dispatch-class ,old) (%dispatch-class ,new)))))
+                                  (and (zerop (%fixnum-logand ,eql-mask ,(ash 1 i)))
+                                       (or (and (%fixnump ,old) (%fixnump ,new))
+                                           (eq (%dispatch-class ,old) (%dispatch-class ,new)))))))
                 (funcall ,next ,@nvars)
                 (%call-method-next ,method ,next (list ,@orig-args) (list ,@nvars))))))
       (t `(%call-method-next ,method ,next (list ,@orig-args) (list ,@call-args))))))
@@ -3984,17 +4224,20 @@
   (let* ((arity (length args))
          (has-replace (and (> arity 0) (%replacement-method-call-p body)))
          (direct-only (and has-replace (%cnm-direct-only-p body)))
-         (generation (gensym)))
+         (generation (gensym))
+         (eql-mask (gensym)))
     (cond
       (direct-only
        `(lambda (,method ,next)
-          (let ((,generation (when (functionp ,next) (%class-only-next-generation ,method))))
+          (multiple-value-bind (,generation ,eql-mask)
+              (if (functionp ,next) (%fast-next-check-info ,method) (values nil 0))
+            (declare (type fixnum ,eql-mask))
             (lambda ,args
               (let ,(mapcar #'list vars args)
                 ,@decls
                 (flet ((next-method-p () (not (null ,next))))
                   (macrolet ((call-next-method (&rest cnm-args)
-                               (%expand-direct-cnm cnm-args ',method ',next ',args ',generation)))
+                               (%expand-direct-cnm cnm-args ',method ',next ',args ',generation ',eql-mask)))
                     ,body)))))))
       ((and has-replace (<= arity 6))
        (let* ((nvars (loop repeat arity collect (gensym "NARG")))
@@ -4002,10 +4245,11 @@
               (extra (gensym "EXTRA"))
               (opt-ll (loop for nv in nvars for pv in pvars collect (list nv nil pv)))
               (same-class-checks
-                (loop for old in args for new in nvars collect
+                (loop for old in args for new in nvars for i from 0 collect
                       `(or (eq ,old ,new)
-                           (and (%fixnump ,old) (%fixnump ,new))
-                           (eq (%dispatch-class ,old) (%dispatch-class ,new)))))
+                           (and (zerop (%fixnum-logand ,eql-mask ,(ash 1 i)))
+                                (or (and (%fixnump ,old) (%fixnump ,new))
+                                    (eq (%dispatch-class ,old) (%dispatch-class ,new)))))))
               (reconstruct-more
                 `(cond
                    ((not ,(first pvars)) nil)
@@ -4030,7 +4274,9 @@
                                 (t (%call-method-next ,method ,next (list ,@args) ,reconstruct-more)))))
                        ,body)))))
          `(lambda (,method ,next)
-            (let ((,generation (when (functionp ,next) (%class-only-next-generation ,method))))
+            (multiple-value-bind (,generation ,eql-mask)
+                (if (functionp ,next) (%fast-next-check-info ,method) (values nil 0))
+              (declare (type fixnum ,eql-mask))
               ,entry))))
       (t
        (let ((entry
@@ -4048,10 +4294,12 @@
 (defmacro %variable-method-entry (method next params suffix method-suffix decls body)
   (let* ((required (loop for p in params collect (gensym)))
          (optional (eq (car suffix) '&optional))
+         (rest-var (when (eq (car suffix) '&rest) (second suffix)))
+         (key-method-suffix (if rest-var (cddr method-suffix) method-suffix))
          (rest (gensym)) (generation (gensym))
          (opts (when optional
                  (loop for p in (cdr suffix) collect (list (gensym) (when (consp p) (second p)) (gensym)))))
-         (ll (if optional `(,@required &optional ,@opts) `(,@required &rest ,rest ,@method-suffix)))
+         (ll (if optional `(,@required &optional ,@opts) `(,@required &rest ,rest ,@key-method-suffix)))
          (args `(list* ,@required
                        ,(if optional
                             `(append ,@(loop for p in opts collect `(when ,(third p) (list ,(first p)))))
@@ -4064,9 +4312,10 @@
                         (funcall ,next ,@required ,@supplied))
                    `(funcall ,next ,@required ,@supplied))))
       `(lambda (,method ,next)
-         (let (,@(unless optional `((,generation (when (functionp ,next) (%class-only-next-generation ,method))))))
+         (let (,@(unless optional `((,generation (when (functionp ,next) (nth-value 0 (%fast-next-check-info ,method)))))))
            (lambda ,ll
              (let (,@(mapcar #'list params required)
+                   ,@(when rest-var `((,rest-var ,rest)))
                    ,@(loop for p in (cdr suffix) for v in opts append
                            (cons (list (if (consp p) (first p) p) (first v))
                                  (when (and (consp p) (third p)) (list (list (third p) (third v)))))))
@@ -4086,17 +4335,24 @@
                               (t ,slow))))
                  ,body))))))))
 
-(defmacro %positional-keyword-entry (params keys decls body)
-  (let ((call (gensym)) (has-next (gensym)))
-    `(lambda (,call ,has-next ,@params
-              ,@(loop for p in keys until (eq p '&allow-other-keys)
-                      append (if (consp p)
-                                 (cons (if (consp (first p)) (second (first p)) (first p)) (cddr p))
-                                 (list p))))
+(defmacro %positional-keyword-entry (params keys decls body &optional rest-var)
+  (let* ((call (gensym)) (has-next (gensym))
+         (direct-only (%cnm-direct-only-p body))
+         (key-vars (loop for p in keys until (eq p '&allow-other-keys)
+                         append (if (consp p)
+                                    (cons (if (consp (first p)) (second (first p)) (first p)) (cddr p))
+                                    (list p))))
+         (ll `(,call ,has-next ,@params ,@key-vars ,@(when rest-var `(&aux (,rest-var nil))))))
+    `(lambda ,ll
        ,@decls
-       (flet ((next-method-p () ,has-next)
-              (call-next-method (&rest more) (apply ,call more)))
-         ,body))))
+       ,(if direct-only
+            `(flet ((next-method-p () ,has-next))
+               (macrolet ((call-next-method (&rest cnm-args)
+                            (list* 'funcall ',call cnm-args)))
+                 ,body))
+            `(flet ((next-method-p () ,has-next)
+                    (call-next-method (&rest more) (apply ,call more)))
+               ,body)))))
 
 (defmacro %rest-around-entry (vars decls body)
   (let ((obj (gensym)) (args (gensym)) (method (gensym)) (next (gensym)) (originalp (gensym)))
@@ -4167,12 +4423,19 @@
                        (params (subseq rev-ll 0 (%count-req-params rev-ll)))
                        (suffix (nthcdr (length params) rev-ll))
                        (optional (eq (first suffix) '&optional))
-                       (factory (and (or optional (eq (car suffix) '&key))
+                       (rest-key-p (and (eq (first suffix) '&rest)
+                                        (symbolp (second suffix))
+                                        (eq (third suffix) '&key)))
+                       (rest-var (when rest-key-p (second suffix)))
+                       (key-tail (cond (rest-key-p (cdddr suffix))
+                                       ((eq (first suffix) '&key) (cdr suffix))
+                                       (optional (cdr suffix))))
+                       (factory (and (or optional (eq (car suffix) '&key) rest-key-p)
                                      (every (lambda (p)
                                               (or (and (not optional) (eq p '&allow-other-keys))
                                                   (and (symbolp p) (not (member p lambda-list-keywords)))
                                                   (and (consp p) (%literal-dispatch-argument-p (second p)))))
-                                            (cdr suffix))
+                                            key-tail)
                                      (gensym))))
                   `(%define-method-function ',name ',qualifiers (list ,@(nreverse spec-exprs))
                                 (lambda (&rest ,meth-args)
@@ -4195,8 +4458,9 @@
                                    `(%variable-method-entry ,method ,next ,params ,suffix
                                       ,(nthcdr (length params) method-ll) ,decls (block ,bname ,@forms)))
                                 nil nil
-                                ,(when (and factory (not optional) (not (%replacement-method-call-p forms)))
-                                   `(%positional-keyword-entry ,params ,(cdr suffix) ,decls (block ,bname ,@forms)))))
+                                ,(when (and factory (not optional)
+                                            (or (null rest-var) (not (%symbol-referenced-p rest-var forms))))
+                                   `(%positional-keyword-entry ,params ,key-tail ,decls (block ,bname ,@forms) ,rest-var))))
                 (if fixed-p
                     (let ((entry (gensym "METHOD-ENTRY")) (method (gensym "METHOD"))
                           (args (mapcar (lambda (v) (declare (ignore v)) (gensym "ARG")) rev-ll)))
