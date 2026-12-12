@@ -284,29 +284,27 @@
           ((null (car cell))
            (let ((layout (%get-struct-layout name)))
              (when layout
-               (setf (car cell) (1- (length layout)))))))
+               (setf (car cell) (+ 10 (length (%svref layout 1))))))))
     cell))
 
 (defun %struct-type-cache-miss (object name cache layout)
   (declare (ignore cache layout))
   (%struct-typep object name))
 
+(defun %structure-match-cell (object cell slot layout name depth)
+  (if (eq (car cell) slot)
+      (%structure-match object layout name depth)
+      (%typep-struct object name)))
+
 (defun %struct-type-test (value spec)
   (let* ((lay (%get-struct-layout spec))
-         (slot (1- (length lay)))
-         (cell (gensym)) (leaf (gensym)) (layout (gensym)))
-    `(let* ((,cell (load-time-value (%struct-type-cell ',spec)))
-            (,leaf (cdr ,cell)))
-       (cond
-         ((not (eq (car ,cell) ,slot))
-          (locally (declare (notinline typep)) (typep ,value ',spec)))
-         ((not (%instancep ,value)) nil)
-         (,leaf (eq (%inst-layout ,value) ,leaf))
-         (t (let ((,layout (%inst-layout ,value)))
-              (and (%otherp ,layout)
-                   (> (the fixnum (%hdr-data ,layout)) ,slot)
-                   (eq (%svref ,layout ,slot) ',spec)
-                   (eq (%svref ,layout 7) :%structure-lineage))))))))
+         (depth (length (%svref lay 1)))
+         (slot (+ 10 depth)))
+    `(%structure-match-cell ,value
+                            (load-time-value (%struct-type-cell ',spec))
+                            ,slot
+                            (load-time-value (%get-struct-layout ',spec))
+                            ',spec ,depth)))
 
 (defun %cached-class-typep (object name site)
   (let ((layout (and (%instancep object) (%inst-layout object)))
@@ -539,10 +537,7 @@
                         (cond ((eq spec 'double-float) `(%otherp-wt ,value 4))
                               ((eq spec 'fixnum) `(%fixnump ,value))
                               ((eq spec 'bignum) `(%otherp-wt ,value 5))
-                              ((eq spec 'string)
-                               `(and (%otherp ,value)
-                                     (let ((tag (%widetag-of ,value)))
-                                       (or (= tag 9) (= tag 10) (and (= tag 20) (stringp ,value))))))
+                              ((eq spec 'string) `(stringp ,value))
                               (predicate (list predicate value))
                               ;; CLHS 3.2.2.3: DEFTYPE definitions are fixed after compilation.
                               ((and (symbolp spec) (gethash spec *deftype-expanders*))

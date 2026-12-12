@@ -443,6 +443,32 @@
                   (when (cddr args) (jit-eval-form (caddr args))))
               (funcall (jit-compile-lambda nil `(lambda () ,form)))))
 
+         ((+ - * < > <= >= = /= eq eql)
+          (if (and (consp args) (consp (cdr args)) (null (cddr args)))
+              (let ((a (jit-eval-form (car args)))
+                    (b (jit-eval-form (cadr args))))
+                (case op
+                  (+ (+ a b)) (- (- a b)) (* (* a b))
+                  (< (< a b)) (> (> a b)) (<= (<= a b)) (>= (>= a b))
+                  (= (= a b)) (/= (/= a b)) (eq (eq a b)) (eql (eql a b))))
+              (let ((fn (cl-user::%sym-fn op)))
+                (cond ((null args) (funcall fn))
+                      ((not (consp args)) (funcall (jit-compile-lambda nil `(lambda () ,form))))
+                      ((null (cdr args)) (funcall fn (jit-eval-form (car args))))
+                      ((do ((p args (cdr p))) ((null p) t) (unless (consp p) (return nil)))
+                       (let ((ev nil))
+                         (dolist (a args) (push (jit-eval-form a) ev))
+                         (apply fn (nreverse ev))))
+                      (t (funcall (jit-compile-lambda nil `(lambda () ,form))))))))
+
+         ((1+ 1- not null car cdr)
+          (if (and (consp args) (null (cdr args)))
+              (let ((a (jit-eval-form (car args))))
+                (case op
+                  (1+ (1+ a)) (1- (1- a)) (not (not a)) (null (null a))
+                  (car (car a)) (cdr (cdr a))))
+              (funcall (jit-compile-lambda nil `(lambda () ,form)))))
+
          (cond
           (if (and (eq *macroexpand-hook* #'funcall)
                    (do ((p args (cdr p))) ((null p) t)

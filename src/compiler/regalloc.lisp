@@ -48,13 +48,13 @@
   "Does OP have a pure inline fast path with an out-of-line cold stub that preserves live caller-saved regs?"
   (declare (optimize (speed 3) (safety 0)))
   (case op
-    ((:keywordp :sbit-set :sbit-ref :fhypot :add-generic :sub-generic :mul-generic
+    ((:keywordp :stringp :sym-case-probe :sbit-set :sbit-ref :fhypot :add-generic :sub-generic :mul-generic
       :cmp-generic :br-cmp-generic
       :ash-imm-generic :ash-generic :checked-vector-ref :check-list
       :logand-generic :logior-generic :logxor-generic
       :aref-generic :aref2-generic :aset-generic :checked-char :checked-unbox-char :checked-svset :length-generic
       :vector-push-extend :vector-push :vector-pop :checked-sym-val :check-array-axis :generic-minmax :mod-generic :abs-generic
-      :div-generic :sqrt-generic :alloc-list-vector :check-slot-type :check-structure :require-structure-match :checked-char-set :checked-i64-set :f64-round-integer :f64-floor-div-int :integer-bit-test :require-fixnum-interval :require-specialized-vector :checked-bit-word :checked-char-code :fx-sdiv-checked :aref-arr1-f64-raw :aref-arr1-f32-raw :aref-arr1-resolved)
+      :div-generic :sqrt-generic :alloc-list-vector :check-slot-type :check-structure :structure-match-cell :select-struct-i64 :require-structure-match :checked-char-set :checked-i64-set :f64-round-integer :f64-floor-div-int :integer-bit-test :require-fixnum-interval :require-specialized-vector :checked-bit-word :checked-char-code :fx-sdiv-checked :aref-arr1-f64-raw :aref-arr1-f32-raw :aref-arr1-resolved)
      t)
     (otherwise nil)))
 
@@ -91,7 +91,7 @@
           (let ((cv (ir-val-const-val b)))
             (when (integerp cv)
               (case op
-                ((:inst-ref :inst-set) (<= 0 cv 31))
+                ((:inst-ref :inst-set :inst-ref-f64-raw :inst-set-f64-raw :inst-ref-i64-raw :inst-set-i64-raw) (<= 0 cv 31))
                 ((:svref :svref-raw :aref-f64-raw :aref-i64-raw
                   :svset :svset-raw :aset-f64-raw :aset-i64-raw) (<= 0 cv 32))
                 ((:aref-i32-raw :aref-u32-raw :aset-i32-raw :aset-u32-raw) (<= 0 cv 64))
@@ -137,6 +137,29 @@
              (ni (length insns))
              (term (and (> ni 0) (aref insns (- ni 1)))))
         (declare (type fixnum ni))
+        (when (and term (eq (ir-insn-op term) :jump-table))
+          (let* ((aux (ir-insn-aux term))
+                 (seen nil))
+            (labels ((split-tgt (succ)
+                       (when (and (ir-block-p succ) (not (member succ seen)))
+                         (push succ seen)
+                         (let ((sins (ir-block-insns succ)))
+                           (when (and (> (length sins) 0)
+                                      (eq (ir-insn-op (aref sins 0)) :phi)
+                                      (cdr (ir-block-preds succ)))
+                             (setf split-any t)
+                             (let ((split (ir-new-block fn :crit-split)))
+                               (ir-emit fn split :br :aux succ :has-dst nil)
+                               (when (eq (car aux) succ) (setf (car aux) split))
+                               (let ((vec (cdr aux)))
+                                 (dotimes (j (length vec))
+                                   (when (eq (svref vec j) succ) (setf (svref vec j) split))))
+                               (loop for ins across sins
+                                     while (eq (ir-insn-op ins) :phi) do
+                                       (dolist (pair (ir-insn-aux ins))
+                                         (when (eq (car pair) bb) (setf (car pair) split))))))))))
+              (split-tgt (car aux))
+              (loop for succ across (cdr aux) do (split-tgt succ)))))
         (when (and term
                    (case (ir-insn-op term)
                      ((:cond-br :br-cmp :br-cmp-generic :br-fcmp :br-tag :br-mask) t)
@@ -185,17 +208,73 @@
   (reg-class :tagged)) ; :tagged | :i64 | :fp
 
 (defun coalesce-inserted-field (table phi update intervals)
-  ;; An adjacent read-modify-write can reuse the loop phi before the final
-  ;; back-edge update if that update is the field's sole consumer.
-  (let ((args (ir-insn-args update)))
-    (when (and (member (ir-insn-op update) '(:iadd :isub :iand :ior :ixor)) (not (member phi args)))
-      (dolist (v args)
-        (let ((def (ir-val-def v)))
-          (when (and def (eq (ir-insn-op def) :insert-word-field) (eq (first (ir-insn-args def)) phi)
-                     (eq (ir-insn-block def) (ir-insn-block update))
-                     (= (ir-insn-id update) (+ 2 (ir-insn-id def))
-                        (live-interval-end (svref intervals (ir-val-id v)))))
-            (setf (gethash v table) phi)))))))
+  ;; Allow chained in-place :insert-word-field updates on a loop phi to share phi's register
+  ;; when each intermediate value has no uses after the next update in the chain.
+  (let ((op (ir-insn-op update))
+        (args (ir-insn-args update))
+        (bb (ir-insn-block update)))
+    (cond
+      ((eq op :insert-word-field)
+       ;; Walk backwards through chained :insert-word-field updates back to phi
+       (let ((chain nil) (cur update))
+         (loop
+           (let* ((prev (first (ir-insn-args cur)))
+                  (pdef (ir-val-def prev)))
+             (cond
+               ((eq prev phi)
+                ;; Check phi is not used after cur in bb
+                (let ((ok t) (seen nil))
+                  (loop for ins across (ir-block-insns bb) do
+                    (if seen
+                        (when (member phi (ir-insn-args ins) :test #'eq)
+                          (setf ok nil) (return))
+                        (when (eq ins cur) (setf seen t))))
+                  (when ok
+                    (dolist (v chain) (setf (gethash v table) phi))))
+                (return))
+               ((and pdef (eq (ir-insn-op pdef) :insert-word-field)
+                     (eq (ir-insn-block pdef) bb)
+                     (<= (live-interval-end (svref intervals (ir-val-id prev)))
+                         (ir-insn-id cur)))
+                (push prev chain)
+                (setf cur pdef))
+               (t (return)))))))
+      ((eq op :copy)
+       ;; Also coalesce through a local :copy (e.g. from type-narrowed loop parameter)
+       ;; directly into phi's register, avoiding spills and back-edge moves!
+       (let* ((src (first args))
+              (sdef (and src (ir-val-def src)))
+              (siv (and src (svref intervals (ir-val-id src)))))
+         (when (and sdef siv
+                    (eq (ir-val-rep src) (ir-val-rep phi))
+                    (eq (ir-insn-block sdef) bb)
+                    (not (member (ir-insn-op sdef) '(:phi :arg :arg-dyn :opt-arg :nargs :arg-dyn-idx)))
+                    (<= (live-interval-end siv) (ir-insn-id update))
+                    (or (not (member phi (ir-insn-args sdef) :test #'eq))
+                        (member (ir-insn-op sdef)
+                                '(:cons :car :cdr :copy
+                                  :iadd :isub :imul :idiv :imod
+                                  :iand :ior :ixor :ishl :ishr
+                                  :fadd :fsub :fmul :fdiv
+                                  :fneg :fabs :fsqrt
+                                  :f32-add :f32-sub :f32-mul :f32-div :insert-word-field
+                                  :call :call-sym :call-self :inc-if-i64 :select-i64 :fmul-masked :fdiv-masked :imadd))))
+           (let ((ok t) (seen nil))
+             (loop for ins across (ir-block-insns bb) do
+               (if seen
+                   (when (member phi (ir-insn-args ins) :test #'eq)
+                     (setf ok nil) (return))
+                   (when (eq ins sdef) (setf seen t))))
+             (when ok
+               (setf (gethash src table) phi))))))
+      ((and (member op '(:iadd :isub :iand :ior :ixor)) (not (member phi args)))
+       (dolist (v args)
+         (let ((def (ir-val-def v)))
+           (when (and def (eq (ir-insn-op def) :insert-word-field) (eq (first (ir-insn-args def)) phi)
+                      (eq (ir-insn-block def) bb)
+                      (= (ir-insn-id update) (+ 2 (ir-insn-id def))
+                         (live-interval-end (svref intervals (ir-val-id v)))))
+             (setf (gethash v table) phi))))))))
 
 (defun order-live-intervals (intervals use-counts end-position calls)
   ;; Instruction positions are consecutive even numbers. Visit start buckets
@@ -606,7 +685,7 @@
                                                                    :iand :ior :ixor :ishl :ishr
                                                                    :fadd :fsub :fmul :fdiv
                                                                    :fneg :fabs :fsqrt
-                                                                   :f32-add :f32-sub :f32-mul :f32-div
+                                                                   :f32-add :f32-sub :f32-mul :f32-div :insert-word-field
                                                                    :call :call-sym :call-self :inc-if-i64 :select-i64 :fmul-masked :fdiv-masked :imadd))))
                                             ;; Check v is not live-in to any succ, not used by any other phi on pred->succ,
                                             ;; and pdst is not used in pred strictly after def!
@@ -938,9 +1017,9 @@
                                           (ir-insn-aux def))
                                          ((eq dop :nargs) +reg-nargs+)
                                          ((member dop '(:call :call-sym :call-self :call-local :values)) 0))))
-                                   (when (and def (eq (ir-insn-op def) :insert-word-field))
+                                   (when (and def (member (ir-insn-op def) '(:insert-word-field :copy)))
                                      (let ((loc (ir-val-loc (first (ir-insn-args def)))))
-                                       (when (and (eq (car loc) :gp)
+                                       (when (and loc (eq (car loc) :gp)
                                                   (or (not mv-prot) (< (second loc) 1) (> (second loc) 3)))
                                          (second loc))))
                                    (when phi-hints

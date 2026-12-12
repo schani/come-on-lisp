@@ -629,7 +629,7 @@
            (write-string " :" stream)
            (write-string (symbol-name (if (consp sn) (car sn) sn)) stream)
            (write-char #\Space stream)
-           (%write-object (%inst-ref obj i) stream (+ level 1))
+           (%write-object (%struct-slot-ref obj i) stream (+ level 1))
            (setq i (+ i 1))))
        (write-char #\) stream)))))
 
@@ -1378,7 +1378,7 @@
         (%write-sym-name (symbol-name (if (consp slot) (car slot) slot)) stream *print-escape*))
       (write-char #\Space stream)
       (%pprint-event stream :miser nil)
-      (%write-object-inner (%inst-ref obj i) stream (1+ level)))))
+      (%write-object-inner (%struct-slot-ref obj i) stream (1+ level)))))
 
 (defun %tab-spaces (column colnum colinc relative)
   (cond (relative (+ colnum (if (plusp colinc) (mod (- (+ column colnum)) colinc) 0)))

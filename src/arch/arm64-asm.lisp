@@ -142,7 +142,11 @@
                    (immhi (logand (ash delta -2) #x7FFFF)))
                (declare (type fixnum immlo immhi))
                (setf (aref words idx)
-                     (logior insn (ash immlo 29) (ash immhi 5)))))))))
+                     (logior insn (ash immlo 29) (ash immhi 5)))))
+            (:rel32
+             ;; 32-bit signed offset relative to table start: insn holds (pos - table_start),
+             ;; so (target - table_start) = (target - pos) + insn = delta + insn.
+             (setf (aref words idx) (logand (+ delta insn) #xFFFFFFFF)))))))
     (let ((bytes (make-array (ash n 2) :element-type '(unsigned-byte 8))))
       (declare (type (simple-array (unsigned-byte 8) (*)) bytes))
       #+(and little-endian col)
@@ -793,6 +797,9 @@
 (defun emit-ldur-w    (buf rt rn off) (%emit-ldst-unscaled buf #xB8400000 rt rn off))
 (defun emit-stur-w    (buf rt rn off) (%emit-ldst-unscaled buf #xB8000000 rt rn off))
 (defun emit-ldrsw-imm (buf rt rn off) (%emit-ldst-uoff buf #xB9800000 rt rn off 2))
+(defun emit-ldrsw-reg-lsl2 (buf rt rn rm)
+  (asm-emit32 buf (logior #xB8A07800 (ash (logand rm 31) 16) (ash (logand rn 31) 5) (logand rt 31)))
+  buf)
 (defun emit-ldursw    (buf rt rn off) (%emit-ldst-unscaled buf #xB8800000 rt rn off))
 
 (defun emit-ldrh-imm (buf rt rn off) (%emit-ldst-uoff buf #x79400000 rt rn off 1))
