@@ -49,6 +49,7 @@
 (defconstant +wt-vec-u16+               31)
 (defconstant +wt-vec-u2+                32)
 (defconstant +wt-vec-c128+              33)
+(defconstant +wt-vec-c64+               34)
 (defconstant +wt-array-header+        #x14)
 (defconstant +wt-hash-table+          #x15)
 (defconstant +wt-package+             #x16)

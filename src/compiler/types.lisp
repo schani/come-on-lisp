@@ -189,6 +189,12 @@
                 (cond
                   ((equal (parse-cl-type et) :double-float) :arr1-f64)
                   ((equal (parse-cl-type et) :single-float) :arr1-f32)
+                  ((equal et '(unsigned-byte 32)) :arr1-u32)
+                  ((equal et '(signed-byte 32)) :arr1-i32)
+                  ((equal et '(unsigned-byte 8)) :arr1-u8)
+                  ((equal et '(signed-byte 8)) :arr1-i8)
+                  ((or (equal et '(signed-byte 64)) (eq et 'fixnum)) :arr1-i64)
+                  ((equal et '(unsigned-byte 64)) :arr1-u64)
                   (t :vector))
                 :array)))
          (member
@@ -235,11 +241,17 @@
         (:list (member a '(:null :cons)))
         (:symbol (eq a :null))
         (:string (member a '(:simple-bstring :simple-string)))
-        (:simple-vector (eq a :vec-c64))
         (:arr1-f64 (eq a :vec-f64))
         (:arr1-f32 (eq a :vec-f32))
-        (:vector (member a '(:simple-vector :vec-c64 :vec-f64 :vec-f32 :arr1-f64 :arr1-f32 :vec-i64 :vec-u64
-                             :vec-i32 :vec-u32 :vec-i8 :vec-u8
+        (:arr1-u32 (eq a :vec-u32))
+        (:arr1-i32 (eq a :vec-i32))
+        (:arr1-u8  (member a '(:vec-u8 :checked-u8-vector)))
+        (:arr1-i8  (eq a :vec-i8))
+        (:arr1-i64 (member a '(:vec-i64 :checked-i64-vector)))
+        (:arr1-u64 (eq a :vec-u64))
+        (:vector (member a '(:simple-vector :vec-c64 :vec-f64 :vec-f32
+                             :arr1-f64 :arr1-f32 :arr1-u32 :arr1-i32 :arr1-u8 :arr1-i8 :arr1-i64 :arr1-u64
+                             :vec-i64 :vec-u64 :vec-i32 :vec-u32 :vec-i8 :vec-u8
                              :simple-bstring :simple-string :string :simple-bit-vec :checked-i64-vector :checked-u8-vector
                              :vec-i16 :vec-u16 :vec-u2 :vec-c128)))
         (:array (or (type-subtypep a :vector) (and (consp a) (member (car a) '(:matrix :shaped))) (eq a :array)))
@@ -284,6 +296,9 @@
     (:vec-f32 :single-float)
     (:arr1-f64 :double-float)
     (:arr1-f32 :single-float)
+    ((:arr1-u32 :arr1-i32 :arr1-u8 :arr1-i8) :fixnum)
+    (:arr1-i64 :s64)
+    (:arr1-u64 :u64)
     ((:vec-i64 :checked-i64-vector) :s64)
     (:vec-u64 :u64)
     ((:vec-i16 :vec-u16 :vec-u2) :fixnum)

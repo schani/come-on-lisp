@@ -30,7 +30,7 @@
       :fsin :fcos :fatan2 :fexp :flog :fpow
       :apply-vec :tail-apply-vec :mv-call :mv-save-all :mv-restore-all
       :float-df-generic :rem-generic
-      :alloc-vec :rest-list :key-lookup :values :upcase-ascii-blocks :case-base-blocks :copy-base-to-wide
+      :alloc-vec :rest-list :key-lookup :values :values-list :upcase-ascii-blocks :case-base-blocks :copy-base-to-wide
       :progv-bind :unwind-push :throw :fsinf :fcosf :alloc-sized-f64 :long-octets= :hash-string-codes :fsinh :flog1p :call-c-divmod :fatan :fasinh :fcosh :ftan :ftanh :fexp-checked :guarded-libm)
      t)
     (:div-generic (not (possible-double-dividend-p args)))
@@ -52,9 +52,9 @@
       :cmp-generic :br-cmp-generic
       :ash-imm-generic :ash-generic :checked-vector-ref :check-list
       :logand-generic :logior-generic :logxor-generic
-      :aref-generic :aref2-generic :aset-generic :checked-char :checked-unbox-char :checked-svset :length-generic
+      :aref-generic :aref2-generic :aset-generic :aset2-generic :checked-char :checked-unbox-char :checked-svset :length-generic
       :vector-push-extend :vector-push :vector-pop :checked-sym-val :check-array-axis :generic-minmax :mod-generic :abs-generic
-      :div-generic :sqrt-generic :alloc-list-vector :check-slot-type :check-structure :structure-match-cell :select-struct-i64 :require-structure-match :checked-char-set :checked-i64-set :f64-round-integer :f64-floor-div-int :integer-bit-test :require-fixnum-interval :require-specialized-vector :checked-bit-word :checked-char-code :fx-sdiv-checked :aref-arr1-f64-raw :aref-arr1-f32-raw :aref-arr1-resolved)
+      :div-generic :sqrt-generic :alloc-list-vector :check-slot-type :check-structure :structure-match-cell :select-struct-i64 :require-structure-match :checked-char-set :checked-i64-set :f64-round-integer :f64-floor-div-int :integer-bit-test :require-fixnum-interval :require-specialized-vector :checked-bit-word :checked-char-code :fx-sdiv-checked :u64-udiv-checked :s64-sdiv-checked :u64-urem-checked :s64-srem-checked :aref-arr1-f64-raw :aref-arr1-f32-raw :aref-arr1-resolved :aref-arr1-int-raw :aref-arr1-int-resolved :aset-arr1-raw :aset-arr1-resolved)
      t)
     (otherwise nil)))
 
@@ -1016,7 +1016,7 @@
                                                (< (the fixnum (ir-insn-aux def)) 6))
                                           (ir-insn-aux def))
                                          ((eq dop :nargs) +reg-nargs+)
-                                         ((member dop '(:call :call-sym :call-self :call-local :values)) 0))))
+                                         ((member dop '(:call :call-sym :call-self :call-local :values :values-list)) 0))))
                                    (when (and def (member (ir-insn-op def) '(:insert-word-field :copy)))
                                      (let ((loc (ir-val-loc (first (ir-insn-args def)))))
                                        (when (and loc (eq (car loc) :gp)
