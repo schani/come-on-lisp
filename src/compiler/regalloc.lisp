@@ -31,7 +31,7 @@
       :apply-vec :tail-apply-vec :mv-call :mv-save-all :mv-restore-all
       :float-df-generic :rem-generic
       :alloc-vec :rest-list :key-lookup :values :upcase-ascii-blocks :case-base-blocks :copy-base-to-wide
-      :progv-bind :unwind-push :throw :fsinf :fcosf :alloc-sized-f64 :long-octets= :hash-string-codes :fsinh :flog1p :call-c-divmod :fatan :fasinh :fcosh)
+      :progv-bind :unwind-push :throw :fsinf :fcosf :alloc-sized-f64 :long-octets= :hash-string-codes :fsinh :flog1p :call-c-divmod :fatan :fasinh :fcosh :ftan :ftanh :fexp-checked :guarded-libm)
      t)
     (:div-generic (not (possible-double-dividend-p args)))
     (:sqrt-generic (not (possible-double-operands-p args)))
@@ -54,7 +54,7 @@
       :logand-generic :logior-generic :logxor-generic
       :aref-generic :aref2-generic :aset-generic :checked-char :checked-unbox-char :checked-svset :length-generic
       :vector-push-extend :vector-push :vector-pop :checked-sym-val :check-array-axis :generic-minmax :mod-generic :abs-generic
-      :div-generic :sqrt-generic :alloc-list-vector :check-slot-type :check-structure :require-structure-match :checked-char-set :checked-i64-set :f64-round-integer :integer-bit-test :require-fixnum-interval :require-specialized-vector :checked-bit-word :checked-char-code)
+      :div-generic :sqrt-generic :alloc-list-vector :check-slot-type :check-structure :require-structure-match :checked-char-set :checked-i64-set :f64-round-integer :f64-floor-div-int :integer-bit-test :require-fixnum-interval :require-specialized-vector :checked-bit-word :checked-char-code :fx-sdiv-checked :aref-arr1-f64-raw :aref-arr1-f32-raw :aref-arr1-resolved)
      t)
     (otherwise nil)))
 
@@ -71,7 +71,7 @@
       :df-sqrt :df-abs :df-neg
       :alloc-small-string :alloc-instance :alloc-symbol :alloc-ratio :alloc-complex :alloc-func :short-list-vector
       :alloc-wide-string-for-overwrite
-      :rest-list :call-c-f64 :alloc-small-array :alloc-list-vector :alloc-narrow-integer :f64-round-integer :box-known-high :alloc-vector-elements :prime-fixnum-quotient)
+      :rest-list :call-c-f64 :alloc-small-array :alloc-list-vector :alloc-narrow-integer :f64-round-integer :f64-floor-div-int :fexp-checked :guarded-libm :box-known-high :alloc-vector-elements :prime-fixnum-quotient)
      t)
     (:alloc-sized-sv (inline-simple-vector-length args))
     ((:add-generic :sub-generic)
@@ -95,8 +95,10 @@
                 ((:svref :svref-raw :aref-f64-raw :aref-i64-raw
                   :svset :svset-raw :aset-f64-raw :aset-i64-raw) (<= 0 cv 32))
                 ((:aref-i32-raw :aref-u32-raw :aset-i32-raw :aset-u32-raw) (<= 0 cv 64))
-                ((:aref-u8-raw :aref-bchar-raw :aset-u8-raw) (<= 0 cv 258))
+                ((:aref-u8-raw :aref-i8-raw :aref-bchar-raw :aset-u8-raw) (<= 0 cv 258))
                 ((:iadd :isub :icmp :icmp-bool :check-array-axis) (<= 0 cv 4095))
+                ((:add-generic :sub-generic)
+                 (and (eq (ir-val-type (first args)) :fixnum) (<= 0 cv 2047)))
                 (:imul (shifted-add-multiply-shift b))
                 (:br-mask (col-asm::encode-logical-imm64 cv))
                 ((:obj-ref :obj-set :raw-u64-ref :raw-u64-set) (<= -1 cv 4094))
@@ -694,13 +696,36 @@
             do (multiple-value-bind (values limit)
                    (case op
                      ((:call-sym :tail-call-sym :call :tail-call) (values (cdr args) 6))
-                     ((:call-self :tail-call-self :call-local :tail-call-local) (values args 6))
+                     ((:call-self :tail-call-self :call-local :tail-call-local)
+                      (let ((tgt (if (or (eq op :call-self) (eq op :tail-call-self))
+                                     fn
+                                     (ir-insn-aux insn))))
+                        (values args (if (and tgt (local-extra-reg-args-p tgt)) 10 6))))
                      ((:values :ret-mv) (values args 4))
                      (:ret (values args 1))
                      (t (values nil 0)))
                  (loop for value in values for r below limit
-                       do (setf (svref hints (ir-val-id value)) r)))))
+                       do (setf (svref hints (ir-val-id value))
+                                (if (and (= limit 10) (>= r 6)) (local-arg-gp-reg r) r))))))
     hints))
+
+(defun func-can-use-extra-caller-regs-p (fn)
+  "Return T if FN is a pure leaf function whose instructions never touch x6, x14, or x15 as scratch."
+  (and (not (ir-func-has-calls-p fn))
+       (not (ir-func-has-allocs-p fn))
+       (not (ir-func-has-cold-stubs-p fn))
+       (not (ir-func-has-varargs-p fn))
+       (not (ir-func-needs-arg-save-p fn))
+       (= (ir-func-env-count fn) 0)
+       (<= (ir-func-min-args fn) 6)
+       (loop for bb across (ir-func-blocks fn) always
+         (loop for insn across (ir-block-insns bb) always
+           (member (ir-insn-op insn)
+                   '(:arg :phi :copy :const-i64 :const-tagged :const-nil :const-t
+                     :box-fixnum :unbox-fixnum :iadd :isub :imul :iand :ior :ixor
+                     :inot :ineg :iadd32 :isub32 :ror32 :ishl-imm :ishr-imm :iushr-imm
+                     :word-logical-imm :extract-word-field :iadd-shifted :iinteger-length
+                     :br :br-cmp :br-mask :ret))))))
 
 (defun allocate-gp-intervals (fn intervals &optional backedge-coalesce val-uses phi-hints)
   "Unified Linear Scan for BOTH :tagged and :i64 GP intervals.
@@ -715,7 +740,9 @@
                          (push iv acc))))))
          (pinned-active nil)
          (outgoing (outgoing-register-hints fn))
-         (free-caller    (list 8 9 10 11 12 13 0 1 2 3 4 5 7))
+         (free-caller    (if (func-can-use-extra-caller-regs-p fn)
+                             (list 8 9 10 11 12 13 0 1 2 3 4 5 7 14 15 6)
+                             (list 8 9 10 11 12 13 0 1 2 3 4 5 7)))
          (free-ct        (list 19 20 21 22))
          (free-cu        (list 23))
          (free-spill-tagged nil)
@@ -902,7 +929,11 @@
                                               (not (ir-func-needs-arg-save-p fn)))
                                      (let ((dop (ir-insn-op def)))
                                        (cond
-                                         ((and (or (eq dop :arg) (eq dop :opt-arg))
+                                         ((and (eq dop :arg)
+                                               (< (the fixnum (ir-insn-aux def))
+                                                  (if (local-extra-reg-args-p fn) 10 6)))
+                                          (local-arg-gp-reg (ir-insn-aux def)))
+                                         ((and (eq dop :opt-arg)
                                                (< (the fixnum (ir-insn-aux def)) 6))
                                           (ir-insn-aux def))
                                          ((eq dop :nargs) +reg-nargs+)
