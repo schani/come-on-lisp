@@ -9947,6 +9947,158 @@ ab!" out :start 1 :end 6)
       (check= (funcall sum-f32 base 8) 36.0f0)
       (check= (funcall sum-f32 d1 4) 18.0f0))))
 
+(defstruct t-raw-base
+  (tag nil)
+  (u 0 :type (unsigned-byte 64))
+  (s 0 :type (signed-byte 64))
+  (f 0.0d0 :type double-float))
+
+(defstruct (t-raw-child (:include t-raw-base))
+  (extra nil)
+  (u2 0 :type (unsigned-byte 64)))
+
+(defstruct t-tagged-parent
+  (val 0))
+
+(defstruct (t-narrow-child (:include t-tagged-parent (val 0 :type (unsigned-byte 64))))
+  (raw-x 0 :type (unsigned-byte 64)))
+
+(deftest raw-unboxed-defstruct-slots
+  (let* ((evil-u #xfffffffffffffffb) ; low nibble = #xB (+tag-other+)
+         (evil-u2 #xdeadbeefcafebab3) ; low nibble = #x3 (+tag-cons+)
+         (evil-s (- (ash 1 63)))      ; most-negative (signed-byte 64)
+         (evil-f -1.2345678901234567d-100)
+         (obj (make-t-raw-child :tag (list 'a 'b) :u evil-u :s evil-s :f evil-f
+                                :extra (vector 1 2 3) :u2 evil-u2)))
+    (check (t-raw-base-p obj))
+    (check (t-raw-child-p obj))
+    (check= (t-raw-base-u obj) evil-u)
+    (check= (t-raw-base-s obj) evil-s)
+    (check= (t-raw-base-f obj) evil-f)
+    (check= (t-raw-child-u2 obj) evil-u2)
+    ;; Trigger minor + full GC with heap-tag-looking raw bit patterns!
+    #+col
+    (progn
+      (let ((junk nil))
+        (dotimes (i 2000) (push (cons i (list i)) junk)))
+      (col:gc)
+      (col:gc :full t))
+    (check= (t-raw-base-tag obj) '(a b))
+    (check= (t-raw-base-u obj) evil-u)
+    (check= (t-raw-base-s obj) evil-s)
+    (check= (t-raw-base-f obj) evil-f)
+    (check-equalp (t-raw-child-extra obj) #(1 2 3))
+    (check= (t-raw-child-u2 obj) evil-u2)
+    ;; copy-structure & equalp & equalp hash table
+    (let ((cp (copy-structure obj))
+          (ht (make-hash-table :test 'equalp)))
+      (check (equalp obj cp))
+      (setf (gethash obj ht) :found)
+      (check= (gethash cp ht) :found)
+      (setf (t-raw-base-u cp) #x123456789abcdef9)
+      (check (not (equalp obj cp)))
+      (check= (t-raw-base-u obj) evil-u)
+      (check= (t-raw-base-u cp) #x123456789abcdef9))
+    ;; Printing (#S(...) and *print-pretty* and *print-circle*)
+    (let ((s1 (prin1-to-string obj))
+          (s2 (let ((*print-pretty* t)) (prin1-to-string obj)))
+          (s3 (let ((*print-circle* t)) (prin1-to-string (list obj obj)))))
+      (check (search "T-RAW-CHILD" s1))
+      (check (search "18446744073709551611" s1))
+      (check (search "-9223372036854775808" s1))
+      (check (search "T-RAW-CHILD" s2))
+      (check (search "#1=" s3)))
+    ;; Type-error checks on invalid raw slot stores
+    (check (handler-case (progn (setf (t-raw-base-u obj) -1) nil) (type-error () t)))
+    (check (handler-case (progn (setf (t-raw-base-u obj) (ash 1 64)) nil) (type-error () t)))
+    (check (handler-case (progn (setf (t-raw-base-s obj) (ash 1 63)) nil) (type-error () t)))
+    (check (handler-case (progn (setf (t-raw-base-f obj) 42) nil) (type-error () t)))
+    ;; Inherited tagged slot narrowed in child must remain readable via parent accessor!
+    (let ((nc (make-t-narrow-child :val #xfffffffffffffffe :raw-x #xcafebabe12345679)))
+      (check= (t-tagged-parent-val nc) #xfffffffffffffffe)
+      (check= (t-narrow-child-val nc) #xfffffffffffffffe)
+      (check= (t-narrow-child-raw-x nc) #xcafebabe12345679))))
+
+(deftest jump-table-dense-case-and-ecase
+  (let ((f-int (compile nil '(lambda (x acc)
+                               (declare (type fixnum acc))
+                               (case x
+                                 (-2 (+ acc 10)) (-1 (+ acc 20)) (0 (+ acc 30))
+                                 (1 (+ acc 40)) (2 (+ acc 50)) (3 (+ acc 60))
+                                 (5 (+ acc 80)) (6 (+ acc 90)) (7 (+ acc 100))
+                                 (otherwise (- acc 1))))))
+        (f-ecase (compile nil '(lambda (x acc)
+                                 (declare (type fixnum acc))
+                                 (ecase x
+                                   (0 (+ acc 1)) (1 (+ acc 2)) (2 (+ acc 3)) (3 (+ acc 4))
+                                   (4 (+ acc 5)) (5 (+ acc 6)) (6 (+ acc 7)) (7 (+ acc 8))
+                                   (8 (+ acc 9)) (9 (+ acc 10))))))
+        (f-char (compile nil '(lambda (c acc)
+                                (declare (type fixnum acc))
+                                (case c
+                                  (#\a (+ acc 1)) (#\b (+ acc 2)) (#\c (+ acc 3)) (#\d (+ acc 4))
+                                  (#\e (+ acc 5)) (#\f (+ acc 6)) (#\g (+ acc 7)) (#\h (+ acc 8))
+                                  (otherwise (- acc 5)))))))
+    (check= (funcall f-int -2 1) 11)
+    (check= (funcall f-int 0 1) 31)
+    (check= (funcall f-int 4 1) 0)   ; gap hits otherwise
+    (check= (funcall f-int 7 1) 101)
+    (check= (funcall f-int 99 1) 0)  ; out of range hits otherwise
+    (check= (funcall f-int :sym 1) 0) ; non-fixnum hits otherwise
+    (check= (funcall f-ecase 0 5) 6)
+    (check= (funcall f-ecase 9 5) 15)
+    (check (handler-case (progn (funcall f-ecase 10 5) nil) (type-error () t)))
+    (check= (funcall f-char #\a 10) 11)
+    (check= (funcall f-char #\h 10) 18)
+    (check= (funcall f-char #\z 10) 5)
+    (check= (funcall f-char 42 10) 5)))
+
+(deftest bitfields-tst-cinc-and-bfi
+  (let ((fn (compile nil '(lambda (seed)
+                            (declare (type fixnum seed))
+                            (let ((cnt 0) (w (logand #xffffffff (+ #x123456 seed))))
+                              (declare (type fixnum cnt) (type (unsigned-byte 32) w))
+                              (dotimes (i 64)
+                                (let ((x (+ (* i 7) seed)))
+                                  (declare (type fixnum x))
+                                  (when (ldb-test (byte 4 4) x) (incf cnt)))
+                                (setf (ldb (byte 8 16) w) (logand #xff (+ i seed)))
+                                (incf (ldb (byte 6 10) w))
+                                (setf (ldb (byte 8 0) w) (logxor (ldb (byte 8 0) w) (ldb (byte 8 16) w))))
+                              (values cnt w))))))
+    (multiple-value-bind (c w) (funcall fn 5)
+      (check= c 59)
+      (check= (ldb (byte 8 16) w) 68))))
+
+(deftest f32-scale-decode-and-real-div-complex
+  (let ((f-sd (compile nil '(lambda (x k)
+                              (declare (type single-float x) (type fixnum k))
+                              (let ((y (scale-float x k)))
+                                (multiple-value-bind (m e s) (decode-float y)
+                                  (values y m e s (+ (float m 1d0) (float e 1d0) (float s 1d0))))))))
+        (f-rc (compile nil '(lambda (a z)
+                              (declare (type double-float a) (type (complex double-float) z))
+                              (/ a z)))))
+    ;; Normal positive & negative
+    (multiple-value-bind (y m e s sum) (funcall f-sd 1.5f0 3)
+      (check= y 12.0f0) (check= m 0.75f0) (check= e 4) (check= s 1.0f0) (check= sum 5.75d0))
+    (multiple-value-bind (y m e s sum) (funcall f-sd -1.5f0 -2)
+      (check= y -0.375f0) (check= m 0.75f0) (check= e -1) (check= s -1.0f0) (check= sum -1.25d0))
+    ;; Zero and subnormal slow path
+    (multiple-value-bind (y m e s) (funcall f-sd 0.0f0 5)
+      (check= y 0.0f0) (check= m 0.0f0) (check= e 0) (check= s 1.0f0))
+    (multiple-value-bind (y m e s) (funcall f-sd least-positive-single-float 0)
+      (check= y least-positive-single-float) (check= m 0.5f0) (check= e -148) (check= s 1.0f0))
+    ;; Real / complex double-float (general, equal-abs, and zero divisor)
+    (let ((q1 (funcall f-rc 1.0d0 #C(3.0d0 4.0d0)))
+          (q2 (funcall f-rc 1.0d0 #C(2.0d0 2.0d0))))
+      (check (< (abs (- (realpart q1) 0.12d0)) 1d-15))
+      (check (< (abs (- (imagpart q1) -0.16d0)) 1d-15))
+      (check= (realpart q2) 0.25d0)
+      (check= (imagpart q2) -0.25d0))
+    (check (handler-case (progn (funcall f-rc 1.0d0 #C(0.0d0 0.0d0)) nil)
+             (division-by-zero () t)))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

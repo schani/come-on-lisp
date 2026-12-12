@@ -203,7 +203,7 @@
 (defun ir-terminator-op-p (op)
   (declare (optimize (speed 3) (safety 0)))
   (case op
-    ((:br :cond-br :br-cmp :br-cmp-generic :br-fcmp :br-tag :ret :ret-mv
+    ((:br :cond-br :br-cmp :br-cmp-generic :br-fcmp :br-tag :jump-table :ret :ret-mv
       :tail-call :tail-call-sym :tail-call-self :tail-call-local
       :tail-apply-vec :throw :unreachable :br-mask)
      t)))
@@ -218,7 +218,7 @@
     (when d (setf (ir-val-def d) insn))
     (vector-push-extend insn (ir-block-insns bb))
     (case op
-      ((:br :cond-br :br-cmp :br-cmp-generic :br-fcmp :br-tag :ret :ret-mv
+      ((:br :cond-br :br-cmp :br-cmp-generic :br-fcmp :br-tag :jump-table :ret :ret-mv
         :tail-call :tail-call-sym :tail-call-self :tail-call-local
         :tail-apply-vec :throw :unreachable :br-mask)
        (setf (ir-block-terminated-p bb) t)))
@@ -294,6 +294,10 @@
                    (aux (ir-insn-aux term)))
               (case op
                 (:br (add-edge bb aux))
+                (:jump-table
+                 (when (consp aux)
+                   (add-edge bb (car aux))
+                   (loop for tgt across (cdr aux) do (add-edge bb tgt))))
                 ((:cond-br :br-cmp :br-cmp-generic :br-fcmp :br-tag :br-mask)
                  (when (consp aux)
                    (if (ir-block-p (car aux))
@@ -320,16 +324,37 @@
              (type (simple-array (unsigned-byte 8) (*)) state1))
     ;; Pass 1: discover DFS back-edges (tail -> hdr) AND compute postorder simultaneously
     ;; state1: 0 = unvisited, 1 = on-stack, 2 = finished
-    (labels ((dfs1 (bb)
+    ;; Visit cold exit blocks (:ret/:ret-mv/:throw/:unreachable) BEFORE hot continuations
+    ;; so cold exits end up at the tail of RPO and hot paths fall through without taken branches.
+    (labels ((cold-exit-p (b)
+               (let* ((ins (ir-block-insns b)) (ni (length ins)))
+                 (and (> ni 0)
+                      (or (member (ir-insn-op (aref ins (- ni 1)))
+                                  '(:ret :ret-mv :throw :unreachable))
+                          (and (>= ni 2)
+                               (let ((prev (aref ins (- ni 2))))
+                                 (and (eq (ir-insn-op prev) :call-sym)
+                                      (member (ir-insn-aux prev)
+                                              '(cl:error cl-user::%case-type-error)))))))))
+             (visit-succ (bb s)
+               (let ((st (aref state1 (ir-block-id s))))
+                 (declare (type fixnum st))
+                 (cond
+                   ((= st 1) (push (cons bb s) back-edges))
+                   ((= st 0) (dfs1 s)))))
+             (dfs1 (bb)
                (let ((id (ir-block-id bb)))
                  (declare (type fixnum id))
                  (setf (aref state1 id) 1)
-                 (dolist (s (ir-block-succs bb))
-                   (let ((st (aref state1 (ir-block-id s))))
-                     (declare (type fixnum st))
-                     (cond
-                       ((= st 1) (push (cons bb s) back-edges))
-                       ((= st 0) (dfs1 s)))))
+                 (let ((succs (ir-block-succs bb)))
+                   (if (and succs (cdr succs) (null (cddr succs))
+                            (not (cold-exit-p (car succs)))
+                            (cold-exit-p (cadr succs)))
+                       (progn
+                         (visit-succ bb (cadr succs))
+                         (visit-succ bb (car succs)))
+                       (dolist (s succs)
+                         (visit-succ bb s))))
                  (setf (aref state1 id) 2)
                  (setf n-reach (+ n-reach 1))
                  (push bb postorder1))))

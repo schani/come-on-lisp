@@ -32,7 +32,7 @@
        (let* ((k (%svref keys i))
               (v (%svref vals i))
               (bits (%obj-bits k))
-              (slot (%fixnum-logand (%fixnum-logxor (%fixnum-ash bits -1) (%fixnum-ash bits -15)) mask2)))
+              (slot (%fixnum-logand (%fixnum-ash (%fixnum-logxor bits (%fixnum-ash bits -12)) -4) mask2)))
          (declare (type fixnum bits slot))
          (tagbody
           probe
@@ -69,7 +69,7 @@
               nil
               (%rehash-sym-case-table tbl))
           (let* ((bits (%obj-bits kv))
-                 (slot (%fixnum-logand (%fixnum-logxor (%fixnum-ash bits -1) (%fixnum-ash bits -15)) mask2)))
+                 (slot (%fixnum-logand (%fixnum-ash (%fixnum-logxor bits (%fixnum-ash bits -12)) -4) mask2)))
             (declare (type fixnum bits slot))
             (tagbody
              lp
@@ -81,6 +81,13 @@
         miss)))
 
 (defun %case-fixnum-p (x) (%fixnump x))
+
+(defun %case-type-error (datum expected)
+  (error 'type-error :datum datum :expected-type expected))
+
+(defun %sym-case-probe (tbl kv mask2)
+  (declare (ignore mask2))
+  (%sym-case-slow tbl kv))
 
 (defun %sym-case-lookup (tbl kv cap)
   (declare (ignore cap))
@@ -466,20 +473,8 @@
   (list '%fixnump x))
 
 (define-compiler-macro %sym-case-lookup (tbl kv cap)
-  (if (and (integerp cap) (> cap 0))
-      (let ((tv (gensym "TBL-")) (k (gensym "KV-"))
-            (bits (gensym "BITS-")) (slot (gensym "SLOT-"))
-            (cap2 (* 2 cap)) (mask2 (* 2 (1- cap))))
-        `(let* ((,tv ,tbl)
-                (,k ,kv)
-                (,bits (%obj-bits ,k))
-                (,slot (%fixnum-logand
-                        (%fixnum-logxor (%fixnum-ash ,bits -1) (%fixnum-ash ,bits -15))
-                        ,mask2)))
-           (if (and (eq (%svref ,tv ,cap2) (%gc-count))
-                    (eq (%svref ,tv ,slot) ,k))
-               (%svref ,tv (the fixnum (+ (the fixnum ,slot) 1)))
-               (%sym-case-slow ,tv ,k))))
+  (if (and (integerp cap) (>= cap 2) (= (logand cap (1- cap)) 0))
+      (list '%sym-case-probe tbl kv (* 2 (1- cap)))
       (list '%sym-case-slow tbl kv)))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
@@ -742,7 +737,7 @@
                      (push (cons tag body) arms))))))))
         (let* ((exp-type (when exhaustive-p `(member ,@(nreverse all-keys))))
                (default-expr (if exhaustive-p
-                                 `(error 'type-error :datum ,kv :expected-type ',exp-type)
+                                 `(%case-type-error ,kv ',exp-type)
                                  `(progn ,@def-body))))
           (cond
             ;; Fast O(1) table or O(log N) binary tree for fixnum keys
@@ -771,6 +766,30 @@
                                      (if (eq ,res-v ',sentinel) ,default-expr ,res-v))
                                   `(svref ',vec (- (the fixnum ,kv) ,lo)))
                              ,default-expr))))
+                   ((and (>= nkeys 8) (<= span 256) (<= span (* nkeys 2)))
+                    (let* ((exit-blk (gensym "CASE-BLK-"))
+                           (def-tag (gensym "CASE-DEF-"))
+                           (tags-vec (make-array span :initial-element def-tag))
+                           (arm-forms nil))
+                      (dolist (e num-tag-entries)
+                        (setf (svref tags-vec (- (car e) lo)) (cdr e)))
+                      (dolist (arm (nreverse arms))
+                        (push (car arm) arm-forms)
+                        (push `(return-from ,exit-blk (progn ,@(cdr arm))) arm-forms))
+                      (let ((tag-list (coerce tags-vec 'list))
+                            (idx-form (if (= lo 0) `(the fixnum ,kv) `(- (the fixnum ,kv) ,lo))))
+                        `(block ,exit-blk
+                           (let ((,kv ,keyform))
+                             (tagbody
+                               ,(if (= lo 0)
+                                    `(if (%case-fixnum-p ,kv)
+                                         (%jump-table ,idx-form ,tag-list ,def-tag)
+                                         (go ,def-tag))
+                                    `(if (and (%case-fixnum-p ,kv) (<= ,lo (the fixnum ,kv)) (<= (the fixnum ,kv) ,hi))
+                                         (%jump-table ,idx-form ,tag-list ,def-tag)
+                                         (go ,def-tag)))
+                               ,@(nreverse arm-forms)
+                               ,def-tag (return-from ,exit-blk ,default-expr)))))))
                    ((and all-single-key (or contiguous (and (not exhaustive-p) (trivial-body-p def-body))))
                     (let ((exit-blk (gensym "CASE-BLK-")))
                       `(block ,exit-blk
@@ -823,6 +842,27 @@
                                         `(svref ',vec (- ,cc-var ,lo)))
                                    ,default-expr))
                              ,default-expr))))
+                   ((and (>= nkeys 8) (<= span 256) (<= span (* nkeys 2)))
+                    (let* ((exit-blk (gensym "CASE-BLK-"))
+                           (def-tag (gensym "CASE-DEF-"))
+                           (tags-vec (make-array span :initial-element def-tag))
+                           (arm-forms nil))
+                      (dolist (e num-tag-entries)
+                        (setf (svref tags-vec (- (car e) lo)) (cdr e)))
+                      (dolist (arm (nreverse arms))
+                        (push (car arm) arm-forms)
+                        (push `(return-from ,exit-blk (progn ,@(cdr arm))) arm-forms))
+                      (let ((tag-list (coerce tags-vec 'list))
+                            (idx-form (if (= lo 0) cc-var `(- ,cc-var ,lo))))
+                        `(block ,exit-blk
+                           (let ((,kv ,keyform))
+                             (tagbody
+                               (if (characterp ,kv)
+                                   (let ((,cc-var (char-code (the character ,kv))))
+                                     (%jump-table ,idx-form ,tag-list ,def-tag))
+                                   (go ,def-tag))
+                               ,@(nreverse arm-forms)
+                               ,def-tag (return-from ,exit-blk ,default-expr)))))))
                    ((and all-single-key (or contiguous (and (not exhaustive-p) (trivial-body-p def-body))))
                     (let ((exit-blk (gensym "CASE-BLK-")))
                       `(block ,exit-blk
@@ -862,22 +902,28 @@
                     (karr (make-array nkeys))
                     (varr (make-array nkeys))
                     (cap 16)
+                    (all-fixnum-vals t)
                     (hit (gensym "HIT-")))
                (tagbody
                 clp
-                  (when (>= cap (* nkeys 4)) (go cdn))
+                  (when (or (>= cap (* nkeys 8)) (>= cap 512)) (go cdn))
                   (setq cap (* cap 2))
                   (go clp)
                 cdn)
                (let ((i 0))
                  (dolist (p pairs)
-                   (setf (svref karr i) (car p)
-                         (svref varr i) (cdr p))
+                   (let ((v (cdr p)))
+                     (unless (and (integerp v) (<= -4611686018427387904 v 4611686018427387903))
+                       (setq all-fixnum-vals nil))
+                     (setf (svref karr i) (car p)
+                           (svref varr i) v))
                    (setq i (1+ i)))
                  `(let* ((,kv ,keyform)
                          (,hit (%sym-case-lookup (load-time-value (%make-sym-case-table ',karr ',varr ,cap))
                                                  ,kv ,cap)))
-                    (if (eq ,hit *%case-miss*) ,default-expr ,hit)))))
+                    (if (eq ,hit (load-time-value *%case-miss*))
+                        ,default-expr
+                        ,(if all-fixnum-vals `(the fixnum ,hit) hit))))))
             ;; Fast trie for large non-constant all-symbol CASE/ECASE
             ((and all-sym (>= nkeys 12) sym-buckets)
              (let* ((exit-blk (gensym "CASE-BLK-"))
@@ -930,7 +976,7 @@
                            (t `((,(if (eq-key-p keys) 'eq 'eql) ,kv ',keys) ,@body)))))
                      clauses)
                   ,@(when exhaustive-p
-                      `((t (error 'type-error :datum ,kv :expected-type ',exp-type)))))))))))))
+                      `((t (%case-type-error ,kv ',exp-type)))))))))))))
 
 (defmacro case (keyform &rest clauses)
   (%expand-case keyform clauses nil))
@@ -996,7 +1042,7 @@
                     (body (cdr clause)))
                 (list `(typep ,kv ',tp) `(progn ,@body))))
             clauses)
-         (t (error 'type-error :datum ,kv :expected-type '(or ,@types)))))))
+         (t (%case-type-error ,kv '(or ,@types)))))))
 
 (defmacro ctypecase (keyplace &rest clauses)
   (let* ((kv (gensym "CTKEY-"))
