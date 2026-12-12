@@ -1,8 +1,8 @@
 # COL versus GNU CLISP
 
-COL is faster than compiled CLISP on **1,475 of 1,475 comparable rows**. GNU CLISP could not run 19 workloads as specified. The lowest ratio was **1.047×** on `strings7/capitalise-word-region`.
+COL is faster than compiled CLISP on **1,635 of 1,635 comparable rows**. GNU CLISP could not run 20 workloads as specified. The lowest ratio was **1.047×** on `strings7/capitalise-word-region`.
 
-Apple M2 Max, 96 GB, macOS 26.7.3. GNU CLISP 2.49.92 (2018-02-18), Homebrew revision 1. SBCL 2.6.9. COL revision `abcf681`. Measured December 10, 2026; the Maxima row was measured December 9, 2026 at `0c128a8` plus the CLISP-round fixes.
+Apple M2 Max, 96 GB, macOS 26.7.3. GNU CLISP 2.49.92 (2018-02-18), Homebrew revision 1. SBCL 2.6.9. Suites through round 7 were measured December 10, 2026 at `abcf681`; round 8 was added and measured December 12, 2026 (all 160 comparable round 8 rows beat CLISP, geomean 39.98×, 0 rows below 1.05×). The Maxima row was measured December 9, 2026 at `0c128a8` plus the CLISP-round fixes.
 
 ## Suite geomeans
 
@@ -21,6 +21,7 @@ Each ratio divides the shortest compiled CLISP elapsed time by the shortest COL 
 | round5 | 189 | 197 | 28.10× |
 | round6 | 202 | 202 | 34.24× |
 | round7 | 252 | 252 | 41.07× |
+| round8 | 160 | 161 | 39.98× |
 | maxima | 2 | 2 | 7.49× |
 
 ## Rows below 1.05×
@@ -85,6 +86,7 @@ Earlier interleaved measurements also crossed the target on these rows. The GCD 
 - round5 `thread5/two-writers-locked` — the Homebrew CLISP image lacks threads
 - round5 `thread5/condition-ping-pong` — the Homebrew CLISP image lacks threads
 - round5 `thread5/special-binding-isolation` — the Homebrew CLISP image lacks threads
+- round8 `float8/ratio-subnormal-to-float` — CLISP's least positive double is normalized, so subnormal ratios underflow
 
 ## Maxima 5.50.0
 
