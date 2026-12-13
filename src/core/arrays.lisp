@@ -2102,21 +2102,21 @@
   (%vpe-slow new-element vector 0))
 
 (defun vector-push-extend (new-element vector &optional (extension 0))
-  (declare (optimize (speed 3) (safety 0)))
-  (cond
-    ((eq extension 0) (col::%vpe2 new-element vector))
-    ((and (%otherp-wt vector 20) (null (%obj-ref vector 3))
-          (%fixnump extension) (> (the fixnum extension) 0))
-     (let ((fp (%obj-ref vector 1)))
-       (when (and (%fixnump fp) (< (the fixnum (%obj-ref vector 4)) 8))
-         (let ((cap (%obj-ref vector 5))
-               (data (%obj-ref vector 0)))
-           (declare (fixnum fp cap))
-           (when (and data (>= fp cap))
-             (return-from vector-push-extend
-               (%vpe-grow-fast new-element vector fp cap data extension))))))
-     (%vpe-slow new-element vector extension))
-    (t (%vpe-slow new-element vector extension))))
+  (locally (declare (optimize (speed 3) (safety 0)))
+    (cond
+      ((eq extension 0) (col::%vpe2 new-element vector))
+      ((and (%otherp-wt vector 20) (null (%obj-ref vector 3))
+            (%fixnump extension) (> (the fixnum extension) 0))
+       (let ((fp (%obj-ref vector 1)))
+         (when (and (%fixnump fp) (< (the fixnum (%obj-ref vector 4)) 8))
+           (let ((cap (%obj-ref vector 5))
+                 (data (%obj-ref vector 0)))
+             (declare (fixnum fp cap))
+             (when (and data (>= fp cap))
+               (return-from vector-push-extend
+                 (%vpe-grow-fast new-element vector fp cap data extension))))))
+       (%vpe-slow new-element vector extension))
+      (t (%vpe-slow new-element vector extension)))))
 
 (defun vector-pop (vector)
   (declare (optimize (speed 3) (safety 1)))
