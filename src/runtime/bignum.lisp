@@ -3521,14 +3521,65 @@
               ((or (u< left right) (and (/= hi 0) (/= (shl lo z) 0))) (- 0 sign))
               (t 0))))))
 
+(defsysasm u64-gcd (buf ctx)
+  (declare (ignore ctx))
+  ;; Fast Euclidean GCD using ARM64 hardware UDIV+MSUB.
+  ;; x0 = a, x1 = b -> returns gcd(a, b) in x0.
+  (let ((lp (asm-make-label buf))
+        (done (asm-make-label buf)))
+    (emit-cbz buf 1 done)
+    (asm-bind-label buf lp)
+    (emit-udiv buf 2 0 1)      ; x2 = a / b
+    (emit-msub buf 2 2 1 0)    ; x2 = a - (a / b) * b = a % b
+    (emit-mov-reg buf 0 1)     ; a = b
+    (emit-mov-reg buf 1 2)     ; b = r
+    (emit-cbnz buf 1 lp)
+    (asm-bind-label buf done)
+    (emit-ret buf)))
+
+(defsysfun box-u128 (th hi lo neg)
+  (when (= hi 0)
+    (when (= lo 0) (return 0))
+    (when (and (= neg 0) (u<= lo +fixnum-max+))
+      (return (shl lo 1)))
+    (when (and (/= neg 0) (u<= lo +fixnum-abs-min+))
+      (return (shl (- 0 lo) 1)))
+    (let* ((bv (call col-alloc-bignum-uninit th 1 neg))
+           (p (logand bv +untag-mask+)))
+      (set-u64 p 8 lo)
+      (return bv)))
+  (let* ((bv (call col-alloc-bignum-uninit th 2 neg))
+         (p (logand bv +untag-mask+)))
+    (set-u64 p 8 lo)
+    (set-u64 p 16 hi)
+    bv))
+
+(defsysfun alloc-ratio-u128 (th nhi nlo neg dhi dlo)
+  (when (and (= dhi 0) (= dlo 1))
+    (return (call box-u128 th nhi nlo neg)))
+  (let* ((num (call box-u128 th nhi nlo neg))
+         (root (u64 th +th-c-root-ptr+)))
+    (set-u64 root 0 num)
+    (set-u64 th +th-c-root-ptr+ (+ root 8))
+    (let ((den (call box-u128 th dhi dlo 0)))
+      (set-u64 root 8 den)
+      (set-u64 th +th-c-root-ptr+ (+ root 16))
+      (let ((p (call col-alloc-raw th 32)))
+        (set-u64 p 0 (logior (shl +wt-ratio+ 4) +tag-header+))
+        (set-u64 p 8 (u64 root 0))
+        (set-u64 p 16 (u64 root 8))
+        (set-u64 p 24 0)
+        (set-u64 th +th-c-root-ptr+ root)
+        (logior p +tag-other+)))))
+
 (defsysconst +rt-rational-product+ 382)
 (defsysconst +rt-word-rational-op+ 411)
 (defsysfun rt-rational-product (th a b)
   (call rt-word-rational-op th a b 0))
 
 (defsysfun rt-word-rational-op (th a b op)
-  ;; The caller supplies fixnums or ratios. Cross-products that fit can
-  ;; be reduced with one word-sized GCD.
+  ;; The caller supplies fixnums or ratios. Small cross-products use 64-bit
+  ;; reduction; larger fixnum components use exact 128-bit arithmetic.
   (let ((na a) (nb b) (da 2) (db 2))
     (unless (= (logand a 1) 0)
       (let ((p (logand a +untag-mask+))) (setq na (u64 p 8) da (u64 p 16))))
@@ -3540,12 +3591,56 @@
            (ay (if (< y 0) (- 0 y) y)) (negative (< (logxor x y) 0))
            (ad (lsr da 1)) (bd (lsr db 1)) (an 0) (den 0))
       (if (u>= op 4)
-          (progn
-            ;; Each cross-product occupies at most 60 bits.
-            (when (u>= (logior (logior ax ay) (logior ad bd)) #x40000000)
-              (return (u64 th +th-nil+)))
-            (let ((sum (if (= op 4) (+ (* x bd) (* y ad)) (- (* x bd) (* y ad)))))
-              (setq negative (< sum 0) an (if negative (- 0 sum) sum) den (* ad bd))))
+          (if (u< (logior (logior ax ay) (logior ad bd)) #x40000000)
+              ;; Fast 64-bit path: each cross-product occupies at most 60 bits.
+              (let ((sum (if (= op 4) (+ (* x bd) (* y ad)) (- (* x bd) (* y ad)))))
+                (setq negative (< sum 0) an (if negative (- 0 sum) sum) den (* ad bd)))
+              ;; General 128-bit path for all fixnum-component ratios (up to 62-bit).
+              (let* ((s1 (if (< x 0) 1 0))
+                     (s2-raw (if (< y 0) 1 0))
+                     (s2 (if (= op 6) (logxor s2-raw 1) s2-raw))
+                     (g (if (or (= ad 1) (= bd 1)) 1 (call u64-gcd ad bd)))
+                     (ad1 (if (= g 1) ad (udiv ad g)))
+                     (bd1 (if (= g 1) bd (udiv bd g)))
+                     (p1lo (* ax bd1)) (p1hi (umulh ax bd1))
+                     (p2lo (* ay ad1)) (p2hi (umulh ay ad1))
+                     (nhi 0) (nlo 0) (neg 0))
+                (if (= s1 s2)
+                    (progn
+                      (setq neg s1
+                            nlo (+ p1lo p2lo))
+                      (setq nhi (+ (+ p1hi p2hi) (if (u< nlo p1lo) 1 0))))
+                    (if (or (u> p1hi p2hi) (and (= p1hi p2hi) (u>= p1lo p2lo)))
+                        (progn
+                          (setq neg s1
+                                nlo (- p1lo p2lo)
+                                nhi (- (- p1hi p2hi) (if (u< p1lo p2lo) 1 0))))
+                        (progn
+                          (setq neg s2
+                                nlo (- p2lo p1lo)
+                                nhi (- (- p2hi p1hi) (if (u< p2lo p1lo) 1 0))))))
+                (when (and (= nhi 0) (= nlo 0))
+                  (return 0))
+                (when (/= g 1)
+                  (let ((rem 0))
+                    (if (= nhi 0)
+                        (setq rem (urem nlo g))
+                        (stack-buf rbuf 8
+                          (call udiv128-by-64 (urem nhi g) nlo g rbuf)
+                          (setq rem (u64 rbuf 0))))
+                    (let ((h (call u64-gcd g rem)))
+                      (unless (= h 1)
+                        (setq g (udiv g h))
+                        (if (= nhi 0)
+                            (setq nlo (udiv nlo h))
+                            (let ((qh (udiv nhi h))
+                                  (rh (urem nhi h)))
+                              (setq nlo (call udiv128-by-64 rh nlo h 0)
+                                    nhi qh)))))))
+                (let* ((plo (* ad1 bd1)) (phi (umulh ad1 bd1))
+                       (dlo (if (= g 1) plo (* plo g)))
+                       (dhi (if (= g 1) phi (+ (umulh plo g) (* phi g)))))
+                  (return (call alloc-ratio-u128 th nhi nlo neg dhi dlo)))))
           (progn
             (when (= op 2)
               (when (= ay 0) (return (u64 th +th-nil+)))
@@ -3553,7 +3648,13 @@
             (setq an (* ax ay) den (* ad bd))
             (when (or (/= (umulh ax ay) 0) (u> an +fixnum-max+)
                       (/= (umulh ad bd) 0) (u> den +fixnum-max+))
-              (return (u64 th +th-nil+)))))
+              (when (or (= ax 0) (= ay 0)) (return 0))
+              (let ((g1 (if (or (= ax 1) (= bd 1)) 1 (call u64-gcd ax bd))))
+                (unless (= g1 1) (setq ax (udiv ax g1) bd (udiv bd g1))))
+              (let ((g2 (if (or (= ay 1) (= ad 1)) 1 (call u64-gcd ay ad))))
+                (unless (= g2 1) (setq ay (udiv ay g2) ad (udiv ad g2))))
+              (return (call alloc-ratio-u128 th (umulh ax ay) (* ax ay)
+                            (if negative 1 0) (umulh ad bd) (* ad bd))))))
       (let* ((g den)
              (factor (cond ((u>= op 4) an) ((= ad 1) ax) ((= bd 1) ay) (t an)))
              (r (if (u< factor den) factor (urem factor den))))
