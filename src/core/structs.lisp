@@ -14,7 +14,11 @@
 (defvar *struct-type-cells* (make-hash-table :test 'eq))
 (defvar *type-system-generation* 0)
 
+(defvar *%last-inc-parent* nil)
+(defvar *%last-inc-fns* nil)
+
 (defun %make-struct-layout (name ancestors slot-names print-fn &optional print-style ctor initfunctions (raw-mask 0) raw-kinds)
+  (setq *%last-inc-parent* nil *%last-inc-fns* nil)
   (let* ((depth (length ancestors))
          (need (+ 11 depth))
          (vlen (if (< need 18) 18 need))
@@ -129,10 +133,18 @@
   (%struct-typep object name))
 
 (defun %included-slot-default (parent index)
-  (let ((fns (svref (%get-struct-layout parent) 6)))
+  (declare (optimize (speed 3) (safety 0)) (fixnum index))
+  (let ((fns (if (eq parent *%last-inc-parent*)
+                 *%last-inc-fns*
+                 (let* ((lay (%get-struct-layout parent))
+                        (raw (and lay (%svref lay 6)))
+                        (vec (when raw (if (simple-vector-p raw) raw (coerce raw 'simple-vector)))))
+                   (setq *%last-inc-parent* parent
+                         *%last-inc-fns* vec)
+                   vec))))
     (when fns
-      (let ((fn (if (simple-vector-p fns) (svref fns index) (nth index fns))))
-        (when fn (funcall fn))))))
+      (let ((fn (%svref fns index)))
+        (when fn (funcall (the function fn)))))))
 
 (defun %checked-struct-element (value type)
   (unless (typep value type) (%type-error value type))
