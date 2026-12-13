@@ -980,10 +980,10 @@
                (dotimes (i 4) (write-string *io9-adj-str* st)))))
     (sdigest9 out)))
 
-(row9 "io9/write-string-adjustable-to-file" 80
+(row9 "io9/write-string-adjustable-to-file" 10
   (with-open-file (out *io9-out-path* :direction :output :if-exists :supersede :if-does-not-exist :create)
-    (dotimes (i 4) (write-string *io9-adj-str* out)))
-  (+ 8192 s))
+    (dotimes (i 32) (write-string *io9-adj-str* out)))
+  (+ 65536 s))
 
 ;;; ============================================================================
 ;;; 10. Printer, PPRINT & FORMATTER (print9/)

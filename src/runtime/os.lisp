@@ -2772,6 +2772,7 @@
               (set-u64 th +th-global-roots+ (call reloc-val (u64 hdr 64) hdr from-base new-nil))
               (gset g-fp-error-symbol (call reloc-val (u64 hdr 80) hdr from-base new-nil))
               (gset g-stack-error-symbol (call reloc-val (u64 hdr 72) hdr from-base new-nil))
+              (call gc-start-nursery th (+ from-base heap-size) (gref g-nursery-target))
               (call reloc-val (u64 hdr 56) hdr from-base new-nil))))))))
 
 (defsysfun col-save-core (th path entry-fn)

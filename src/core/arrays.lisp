@@ -596,7 +596,8 @@
   (%rt-call 371 n init))
 
 (defun %check-array-dimension (dim)
-  (unless (typep dim '(integer 0 (1073741824)))
+  (declare (optimize (speed 3) (safety 0)))
+  (unless (and (%fixnump dim) (<= 0 (the fixnum dim)) (< (the fixnum dim) array-dimension-limit))
     (%type-error dim `(integer 0 (,array-dimension-limit)))))
 
 (defun col::%make-numeric-vector (n wt width init initp)
@@ -608,7 +609,17 @@
                              (and (not (eql init 0)) (not (eql init 0.0f0))
                                   (or (<= 13 wt 19) (= wt +wt-vec-i16+) (= wt +wt-vec-u16+))))))
          (v (%alloc-vec wt n (if skip-zero (%fixnum-logior width 64) width))))
-    (when initp (%fill-simple-vec v wt n init))
+    (when initp
+      (cond
+        ((or (= wt +wt-vec-c128+) (= wt +wt-vec-c64+)
+             (and skip-zero (or (= wt 14) (= wt 15) (= wt 16) (= wt 17)
+                                (= wt +wt-vec-i16+) (= wt +wt-vec-u16+))))
+         (%rt-call 346 v 0 n init))
+        ((and skip-zero (= wt 13))
+         (%rt-call 346 v 0 n (%to-single init)))
+        ((and skip-zero (or (= wt 18) (= wt 19)))
+         (%rt-call 64 v 0 (%fixnum-logand init #xFF) n))
+        (t (%fill-simple-vec v wt n init))))
     v))
 
 (defun col::%make-u32-init (n init)

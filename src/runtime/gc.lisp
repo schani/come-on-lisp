@@ -907,12 +907,17 @@
              (got-call "_memset_pattern4" (+ base 8 (shl s 1)) pattern (shl n 1)))))
         ((= wt +wt-vec-c128+)
          (let* ((cp (logand value +untag-mask+))
-                (re-obj (u64 cp 8))
-                (im-obj (u64 cp 16)))
-           (stack-buf pattern 16
-             (set-u64 pattern 0 (u64 (logand re-obj +untag-mask+) 8))
-             (set-u64 pattern 8 (u64 (logand im-obj +untag-mask+) 8))
-             (got-call "_memset_pattern16" (+ base 8 (shl s 4)) pattern (shl n 4)))))
+                (re-bits (u64 (logand (u64 cp 8) +untag-mask+) 8))
+                (im-bits (u64 (logand (u64 cp 16) +untag-mask+) 8))
+                (dst (+ base 8 (shl s 4))))
+           (set-u64 dst 0 re-bits)
+           (when (u> n 1)
+             (stack-buf pattern 16
+               ;; dst is 8 mod 16, so dst+8 is 16-byte aligned for fast SIMD _memset_pattern16.
+               (set-u64 pattern 0 im-bits)
+               (set-u64 pattern 8 re-bits)
+               (got-call "_memset_pattern16" (+ dst 8) pattern (shl (- n 1) 4))))
+           (set-u64 (- (+ dst (shl n 4)) 8) 0 im-bits)))
         ((= wt col-abi::+wt-vec-c64+)
          (let* ((cp (logand value +untag-mask+))
                 (re32 (lsr (u64 cp 8) 32))

@@ -76,7 +76,7 @@
       :eq :eq-imm :nullp :fixnump :consp :listp :symbolp :funcp :instancep :otherp
       :subtag-eq :tag-of :widetag-of :hdr-data :box-char :unbox-char
       :sym-name :inst-layout :struct-layout :vlen :global-roots
-      :fixnum->dfloat
+      :fixnum->dfloat :sfloat->dfloat :dfloat->sfloat
       :df-abs :df-neg
       :fx-mul :fx-and :fx-ior :fx-xor :fx-not :fx-ash :obj-bits :obj-bits-i64 :fixnum-field :integer-range-p :matrix-rows :alloc-small-array :other-widetag-p
       :fsinf :fcosf :alloc-sized-f64 :fsinh :flog1p :mv-save-all :mv-restore-all :structure-match :structure-match-cell :select-struct-i64 :stringp :sym-case-probe :imadd :iadd-shifted :fmul-masked :fdiv-masked :tagged-add :tagged-sub :matrix-axis :box-known-high :simple-string-header :shift-word-left :shift-word-right :reduce-once :extract-word-field :word-logical-imm :insert-word-field :iabs :fixed-to-float :aref-i8-raw :iinteger-length :ror32 :iadd32 :isub32 :fx-round-adj :f32-neg :f32-abs :fhypot-f32 :f32->f64 :f64->f32 :bounded-complex-f32-components :complex-part-f32 :arr1-resolve-base :arr1-resolve-offset :arr1-resolve-limit
@@ -2290,7 +2290,7 @@
                '(:const-pool :const-tagged :bounded-math :sqrt-generic
                  :mul-generic :add-generic :sub-generic :div-generic :box-f64 :box-f32
                  :df-add :df-sub :df-mul :df-div :df-neg :df-sqrt :df-abs
-                 :fixnum->dfloat :fixnum->sfloat :complex-part :call-sym))
+                 :fixnum->dfloat :fixnum->sfloat :sfloat->dfloat :dfloat->sfloat :complex-part :call-sym))
        (or (not (eq (ir-insn-op def) :call-sym))
            (member (ir-insn-aux def) '(cl:realpart cl:sin cl:cos cl:scale-float cl:decode-float)))))
 
@@ -3386,7 +3386,7 @@
                         :cmp-generic :sqrt-generic :checked-vector-ref :complex-magnitude :complex-magnitude-f32 :sf-neg :word-binary :word-not :word-shift :word-mask :round-double-integer :floor-double-div-int :guarded-math :word-fraction-cmp
                         :logand-generic :logior-generic :logxor-generic :ash-generic
                         :imaginary-sqrt :bounded-math :df-add :df-sub :df-mul :df-div :df-sqrt :df-abs :df-neg
-                        :fixnum->dfloat :dfloat->fixnum :fixnum->sfloat
+                        :fixnum->dfloat :dfloat->fixnum :fixnum->sfloat :sfloat->dfloat :dfloat->sfloat
                         :fx-mul :fx-div :fx-rem :fx-div-dyn :fx-rem-from-q :u64-div-dyn :u64-rem-from-q :s64-div-dyn :s64-rem-from-q :fx-and :fx-ior :fx-xor :fx-not :fx-ash
                         :length-generic :aref-generic :aset-generic :aref-f64 :aset-f64 :integer-range-p :aref2-generic :checked-char :integer-multiply-add :integer-bit-test :checked-char-set :checked-svset :word-quotient
                         :inst-ref-f64 :inst-set-f64 :inst-ref-u64 :inst-set-u64 :inst-ref-s64 :inst-set-s64
@@ -3589,8 +3589,8 @@
                        (let ((raw (ir-new-val fn :rep :f32 :type :single-float)))
                          (cond ((eq (ir-val-type v) :fixnum)
                                 (push-i :i64->f32 raw (list (ensure-i64 v)) nil))
-                               ((ir-val-const-p v)
-                                (push-i :const-f32 raw nil (float (ir-val-const-val v) 1f0)))
+                               ((and (ir-val-const-p v) (typep (ir-val-const-val v) 'single-float))
+                                (push-i :const-f32 raw nil (ir-val-const-val v)))
                                (t (push-i :unbox-f32 raw (list v) nil)))
                          raw)))
                  (ensure-f64 (v)
@@ -4240,6 +4240,16 @@
                             (fres (ir-new-val fn :rep :f64 :type :double-float)))
                        (push-i :i64->f64 fres (list ia) nil)
                        (push-i :box-f64 dst (list fres) nil)))
+                    (:sfloat->dfloat
+                     (let* ((fa (ensure-f32 (first args)))
+                            (fres (ir-new-val fn :rep :f64 :type :double-float)))
+                       (push-i :f32->f64 fres (list fa) nil)
+                       (push-i :box-f64 dst (list fres) nil)))
+                    (:dfloat->sfloat
+                     (let* ((fa (ensure-f64 (first args)))
+                            (fres (ir-new-val fn :rep :f32 :type :single-float)))
+                       (push-i :f64->f32 fres (list fa) nil)
+                       (push-i :box-f32 dst (list fres) nil)))
                     (:dfloat->fixnum
                      (let* ((fa (ensure-f64 (first args)))
                             (ires (ir-new-val fn :rep :i64 :type :fixnum)))

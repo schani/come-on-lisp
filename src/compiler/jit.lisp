@@ -400,6 +400,44 @@
            (go lp)))))
 
 #+col
+(defun jit-feval-eligible-p (form)
+  "Return T when FORM is a small one-shot expression suitable for direct tree-walking
+   evaluation without JIT compilation (no definitions, lambdas, compiler-only intrinsics,
+   or unknown macros whose expansions may emit compiler-only intrinsics)."
+  (let ((budget 96))
+    (declare (fixnum budget))
+    (labels ((walk (x)
+               (cond
+                 ((atom x) t)
+                 ((<= (decf budget) 0) nil)
+                 ((eq (car x) 'quote) t)
+                 ((symbolp (car x))
+                  (let ((op (car x)))
+                    (if (or (let ((s (symbol-name op)))
+                              (and (> (length s) 0) (char= (char s 0) #\%)))
+                            (member op '(defun defmacro defmethod defgeneric defstruct defclass
+                                         define-compiler-macro define-setf-expander defsetf
+                                         deftype define-condition define-method-combination
+                                         lambda function macrolet symbol-macrolet eval-when
+                                         load-time-value in-package defpackage)
+                                    :test #'eq)
+                            (and (macro-function op)
+                                 (not (member op '(when unless and or cond case ecase
+                                                   prog1 prog2 incf decf push pop
+                                                   multiple-value-bind multiple-value-list
+                                                   multiple-value-setq nth-value
+                                                   dotimes dolist do do* return)
+                                              :test #'eq))))
+                        nil
+                        (do ((p (cdr x) (cdr p)))
+                            ((atom p) t)
+                          (unless (walk (car p)) (return nil))))))
+                 (t
+                  (do ((p x (cdr p)))
+                      ((atom p) t)
+                    (unless (walk (car p)) (return nil)))))))
+      (walk form))))
+
 (defun jit-eval-form (form)
   "Evaluate FORM, directly interpreting simple forms and JIT-compiling complex ones."
   (cond
@@ -425,12 +463,31 @@
               (fdefinition (car args))
               (funcall (jit-compile-lambda nil `(lambda () ,form)))))
 
-         ((let let* macrolet symbol-macrolet flet)
-          (when (and (member op '(let let*)) (null *macrolet-definition-env*)
+         ((let let*)
+          (when (and (null *macrolet-definition-env*)
                      (eq *macroexpand-hook* #'funcall))
             (let ((cached (jit-repeated-eval form)))
-              (when cached (return-from jit-eval-form (funcall cached)))))
+              (when cached (return-from jit-eval-form (funcall cached))))
+            (when (jit-feval-eligible-p form)
+              (return-from jit-eval-form (cl-user::%feval form nil nil nil nil))))
           (jit-eval-lexical form))
+
+         ((macrolet symbol-macrolet)
+          (jit-eval-lexical form))
+
+         ((block catch tagbody labels flet multiple-value-bind multiple-value-call
+           multiple-value-prog1 unwind-protect dotimes dolist values setq
+           prog1 prog2 the locally progv)
+          (if (and (null *macrolet-definition-env*)
+                   (eq *macroexpand-hook* #'funcall)
+                   (jit-feval-eligible-p form))
+              (cl-user::%feval form nil nil nil nil)
+              (if (eq op 'flet)
+                  (jit-eval-lexical form)
+                  (multiple-value-bind (exp expanded) (cl:macroexpand-1 form)
+                    (if expanded
+                        (jit-eval-form exp)
+                        (funcall (jit-compile-lambda nil `(lambda () ,form))))))))
 
          (progn
           (jit-eval-progn args))
