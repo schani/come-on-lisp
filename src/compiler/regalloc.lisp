@@ -54,7 +54,7 @@
       :logand-generic :logior-generic :logxor-generic
       :aref-generic :aref2-generic :aset-generic :aset2-generic :checked-char :checked-unbox-char :checked-svset :length-generic
       :vector-push-extend :vector-push :vector-pop :checked-sym-val :check-array-axis :generic-minmax :mod-generic :abs-generic
-      :div-generic :sqrt-generic :alloc-list-vector :check-slot-type :check-structure :structure-match-cell :select-struct-i64 :require-structure-match :checked-char-set :checked-i64-set :f64-round-integer :f64-floor-div-int :integer-bit-test :require-fixnum-interval :require-specialized-vector :checked-bit-word :checked-char-code :fx-sdiv-checked :u64-udiv-checked :s64-sdiv-checked :u64-urem-checked :s64-srem-checked :aref-arr1-f64-raw :aref-arr1-f32-raw :aref-arr1-resolved :aref-arr1-int-raw :aref-arr1-int-resolved :aset-arr1-raw :aset-arr1-resolved)
+      :div-generic :sqrt-generic :alloc-list-vector :check-slot-type :check-structure :structure-match-cell :select-struct-i64 :require-structure-match :checked-char-set :checked-i64-set :f64-round-integer :f64-floor-div-int :integer-bit-test :require-fixnum-interval :require-specialized-vector :checked-bit-word :checked-char-code :fx-sdiv-checked :u64-udiv-checked :s64-sdiv-checked :u64-urem-checked :s64-srem-checked :s64-smod-checked :boole-generic :aref-arr1-f64-raw :aref-arr1-f32-raw :aref-arr1-resolved :aref-arr1-int-raw :aref-arr1-int-resolved :aset-arr1-raw :aset-arr1-resolved)
      t)
     (otherwise nil)))
 
@@ -801,7 +801,7 @@
          (loop for insn across (ir-block-insns bb) always
            (member (ir-insn-op insn)
                    '(:arg :phi :copy :const-i64 :const-tagged :const-nil :const-t
-                     :box-fixnum :unbox-fixnum :iadd :isub :imul :iand :ior :ixor
+                     :box-fixnum :unbox-fixnum :iadd :isub :imul :iand :ior :ixor :iboole :u64-minmax
                      :inot :ineg :iadd32 :isub32 :ror32 :ishl-imm :ishr-imm :iushr-imm
                      :word-logical-imm :extract-word-field :iadd-shifted :iinteger-length
                      :br :br-cmp :br-mask :ret))))))
