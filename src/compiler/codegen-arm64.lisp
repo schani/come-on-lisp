@@ -5949,7 +5949,7 @@ must materialize (x0=val, x6=1) before branching."
                  (emit-str-imm buf 14 +reg-alloc+ 0)
                  (emit-str-imm buf +reg-tmp1+ +reg-alloc+ 8)
                  (emit-add-imm buf rd +reg-alloc+ +tag-other+)
-                 (emit-mov-reg buf +reg-alloc+ +reg-tmp0+)
+                 (emit-add-imm buf +reg-alloc+ +reg-alloc+ 16)
                  (emit-b buf done-lbl)
                  (asm-bind-label buf f64-lbl)
                  (emit-asr-imm buf 15 15 1)
