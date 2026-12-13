@@ -650,7 +650,7 @@
 ;;; ============================================================================
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
-  (defun %expand-case (keyform clauses exhaustive-p)
+  (defun %expand-case (keyform clauses exhaustive-p &optional custom-default-fn)
     (labels ((eq-key-p (k)
                (or (symbolp k)
                    (characterp k)
@@ -804,9 +804,12 @@
             (all-sym t)
             (all-fixnum t)
             (all-char t)
+            (all-sym-or-fixnum t)
             (all-single-key t)
             (all-const-arms t)
             (nkeys 0)
+            (nsyms 0)
+            (nnums 0)
             (seen nil)
             (all-keys nil)
             (arms nil)
@@ -838,7 +841,8 @@
                              added (+ added 1))
                        (cond
                          ((symbolp k)
-                          (setq all-fixnum nil all-char nil)
+                          (setq all-fixnum nil all-char nil
+                                nsyms (+ nsyms 1))
                           (when c-ok (push (cons k c-val) sym-const-pairs))
                           (let ((nm (symbol-name k)))
                             (if (= (length nm) 0)
@@ -846,23 +850,25 @@
                                 (setq sym-buckets (insert-bucket (char-code (char nm 0))
                                                                  (cons k tag) sym-buckets)))))
                          ((and (integerp k) (<= -4611686018427387904 k 4611686018427387903))
-                          (setq all-sym nil all-char nil)
+                          (setq all-sym nil all-char nil
+                                nnums (+ nnums 1))
                           (setq num-entries (insert-kv k body num-entries)
                                 num-tag-entries (insert-kv k tag num-tag-entries)))
                          ((characterp k)
-                          (setq all-sym nil all-fixnum nil)
+                          (setq all-sym nil all-fixnum nil all-sym-or-fixnum nil)
                           (let ((cc (char-code k)))
                             (setq num-entries (insert-kv cc body num-entries)
                                   num-tag-entries (insert-kv cc tag num-tag-entries))))
                          (t
-                          (setq all-sym nil all-fixnum nil all-char nil)))))
+                          (setq all-sym nil all-fixnum nil all-char nil all-sym-or-fixnum nil)))))
                    (when (> added 1) (setq all-single-key nil))
                    (when (> added 0)
                      (push (cons tag body) arms))))))))
         (let* ((exp-type (when exhaustive-p `(member ,@(nreverse all-keys))))
-               (default-expr (if exhaustive-p
-                                 `(%case-type-error ,kv ',exp-type)
-                                 `(progn ,@def-body))))
+               (default-expr (cond
+                               (custom-default-fn (funcall custom-default-fn kv exp-type))
+                               (exhaustive-p `(%case-type-error ,kv ',exp-type))
+                               (t `(progn ,@def-body)))))
           (cond
             ;; Fast O(1) table or O(log N) binary tree for fixnum keys
             ((and all-fixnum (>= nkeys 6))
@@ -1076,6 +1082,130 @@
                           (go ,def-tag))
                       ,@(nreverse arm-forms)
                       ,def-tag (return-from ,exit-blk ,default-expr))))))
+            ;; Partitioned dispatch for mixed symbol + fixnum CASE/ECASE/CCASE
+            ((and all-sym-or-fixnum (not all-sym) (not all-fixnum) (>= nkeys 8)
+                  all-const-arms
+                  (not (let ((pkg (find-package "COL-COMP")))
+                         (and pkg
+                              (let ((sym (find-symbol "*COLD-COMPILING*" pkg)))
+                                (and sym (boundp sym) (symbol-value sym)))))))
+             (let* ((lo (caar num-entries))
+                    (hi (caar (last num-entries)))
+                    (span (1+ (- hi lo)))
+                    (contiguous (= span nnums))
+                    (num-expr
+                      (multiple-value-bind (def-const-p def-const-val)
+                          (if exhaustive-p (values nil nil) (const-body-val def-body))
+                        (if (and (>= nnums 4) (<= span 512) (>= (* nnums 4) span))
+                            (let* ((need-sentinel (and (not contiguous) (not def-const-p)))
+                                   (sentinel (when need-sentinel (gensym "CASE-MISS-")))
+                                   (fill-val (if need-sentinel sentinel def-const-val))
+                                   (vec (make-array span :initial-element fill-val))
+                                   (res-v (gensym "CRES-")))
+                              (dolist (e num-entries)
+                                (multiple-value-bind (ok val) (const-body-val (cdr e))
+                                  (declare (ignore ok))
+                                  (setf (svref vec (- (car e) lo)) val)))
+                              `(if (and (<= ,lo (the fixnum ,kv)) (<= (the fixnum ,kv) ,hi))
+                                   ,(if need-sentinel
+                                        `(let ((,res-v (svref ',vec (- (the fixnum ,kv) ,lo))))
+                                           (if (eq ,res-v ',sentinel) ,default-expr ,res-v))
+                                        `(svref ',vec (- (the fixnum ,kv) ,lo)))
+                                   ,default-expr))
+                            `(cond
+                               ,@(mapcar (lambda (e) `((eq ,kv ',(car e)) ,@(cdr e))) num-entries)
+                               (t ,default-expr)))))
+                    (sym-expr
+                      (if (>= nsyms 6)
+                          (let* ((pairs (nreverse sym-const-pairs))
+                                 (karr (make-array nsyms))
+                                 (varr (make-array nsyms))
+                                 (cap 16)
+                                 (all-fixnum-vals t)
+                                 (hit (gensym "HIT-")))
+                            (tagbody
+                             clp
+                               (when (or (>= cap (* nsyms 8)) (>= cap 512)) (go cdn))
+                               (setq cap (* cap 2))
+                               (go clp)
+                             cdn)
+                            (let ((i 0))
+                              (dolist (p pairs)
+                                (let ((v (cdr p)))
+                                  (unless (and (integerp v) (<= -4611686018427387904 v 4611686018427387903))
+                                    (setq all-fixnum-vals nil))
+                                  (setf (svref karr i) (car p)
+                                        (svref varr i) v))
+                                (setq i (1+ i)))
+                              `(let ((,hit (%sym-case-lookup (load-time-value (%make-sym-case-table ',karr ',varr ,cap))
+                                                             ,kv ,cap)))
+                                 (if (eq ,hit (load-time-value *%case-miss*))
+                                     ,default-expr
+                                     ,(if all-fixnum-vals `(the fixnum ,hit) hit)))))
+                          `(cond
+                             ,@(mapcar (lambda (p) `((eq ,kv ',(car p)) ',(cdr p))) (nreverse sym-const-pairs))
+                             (t ,default-expr)))))
+               `(let ((,kv ,keyform))
+                  (if (%case-fixnum-p ,kv)
+                      ,num-expr
+                      ,sym-expr))))
+            ;; Partitioned tagbody dispatch for mixed symbol + fixnum CASE/ECASE/CCASE with general bodies
+            ((and all-sym-or-fixnum (not all-sym) (not all-fixnum) (>= nkeys 12))
+             (let* ((exit-blk (gensym "CASE-BLK-"))
+                    (def-tag (gensym "CASE-DEF-"))
+                    (lo (caar num-tag-entries))
+                    (hi (caar (last num-tag-entries)))
+                    (span (1+ (- hi lo)))
+                    (num-disp
+                      (cond
+                        ((and (>= nnums 6) (<= span 256) (<= span (* nnums 2)))
+                         (let ((tags-vec (make-array span :initial-element def-tag)))
+                           (dolist (e num-tag-entries)
+                             (setf (svref tags-vec (- (car e) lo)) (cdr e)))
+                           (let ((tag-list (coerce tags-vec 'list))
+                                 (idx-form (if (= lo 0) `(the fixnum ,kv) `(- (the fixnum ,kv) ,lo))))
+                             (if (= lo 0)
+                                 `(%jump-table ,idx-form ,tag-list ,def-tag)
+                                 `(if (and (<= ,lo (the fixnum ,kv)) (<= (the fixnum ,kv) ,hi))
+                                      (%jump-table ,idx-form ,tag-list ,def-tag)
+                                      (go ,def-tag))))))
+                        (t
+                         `(if (and (<= ,lo (the fixnum ,kv)) (<= (the fixnum ,kv) ,hi))
+                              ,(build-tagged-range-tree kv num-tag-entries nnums lo hi def-tag)
+                              (go ,def-tag)))))
+                    (sym-disp
+                      (if (and (>= nsyms 8) sym-buckets)
+                          (let* ((nm-var (gensym "SYM-NM-"))
+                                 (cc-var (gensym "SYM-CC-"))
+                                 (nb (length sym-buckets))
+                                 (tree (if (= nb 1)
+                                           (build-bucket-leaf kv nm-var (nreverse (cdar sym-buckets)) def-tag)
+                                           (build-tree kv nm-var cc-var sym-buckets nb def-tag))))
+                            `(if (symbolp ,kv)
+                                 (let ((,nm-var (symbol-name ,kv)))
+                                   (if (> (length ,nm-var) 0)
+                                       ,(if (= nb 1)
+                                            tree
+                                            `(let ((,cc-var (char-code (schar ,nm-var 0))))
+                                               ,tree))
+                                       ,(build-eq-chain kv empty-keys def-tag)))
+                                 (go ,def-tag)))
+                          (let ((all-sym-pairs (copy-list empty-keys)))
+                            (dolist (b sym-buckets)
+                              (dolist (p (cdr b)) (push p all-sym-pairs)))
+                            (build-eq-chain kv all-sym-pairs def-tag))))
+                    (arm-forms nil))
+               (dolist (arm (nreverse arms))
+                 (push (car arm) arm-forms)
+                 (push `(return-from ,exit-blk (progn ,@(cdr arm))) arm-forms))
+               `(block ,exit-blk
+                  (let ((,kv ,keyform))
+                    (tagbody
+                      (if (%case-fixnum-p ,kv)
+                          ,num-disp
+                          ,sym-disp)
+                      ,@(nreverse arm-forms)
+                      ,def-tag (return-from ,exit-blk ,default-expr))))))
             ;; Standard COND expansion for small / mixed-type CASE/ECASE
             (t
              `(let ((,kv ,keyform))
@@ -1100,7 +1230,7 @@
                            (t `((,(if (eq-key-p keys) 'eq 'eql) ,kv ',keys) ,@body)))))
                      clauses)
                   ,@(when exhaustive-p
-                      `((t (%case-type-error ,kv ',exp-type)))))))))))))
+                      `((t ,default-expr))))))))))))
 
 (defmacro case (keyform &rest clauses)
   (%expand-case keyform clauses nil))
@@ -1109,40 +1239,22 @@
   (%expand-case keyform clauses t))
 
 (defmacro ccase (keyplace &rest clauses)
-  (let* ((kv (gensym "CKEY-"))
-         (lp (gensym "CCLP-"))
-         (blk (gensym "CCBLK-"))
-         (nv (gensym "CNV-"))
-         (all-keys nil)
-         (cond-clauses
-           (mapcar (lambda (clause)
-                     (let ((keys (car clause))
-                           (body (or (cdr clause) '(nil))))
-                       (cond
-                         ((null keys)
-                          `(nil (return-from ,blk (progn ,@body))))
-                         ((consp keys)
-                          (dolist (k keys) (push k all-keys))
-                          `((or ,@(mapcar (lambda (k) `(eql ,kv ',k)) keys))
-                            (return-from ,blk (progn ,@body))))
-                         (t
-                          (push keys all-keys)
-                          `((eql ,kv ',keys)
-                            (return-from ,blk (progn ,@body)))))))
-                   clauses))
-         (exp-type `(member ,@(nreverse all-keys))))
+  (let ((lp (gensym "CCLP-"))
+        (blk (gensym "CCBLK-"))
+        (nv (gensym "CNV-")))
     `(block ,blk
        (tagbody
         ,lp
-          (let ((,kv ,keyplace))
-            (cond
-              ,@cond-clauses
-              (t (restart-case
-                     (error 'type-error :datum ,kv :expected-type ',exp-type)
-                   (store-value (,nv)
-                     :interactive (lambda () (list (eval (read))))
-                     (setf ,keyplace ,nv))))))
-          (go ,lp)))))
+          (return-from ,blk
+            ,(%expand-case keyplace clauses t
+                           (lambda (kv exp-type)
+                             `(progn
+                                (restart-case
+                                    (error 'type-error :datum ,kv :expected-type ',exp-type)
+                                  (store-value (,nv)
+                                    :interactive (lambda () (list (eval (read))))
+                                    (setf ,keyplace ,nv)))
+                                (go ,lp)))))))))
 
 (defmacro typecase (keyform &rest clauses)
   (let ((kv (gensym "TKEY-")))
