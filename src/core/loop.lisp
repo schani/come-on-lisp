@@ -12,20 +12,66 @@
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
 
+(defvar *%loop-clause-starts*
+  (let ((ht (make-hash-table :test 'equalp :size 64)))
+    (dolist (n '("NAMED" "WITH" "FOR" "AS" "REPEAT" "WHILE" "UNTIL"
+                 "ALWAYS" "NEVER" "THEREIS" "WHEN" "UNLESS" "IF" "ELSE" "END" "AND"
+                 "COLLECT" "COLLECTING" "APPEND" "APPENDING" "NCONC" "NCONCING"
+                 "COUNT" "COUNTING" "SUM" "SUMMING" "MAXIMIZE" "MAXIMIZING"
+                 "MINIMIZE" "MINIMIZING" "DO" "DOING" "RETURN" "INITIALLY" "FINALLY")
+             ht)
+      (setf (gethash n ht) t))))
+
+(defvar *%loop-type-kws*
+  (let ((ht (make-hash-table :test 'equalp :size 16)))
+    (dolist (n '("FIXNUM" "FLOAT" "T" "NIL" "INTEGER" "DOUBLE-FLOAT" "SINGLE-FLOAT") ht)
+      (setf (gethash n ht) t))))
+
+(defvar *%loop-action-kws*
+  (let ((ht (make-hash-table :test 'equalp :size 64)))
+    (dolist (pair '(("DO" . :do) ("DOING" . :do)
+                    ("RETURN" . :return)
+                    ("COLLECT" . :collect) ("COLLECTING" . :collect)
+                    ("APPEND" . :append) ("APPENDING" . :append)
+                    ("NCONC" . :nconc) ("NCONCING" . :nconc)
+                    ("COUNT" . :count) ("COUNTING" . :count)
+                    ("SUM" . :sum) ("SUMMING" . :sum)
+                    ("MAXIMIZE" . :maximize) ("MAXIMIZING" . :maximize)
+                    ("MINIMIZE" . :minimize) ("MINIMIZING" . :minimize)
+                    ("ALWAYS" . :always) ("NEVER" . :never) ("THEREIS" . :thereis)
+                    ("WHEN" . :when) ("UNLESS" . :unless) ("IF" . :if)
+                    ("WHILE" . :while) ("UNTIL" . :until)
+                    ("NAMED" . :named) ("WITH" . :with)
+                    ("FOR" . :for) ("AS" . :for)
+                    ("REPEAT" . :repeat)
+                    ("INITIALLY" . :initially) ("FINALLY" . :finally))
+             ht)
+      (setf (gethash (car pair) ht) (cdr pair)))))
+
+(defvar *%loop-num-preps*
+  (let ((ht (make-hash-table :test 'equalp :size 16)))
+    (dolist (pair '(("FROM" . :from) ("UPFROM" . :from)
+                    ("DOWNFROM" . :downfrom)
+                    ("TO" . :to) ("UPTO" . :to)
+                    ("BELOW" . :below) ("DOWNTO" . :downto)
+                    ("ABOVE" . :above) ("BY" . :by))
+             ht)
+      (setf (gethash (car pair) ht) (cdr pair)))))
+
 (defun %loop-kw-p (x name)
+  (declare (optimize (speed 3) (safety 0)))
   (and (symbolp x) (string-equal (symbol-name x) name)))
 
 (defun %loop-kw-in (x names)
+  (declare (optimize (speed 3) (safety 0)))
   (and (symbolp x)
        (let ((sn (symbol-name x)))
-         (some (lambda (n) (string-equal sn n)) names))))
+         (dolist (n names nil)
+           (when (string-equal sn n) (return t))))))
 
 (defun %loop-clause-start-p (x)
-  (%loop-kw-in x '("NAMED" "WITH" "FOR" "AS" "REPEAT" "WHILE" "UNTIL"
-                   "ALWAYS" "NEVER" "THEREIS" "WHEN" "UNLESS" "IF" "ELSE" "END" "AND"
-                   "COLLECT" "COLLECTING" "APPEND" "APPENDING" "NCONC" "NCONCING"
-                   "COUNT" "COUNTING" "SUM" "SUMMING" "MAXIMIZE" "MAXIMIZING"
-                   "MINIMIZE" "MINIMIZING" "DO" "DOING" "RETURN" "INITIALLY" "FINALLY")))
+  (declare (optimize (speed 3) (safety 0)))
+  (and (symbolp x) (not (null (gethash (symbol-name x) *%loop-clause-starts*)))))
 
 (defun %loop-dvar-vars (pat)
   "Collect all variable symbols in destructuring pattern PAT (ignoring NIL)."
@@ -93,7 +139,7 @@
      (values (cadr rest) (cddr rest)))
     ((and (consp rest) (consp (car rest)))
      (values (car rest) (cdr rest)))
-    ((and (consp rest) (%loop-kw-in (car rest) '("FIXNUM" "FLOAT" "T" "NIL" "INTEGER" "DOUBLE-FLOAT" "SINGLE-FLOAT")))
+    ((and (consp rest) (symbolp (car rest)) (gethash (symbol-name (car rest)) *%loop-type-kws*))
      (values (car rest) (cdr rest)))
     (t (values nil rest))))
 
@@ -168,7 +214,7 @@
                                   :format-arguments (list into-var (first (cdr found)) kind)))
                          (cdr found))
                        (let* ((tail (when (member kind '(:collect :append :nconc :maximize :minimize))
-                                      (gensym "LTAIL-")))
+                                      (make-symbol "LTAIL")))
                               (init (cond ((member kind '(:sum :count :maximize :minimize))
                                            (if (and type (subtypep type 'float)) (coerce 0 type) 0))
                                           (t nil)))
@@ -185,9 +231,9 @@
                                 :format-control "Incompatible LOOP accumulation clauses: ~S and ~S"
                                 :format-arguments (list (first default-acc) kind)))
                        default-acc)
-                     (let* ((v (gensym "LACC-"))
+                     (let* ((v (make-symbol "LACC"))
                             (tail (when (member kind '(:collect :append :nconc :maximize :minimize))
-                                    (gensym "LTAIL-")))
+                                    (make-symbol "LTAIL")))
                             (init (cond ((member kind '(:sum :count :maximize :minimize))
                                            (if (and type (subtypep type 'float)) (coerce 0 type) 0))
                                         (t nil)))
@@ -202,7 +248,11 @@
             (cond-it-used nil))
       (labels ((resolve-it (expr)
                  (if (and cond-it-var (%loop-kw-p expr "IT"))
-                     (progn (setq cond-it-used t) cond-it-var)
+                     (progn
+                       (when (eq cond-it-var t)
+                         (setq cond-it-var (make-symbol "LIT")))
+                       (setq cond-it-used cond-it-var)
+                       cond-it-var)
                      expr))
                (link-chunk (into head tail chunk)
                  (if into
@@ -210,10 +260,11 @@
                      `(rplacd ,tail ,chunk)))
                (parse-action-clause ()
                  "Parse a single body/accumulation/conditional clause and return a Lisp form."
-                 (let ((kw (next)))
-                   (cond
+                 (let* ((kw (next))
+                        (tag (and (symbolp kw) (gethash (symbol-name kw) *%loop-action-kws*))))
+                   (case tag
                      ;; DO / DOING
-                     ((%loop-kw-in kw '("DO" "DOING"))
+                     (:do
                       (let ((fs nil))
                         (tagbody
                          dlp
@@ -226,24 +277,24 @@
                         `(progn ,@(nreverse fs))))
 
                      ;; RETURN
-                     ((%loop-kw-p kw "RETURN")
+                     (:return
                       `(return-from ,block-name ,(resolve-it (next))))
 
                      ;; COLLECT / COLLECTING
-                     ((%loop-kw-in kw '("COLLECT" "COLLECTING"))
+                     (:collect
                       (let* ((expr (resolve-it (next)))
                              (into (when (%loop-kw-p (peek) "INTO") (next) (next)))
                              (acc (ensure-acc :collect into))
                              (head (second acc))
                              (tail (third acc))
-                             (cell (gensym "LC-")))
+                             (cell (make-symbol "LC")))
                         `(let ((,cell (cons ,expr nil)))
                            ,(link-chunk into head tail cell)
                            (setq ,tail ,cell))))
 
-                     ((%loop-kw-in kw '("APPEND" "APPENDING" "NCONC" "NCONCING"))
+                     ((:append :nconc)
                       (let* ((expr (resolve-it (next)))
-                             (copy (%loop-kw-in kw '("APPEND" "APPENDING")))
+                             (copy (eq tag :append))
                              (into (when (%loop-kw-p (peek) "INTO") (next) (next)))
                              (acc (ensure-acc (if copy :append :nconc) into))
                              (head (second acc)) (tail (third acc))
@@ -264,7 +315,7 @@
                                  (setq ,tail (last ,chunk)))))))
 
                      ;; COUNT / COUNTING
-                     ((%loop-kw-in kw '("COUNT" "COUNTING"))
+                     (:count
                       (let* ((expr (resolve-it (next)))
                              (into (when (%loop-kw-p (peek) "INTO") (next) (next)))
                              (acc (ensure-acc :count into (%loop-parse-type cur)))
@@ -273,7 +324,7 @@
                         `(when ,expr (setq ,v (+ ,v 1)))))
 
                      ;; SUM / SUMMING
-                     ((%loop-kw-in kw '("SUM" "SUMMING"))
+                     (:sum
                       (let* ((expr (resolve-it (next)))
                              (into (when (%loop-kw-p (peek) "INTO") (next) (next)))
                              (acc (ensure-acc :sum into (%loop-parse-type cur)))
@@ -282,7 +333,7 @@
                         `(setq ,v (+ ,v ,expr))))
 
                      ;; MAXIMIZE / MAXIMIZING
-                     ((%loop-kw-in kw '("MAXIMIZE" "MAXIMIZING"))
+                     (:maximize
                       (let* ((expr (resolve-it (next)))
                              (into (when (%loop-kw-p (peek) "INTO") (next) (next)))
                              (acc (ensure-acc :maximize into))
@@ -295,7 +346,7 @@
                              (setq ,v ,g ,seen t)))))
 
                      ;; MINIMIZE / MINIMIZING
-                     ((%loop-kw-in kw '("MINIMIZE" "MINIMIZING"))
+                     (:minimize
                       (let* ((expr (resolve-it (next)))
                              (into (when (%loop-kw-p (peek) "INTO") (next) (next)))
                              (acc (ensure-acc :minimize into))
@@ -308,7 +359,7 @@
                              (setq ,v ,g ,seen t)))))
 
                      ;; ALWAYS / NEVER / THEREIS
-                     ((%loop-kw-p kw "ALWAYS")
+                     (:always
                       (let ((expr (next)))
                         (when (and default-acc (not (member (first default-acc) '(:bool :bool-nil))))
                           (error 'simple-program-error
@@ -317,7 +368,7 @@
                         (setq default-acc (list :bool nil nil))
                         `(unless ,expr (return-from ,block-name nil))))
 
-                     ((%loop-kw-p kw "NEVER")
+                     (:never
                       (let ((expr (next)))
                         (when (and default-acc (not (member (first default-acc) '(:bool :bool-nil))))
                           (error 'simple-program-error
@@ -326,7 +377,7 @@
                         (setq default-acc (list :bool nil nil))
                         `(when ,expr (return-from ,block-name nil))))
 
-                     ((%loop-kw-p kw "THEREIS")
+                     (:thereis
                       (let ((expr (next))
                             (g (gensym "LTH-")))
                         (when (and default-acc (not (member (first default-acc) '(:bool :bool-nil))))
@@ -339,17 +390,16 @@
                            (when ,g (return-from ,block-name ,g)))))
 
                      ;; WHEN / UNLESS / IF [ ... AND ... ] [ ELSE ... AND ... ] [ END ]
-                     ((%loop-kw-in kw '("WHEN" "UNLESS" "IF"))
+                     ((:when :unless :if)
                       (let* ((test (next))
                              (prev-it-var cond-it-var)
                              (prev-it-used cond-it-used)
-                             (it-var (gensym "LIT-"))
-                             (my-it-used nil)
+                             (it-var nil)
                              (then-forms nil)
                              (else-forms nil))
-                        (setq cond-it-var it-var cond-it-used nil)
+                        (setq cond-it-var t cond-it-used nil)
                         (push (parse-action-clause) then-forms)
-                        (when cond-it-used (setq my-it-used t))
+                        (when cond-it-used (setq it-var cond-it-used))
                         (setq cond-it-var nil)
                         (tagbody
                          tlp
@@ -359,9 +409,9 @@
                              (go tlp)))
                         (when (%loop-kw-p (peek) "ELSE")
                           (next)
-                          (setq cond-it-var it-var cond-it-used nil)
+                          (setq cond-it-var (or it-var t) cond-it-used nil)
                           (push (parse-action-clause) else-forms)
-                          (when cond-it-used (setq my-it-used t))
+                          (when cond-it-used (setq it-var cond-it-used))
                           (setq cond-it-var nil)
                           (tagbody
                            elp
@@ -371,34 +421,34 @@
                                (go elp))))
                         (setq cond-it-var prev-it-var cond-it-used prev-it-used)
                         (when (%loop-kw-p (peek) "END") (next))
-                        (let ((then-code (if (= (length then-forms) 1)
+                        (let ((then-code (if (null (cdr then-forms))
                                              (car then-forms)
                                              `(progn ,@(nreverse then-forms))))
                               (else-code (cond
                                            ((null else-forms) nil)
-                                           ((= (length else-forms) 1) (car else-forms))
+                                           ((null (cdr else-forms)) (car else-forms))
                                            (t `(progn ,@(nreverse else-forms)))))
-                              (test-ref (if my-it-used it-var test)))
+                              (test-ref (or it-var test)))
                           (let ((branch
-                                  (if (%loop-kw-p kw "UNLESS")
+                                  (if (eq tag :unless)
                                       (if else-code
                                           `(if ,test-ref ,else-code ,then-code)
                                           `(unless ,test-ref ,then-code))
                                       (if else-code
                                           `(if ,test-ref ,then-code ,else-code)
                                           `(when ,test-ref ,then-code)))))
-                            (if my-it-used
+                            (if it-var
                                 `(let ((,it-var ,test)) ,branch)
                                 branch)))))
 
                      ;; WHILE / UNTIL
-                     ((%loop-kw-p kw "WHILE")
+                     (:while
                       `(unless ,(next) (go %loop-end)))
-                     ((%loop-kw-p kw "UNTIL")
+                     (:until
                       `(when ,(next) (go %loop-end)))
 
-                     (t (error 'simple-program-error :format-control "Unexpected LOOP clause ~S"
-                               :format-arguments (list kw))))))
+                     (otherwise (error 'simple-program-error :format-control "Unexpected LOOP clause ~S"
+                                       :format-arguments (list kw))))))
 
                (assign-driver (var expr)
                  (let ((temp (gensym "LDRIVER-")))
@@ -616,55 +666,71 @@
                               (t (error "LOOP: unsupported BEING ~S" what))))))
 
                        ;; Numeric FOR: FROM/UPFROM/DOWNFROM/TO/UPTO/BELOW/DOWNTO/ABOVE/BY
-                       ((%loop-kw-in prep '("FROM" "UPFROM" "DOWNFROM" "TO" "UPTO" "BELOW" "DOWNTO" "ABOVE" "BY"))
+                       ((and (symbolp prep) (gethash (symbol-name prep) *%loop-num-preps*))
                         (let ((start-var nil)
                               (lim-var nil)
                               (stp-var nil)
                               (end-kind nil)
                               (dir :up)
                               (prep-bindings nil))
-                          (flet ((handle-num-kw (k)
+                          (flet ((handle-num-kw (ntag)
                                    (let ((expr (next)))
-                                     (cond
-                                       ((%loop-kw-in k '("FROM" "UPFROM"))
-                                        (let ((g (gensym "LSTART-")))
-                                          (setq start-var g)
-                                          (push (list g expr) prep-bindings)))
-                                       ((%loop-kw-p k "DOWNFROM")
-                                        (let ((g (gensym "LSTART-")))
-                                          (setq start-var g dir :down)
-                                          (push (list g expr) prep-bindings)))
-                                       ((%loop-kw-in k '("TO" "UPTO"))
-                                        (let ((g (gensym "LLIM-")))
-                                          (setq lim-var g end-kind :to)
-                                          (push (list g expr) prep-bindings)))
-                                       ((%loop-kw-p k "BELOW")
-                                        (let ((g (gensym "LLIM-")))
-                                          (setq lim-var g end-kind :below)
-                                          (push (list g expr) prep-bindings)))
-                                       ((%loop-kw-p k "DOWNTO")
-                                        (let ((g (gensym "LLIM-")))
-                                          (setq lim-var g end-kind :downto dir :down)
-                                          (push (list g expr) prep-bindings)))
-                                       ((%loop-kw-p k "ABOVE")
-                                        (let ((g (gensym "LLIM-")))
-                                          (setq lim-var g end-kind :above dir :down)
-                                          (push (list g expr) prep-bindings)))
-                                       ((%loop-kw-p k "BY")
-                                        (let ((g (gensym "LSTEP-")))
-                                          (setq stp-var g)
-                                          (push (list g expr) prep-bindings)))))))
-                            (handle-num-kw prep)
+                                     (case ntag
+                                       (:from
+                                        (if (numberp expr)
+                                            (setq start-var expr)
+                                            (let ((g (make-symbol "LSTART")))
+                                              (setq start-var g)
+                                              (push (list g expr) prep-bindings))))
+                                       (:downfrom
+                                        (if (numberp expr)
+                                            (setq start-var expr dir :down)
+                                            (let ((g (make-symbol "LSTART")))
+                                              (setq start-var g dir :down)
+                                              (push (list g expr) prep-bindings))))
+                                       (:to
+                                        (if (numberp expr)
+                                            (setq lim-var expr end-kind :to)
+                                            (let ((g (make-symbol "LLIM")))
+                                              (setq lim-var g end-kind :to)
+                                              (push (list g expr) prep-bindings))))
+                                       (:below
+                                        (if (numberp expr)
+                                            (setq lim-var expr end-kind :below)
+                                            (let ((g (make-symbol "LLIM")))
+                                              (setq lim-var g end-kind :below)
+                                              (push (list g expr) prep-bindings))))
+                                       (:downto
+                                        (if (numberp expr)
+                                            (setq lim-var expr end-kind :downto dir :down)
+                                            (let ((g (make-symbol "LLIM")))
+                                              (setq lim-var g end-kind :downto dir :down)
+                                              (push (list g expr) prep-bindings))))
+                                       (:above
+                                        (if (numberp expr)
+                                            (setq lim-var expr end-kind :above dir :down)
+                                            (let ((g (make-symbol "LLIM")))
+                                              (setq lim-var g end-kind :above dir :down)
+                                              (push (list g expr) prep-bindings))))
+                                       (:by
+                                        (if (numberp expr)
+                                            (setq stp-var expr)
+                                            (let ((g (make-symbol "LSTEP")))
+                                              (setq stp-var g)
+                                              (push (list g expr) prep-bindings))))))))
+                            (handle-num-kw (gethash (symbol-name prep) *%loop-num-preps*))
                             (tagbody
                              nlp
-                               (when (%loop-kw-in (peek) '("FROM" "UPFROM" "DOWNFROM"
-                                                           "TO" "UPTO" "BELOW" "DOWNTO" "ABOVE" "BY"))
-                                 (handle-num-kw (next))
-                                 (go nlp))))
+                               (let* ((pk (peek))
+                                      (nt (and (symbolp pk) (gethash (symbol-name pk) *%loop-num-preps*))))
+                                 (when nt
+                                   (next)
+                                   (handle-num-kw nt)
+                                   (go nlp)))))
                           ;; Bind preposition temps in exact left-to-right source order!
                           (dolist (pb (nreverse prep-bindings))
                             (add-binding (first pb) (second pb)))
-                          (let ((cnt-var (gensym "LNUM-"))
+                          (let ((cnt-var (make-symbol "LNUM"))
                                 (sv (or stp-var 1)))
                             (add-binding cnt-var (if start-var start-var 0))
                             (when (and var (symbolp var))
@@ -693,13 +759,14 @@
                  (tagbody
                   clp
                     (when (null cur) (return-from parse-top-clauses))
-                    (let ((kw (peek)))
-                      (cond
-                        ((%loop-kw-p kw "NAMED")
+                    (let* ((kw (peek))
+                           (tag (and (symbolp kw) (gethash (symbol-name kw) *%loop-action-kws*))))
+                      (case tag
+                        (:named
                          (next)
                          (setq block-name (next)))
 
-                        ((%loop-kw-p kw "WITH")
+                        (:with
                          (next)
                          ;; Parse WITH ... AND ... in parallel!
                          (let ((group nil))
@@ -760,7 +827,7 @@
                                         (dolist (pair (%loop-dvar-bindings wvar g))
                                           (add-binding (car pair) (cadr pair)))))))))))
 
-                        ((%loop-kw-in kw '("FOR" "AS"))
+                        (:for
                          (next)
                          (parse-for-clause)
                          (tagbody
@@ -775,14 +842,14 @@
                                driver-bindings nil
                                driver-assignments nil))
 
-                        ((%loop-kw-p kw "REPEAT")
+                        (:repeat
                          (next)
                          (let ((cnt (gensym "LREP-")))
                            (add-binding cnt (next))
                            (push `(when (<= ,cnt 0) (go %loop-end)) pre-tests)
                            (push `(setq ,cnt (- ,cnt 1)) step-forms)))
 
-                        ((%loop-kw-p kw "INITIALLY")
+                        (:initially
                          (next)
                          (tagbody
                           ilp
@@ -790,7 +857,7 @@
                               (push (next) initially)
                               (go ilp))))
 
-                        ((%loop-kw-p kw "FINALLY")
+                        (:finally
                          (next)
                          (if (%loop-kw-p (peek) "RETURN")
                              (progn (next) (push `(return-from ,block-name ,(next)) finally))
@@ -800,15 +867,15 @@
                                   (push (next) finally)
                                   (go fnlp)))))
 
-                        ((%loop-kw-p kw "WHILE")
+                        (:while
                          (next)
                          (add-body-test `(unless ,(next) (go %loop-end))))
 
-                        ((%loop-kw-p kw "UNTIL")
+                        (:until
                          (next)
                          (add-body-test `(when ,(next) (go %loop-end))))
 
-                        (t
+                        (otherwise
                          (push (parse-action-clause) body-forms))))
                     (go clp))))
 

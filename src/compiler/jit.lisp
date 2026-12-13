@@ -406,36 +406,81 @@
    or unknown macros whose expansions may emit compiler-only intrinsics)."
   (let ((budget 96))
     (declare (fixnum budget))
-    (labels ((walk (x)
+    (labels ((walk-list (lst)
+               (do ((p lst (cdr p)))
+                   ((atom p) t)
+                 (unless (walk (car p)) (return nil))))
+             (walk-ll-inits (ll)
+               (do ((p ll (cdr p)))
+                   ((atom p) t)
+                 (let ((item (car p)))
+                   (when (consp item)
+                     (cond
+                       ((and (consp (cdr item)) (not (consp (car item))))
+                        ;; (&optional (v init ...) or &key (v init ...))
+                        (unless (walk (cadr item)) (return nil)))
+                       ((and (consp (car item)) (consp (cdr item)))
+                        (unless (walk (cadr item)) (return nil)))
+                       (t (unless (walk-ll-inits item) (return nil))))))))
+             (walk (x)
                (cond
                  ((atom x) t)
                  ((<= (decf budget) 0) nil)
                  ((eq (car x) 'quote) t)
                  ((symbolp (car x))
                   (let ((op (car x)))
-                    (if (or (let ((s (symbol-name op)))
-                              (and (> (length s) 0) (char= (char s 0) #\%)))
-                            (member op '(defun defmacro defmethod defgeneric defstruct defclass
-                                         define-compiler-macro define-setf-expander defsetf
-                                         deftype define-condition define-method-combination
-                                         lambda function macrolet symbol-macrolet eval-when
-                                         load-time-value in-package defpackage)
-                                    :test #'eq)
-                            (and (macro-function op)
-                                 (not (member op '(when unless and or cond case ecase
-                                                   prog1 prog2 incf decf push pop
-                                                   multiple-value-bind multiple-value-list
-                                                   multiple-value-setq nth-value
-                                                   dotimes dolist do do* return)
-                                              :test #'eq))))
-                        nil
-                        (do ((p (cdr x) (cdr p)))
-                            ((atom p) t)
-                          (unless (walk (car p)) (return nil))))))
-                 (t
-                  (do ((p x (cdr p)))
-                      ((atom p) t)
-                    (unless (walk (car p)) (return nil)))))))
+                    (cond
+                      ((or (let ((s (symbol-name op)))
+                             (and (> (length s) 0) (char= (char s 0) #\%)))
+                           (member op '(defun defmacro defmethod defgeneric defstruct defclass
+                                        define-compiler-macro define-setf-expander defsetf
+                                        deftype define-condition define-method-combination
+                                        lambda function macrolet symbol-macrolet eval-when
+                                        load-time-value in-package defpackage)
+                                   :test #'eq))
+                       nil)
+                      ((or (eq op 'typecase) (eq op 'etypecase))
+                       (and (consp (cdr x))
+                            (walk (cadr x))
+                            (do ((cs (cddr x) (cdr cs)))
+                                ((atom cs) (null cs))
+                              (let ((c (car cs)))
+                                (unless (and (consp c) (walk-list (cdr c)))
+                                  (return nil))))))
+                      ((eq op 'setf)
+                       (do ((p (cdr x) (cddr p)))
+                           ((null p) t)
+                         (unless (and (consp p) (consp (cdr p))) (return nil))
+                         (let ((place (car p)) (val (cadr p)))
+                           (cond
+                             ((symbolp place)
+                              (when (and (cl-user::%global-symbol-macros-p)
+                                         (nth-value 1 (cl-user::%symbol-macro-expansion place)))
+                                (return nil))
+                              (unless (walk val) (return nil)))
+                             ((and (consp place) (symbolp (car place))
+                                   (member (car place)
+                                           '(svref aref car cdr first rest nth elt char schar
+                                             bit sbit symbol-value gethash slot-value get)
+                                           :test #'eq))
+                              (unless (and (walk-list (cdr place)) (walk val))
+                                (return nil)))
+                             (t (return nil))))))
+                      ((eq op 'destructuring-bind)
+                       (and (consp (cdr x)) (consp (cddr x))
+                            (walk-ll-inits (cadr x))
+                            (walk (caddr x))
+                            (walk-list (cdddr x))))
+                      ((and (macro-function op)
+                            (not (member op '(when unless and or cond case ecase
+                                              prog1 prog2 incf decf push pop
+                                              multiple-value-bind multiple-value-list
+                                              multiple-value-setq nth-value
+                                              dotimes dolist do do* return)
+                                         :test #'eq)))
+                       nil)
+                      (t (walk-list (cdr x))))))
+                 (t (walk-list x)))))
       (walk form))))
 
 (defun jit-eval-form (form)
@@ -476,8 +521,8 @@
           (jit-eval-lexical form))
 
          ((block catch tagbody labels flet multiple-value-bind multiple-value-call
-           multiple-value-prog1 unwind-protect dotimes dolist values setq
-           prog1 prog2 the locally progv)
+           multiple-value-prog1 unwind-protect dotimes dolist values setq setf
+           typecase etypecase destructuring-bind prog1 prog2 the locally progv)
           (if (and (null *macrolet-definition-env*)
                    (eq *macroexpand-hook* #'funcall)
                    (jit-feval-eligible-p form))
