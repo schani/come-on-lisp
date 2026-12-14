@@ -137,6 +137,7 @@
     (:vec-u2  :arr1-u2)
     (:vec-i64 :arr1-i64) (:vec-u64 :arr1-u64)
     (:vec-c128 :arr1-c128) (:vec-c64 :arr1-c64)
+    (:simple-bit-vec :arr1-bit)
     (t :vector)))
 
 (defun array-elem-kind-valid-p (kind)
@@ -170,7 +171,8 @@
        (simple-base-string :simple-bstring)
        ((base-string simple-string string) :string)
        (simple-bit-vector :simple-bit-vec)
-       ((bit-vector vector) :vector)
+       (bit-vector :arr1-bit)
+       (vector :vector)
        ((simple-array array) :array)
        (hash-table :hash-table)
        (package :package)
@@ -193,7 +195,10 @@
                     (t :integer))
               :integer)))
        (cons :cons)
-       (mod (if (and (integerp (second spec)) (<= (second spec) (ash 1 62))) :fixnum :integer))
+       (mod (let ((n (second spec)))
+              (cond ((and (integerp n) (<= n (ash 1 62))) :fixnum)
+                    ((and (integerp n) (<= n (ash 1 64))) :u64)
+                    (t :integer))))
        (signed-byte
         (let ((bits (second spec)))
           (cond ((eql bits 64) :s64) ((and (integerp bits) (<= bits 63)) :fixnum) (t :integer))))
@@ -246,23 +251,25 @@
        (simple-base-string :simple-bstring)
        ((simple-string string) :string)
        (simple-bit-vector :simple-bit-vec)
+       (bit-vector :arr1-bit)
        (vector (if (cdr spec) (parse-cl-type (list 'array (second spec) '(*))) :vector))
        (array
         (let ((et (second spec)) (dims (third spec)))
           (cond
             ((or (eql dims 1) (and (consp dims) (= (length dims) 1)))
              (simple-vec-to-arr1-type (parse-cl-type (list 'simple-array et '(*)))))
-            ((or (eql dims 2) (eql dims 3)
-                 (and (consp dims) (member (ignore-errors (list-length dims)) '(2 3))
+            ((or (member dims '(2 3 4))
+                 (and (consp dims) (member (ignore-errors (list-length dims)) '(2 3 4))
                       (every (lambda (d) (or (typep d '(integer 0 *)) (eq d '*))) dims)))
              (let* ((rank (if (integerp dims) dims (length dims)))
                     (axes (if (integerp dims) (make-list rank :initial-element '*) dims))
                     (kind (parse-cl-type (list 'simple-array et '(*)))))
                (if (not (array-elem-kind-valid-p kind))
                    :array
-                   (if (= rank 2)
-                       (list :arr2 kind (second axes) (first axes))
-                       (list :arr3 kind (first axes) (second axes) (third axes))))))
+                   (ecase rank
+                     (2 (list :arr2 kind (second axes) (first axes)))
+                     (3 (list :arr3 kind (first axes) (second axes) (third axes)))
+                     (4 (list :arr4 kind (first axes) (second axes) (third axes) (fourth axes)))))))
             (t :array))))
        (member (reduce #'type-join (mapcar #'type-of-literal (cdr spec)) :initial-value :bottom))
        (eql (type-of-literal (second spec)))
@@ -295,7 +302,7 @@
   (or (eq a :bottom)
       (eq b :top)
       (eq a b)
-      (and (consp a) (member (first a) '(:structure :matrix :shaped :arr2 :arr3)) (equal a b))
+      (and (consp a) (member (first a) '(:structure :matrix :shaped :arr2 :arr3 :arr4)) (equal a b))
       (and (consp b) (eq (first b) :arr2) (consp a) (member (first a) '(:matrix :arr2))
            (eq (second a) (second b))
            (or (eq (third b) '*) (eql (third a) (third b)))
@@ -313,6 +320,14 @@
                     (or (eq (third b) '*) (eql (first (fourth a)) (third b)))
                     (or (eq (fourth b) '*) (eql (second (fourth a)) (fourth b)))
                     (or (eq (fifth b) '*) (eql (third (fourth a)) (fifth b))))))
+      (and (consp b) (eq (first b) :arr4) (consp a)
+           (or (and (eq (first a) :arr4)
+                    (eq (second a) (second b))
+                    (every (lambda (da db) (or (eq db '*) (eql da db))) (cddr a) (cddr b)))
+               (and (eq (first a) :shaped)
+                    (eq (second a) (second b))
+                    (= (length (fourth a)) 4)
+                    (every (lambda (da db) (or (eq db '*) (eql da db))) (fourth a) (cddr b)))))
       (case b
         (:integer (member a '(:fixnum :s64 :u64)))
         (:s64 (eq a :fixnum))
@@ -335,13 +350,14 @@
         (:arr1-u64 (eq a :vec-u64))
         (:arr1-c128 (eq a :vec-c128))
         (:arr1-c64 (eq a :vec-c64))
+        (:arr1-bit (eq a :simple-bit-vec))
         (:vector (member a '(:simple-vector :vec-c64 :vec-f64 :vec-f32
                              :arr1-f64 :arr1-f32 :arr1-u32 :arr1-i32 :arr1-u16 :arr1-i16
-                             :arr1-u8 :arr1-i8 :arr1-u2 :arr1-i64 :arr1-u64 :arr1-c128 :arr1-c64
+                             :arr1-u8 :arr1-i8 :arr1-u2 :arr1-i64 :arr1-u64 :arr1-c128 :arr1-c64 :arr1-bit
                              :vec-i64 :vec-u64 :vec-i32 :vec-u32 :vec-i8 :vec-u8
                              :simple-bstring :simple-string :string :simple-bit-vec :checked-i64-vector :checked-u8-vector
                              :vec-i16 :vec-u16 :vec-u2 :vec-c128)))
-        (:array (or (type-subtypep a :vector) (and (consp a) (member (car a) '(:matrix :shaped :arr2 :arr3))) (eq a :array)))
+        (:array (or (type-subtypep a :vector) (and (consp a) (member (car a) '(:matrix :shaped :arr2 :arr3 :arr4))) (eq a :array)))
         (t nil))))
 
 (defun type-join (a b)
@@ -383,7 +399,7 @@
     (:vec-f32 :single-float)
     (:arr1-f64 :double-float)
     (:arr1-f32 :single-float)
-    ((:arr1-u32 :arr1-i32 :arr1-u16 :arr1-i16 :arr1-u8 :arr1-i8 :arr1-u2) :fixnum)
+    ((:arr1-u32 :arr1-i32 :arr1-u16 :arr1-i16 :arr1-u8 :arr1-i8 :arr1-u2 :arr1-bit) :fixnum)
     (:arr1-i64 :s64)
     (:arr1-u64 :u64)
     (:arr1-c128 :complex-f64)

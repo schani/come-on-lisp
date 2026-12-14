@@ -84,6 +84,8 @@
   (parent-func nil)
   (is-local-p nil)
   (local-unboxed-p nil)       ; true if local func uses direct unboxed calling convention
+  (param-reps nil)            ; list of :tagged/:i64/:f64/:f32 when local-unboxed-p
+  (ret-rep nil)               ; :tagged/:i64/:f64 when local-unboxed-p
   (speed 2 :type fixnum)
   (safety 1 :type fixnum)
   (debug 1 :type fixnum)
