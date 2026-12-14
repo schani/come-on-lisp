@@ -73,6 +73,14 @@
   (declare (optimize (speed 3) (safety 0)))
   (and (symbolp x) (not (null (gethash (symbol-name x) *%loop-clause-starts*)))))
 
+(defun %loop-form-mentions-sym-p (form sym)
+  (cond
+    ((eq form sym) t)
+    ((atom form) nil)
+    ((eq (car form) 'quote) nil)
+    (t (or (%loop-form-mentions-sym-p (car form) sym)
+           (%loop-form-mentions-sym-p (cdr form) sym)))))
+
 (defun %loop-dvar-vars (pat)
   "Collect all variable symbols in destructuring pattern PAT (ignoring NIL)."
   (cond
@@ -200,7 +208,7 @@
         (driver-assignments nil)
         (driver-limits nil)
         (for-count 0)
-        (across-body-let nil)
+        (across-body-lets nil)
         (finally nil)       ; list of forms
         (default-acc nil)   ; (kind var tail-var-or-nil)
         (named-accs nil)    ; alist of (var . (kind var tail-var-or-nil))
@@ -335,20 +343,54 @@
                              (acc (ensure-acc (if copy :append :nconc) into))
                              (head (second acc)) (tail (third acc))
                              (chunk (gensym "CHUNK")) (end (gensym "END")))
-                        (if (and (consp expr) (eq (car expr) 'list)
-                                 (consp env) (eq (car env) :%col-env)
-                                 (not (member 'list (second env)))
-                                 (not (assoc 'list (caddr env))))
-                            (when (cdr expr)
-                              `(let* ((,end nil)
-                                      (,chunk (list* ,@(butlast (cdr expr))
-                                                     (setq ,end (list ,(car (last expr)))))))
-                                 ,(link-chunk into head tail chunk)
-                                 (setq ,tail ,end)))
-                            `(let ((,chunk ,(if copy `(copy-list ,expr) expr)))
-                               (when ,chunk
-                                 ,(link-chunk into head tail chunk)
-                                 (setq ,tail (last ,chunk)))))))
+                        (cond
+                          ((and (consp expr) (eq (car expr) 'list)
+                                (consp env) (eq (car env) :%col-env)
+                                (not (member 'list (second env)))
+                                (not (assoc 'list (caddr env))))
+                           (when (cdr expr)
+                             `(let* ((,end nil)
+                                     (,chunk (list* ,@(butlast (cdr expr))
+                                                    (setq ,end (list ,(car (last expr)))))))
+                                ,(link-chunk into head tail chunk)
+                                (setq ,tail ,end))))
+                          (copy
+                           (let ((src (gensym "ASRC"))
+                                 (cell (gensym "ACELL"))
+                                 (lp (gensym "ALP")))
+                             (if into
+                                 `(let ((,src ,expr))
+                                    (locally (declare (optimize (speed 3) (safety 0)))
+                                      (cond
+                                        ((consp ,src)
+                                         (let ((,cell (cons (car ,src) nil)))
+                                           (if ,tail (rplacd ,tail ,cell) (setq ,head ,cell))
+                                           (setq ,tail ,cell ,src (cdr ,src))
+                                           (tagbody
+                                            ,lp
+                                              (when (consp ,src)
+                                                (setq ,cell (cons (car ,src) nil))
+                                                (rplacd ,tail ,cell)
+                                                (setq ,tail ,cell ,src (cdr ,src))
+                                                (go ,lp))
+                                              (when ,src (rplacd ,tail ,src)))))
+                                        (,src
+                                         (if ,tail (rplacd ,tail ,src) (setq ,head ,src))))))
+                                 `(let ((,src ,expr))
+                                    (locally (declare (optimize (speed 3) (safety 0)))
+                                      (tagbody
+                                       ,lp
+                                         (when (consp ,src)
+                                           (let ((,cell (cons (car ,src) nil)))
+                                             (rplacd ,tail ,cell)
+                                             (setq ,tail ,cell ,src (cdr ,src))
+                                             (go ,lp)))
+                                         (when ,src (rplacd ,tail ,src))))))))
+                          (t
+                           `(let ((,chunk ,expr))
+                              (when ,chunk
+                                ,(link-chunk into head tail chunk)
+                                (setq ,tail (last ,chunk))))))))
 
                      ;; COUNT / COUNTING
                      (:count
@@ -570,16 +612,18 @@
                           (push `(type fixnum ,vi ,vl) loop-decls)
                           (push `(when (>= ,vi ,vl) (go %loop-end)) pre-tests)
                           (if (and (symbolp var) (not (null var))
-                                   (not parallelp) (not (%loop-kw-p (peek) "AND"))
-                                   (= for-count 1) (null across-body-let))
+                                   (not parallelp) (not (%loop-kw-p (peek) "AND")))
                               (let ((marker (list :%across-assign var `(aref ,vv ,vi) var-type)))
                                 (register-user-var var)
-                                (setq across-body-let marker)
+                                (push marker across-body-lets)
                                 (push marker pre-tests))
                               (progn
                                 (dolist (v (%loop-dvar-vars var))
                                   (register-user-var v)
                                   (push (list v (%loop-default-init-for-type var-type)) driver-bindings))
+                                (when (and (symbolp var) (not (null var))
+                                           var-type (member var-type '(fixnum double-float single-float) :test #'eq))
+                                  (push `(type ,var-type ,var) loop-decls))
                                 (if (or parallelp (%loop-kw-p (peek) "AND"))
                                     (assign-driver var `(aref ,vv ,vi))
                                     (push (%loop-dvar-assign var `(aref ,vv ,vi)) driver-assignments))))
@@ -604,6 +648,9 @@
                                (dolist (v (%loop-dvar-vars var))
                                  (register-user-var v)
                                  (push (list v (%loop-default-init-for-type var-type)) driver-bindings))
+                               (when (and (symbolp var) (not (null var))
+                                          var-type (member var-type '(fixnum double-float single-float) :test #'eq))
+                                 (push `(type ,var-type ,var) loop-decls))
                                (when has-then
                                  (add-binding first-flag t))
                                (let ((val-expr (if has-then
@@ -927,12 +974,37 @@
                           ;; Bind preposition temps in exact left-to-right source order!
                           (dolist (pb (nreverse prep-bindings))
                             (add-binding (first pb) (second pb)))
-                          (let ((cnt-var (make-symbol "LNUM"))
-                                (sv (or stp-var 1)))
-                            (add-binding cnt-var (if start-var start-var 0))
+                          (let* ((cnt-var (make-symbol "LNUM"))
+                                 (sv (or stp-var 1))
+                                 (is-par (or parallelp (%loop-kw-p (peek) "AND")))
+                                 (num-type
+                                   (when (and var-type (member var-type '(fixnum double-float single-float) :test #'eq))
+                                     (cond
+                                       ((eq var-type 'fixnum)
+                                        (when (and (or (null start-var) (typep start-var 'fixnum) (symbolp start-var))
+                                                   (or (typep sv 'fixnum) (symbolp sv)))
+                                          'fixnum))
+                                       ((eq var-type 'double-float)
+                                        (when (and (or (null start-var) (typep start-var 'double-float) (symbolp start-var))
+                                                   (or (typep sv 'double-float) (symbolp sv)))
+                                          'double-float))
+                                       ((eq var-type 'single-float)
+                                        (when (and (or (null start-var) (typep start-var 'single-float) (symbolp start-var))
+                                                   (or (typep sv 'single-float) (symbolp sv)))
+                                          'single-float)))))
+                                 (init-v (if start-var start-var
+                                             (case num-type
+                                               (double-float 0.0d0)
+                                               (single-float 0.0f0)
+                                               (otherwise 0)))))
+                            (add-binding cnt-var init-v)
+                            (when num-type
+                              (push `(type ,num-type ,cnt-var) loop-decls))
                             (when (and var (symbolp var))
                               (register-user-var var)
-                              (push (list var (or start-var 0)) driver-bindings))
+                              (push (list var init-v) driver-bindings)
+                              (when num-type
+                                (push `(type ,num-type ,var) loop-decls)))
                             (when lim-var
                               (let ((cmp (cond
                                            ((and (eq dir :down) (eq end-kind :to)) `(< ,cnt-var ,lim-var))
@@ -942,7 +1014,9 @@
                                            ((eq end-kind :above)  `(<= ,cnt-var ,lim-var)))))
                                 (push `(when ,cmp (go %loop-end)) driver-limits)))
                             (when (and var (symbolp var))
-                              (assign-driver var cnt-var))
+                              (if is-par
+                                  (assign-driver var cnt-var)
+                                  (push `(setq ,var ,cnt-var) driver-assignments)))
                             (push (if (eq dir :down)
                                       `(setq ,cnt-var (- ,(or var cnt-var) ,sv))
                                       `(setq ,cnt-var (+ ,(or var cnt-var) ,sv)))
@@ -1079,7 +1153,11 @@
         (parse-top-clauses))))
 
     ;; Emit final expanded code
-    (let* ((use-body-let (and across-body-let (= for-count 1) (null initially) (null finally)))
+    (let* ((raw-tests (nreverse pre-tests))
+           (raw-main-tests (member first-body-test raw-tests :test #'eq))
+           (pre-body-tests (ldiff raw-tests raw-main-tests))
+           (hoisted-lets nil)
+           (non-hoisted nil)
            (default-result
              (cond
                ((null default-acc) nil)
@@ -1088,22 +1166,39 @@
                 `(if ,(third default-acc) ,(second default-acc) nil))
                ((eq (first default-acc) :bool) t)
                (t (second default-acc)))))
-      (when (and across-body-let (not use-body-let))
-        (push (list (second across-body-let) (%loop-default-init-for-type (fourth across-body-let))) bindings))
-      (let* ((tests (let ((raw (nreverse pre-tests)))
-                      (if across-body-let
-                          (if use-body-let
-                              (remove across-body-let raw :test #'eq)
-                              (mapcar (lambda (f)
-                                        (if (eq f across-body-let)
-                                            `(setq ,(second f) ,(third f))
-                                            f))
-                                      raw))
-                          raw)))
+      (dolist (m (nreverse across-body-lets))
+        (let ((v (second m)))
+          (if (and (null initially) (null finally)
+                   (not (some (lambda (b) (%loop-form-mentions-sym-p (second b) v)) bindings))
+                   (not (some (lambda (f) (%loop-form-mentions-sym-p f v)) step-forms))
+                   (not (some (lambda (f)
+                                (and (not (and (consp f) (eq (car f) :%across-assign)))
+                                     (%loop-form-mentions-sym-p f v)))
+                              pre-body-tests)))
+              (push m hoisted-lets)
+              (progn
+                (push m non-hoisted)
+                (push (list v (%loop-default-init-for-type (fourth m))) bindings)
+                (when (and (fourth m) (member (fourth m) '(fixnum double-float single-float) :test #'eq))
+                  (push `(type ,(fourth m) ,v) loop-decls))))))
+      (setq hoisted-lets (nreverse hoisted-lets))
+      (let* ((tests (if (or hoisted-lets non-hoisted)
+                        (let ((out nil))
+                          (dolist (f raw-tests (nreverse out))
+                            (cond
+                              ((member f hoisted-lets :test #'eq) nil)
+                              ((member f non-hoisted :test #'eq)
+                               (push `(setq ,(second f) ,(third f)) out))
+                              (t (push f out)))))
+                        raw-tests))
              (main-tests (member first-body-test tests :test #'eq))
              (init-state (when initially (gensym "LINITIAL-")))
              (exhausted (when initially (gensym "LEXHAUSTED-")))
-             (iter-body `(,@main-tests ,@(nreverse body-forms))))
+             (iter-body `(,@main-tests ,@(nreverse body-forms)))
+             (hoist-decls (let ((ds nil))
+                            (dolist (m hoisted-lets (nreverse ds))
+                              (when (and (fourth m) (member (fourth m) '(fixnum double-float single-float) :test #'eq))
+                                (push `(type ,(fourth m) ,(second m)) ds))))))
         `(block ,block-name
          (let* (,@(nreverse bindings) ,@(when initially `((,init-state :start))))
            ,@(when loop-decls `((declare ,@(nreverse loop-decls))))
@@ -1111,11 +1206,9 @@
             %loop-next
               ,@(ldiff tests main-tests)
               ,@(when initially `((when ,init-state (go %loop-initially)) %loop-body))
-              ,@(if use-body-let
-                    `((let ((,(second across-body-let) ,(third across-body-let)))
-                        ,@(when (and (fourth across-body-let)
-                                     (member (fourth across-body-let) '(fixnum double-float single-float)))
-                            `((declare (type ,(fourth across-body-let) ,(second across-body-let)))))
+              ,@(if hoisted-lets
+                    `((let ,(mapcar (lambda (m) (list (second m) (third m))) hoisted-lets)
+                        ,@(when hoist-decls `((declare ,@hoist-decls)))
                         ,@iter-body))
                     iter-body)
               ,@(nreverse step-forms)
