@@ -320,6 +320,15 @@
                          (member kind '(:array :vector :vec-u7-header :vec-u15-header :vec-u31-header :vec-u63-header)))
                      :array
                      (list :arr2 kind (second axes) (first axes)))))
+              ((or (eql dims 3)
+                   (and (consp dims) (consp (cdr dims)) (consp (cddr dims)) (null (cdddr dims))
+                        (every (lambda (d) (or (typep d '(integer 0 *)) (eq d '*))) dims)))
+               (let* ((axes (if (eql dims 3) '(* * *) dims))
+                      (kind (parse-cl-type (list 'simple-array et '(*)))))
+                 (if (or (null kind)
+                         (member kind '(:array :vector :vec-u7-header :vec-u15-header :vec-u31-header :vec-u63-header)))
+                     :array
+                     (list :arr3 kind (first axes) (second axes) (third axes)))))
               (t :array))))
          (member
           (reduce #'type-join (mapcar #'type-of-literal (cdr spec)) :initial-value :bottom))
@@ -355,11 +364,24 @@
   (or (eq a :bottom)
       (eq b :top)
       (eq a b)
-      (and (consp a) (member (first a) '(:structure :matrix :shaped :arr2)) (equal a b))
+      (and (consp a) (member (first a) '(:structure :matrix :shaped :arr2 :arr3)) (equal a b))
       (and (consp b) (eq (first b) :arr2) (consp a) (member (first a) '(:matrix :arr2))
            (eq (second a) (second b))
            (or (eq (third b) '*) (eql (third a) (third b)))
            (or (eq (fourth b) '*) (eql (fourth a) (fourth b))))
+      (and (consp b) (eq (first b) :arr3) (consp a)
+           (or (and (eq (first a) :arr3)
+                    (eq (second a) (second b))
+                    (or (eq (third b) '*) (eql (third a) (third b)))
+                    (or (eq (fourth b) '*) (eql (fourth a) (fourth b)))
+                    (or (eq (fifth b) '*) (eql (fifth a) (fifth b))))
+               (and (eq (first a) :shaped)
+                    (eq (second a) (second b))
+                    (consp (fourth a)) (consp (cdr (fourth a)))
+                    (consp (cddr (fourth a))) (null (cdddr (fourth a)))
+                    (or (eq (third b) '*) (eql (first (fourth a)) (third b)))
+                    (or (eq (fourth b) '*) (eql (second (fourth a)) (fourth b)))
+                    (or (eq (fifth b) '*) (eql (third (fourth a)) (fifth b))))))
       (case b
         (:integer (member a '(:fixnum :s64 :u64)))
         (:s64 (eq a :fixnum))
@@ -382,7 +404,7 @@
                              :vec-i64 :vec-u64 :vec-i32 :vec-u32 :vec-i8 :vec-u8
                              :simple-bstring :simple-string :string :simple-bit-vec :checked-i64-vector :checked-u8-vector
                              :vec-i16 :vec-u16 :vec-u2 :vec-c128)))
-        (:array (or (type-subtypep a :vector) (and (consp a) (member (car a) '(:matrix :shaped :arr2))) (eq a :array)))
+        (:array (or (type-subtypep a :vector) (and (consp a) (member (car a) '(:matrix :shaped :arr2 :arr3))) (eq a :array)))
         (t nil))))
 
 (defun type-join (a b)

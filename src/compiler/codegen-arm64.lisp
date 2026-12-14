@@ -4889,7 +4889,8 @@ must materialize (x0=val, x6=1) before branching."
          (store-fp-dst ctx dst dd)))
       ((:aref-arr1-f64-raw :aref-arr1-f32-raw)
        (let* ((f64p (eq op :aref-arr1-f64-raw))
-              (rank2p (eq aux :rank2))
+              (rank (case aux (:rank2 2) (:rank3 3) (t 1)))
+              (rank2p (> rank 1))
               (elem-wt (if f64p +wt-vec-f64+ +wt-vec-f32+))
               (shift (if f64p 3 2))
               (ra (val-gp-reg ctx (first args) 14))
@@ -4913,9 +4914,9 @@ must materialize (x0=val, x6=1) before branching."
            (emit-add-shifted buf +reg-tmp0+ ra rb 0 shift)
            (if f64p (emit-ldur-d buf dd +reg-tmp0+ -3) (emit-ldur-s buf dd +reg-tmp0+ -3))
            (emit-b buf done-lbl))
-         ;; Fast path 2: 1D/2D WT_ARRAY_HEADER (displaced or adjustable/fill-pointer)
+         ;; Fast path 2: 1D/2D/3D WT_ARRAY_HEADER (displaced or adjustable/fill-pointer)
          (asm-bind-label buf header-lbl)
-         (emit-sub-imm buf +reg-tmp0+ +reg-tmp0+ (if rank2p 2 1) 1)
+         (emit-sub-imm buf +reg-tmp0+ +reg-tmp0+ rank 1)
          (emit-cmp-imm buf +reg-tmp0+ #x14D)
          (emit-b-cond buf +cc-ne+ slow-lbl)
          (unless rank2p
@@ -4974,7 +4975,8 @@ must materialize (x0=val, x6=1) before branching."
                  (emit-b buf done-lbl))
                (cg-ctx-cold-stubs ctx))))
       (:arr1-resolve-base
-       (let* ((rank2p (and (consp aux) (eql (cdr aux) 2)))
+       (let* ((rank (if (and (consp aux) (integerp (cdr aux))) (cdr aux) 1))
+              (rank2p (> rank 1))
               (elem-wt (if (consp aux) (car aux) aux))
               (ra (val-gp-reg ctx (first args) 14))
               (rd (dst-gp-reg dst +reg-tmp0+))
@@ -5007,7 +5009,7 @@ must materialize (x0=val, x6=1) before branching."
            (emit-mov-reg buf rd ra)
            (emit-b buf done-lbl))
          (asm-bind-label buf hdr-lbl)
-         (emit-sub-imm buf +reg-tmp0+ +reg-tmp0+ (if rank2p 2 1) 1)
+         (emit-sub-imm buf +reg-tmp0+ +reg-tmp0+ rank 1)
          (emit-cmp-imm buf +reg-tmp0+ #x14D)
          (emit-b-cond buf +cc-ne+ fail-lbl)
          (emit-ldur buf +reg-tmp0+ ra 29) ; slot 4: flags (reject narrow unsigned-byte headers)
@@ -5044,7 +5046,7 @@ must materialize (x0=val, x6=1) before branching."
          (asm-bind-label buf done-lbl)
          (store-gp-dst ctx dst rd)))
       (:arr1-resolve-offset
-       (let ((rank2p (eql aux 2))
+       (let ((rank (if (integerp aux) aux 1))
              (ra (val-gp-reg ctx (first args) 14))
              (rd (dst-gp-reg dst +reg-tmp0+))
              (zero-lbl (asm-make-label buf))
@@ -5053,7 +5055,7 @@ must materialize (x0=val, x6=1) before branching."
          (emit-cmp-imm buf +reg-tmp0+ +tag-other+)
          (emit-b-cond buf +cc-ne+ zero-lbl)
          (emit-ldur buf +reg-tmp0+ ra -11)
-         (emit-sub-imm buf +reg-tmp0+ +reg-tmp0+ (if rank2p 2 1) 1)
+         (emit-sub-imm buf +reg-tmp0+ +reg-tmp0+ rank 1)
          (emit-cmp-imm buf +reg-tmp0+ #x14D)
          (emit-b-cond buf +cc-ne+ zero-lbl)
          (emit-ldur buf +reg-tmp1+ ra 21) ; slot 3: displaced-to
@@ -5067,7 +5069,8 @@ must materialize (x0=val, x6=1) before branching."
          (asm-bind-label buf done-lbl)
          (store-gp-dst ctx dst rd)))
       (:arr1-resolve-limit
-       (let* ((rank2p (and (consp aux) (eql (cdr aux) 2)))
+       (let* ((rank (if (and (consp aux) (integerp (cdr aux))) (cdr aux) 1))
+              (rank2p (> rank 1))
               (elem-wt (if (consp aux) (car aux) aux))
               (ra (val-gp-reg ctx (first args) 14))
               (rd (dst-gp-reg dst +reg-tmp0+))
@@ -5102,7 +5105,7 @@ must materialize (x0=val, x6=1) before branching."
            (emit-lsr-imm buf rd +reg-tmp0+ 12)
            (emit-b buf done-lbl))
          (asm-bind-label buf hdr-lbl)
-         (emit-sub-imm buf +reg-tmp0+ +reg-tmp0+ (if rank2p 2 1) 1)
+         (emit-sub-imm buf +reg-tmp0+ +reg-tmp0+ rank 1)
          (emit-cmp-imm buf +reg-tmp0+ #x14D)
          (emit-b-cond buf +cc-ne+ fail-lbl)
          (emit-ldur buf +reg-tmp0+ ra 29) ; slot 4: flags (reject narrow unsigned-byte headers)
@@ -5115,13 +5118,17 @@ must materialize (x0=val, x6=1) before branching."
          (emit-and-imm buf +reg-tmp0+ +reg-tmp1+ 15)
          (emit-cmp-imm buf +reg-tmp0+ +tag-other+)
          (emit-b-cond buf +cc-ne+ fail-lbl)
-         (emit-ldur buf +reg-tmp0+ ra 13) ; slot 2: displaced-index-offset
          (emit-ldur buf 15 ra 37)         ; slot 5: dim0
          (emit-asr-imm buf 15 15 1)
-         (when rank2p
-           (emit-ldur buf 14 ra 45)       ; slot 6: dim1 (last read of ra!)
-           (emit-asr-imm buf 14 14 1)
-           (emit-mul buf 15 15 14))
+         (when (>= rank 2)
+           (emit-ldur buf +reg-tmp0+ ra 45) ; slot 6: dim1
+           (emit-asr-imm buf +reg-tmp0+ +reg-tmp0+ 1)
+           (emit-mul buf 15 15 +reg-tmp0+))
+         (when (>= rank 3)
+           (emit-ldur buf +reg-tmp0+ ra 53) ; slot 7: dim2
+           (emit-asr-imm buf +reg-tmp0+ +reg-tmp0+ 1)
+           (emit-mul buf 15 15 +reg-tmp0+))
+         (emit-ldur buf +reg-tmp0+ ra 13) ; slot 2: displaced-index-offset
          (emit-asr-imm buf +reg-tmp0+ +reg-tmp0+ 1)
          (emit-cmp-imm buf +reg-tmp0+ 0)
          (emit-b-cond buf +cc-lt+ fail-lbl)
@@ -5149,15 +5156,19 @@ must materialize (x0=val, x6=1) before branching."
          (emit-cmp-reg buf 15 +reg-tmp1+)
          (emit-csel buf rd 15 +reg-tmp1+ +cc-lo+)
          (emit-b buf done-lbl)
-         ;; Non-displaced header (adjustable / fill-pointer / 2D)
+         ;; Non-displaced header (adjustable / fill-pointer / 2D / 3D)
          (asm-bind-label buf nondisp-lbl)
          (emit-ldur buf +reg-tmp1+ ra -3) ; slot 0: backing vector
          (emit-ldur buf 15 ra 37)         ; slot 5: dim0
          (emit-asr-imm buf 15 15 1)
-         (when rank2p
-           (emit-ldur buf 14 ra 45)       ; slot 6: dim1 (last read of ra!)
-           (emit-asr-imm buf 14 14 1)
-           (emit-mul buf 15 15 14))
+         (when (>= rank 2)
+           (emit-ldur buf +reg-tmp0+ ra 45) ; slot 6: dim1
+           (emit-asr-imm buf +reg-tmp0+ +reg-tmp0+ 1)
+           (emit-mul buf 15 15 +reg-tmp0+))
+         (when (>= rank 3)
+           (emit-ldur buf +reg-tmp0+ ra 53) ; slot 7: dim2
+           (emit-asr-imm buf +reg-tmp0+ +reg-tmp0+ 1)
+           (emit-mul buf 15 15 +reg-tmp0+))
          (emit-cmp-imm buf 15 0)
          (emit-b-cond buf +cc-le+ fail-lbl)
          (emit-and-imm buf +reg-tmp0+ +reg-tmp1+ 15)
@@ -5188,7 +5199,7 @@ must materialize (x0=val, x6=1) before branching."
          (asm-bind-label buf done-lbl)
          (store-gp-dst ctx dst rd)))
       (:aref-arr1-resolved
-       (let* ((rank2p (and (consp aux) (eq (cdr aux) :rank2)))
+       (let* ((rank2p (and (consp aux) (member (cdr aux) '(:rank2 :rank3))))
               (f64p (if (consp aux) (car aux) aux))
               (shift (if f64p 3 2))
               (rb (val-gp-reg ctx (second args) 15))
@@ -5225,7 +5236,8 @@ must materialize (x0=val, x6=1) before branching."
                  (emit-b buf done-lbl))
                (cg-ctx-cold-stubs ctx))))
       (:aref-arr1-int-raw
-       (let* ((rank2p (and (consp aux) (eq (cdr aux) :rank2)))
+       (let* ((rank (if (consp aux) (case (cdr aux) (:rank2 2) (:rank3 3) (t 1)) 1))
+              (rank2p (> rank 1))
               (kind (if (consp aux) (car aux) aux))
               (elem-wt (ecase kind
                          (:arr1-u32 +wt-vec-u32+) (:arr1-i32 +wt-vec-i32+)
@@ -5265,7 +5277,7 @@ must materialize (x0=val, x6=1) before branching."
              (emit-load ra rb)
              (emit-b buf done-lbl))
            (asm-bind-label buf header-lbl)
-           (emit-sub-imm buf +reg-tmp0+ +reg-tmp0+ (if rank2p 2 1) 1)
+           (emit-sub-imm buf +reg-tmp0+ +reg-tmp0+ rank 1)
            (emit-cmp-imm buf +reg-tmp0+ #x14D)
            (emit-b-cond buf +cc-ne+ slow-lbl)
            (unless rank2p
@@ -5327,7 +5339,7 @@ must materialize (x0=val, x6=1) before branching."
                  (emit-b buf done-lbl))
                (cg-ctx-cold-stubs ctx))))
       (:aref-arr1-int-resolved
-       (let* ((rank2p (and (consp aux) (eq (cdr aux) :rank2)))
+       (let* ((rank2p (and (consp aux) (member (cdr aux) '(:rank2 :rank3))))
               (kind (if (consp aux) (car aux) aux))
               (shift (ecase kind
                        ((:arr1-u8 :arr1-i8) 0)
@@ -5380,7 +5392,8 @@ must materialize (x0=val, x6=1) before branching."
                (cg-ctx-cold-stubs ctx))))
       ((:aset-arr1-raw :aset-arr1-resolved)
        (let* ((resolved (eq op :aset-arr1-resolved))
-              (rank2p (and (consp aux) (eq (cdr aux) :rank2)))
+              (rank (if (consp aux) (case (cdr aux) (:rank2 2) (:rank3 3) (t 1)) 1))
+              (rank2p (> rank 1))
               (kind (if (consp aux) (car aux) aux))
               (c128p (eq kind :arr1-c128))
               (elem-wt (ecase kind
@@ -5450,7 +5463,7 @@ must materialize (x0=val, x6=1) before branching."
                    (emit-store +reg-tmp1+)
                    (emit-b buf done-lbl))
                  (asm-bind-label buf header-lbl)
-                 (emit-sub-imm buf +reg-tmp0+ +reg-tmp0+ (if rank2p 2 1) 1)
+                 (emit-sub-imm buf +reg-tmp0+ +reg-tmp0+ rank 1)
                  (emit-cmp-imm buf +reg-tmp0+ #x14D)
                  (emit-b-cond buf +cc-ne+ slow-lbl)
                  (emit-ldur buf +reg-tmp0+ ra 29)
