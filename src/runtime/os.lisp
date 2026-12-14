@@ -372,25 +372,26 @@
                     (when use-malloc (got-call "_free" tmp))
                     (shl n 1))))))))))
 
+(defsysfun write-retrying-eintr (fd buffer count)
+  (let ((n (got-call "_write" fd buffer count)))
+    (while (and (< n 0) (= (u32 (got-call "___error") 0) 4))
+      (setq n (got-call "_write" fd buffer count)))
+    n))
+
 (defsysfun rt-os-write (th fd-fix buf-vec start-fix count-fix)
   (let ((fd (asr fd-fix 1))
         (start (asr start-fix 1))
         (count (asr count-fix 1))
         (base (+ (logand buf-vec +untag-mask+) 8)))
     (if (u<= (gref g-num-threads) 1)
-        (let ((n (got-call "_write" fd (+ base start) count)))
-          (while (and (< n 0) (= (u32 (got-call "___error") 0) 4))
-            (setq n (got-call "_write" fd (+ base start) count)))
-          (shl n 1))
+        (shl (call write-retrying-eintr fd (+ base start) count) 1)
         (stack-buf sbuf 4096
           (let* ((large (u> count 4096))
                  (tmp (if large (got-call "_malloc" count) sbuf)))
             (when (= tmp 0) (return -2))
             (got-call "_memcpy" tmp (+ base start) count)
             (call col-gil-release th)
-            (let ((n (got-call "_write" fd tmp count)))
-              (while (and (< n 0) (= (u32 (got-call "___error") 0) 4))
-                (setq n (got-call "_write" fd tmp count)))
+            (let ((n (call write-retrying-eintr fd tmp count)))
               (call col-gil-acquire th)
               (when large (got-call "_free" tmp))
               (shl n 1)))))))
@@ -645,28 +646,6 @@
                     (set-u64 code (+ 32 (shl i 3)) (u64 cv (+ 8 (shl i 3))))
                     (incf i 1)))
                 (logior code +tag-other+)))))))))
-
-(defsysfun rt-ascii-tail (th vec start-fix end-fix)
-  (let ((src (+ (logand vec +untag-mask+) 8 (asr start-fix 1)))
-        (count (asr (- end-fix start-fix) 1))
-        (i 0))
-    (while (u<= (+ i 32) count)
-      (let ((bits (logior (logior (u64 src i) (u64 src (+ i 8)))
-                          (logior (u64 src (+ i 16)) (u64 src (+ i 24))))))
-        (when (/= (logand bits #x8080808080808080) 0) (return -4)))
-      (incf i 32))
-    (while (u< i count)
-      (when (u>= (u8 src i) 128) (return -4))
-      (incf i 1))
-    (while (u>= i 4)
-      (let ((word (logxor (u32 src (- i 4)) #x0a0a0a0a)))
-        (when (/= (logand (logand (- word #x01010101) (lognot word)) #x80808080) 0)
-          (break)))
-      (decf i 4))
-    (while (> i 0)
-      (when (= (u8 src (- i 1)) 10) (return (shl (- count i) 1)))
-      (decf i 1))
-    -2))
 
 (defsysasm rt-copy-ascii-wide (buf ctx)
   (declare (ignore ctx))
@@ -1526,10 +1505,47 @@
         (n (lsr count 1)))
     (if (= (got-call "_memcmp" p q n) 0) (u64 th +th-t+) (u64 th +th-nil+))))
 
+(defun emit-ascii-ci-neon16 (buf &optional hi)
+  "Emit 16-byte NEON ASCII case-insensitive equality mask into v2 (or v6 when HI).
+   Requires v16=#32, v17=#97, v18=#25; compares v0 vs v1 (or v4 vs v5 when HI)."
+  (asm-emit32 buf (if hi #x6e258c86 #x6e218c02)) ; cmeq v2/v6.16b, v0/v4.16b, v1/v5.16b
+  (asm-emit32 buf (if hi #x6e251c83 #x6e211c03)) ; eor  v3.16b, v0/v4.16b, v1/v5.16b
+  (asm-emit32 buf #x6e308c63)                    ; cmeq v3.16b, v3.16b, v16.16b
+  (asm-emit32 buf (if hi #x4eb01c84 #x4eb01c04)) ; orr  v4.16b, v0/v4.16b, v16.16b
+  (asm-emit32 buf #x6e318485)                    ; sub  v5.16b, v4.16b, v17.16b
+  (asm-emit32 buf #x6e253e45)                    ; cmhs v5.16b, v18.16b, v5.16b
+  (asm-emit32 buf #x4e251c63)                    ; and  v3.16b, v3.16b, v5.16b
+  (asm-emit32 buf (if hi #x4ea31cc6 #x4ea31c42))) ; orr  v2/v6.16b, v2/v6.16b, v3.16b
+
+(defun emit-ascii-ci-scalar (buf scalar w1 w2)
+  "Emit scalar ASCII case-insensitive prefix tail loop and return."
+  (let ((loop (asm-make-label buf)) (next (asm-make-label buf)) (done (asm-make-label buf)))
+    (asm-bind-label buf scalar)
+    (emit-cmp-reg buf 0 5)
+    (emit-b-cond buf +cc-hs+ done)
+    (asm-bind-label buf loop)
+    (if (= w1 1) (emit-ldurb buf 6 1 0) (emit-ldur-w buf 6 1 0))
+    (if (= w2 1) (emit-ldurb buf 7 3 0) (emit-ldur-w buf 7 3 0))
+    (emit-eor-reg buf 7 6 7)
+    (emit-cbz buf 7 next)
+    (emit-cmp-imm buf 7 32)
+    (emit-b-cond buf +cc-ne+ done)
+    (emit-orr-imm buf 6 6 32)
+    (emit-sub-imm buf 6 6 97)
+    (emit-cmp-imm buf 6 25)
+    (emit-b-cond buf +cc-hi+ done)
+    (asm-bind-label buf next)
+    (emit-add-imm buf 1 1 w1)
+    (emit-add-imm buf 3 3 w2)
+    (emit-add-imm buf 0 0 2)
+    (emit-cmp-reg buf 0 5)
+    (emit-b-cond buf +cc-lo+ loop)
+    (asm-bind-label buf done)
+    (emit-ret buf)))
+
 (defun emit-case-prefix (buf mixed)
   (let ((batch16 (asm-make-label buf)) (batch4 (asm-make-label buf))
-        (batch (asm-make-label buf)) (scalar (asm-make-label buf))
-        (loop (asm-make-label buf)) (next (asm-make-label buf)) (done (asm-make-label buf)))
+        (batch (asm-make-label buf)) (scalar (asm-make-label buf)))
     (emit-sub-imm buf 1 1 (- +tag-other+ 8))
     (emit-add-shifted buf 1 1 2 (if mixed 2 0) 1)
     (emit-sub-imm buf 3 3 (- +tag-other+ 8))
@@ -1560,14 +1576,7 @@
       (asm-emit32 buf #x4e612883) ; xtn2 v3.8h, v4.4s
       (asm-emit32 buf #x0e212821) ; xtn v1.8b, v1.8h
       (asm-emit32 buf #x4e212861) ; xtn2 v1.16b, v3.8h
-      (asm-emit32 buf #x6e218c02) ; cmeq v2.16b, v0.16b, v1.16b
-      (asm-emit32 buf #x6e211c03) ; eor v3.16b, v0.16b, v1.16b
-      (asm-emit32 buf #x6e308c63) ; cmeq v3.16b, v3.16b, v16.16b
-      (asm-emit32 buf #x4eb01c04) ; orr v4.16b, v0.16b, v16.16b
-      (asm-emit32 buf #x6e318485) ; sub v5.16b, v4.16b, v17.16b
-      (asm-emit32 buf #x6e253e45) ; cmhs v5.16b, v18.16b, v5.16b
-      (asm-emit32 buf #x4e251c63) ; and v3.16b, v3.16b, v5.16b
-      (asm-emit32 buf #x4ea31c42) ; orr v2.16b, v2.16b, v3.16b
+      (emit-ascii-ci-neon16 buf nil)
       (asm-emit32 buf #x6e31a842) ; uminv b2, v2.16b
       (asm-emit32 buf #x0e013c46) ; umov w6, v2.b[0]
       (emit-cbz buf 6 batch4)
@@ -1617,28 +1626,7 @@
     (emit-add-imm buf 0 0 8)
     (emit-cmp-reg buf 0 8)
     (emit-b-cond buf +cc-lo+ batch)
-    (asm-bind-label buf scalar)
-    (emit-cmp-reg buf 0 5)
-    (emit-b-cond buf +cc-hs+ done)
-    (asm-bind-label buf loop)
-    (if mixed (emit-ldurb buf 6 1 0) (emit-ldur-w buf 6 1 0))
-    (emit-ldur-w buf 7 3 0)
-    (emit-eor-reg buf 7 6 7)
-    (emit-cbz buf 7 next)
-    (emit-cmp-imm buf 7 32)
-    (emit-b-cond buf +cc-ne+ done)
-    (emit-orr-imm buf 6 6 32)
-    (emit-sub-imm buf 6 6 97)
-    (emit-cmp-imm buf 6 25)
-    (emit-b-cond buf +cc-hi+ done)
-    (asm-bind-label buf next)
-    (emit-add-imm buf 1 1 (if mixed 1 4))
-    (emit-add-imm buf 3 3 4)
-    (emit-add-imm buf 0 0 2)
-    (emit-cmp-reg buf 0 5)
-    (emit-b-cond buf +cc-lo+ loop)
-    (asm-bind-label buf done)
-    (emit-ret buf)))
+    (emit-ascii-ci-scalar buf scalar (if mixed 1 4) 4)))
 
 (defsysasm rt-wide-case-prefix (buf ctx)
   (declare (ignore ctx))
@@ -1651,8 +1639,7 @@
 (defsysasm rt-base-case-prefix (buf ctx)
   (declare (ignore ctx))
   (let ((batch32 (asm-make-label buf)) (batch16-chk (asm-make-label buf))
-        (scalar (asm-make-label buf)) (loop (asm-make-label buf))
-        (next (asm-make-label buf)) (done (asm-make-label buf)))
+        (scalar (asm-make-label buf)))
     (emit-sub-imm buf 1 1 (- +tag-other+ 8))
     (emit-add-shifted buf 1 1 2 2 1) ; + (start1 >> 1)
     (emit-sub-imm buf 3 3 (- +tag-other+ 8))
@@ -1667,29 +1654,12 @@
     (emit-b-cond buf +cc-lo+ batch16-chk)
     (emit-sub-imm buf 9 5 62)
     (asm-bind-label buf batch32)
-    ;; Chunk 0 (bytes 0..15)
     (asm-emit32 buf #x3dc00020) ; ldr q0, [x1]
     (asm-emit32 buf #x3dc00061) ; ldr q1, [x3]
-    (asm-emit32 buf #x6e218c02) ; cmeq v2.16b, v0.16b, v1.16b
-    (asm-emit32 buf #x6e211c03) ; eor v3.16b, v0.16b, v1.16b
-    (asm-emit32 buf #x6e308c63) ; cmeq v3.16b, v3.16b, v16.16b
-    (asm-emit32 buf #x4eb01c04) ; orr v4.16b, v0.16b, v16.16b
-    (asm-emit32 buf #x6e318485) ; sub v5.16b, v4.16b, v17.16b
-    (asm-emit32 buf #x6e253e45) ; cmhs v5.16b, v18.16b, v5.16b
-    (asm-emit32 buf #x4e251c63) ; and v3.16b, v3.16b, v5.16b
-    (asm-emit32 buf #x4ea31c42) ; orr v2.16b, v2.16b, v3.16b
-    ;; Chunk 1 (bytes 16..31)
+    (emit-ascii-ci-neon16 buf nil)
     (asm-emit32 buf #x3dc00424) ; ldr q4, [x1, #16]
     (asm-emit32 buf #x3dc00465) ; ldr q5, [x3, #16]
-    (asm-emit32 buf #x6e258c86) ; cmeq v6.16b, v4.16b, v5.16b
-    (asm-emit32 buf #x6e251c83) ; eor v3.16b, v4.16b, v5.16b
-    (asm-emit32 buf #x6e308c63) ; cmeq v3.16b, v3.16b, v16.16b
-    (asm-emit32 buf #x4eb01c84) ; orr v4.16b, v4.16b, v16.16b
-    (asm-emit32 buf #x6e318485) ; sub v5.16b, v4.16b, v17.16b
-    (asm-emit32 buf #x6e253e45) ; cmhs v5.16b, v18.16b, v5.16b
-    (asm-emit32 buf #x4e251c63) ; and v3.16b, v3.16b, v5.16b
-    (asm-emit32 buf #x4ea31cc6) ; orr v6.16b, v6.16b, v3.16b
-    ;; Combine both 16-byte chunks
+    (emit-ascii-ci-neon16 buf t)
     (asm-emit32 buf #x4e261c42) ; and v2.16b, v2.16b, v6.16b
     (asm-emit32 buf #x6e31a842) ; uminv b2, v2.16b
     (asm-emit32 buf #x0e013c46) ; umov w6, v2.b[0]
@@ -1705,14 +1675,7 @@
     (emit-b-cond buf +cc-lo+ scalar)
     (asm-emit32 buf #x3dc00020) ; ldr q0, [x1]
     (asm-emit32 buf #x3dc00061) ; ldr q1, [x3]
-    (asm-emit32 buf #x6e218c02) ; cmeq v2.16b, v0.16b, v1.16b
-    (asm-emit32 buf #x6e211c03) ; eor v3.16b, v0.16b, v1.16b
-    (asm-emit32 buf #x6e308c63) ; cmeq v3.16b, v3.16b, v16.16b
-    (asm-emit32 buf #x4eb01c04) ; orr v4.16b, v0.16b, v16.16b
-    (asm-emit32 buf #x6e318485) ; sub v5.16b, v4.16b, v17.16b
-    (asm-emit32 buf #x6e253e45) ; cmhs v5.16b, v18.16b, v5.16b
-    (asm-emit32 buf #x4e251c63) ; and v3.16b, v3.16b, v5.16b
-    (asm-emit32 buf #x4ea31c42) ; orr v2.16b, v2.16b, v3.16b
+    (emit-ascii-ci-neon16 buf nil)
     (asm-emit32 buf #x6e31a842) ; uminv b2, v2.16b
     (asm-emit32 buf #x0e013c46) ; umov w6, v2.b[0]
     (emit-cbz buf 6 scalar)
@@ -1720,28 +1683,7 @@
     (emit-add-imm buf 3 3 16)
     (emit-add-imm buf 0 0 32)
     (emit-b buf batch16-chk)
-    (asm-bind-label buf scalar)
-    (emit-cmp-reg buf 0 5)
-    (emit-b-cond buf +cc-hs+ done)
-    (asm-bind-label buf loop)
-    (emit-ldurb buf 6 1 0)
-    (emit-ldurb buf 7 3 0)
-    (emit-eor-reg buf 7 6 7)
-    (emit-cbz buf 7 next)
-    (emit-cmp-imm buf 7 32)
-    (emit-b-cond buf +cc-ne+ done)
-    (emit-orr-imm buf 6 6 32)
-    (emit-sub-imm buf 6 6 97)
-    (emit-cmp-imm buf 6 25)
-    (emit-b-cond buf +cc-hi+ done)
-    (asm-bind-label buf next)
-    (emit-add-imm buf 1 1 1)
-    (emit-add-imm buf 3 3 1)
-    (emit-add-imm buf 0 0 2)
-    (emit-cmp-reg buf 0 5)
-    (emit-b-cond buf +cc-lo+ loop)
-    (asm-bind-label buf done)
-    (emit-ret buf)))
+    (emit-ascii-ci-scalar buf scalar 1 1)))
 
 (defsysfun rt-ascii-character-name (th string start end trie)
   (let ((p (+ (logand string +untag-mask+) 8 (lsr start 1)))
@@ -1854,16 +1796,6 @@
 (defsysasm rt-assoc-fixnum (buf ctx)
   (declare (ignore ctx))
   (emit-alist-scan buf 0 t))
-
-(defsysfun rt-reverse-words (th dst src count)
-  (let ((d (+ (logand dst +untag-mask+) 8))
-        (start (+ (logand src +untag-mask+) 8))
-        (end (+ (logand src +untag-mask+) 8 (shl count 2))))
-    (while (u< start end)
-      (setq end (- end 8))
-      (set-u64 d 0 (u64 end 0))
-      (incf d 8))
-    dst))
 
 (defsysfun rt-fill-u32 (th dst offset code count)
   (let ((d (+ (logand dst +untag-mask+) 8 (shl offset 1)))
@@ -3147,236 +3079,87 @@
         no
         (call rt-eql th (u64 a 16) (u64 b 16)))))
 
-(defsysfun init-rt-table ()
-  (let ((rt (addr g-rt-table)))
-    (set-u64 rt (* 8 col-abi::+rt-math-sinf+) (got-addr "_sinf"))
-    (set-u64 rt (* 8 col-abi::+rt-math-cosf+) (got-addr "_cosf"))
-    (set-u64 rt (* 8 col-abi::+rt-fill-f64+) (func-addr rt-fill-f64))
-    (set-u64 rt (* 8 col-abi::+rt-alloc-filled-f64+) (func-addr col-alloc-filled-f64))
-    (set-u64 rt (* 8 col-abi::+rt-eql+) (func-addr rt-eql))
-    (set-u64 rt (* 8 col-abi::+rt-equal-octet-ranges+) (func-addr rt-equal-octet-ranges))
-    (set-u64 rt (* 8 col-abi::+rt-wide-case-prefix+) (func-addr rt-wide-case-prefix))
-    (set-u64 rt (* 8 col-abi::+rt-ascii-character-name+) (func-addr rt-ascii-character-name))
-    (set-u64 rt (* 8 +rt-mixed-string-equal+) (func-addr rt-mixed-string-equal))
-    (set-u64 rt (* 8 +rt-base-string-case+) (func-addr rt-base-string-case))
-    (set-u64 rt (* 8 +rt-gc-collect+)         (func-addr rt-gc-collect))
-    (set-u64 rt (* 8 +rt-alloc-vec+)          (func-addr rt-alloc-vec))
-    (set-u64 rt (* 8 +rt-bignum-add+)         (func-addr col-bignum-add))
-    (set-u64 rt (* 8 +rt-bignum-sub+)         (func-addr col-bignum-sub))
-    (set-u64 rt (* 8 +rt-bignum-mul+)         (func-addr col-bignum-mul))
-    (set-u64 rt (* 8 +rt-integer-multiply-add+) (func-addr rt-integer-multiply-add))
-    (set-u64 rt (* 8 +rt-integer-divmod+) (func-addr rt-integer-divmod))
-    (set-u64 rt (* 8 +rt-bignum-trunc+)       (func-addr rt-bignum-trunc))
-    (set-u64 rt (* 8 +rt-bignum-gcd+)         (func-addr rt-bignum-gcd))
-    (set-u64 rt (* 8 +rt-float-decimal+)       (func-addr rt-float-decimal))
-    (set-u64 rt (* 8 +rt-small-mul-mod+)       (func-addr rt-small-mul-mod))
-    (set-u64 rt (* 8 +rt-bignum-quot+)        (func-addr rt-bignum-quot))
-    (set-u64 rt (* 8 +rt-parse-small-integer+) (func-addr rt-parse-small-integer))
-    (set-u64 rt (* 8 +rt-fixnum-radix-string+) (func-addr rt-fixnum-radix-string))
-    (set-u64 rt (* 8 +rt-radix-field-end+) (func-addr rt-radix-field-end))
-    (set-u64 rt (* 8 +rt-put-radix-field+) (func-addr rt-put-radix-field))
-    (set-u64 rt (* 8 +rt-parse-decimal-128+) (func-addr rt-parse-decimal-128))
-    (set-u64 rt (* 8 +rt-sqrt-positive-bignum+) (func-addr rt-sqrt-positive-bignum))
-    (set-u64 rt (* 8 +rt-wide-quotient-float+) (func-addr rt-wide-quotient-float))
-    (set-u64 rt (* 8 +rt-double-rational+) (func-addr rt-double-rational))
-    (set-u64 rt (* 8 +rt-fixnum-quotient-float+) (func-addr rt-fixnum-quotient-float))
-    (set-u64 rt (* 8 +rt-add-dyadic-double+) (func-addr rt-add-dyadic-double))
-    (set-u64 rt (* 8 +rt-extract-small-field+) (func-addr rt-extract-small-field))
-    (set-u64 rt (* 8 +rt-read-byte-field+) (func-addr rt-read-byte-field))
-    (set-u64 rt (* 8 +rt-test-small-field+) (func-addr rt-test-small-field))
-    (set-u64 rt (* 8 +rt-shifted-intersection-count+) (func-addr rt-shifted-intersection-count))
-    (set-u64 rt (* 8 +rt-equalp-mixed-float-vectors+) (func-addr rt-equalp-mixed-float-vectors))
-    (set-u64 rt (* 8 +rt-word-fraction-cmp+) (func-addr rt-word-fraction-cmp))
-    (set-u64 rt (* 8 +rt-compare-twice-magnitude+) (func-addr rt-compare-twice-magnitude))
-    (set-u64 rt (* 8 +rt-integer-mod+) (func-addr rt-integer-mod))
-    (set-u64 rt (* 8 +rt-word-rational-op+) (func-addr rt-word-rational-op))
-    (set-u64 rt (* 8 +rt-rational-product+) (func-addr rt-rational-product))
-    (set-u64 rt (* 8 col-abi::+rt-math-log1p+) (got-addr "_log1p"))
-    (set-u64 rt (* 8 +rt-boole+) (func-addr rt-boole))
-    (set-u64 rt (* 8 +rt-write-byte-field+) (func-addr rt-write-byte-field))
-    (set-u64 rt (* 8 +rt-parse-digits+) (func-addr rt-parse-digits))
-    (set-u64 rt (* 8 +rt-parse-radix-chunk+) (func-addr rt-parse-radix-chunk))
-    (set-u64 rt (* 8 +rt-bignum-length+) (func-addr rt-bignum-length))
-    (set-u64 rt (* 8 +rt-logcount+) (func-addr rt-logcount))
-    (set-u64 rt (* 8 +rt-intersection-count+) (func-addr rt-intersection-count))
-    (set-u64 rt (* 8 +rt-bignum-hash+) (func-addr rt-bignum-hash))
-    (set-u64 rt (* 8 col-abi::+rt-equalp-bstring-lookup+) (func-addr rt-equalp-bstring-lookup))
-    (set-u64 rt (* 8 +rt-bignum-lookup+) (func-addr rt-bignum-lookup))
-    (set-u64 rt (* 8 +rt-bignum-isqrt+) (func-addr rt-bignum-isqrt))
-    (set-u64 rt (* 8 +rt-fixnum-power+)        (func-addr rt-fixnum-power))
-    (set-u64 rt (* 8 +rt-grouped-fixnum-string+) (func-addr rt-grouped-fixnum-string))
-    (set-u64 rt (* 8 +rt-bignum-cmp+)         (func-addr rt-bignum-cmp))
-    (set-u64 rt (* 8 +rt-bignum-ash+)         (func-addr rt-bignum-ash))
-    (set-u64 rt (* 8 +rt-bignum-logand+)      (func-addr col-bignum-logand))
-    (set-u64 rt (* 8 +rt-bignum-logior+)      (func-addr col-bignum-logior))
-    (set-u64 rt (* 8 +rt-bignum-logxor+)      (func-addr col-bignum-logxor))
-    (set-u64 rt (* 8 +rt-bignum-lognot+)      (func-addr col-bignum-lognot))
-    (set-u64 rt (* 8 col-abi::+rt-bignum-double-bits+) (func-addr bignum-double-bits))
-    (set-u64 rt (* 8 +rt-bignum-to-double+)   (func-addr rt-bignum-to-double))
-    (set-u64 rt (* 8 +rt-bignum-from-double+) (func-addr rt-bignum-from-double))
-    (set-u64 rt (* 8 +rt-bignum-from-i64+)    (func-addr col-bignum-from-i64))
-    (set-u64 rt (* 8 +rt-random-bignum+)       (func-addr rt-random-bignum))
-    (set-u64 rt (* 8 +rt-bignum-power-of-two-string+) (func-addr rt-bignum-power-of-two-string))
-    (set-u64 rt (* 8 col-abi::+rt-parse-integer-window+) (func-addr rt-parse-integer-window))
-    (set-u64 rt (* 8 +rt-parse-integer-prefix+) (func-addr rt-parse-integer-prefix))
-    (set-u64 rt (* 8 +rt-random-short-bignum+) (func-addr rt-random-short-bignum))
-    ;; Direct libSystem math function pointers from GOT (zero wrapper overhead!)
-    (set-u64 rt (* 8 col-abi::+rt-get2+) (func-addr rt-get2))
-    (set-u64 rt (* 8 col-abi::+rt-memq+) (func-addr rt-memq))
-    (set-u64 rt (* 8 col-abi::+rt-ceiling-shift+) (func-addr rt-ceiling-shift))
-    (set-u64 rt (* 8 col-abi::+rt-equal-list+) (func-addr rt-equal-list))
-    (set-u64 rt (* 8 col-abi::+rt-set-underflow-trap+) (func-addr rt-set-underflow-trap))
-    (set-u64 rt (* 8 +rt-math-sin+)           (got-addr "_sin"))
-    (set-u64 rt (* 8 +rt-math-cos+)           (got-addr "_cos"))
-    (set-u64 rt (* 8 +rt-math-tan+)           (got-addr "_tan"))
-    (set-u64 rt (* 8 +rt-math-asin+)          (got-addr "_asin"))
-    (set-u64 rt (* 8 +rt-math-acos+)          (got-addr "_acos"))
-    (set-u64 rt (* 8 +rt-math-atan+)          (got-addr "_atan"))
-    (set-u64 rt (* 8 +rt-math-atan2+)         (got-addr "_atan2"))
-    (set-u64 rt (* 8 +rt-math-sinh+)          (got-addr "_sinh"))
-    (set-u64 rt (* 8 +rt-math-cosh+)          (got-addr "_cosh"))
-    (set-u64 rt (* 8 +rt-math-tanh+)          (got-addr "_tanh"))
-    (set-u64 rt (* 8 +rt-math-asinh+)         (got-addr "_asinh"))
-    (set-u64 rt (* 8 +rt-math-acosh+)         (got-addr "_acosh"))
-    (set-u64 rt (* 8 +rt-math-atanh+)         (got-addr "_atanh"))
-    (set-u64 rt (* 8 +rt-math-exp+)           (got-addr "_exp"))
-    (set-u64 rt (* 8 +rt-math-log+)           (got-addr "_log"))
-    (set-u64 rt (* 8 +rt-math-pow+)           (got-addr "_pow"))
-    (set-u64 rt (* 8 +rt-math-sqrt+)          (got-addr "_sqrt"))
-    (set-u64 rt (* 8 +rt-math-fmod+)          (got-addr "_fmod"))
-    (set-u64 rt (* 8 +rt-math-floor+)         (got-addr "_floor"))
-    (set-u64 rt (* 8 +rt-math-ceil+)          (got-addr "_ceil"))
-    (set-u64 rt (* 8 +rt-math-trunc+)         (got-addr "_trunc"))
-    (set-u64 rt (* 8 +rt-math-rint+)          (got-addr "_rint"))
-    ;; OS / POSIX / JIT / Core
-    (set-u64 rt (* 8 +rt-os-open+)            (func-addr rt-os-open))
-    (set-u64 rt (* 8 +rt-os-close+)           (func-addr rt-os-close))
-    (set-u64 rt (* 8 +rt-os-read+)            (func-addr rt-os-read))
-    (set-u64 rt (* 8 +rt-os-write+)           (func-addr rt-os-write))
-    (set-u64 rt (* 8 +rt-os-lseek+)           (func-addr rt-os-lseek))
-    (set-u64 rt (* 8 +rt-os-file-length+)     (func-addr rt-os-file-length))
-    (set-u64 rt (* 8 +rt-os-stat+)            (func-addr rt-os-stat))
-    (set-u64 rt (* 8 +rt-os-unlink+)          (func-addr rt-os-unlink))
-    (set-u64 rt (* 8 +rt-os-rename+)          (func-addr rt-os-rename))
-    (set-u64 rt (* 8 +rt-os-mkdir+)           (func-addr rt-os-mkdir))
-    (set-u64 rt (* 8 +rt-os-getcwd+)          (func-addr rt-os-getcwd))
-    (set-u64 rt (* 8 +rt-os-opendir+)         (func-addr rt-os-opendir))
-    (set-u64 rt (* 8 +rt-os-readdir+)         (func-addr rt-os-readdir))
-    (set-u64 rt (* 8 +rt-os-closedir+)        (func-addr rt-os-closedir))
-    (set-u64 rt (* 8 +rt-os-realpath+)        (func-addr rt-os-realpath))
-    (set-u64 rt (* 8 +rt-os-probe-path+)      (func-addr rt-os-probe-path))
-    (set-u64 rt (* 8 +rt-os-getenv+)          (func-addr rt-os-getenv))
-    (set-u64 rt (* 8 +rt-os-real-time-ns+)    (func-addr rt-os-real-time-ns))
-    (set-u64 rt (* 8 +rt-os-run-time-ns+)     (func-addr rt-os-run-time-ns))
-    (set-u64 rt (* 8 +rt-os-unix-time+)       (func-addr rt-os-unix-time))
-    (set-u64 rt (* 8 col-abi::+rt-os-universal-time+) (func-addr rt-os-universal-time))
-    (set-u64 rt (* 8 col-abi::+rt-os-local-timezone+) (func-addr rt-os-local-timezone))
-    (set-u64 rt (* 8 +rt-os-sleep-ns+)        (func-addr rt-os-sleep-ns))
-    (set-u64 rt (* 8 +rt-os-exit+)            (func-addr rt-os-exit))
-    (set-u64 rt (* 8 +rt-os-args+)            (func-addr rt-os-args))
-    (set-u64 rt (* 8 +rt-jit-alloc-code+)     (func-addr rt-jit-alloc-code))
-    (set-u64 rt (* 8 +rt-save-core+)          (func-addr rt-save-core))
-    (set-u64 rt (* 8 +rt-print-debug+)        (func-addr rt-print-debug))
-    (set-u64 rt (* 8 +rt-unwind-search+)      0)
-    (set-u64 rt (* 8 157) (func-addr rt-fill-u32))
-    (set-u64 rt (* 8 156) (func-addr rt-assoc-fixnum))
-    (set-u64 rt (* 8 155) (func-addr rt-rassoc-eq))
-    (set-u64 rt (* 8 col-abi::+rt-position-string-code+) (func-addr rt-position-string-code))
-    (set-u64 rt (* 8 col-abi::+rt-position-eq+) (func-addr rt-position-eq))
-    (set-u64 rt (* 8 col-abi::+rt-sha256-blocks+) (func-addr rt-sha256-blocks))
-    (set-u64 rt (* 8 368) (func-addr rt-position-bits))
-    (set-u64 rt (* 8 369) (func-addr rt-copy-vector-range))
-    (set-u64 rt (* 8 370) (func-addr rt-nreverse-vector-range))
-    (set-u64 rt (* 8 col-abi::+rt-alloc-filled-halfword+) (func-addr rt-alloc-filled-halfword))
-    (set-u64 rt (* 8 371) (func-addr rt-alloc-filled-u8))
-    (set-u64 rt (* 8 372) (func-addr rt-vector-to-string))
-    (set-u64 rt (* 8 373) (func-addr rt-bit-vector-ascii))
-    (set-u64 rt (* 8 392) (func-addr rt-bit-subseq))
-    (set-u64 rt (* 8 393) (func-addr rt-copy-packed-bits))
-    (set-u64 rt (* 8 394) (func-addr rt-pack-bit-list))
-    (set-u64 rt (* 8 395) (func-addr rt-displaced-header))
-    (set-u64 rt (* 8 396) (func-addr rt-make-integer-array))
-    (set-u64 rt (* 8 450) (func-addr rt-fill-packed-bits))
-    (set-u64 rt (* 8 451) (func-addr rt-reverse-packed-bits))
-    (set-u64 rt (* 8 452) (func-addr rt-search-octets))
-    (set-u64 rt (* 8 453) (func-addr rt-mixed-case-prefix))
-    (set-u64 rt (* 8 454) (func-addr rt-hash-wide-words))
-    (set-u64 rt (* 8 455) (func-addr rt-base-case-prefix))
-    (set-u64 rt (* 8 374) (func-addr rt-displaced-vector))
-    (set-u64 rt (* 8 154) (func-addr rt-reverse-words))
-    (set-u64 rt (* 8 275) (func-addr rt-scan-ascii-line))
-    (set-u64 rt (* 8 col-abi::+rt-find-stream-byte+) (func-addr rt-find-stream-byte))
-    (set-u64 rt (* 8 col-abi::+rt-list-saved-values+) (func-addr rt-list-saved-values))
-    (set-u64 rt (* 8 col-abi::+rt-copy-stream-bytes+) (func-addr rt-copy-stream-bytes))
-    (set-u64 rt (* 8 col-abi::+rt-read-stream-small-integer+) (func-addr rt-read-stream-small-integer))
-    (set-u64 rt (* 8 col-abi::+rt-parse-stream-integer+) (func-addr rt-parse-small-integer))
-    (set-u64 rt (* 8 276) (func-addr rt-copy-wide-ascii))
-    (set-u64 rt (* 8 277) (func-addr rt-newline-tail))
-    (set-u64 rt (* 8 278) (func-addr rt-simple-symbol-string))
-    (set-u64 rt (* 8 279) (func-addr rt-ascii-tail-fast))
-    (set-u64 rt (* 8 440) (func-addr rt-decode-utf8-wide))
-    (set-u64 rt (* 8 441) (func-addr rt-decode-utf8-base))
-    (set-u64 rt (* 8 442) (func-addr rt-decode-utf8-line))
-    (set-u64 rt (* 8 443) (func-addr rt-encode-utf8))
-    (set-u64 rt (* 8 444) (func-addr rt-escape-ascii-string))
-    (set-u64 rt (* 8 445) (func-addr rt-os-regular-file-p))
-    (set-u64 rt (* 8 col-abi::+rt-next-live-hash-index+) (func-addr rt-next-live-hash-index))
-    (set-u64 rt (* 8 col-abi::+rt-integral-single-float+) (func-addr rt-integral-single-float))
-    (set-u64 rt (* 8 175)                     (func-addr rt-ascii-tail))
-    (set-u64 rt (* 8 174)                     (func-addr rt-copy-ascii-wide))
-    (set-u64 rt (* 8 +rt-memcpy-raw+)         (func-addr rt-memcpy-raw))
-    (set-u64 rt (* 8 +rt-memset-raw+)         (func-addr rt-memset-raw))
-    (set-u64 rt (* 8 +rt-error-trap+)         (func-addr rt-error-trap))
-    ;; Extended OS & Process spawning (67..80)
-    (set-u64 rt (* 8 +rt-os-setenv+)          (func-addr rt-os-setenv))
-    (set-u64 rt (* 8 +rt-os-chdir+)           (func-addr rt-os-chdir))
-    (set-u64 rt (* 8 +rt-os-rmdir+)           (func-addr rt-os-rmdir))
-    (set-u64 rt (* 8 +rt-os-chmod+)           (func-addr rt-os-chmod))
-    (set-u64 rt (* 8 +rt-os-getpid+)          (func-addr rt-os-getpid))
-    (set-u64 rt (* 8 +rt-os-gethostname+)     (func-addr rt-os-gethostname))
-    (set-u64 rt (* 8 +rt-os-isatty+)          (func-addr rt-os-isatty))
-    (set-u64 rt (* 8 +rt-os-poll+)            (func-addr rt-os-poll))
-    (set-u64 rt (* 8 +rt-os-pipe+)            (func-addr rt-os-pipe))
-    (set-u64 rt (* 8 +rt-os-spawn+)           (func-addr rt-os-spawn))
-    (set-u64 rt (* 8 +rt-os-waitpid+)         (func-addr rt-os-waitpid))
-    (set-u64 rt (* 8 +rt-os-kill+)            (func-addr rt-os-kill))
-    (set-u64 rt (* 8 +rt-os-lstat+)           (func-addr rt-os-lstat))
-    (set-u64 rt (* 8 +rt-os-readlink+)        (func-addr rt-os-readlink))
-    ;; Pure-Lisp ARM64 FFI (81..94)
-    (set-u64 rt (* 8 +rt-ffi-dlopen+)         (func-addr rt-ffi-dlopen))
-    (set-u64 rt (* 8 +rt-ffi-dlsym+)          (func-addr rt-ffi-dlsym))
-    (set-u64 rt (* 8 +rt-ffi-dlclose+)        (func-addr rt-ffi-dlclose))
-    (set-u64 rt (* 8 +rt-ffi-dlerror+)        (func-addr rt-ffi-dlerror))
-    (set-u64 rt (* 8 +rt-ffi-malloc+)         (func-addr rt-ffi-malloc))
-    (set-u64 rt (* 8 +rt-ffi-free+)           (func-addr rt-ffi-free))
-    (set-u64 rt (* 8 +rt-ffi-make-sap+)       (func-addr rt-ffi-make-sap))
-    (set-u64 rt (* 8 +rt-ffi-sap-addr+)       (func-addr rt-ffi-sap-addr))
-    (set-u64 rt (* 8 +rt-ffi-mem-ref+)        (func-addr rt-ffi-mem-ref))
-    (set-u64 rt (* 8 +rt-ffi-mem-set+)        (func-addr rt-ffi-mem-set))
-    (set-u64 rt (* 8 +rt-ffi-call+)           (func-addr rt-ffi-call))
-    (set-u64 rt (* 8 +rt-ffi-make-callback+)  (func-addr rt-ffi-make-callback))
-    (set-u64 rt (* 8 +rt-ffi-set-cb-handler+) (func-addr rt-ffi-set-cb-handler))
-    (set-u64 rt (* 8 +rt-os-errno+)           (func-addr rt-os-errno))
-    ;; Pthreads & Synchronization (95..108)
-    (set-u64 rt (* 8 +rt-thr-create+)         (func-addr rt-thr-create))
-    (set-u64 rt (* 8 +rt-thr-current+)        (func-addr rt-thr-current))
-    (set-u64 rt (* 8 +rt-thr-join+)           (func-addr rt-thr-join))
-    (set-u64 rt (* 8 +rt-thr-yield+)          (func-addr rt-thr-yield))
-    (set-u64 rt (* 8 +rt-thr-interrupt+)      (func-addr rt-thr-interrupt))
-    (set-u64 rt (* 8 +rt-thr-destroy+)        (func-addr rt-thr-destroy))
-    (set-u64 rt (* 8 +rt-thr-check-intr+)     (func-addr rt-thr-check-intr))
-    (set-u64 rt (* 8 +rt-mutex-create+)       (func-addr rt-mutex-create))
-    (set-u64 rt (* 8 +rt-mutex-lock+)         (func-addr rt-mutex-lock))
-    (set-u64 rt (* 8 +rt-mutex-unlock+)       (func-addr rt-mutex-unlock))
-    (set-u64 rt (* 8 +rt-cond-create+)        (func-addr rt-cond-create))
-    (set-u64 rt (* 8 +rt-cond-wait+)          (func-addr rt-cond-wait))
-    (set-u64 rt (* 8 +rt-cond-signal+)        (func-addr rt-cond-signal))
-    (set-u64 rt (* 8 +rt-ffi-vec-ptr+)        (func-addr rt-ffi-vec-ptr))
-    (set-u64 rt (* 8 +rt-ffi-copy-to-sap+)    (func-addr rt-ffi-copy-to-sap))
-    (set-u64 rt (* 8 col-abi::+rt-equalp-double-vectors+) (func-addr rt-equalp-double-vectors))
-    (set-u64 rt (* 8 230) (func-addr col-copy-instance))
-    (set-u64 rt (* 8 col-abi::+rt-alloc-filled-sv+) (func-addr col-alloc-filled-sv))
-    rt))
+(defmacro define-rt-table (name &key same math funcs raw)
+  (flet ((find-slot (sname)
+           (or (find-symbol sname :col-rt)
+               (find-symbol sname :col-abi)
+               (error "Unknown RT slot ~A" sname))))
+    `(defsysfun ,name ()
+       (let ((rt (addr g-rt-table)))
+         ,@(mapcar (lambda (fn)
+                     `(set-u64 rt (* 8 ,(find-slot (concatenate 'string "+" (symbol-name fn) "+")))
+                               (func-addr ,fn)))
+                   same)
+         ,@(mapcar (lambda (m)
+                     (let ((ms (symbol-name m)))
+                       `(set-u64 rt (* 8 ,(find-slot (concatenate 'string "+RT-MATH-" ms "+")))
+                                 (got-addr ,(concatenate 'string "_" (string-downcase ms))))))
+                   math)
+         ,@(mapcar (lambda (pair)
+                     `(set-u64 rt (* 8 ,(first pair)) (func-addr ,(second pair))))
+                   funcs)
+         ,@(mapcar (lambda (pair)
+                     `(set-u64 rt (* 8 ,(first pair)) ,(second pair)))
+                   raw)
+         rt))))
+
+(define-rt-table init-rt-table
+  :same
+  (rt-fill-f64 rt-eql rt-equal-octet-ranges rt-wide-case-prefix rt-ascii-character-name
+   rt-mixed-string-equal rt-base-string-case rt-gc-collect rt-alloc-vec
+   rt-integer-multiply-add rt-integer-divmod rt-bignum-trunc rt-bignum-gcd rt-float-decimal
+   rt-small-mul-mod rt-bignum-quot rt-parse-small-integer rt-fixnum-radix-string
+   rt-radix-field-end rt-put-radix-field rt-parse-decimal-128 rt-sqrt-positive-bignum
+   rt-wide-quotient-float rt-double-rational rt-fixnum-quotient-float rt-add-dyadic-double
+   rt-extract-small-field rt-read-byte-field rt-test-small-field rt-shifted-intersection-count
+   rt-equalp-mixed-float-vectors rt-word-fraction-cmp rt-compare-twice-magnitude
+   rt-integer-mod rt-word-rational-op rt-rational-product rt-boole rt-write-byte-field
+   rt-parse-digits rt-parse-radix-chunk rt-bignum-length rt-logcount rt-intersection-count
+   rt-bignum-hash rt-equalp-bstring-lookup rt-bignum-lookup rt-bignum-isqrt rt-fixnum-power
+   rt-grouped-fixnum-string rt-bignum-cmp rt-bignum-ash rt-bignum-to-double
+   rt-bignum-from-double rt-random-bignum rt-bignum-power-of-two-string
+   rt-parse-integer-window rt-parse-integer-prefix rt-random-short-bignum rt-get2 rt-memq
+   rt-ceiling-shift rt-equal-list rt-set-underflow-trap rt-os-open rt-os-close rt-os-read
+   rt-os-write rt-os-lseek rt-os-file-length rt-os-stat rt-os-unlink rt-os-rename rt-os-mkdir
+   rt-os-getcwd rt-os-opendir rt-os-readdir rt-os-closedir rt-os-realpath rt-os-probe-path
+   rt-os-getenv rt-os-real-time-ns rt-os-run-time-ns rt-os-unix-time rt-os-universal-time
+   rt-os-local-timezone rt-os-sleep-ns rt-os-exit rt-os-args rt-jit-alloc-code rt-save-core
+   rt-print-debug rt-position-string-code rt-position-eq rt-sha256-blocks
+   rt-alloc-filled-halfword rt-find-stream-byte rt-list-saved-values rt-copy-stream-bytes
+   rt-read-stream-small-integer rt-next-live-hash-index rt-integral-single-float rt-memcpy-raw
+   rt-memset-raw rt-error-trap rt-os-setenv rt-os-chdir rt-os-rmdir rt-os-chmod rt-os-getpid
+   rt-os-gethostname rt-os-isatty rt-os-poll rt-os-pipe rt-os-spawn rt-os-waitpid rt-os-kill
+   rt-os-lstat rt-os-readlink rt-ffi-dlopen rt-ffi-dlsym rt-ffi-dlclose rt-ffi-dlerror
+   rt-ffi-malloc rt-ffi-free rt-ffi-make-sap rt-ffi-sap-addr rt-ffi-mem-ref rt-ffi-mem-set
+   rt-ffi-call rt-ffi-make-callback rt-ffi-set-cb-handler rt-os-errno rt-thr-create
+   rt-thr-current rt-thr-join rt-thr-yield rt-thr-interrupt rt-thr-destroy rt-thr-check-intr
+   rt-mutex-create rt-mutex-lock rt-mutex-unlock rt-cond-create rt-cond-wait rt-cond-signal
+   rt-ffi-vec-ptr rt-ffi-copy-to-sap rt-equalp-double-vectors)
+  :math
+  (sinf cosf log1p sin cos tan asin acos atan atan2 sinh cosh tanh asinh acosh atanh exp log
+   pow sqrt fmod floor ceil trunc rint)
+  :funcs
+  ((col-abi::+rt-alloc-filled-f64+ col-alloc-filled-f64) (+rt-bignum-add+ col-bignum-add)
+   (+rt-bignum-sub+ col-bignum-sub) (+rt-bignum-mul+ col-bignum-mul)
+   (+rt-bignum-logand+ col-bignum-logand) (+rt-bignum-logior+ col-bignum-logior)
+   (+rt-bignum-logxor+ col-bignum-logxor) (+rt-bignum-lognot+ col-bignum-lognot)
+   (col-abi::+rt-bignum-double-bits+ bignum-double-bits)
+   (+rt-bignum-from-i64+ col-bignum-from-i64) (157 rt-fill-u32) (156 rt-assoc-fixnum)
+   (155 rt-rassoc-eq) (368 rt-position-bits) (369 rt-copy-vector-range)
+   (370 rt-nreverse-vector-range) (371 rt-alloc-filled-u8) (372 rt-vector-to-string)
+   (373 rt-bit-vector-ascii) (392 rt-bit-subseq) (393 rt-copy-packed-bits)
+   (394 rt-pack-bit-list) (395 rt-displaced-header) (396 rt-make-integer-array)
+   (450 rt-fill-packed-bits) (451 rt-reverse-packed-bits) (452 rt-search-octets)
+   (453 rt-mixed-case-prefix) (454 rt-hash-wide-words) (455 rt-base-case-prefix)
+   (374 rt-displaced-vector) (275 rt-scan-ascii-line)
+   (col-abi::+rt-parse-stream-integer+ rt-parse-small-integer) (276 rt-copy-wide-ascii)
+   (277 rt-newline-tail) (278 rt-simple-symbol-string) (279 rt-ascii-tail-fast)
+   (440 rt-decode-utf8-wide) (441 rt-decode-utf8-base) (442 rt-decode-utf8-line)
+   (443 rt-encode-utf8) (444 rt-escape-ascii-string) (445 rt-os-regular-file-p)
+   (174 rt-copy-ascii-wide) (230 col-copy-instance)
+   (col-abi::+rt-alloc-filled-sv+ col-alloc-filled-sv))
+  :raw
+  ((+rt-unwind-search+ 0)))
 
 (defsysfun init-stack-limit (th)
   (let* ((thread (got-call "_pthread_self"))
