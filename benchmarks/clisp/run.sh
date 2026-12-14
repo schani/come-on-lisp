@@ -26,7 +26,7 @@ for suite do
         done
       done
       continue ;;
-    round[1-9]|round10|round11|round12|round13) src=benchmarks/adversarial-rounds/$suite.lisp ;;
+    round[1-9]|round10|round11|round12|round13|round14) src=benchmarks/adversarial-rounds/$suite.lisp ;;
     run-benchmarks|cl-bench|shootout|adversarial) src=benchmarks/$suite.lisp ;;
     *) echo "Unknown suite: $suite" >&2; exit 2 ;;
   esac
@@ -35,8 +35,8 @@ for suite do
     clisp -Efile UTF-8 -Eterminal UTF-8 -ansi -q -q -norc -c "$src" -o "$fas" >"$out/fasl/$suite.log" 2>&1 ;;
   esac
   cats=all
-  case $suite in round5|round6|round7|round8|round9|round10|round11|round12|round13)
-    cats=$(sed -En 's/^\([a-zA-Z0-9-]+ "([a-z0-9]+)\/.*/\1/p' "$src" | sort -u) ;;
+  case $suite in round5|round6|round7|round8|round9|round10|round11|round12|round13|round14)
+    cats=$(sed -En 's/^[[:space:]]*\([a-zA-Z0-9-]+ "([a-z0-9]+)\/.*/\1/p' "$src" | sort -u) ;;
   esac
   for cat in $cats; do
     filter=nil
