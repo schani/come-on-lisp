@@ -2923,12 +2923,11 @@ must materialize (x0=val, x6=1) before branching."
          (db (val-fp-reg ctx (second args) +fp-tmp1+)))
     (if f32p (emit-fcmp-s buf da db) (emit-fcmp-d buf da db))
     (when (cddr args)
-      (let ((done (asm-make-label buf)))
-        (emit-b-cond buf +cc-ne+ done)
-        (let ((dc (val-fp-reg ctx (third args) +fp-tmp0+))
-              (dd (val-fp-reg ctx (fourth args) +fp-tmp1+)))
-          (if f32p (emit-fcmp-s buf dc dd) (emit-fcmp-d buf dc dd)))
-        (asm-bind-label buf done)))))
+      ;; Branchless FCCMP: if da == db (EQ), compare dc vs dd; else set NZCV=#0000 (NE).
+      (let ((dc (val-fp-reg ctx (third args) +fp-tmp0+))
+            (dd (val-fp-reg ctx (fourth args) +fp-tmp1+)))
+        (asm-emit32 buf (logior (if f32p #x1e200400 #x1e600400)
+                                (ash dd 16) (ash +cc-eq+ 12) (ash dc 5) 0))))))
 
 (defun emit-bool-csel (ctx buf dst rd cc)
   "Materialize CL boolean T/NIL into RD based on ARM64 condition CC and store DST."
@@ -5738,12 +5737,20 @@ must materialize (x0=val, x6=1) before branching."
        (let ((da (val-fp-reg ctx (first args) +fp-tmp0+))
              (db (val-fp-reg ctx (second args) +fp-tmp1+))
              (dd (dst-fp-reg dst +fp-tmp0+)))
-         ;; Swap so db < 16 if possible, and prefer putting a constant in da so
-         ;; FNEG+EXT run off the loop-carried critical path when da < 16!
+         ;; Swap so db < 16 if possible, and prefer putting a constant or
+         ;; earlier-block (loop-invariant) operand in da so FNEG+EXT run off
+         ;; the loop-carried critical path when da < 16.
          (when (and (< da 16)
                     (or (>= db 16)
-                        (let ((bdef (ir-val-def (second args))))
-                          (and bdef (eq (ir-insn-op bdef) :const-c64)))))
+                        (let ((adef (ir-val-def (first args)))
+                              (bdef (ir-val-def (second args))))
+                          (and bdef
+                               (or (eq (ir-insn-op bdef) :const-c64)
+                                   (and adef
+                                        (ir-insn-block adef)
+                                        (ir-insn-block bdef)
+                                        (> (ir-block-rpo-num (ir-insn-block adef))
+                                           (ir-block-rpo-num (ir-insn-block bdef)))))))))
            (rotatef da db))
          (flet ((emit-indexed (ra rb rd)
                   ;; Order writes v31 first and reads ra last so ra = +fp-tmp0+ is safe.
@@ -10479,7 +10486,7 @@ must materialize (x0=val, x6=1) before branching."
                   (let ((inner (bounded-loop-visits bb)))
                     (unless inner (return nil))
                     (setf visits (* visits inner))))
-                (when (or (> (* size visits) 8192)
+                (when (or (> (* size visits) 65536)
                           (loop for i across insns thereis
                             (insn-clobbers-caller-saved-p (ir-insn-op i) (ir-insn-args i))))
                   (return nil))
@@ -10518,7 +10525,7 @@ must materialize (x0=val, x6=1) before branching."
                step (eq (ir-insn-op step) :iadd) (eq i (first (ir-insn-args step)))
                (ir-val-const-p (second (ir-insn-args step)))
                (eql 1 (ir-val-const-val (second (ir-insn-args step)))))
-      (loop with blocks = nil with budget = 32
+      (loop with blocks = nil with budget = 48
             for bb = body then (ir-insn-aux end) for end = (ir-block-last bb) do
               (unless (and (= (length (ir-block-preds bb)) 1) (eq (ir-insn-op end) :br)
                            (not (minusp (decf budget (length (ir-block-insns bb)))))
@@ -10526,6 +10533,7 @@ must materialize (x0=val, x6=1) before branching."
                                     (member (ir-insn-op insn)
                                             '(:br :iadd :isub :imul :imadd :const-i64 :iand :ior :ixor
                                               :shift-word-left :shift-word-right :word-logical-imm :require-fixnum-interval
+                                              :i64->f64 :i64->f32 :conditional-compare
                                               :aref-subword :aref-u8-raw :aref-f64-raw :aset-f64-raw
                                               :aref-f32-raw :aset-f32-raw :aref-i64-raw :aset-i64-raw
                                               :aref-complex-part :aset-c128 :aref-complex-f32-part :aset-c64

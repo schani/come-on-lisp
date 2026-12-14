@@ -1173,6 +1173,25 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                (word-int-form-p (second arg))
                                (word-int-form-p (third arg))))
                   (return-from try-compiler-macroexpand (values form nil))))))
+          ;; Skip runtime N-D aref/bit/sbit compiler macros when the array has a
+          ;; statically known :shaped (or 2D :matrix) type so optimize.lisp's
+          ;; ir-lower-matrix-accesses compiles direct unboxed storage accesses.
+          (when (or (and (member op '(cl:aref cl:bit cl:sbit))
+                         (consp (cdr form)) (symbolp (second form)))
+                    (and (consp op) (eq (car op) 'setf)
+                         (member (second op) '(cl:aref cl:bit cl:sbit))
+                         (eq (car form) 'funcall) (>= (length form) 4)
+                         (symbolp (fourth form))))
+            (let* ((setf-p (consp op))
+                   (arr-sym (if setf-p (fourth form) (second form)))
+                   (nsub (if setf-p (- (length form) 4) (- (length form) 2)))
+                   (ty (lexical-var-type arr-sym)))
+              (when (and (consp ty)
+                         (or (and (eq (first ty) :shaped)
+                                  (let ((d (fourth ty)))
+                                    (if (eq d :0d) (= nsub 0) (and (consp d) (= (length d) nsub)))))
+                             (and (eq (first ty) :matrix) (= nsub 2))))
+                (return-from try-compiler-macroexpand (values form nil)))))
           ;; Fixed-dimension array metadata specialization (array-total-size,
           ;; array-in-bounds-p, array-row-major-index) for statically shaped arrays.
           (when (and (member op '(cl:array-total-size cl:array-in-bounds-p cl:array-row-major-index))
@@ -3086,7 +3105,15 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                         fn 'col::%make-matrix
                         (list rows cols wt (if has-ie ie-form nil) has-ie) env tail-p
                         (list :matrix et (if (integerp cols) cols '*)
-                              (if (integerp rows) rows '*)))))))))
+                              (if (integerp rows) rows '*))))))))
+             ;; 0D array (make-array nil ...) -> preserve static (:shaped et 0 :0d) type.
+             (when (and (or (null dim) (equal dim '(quote nil)))
+                        (not adj-val) (not has-fp)
+                        (member et-kind '(:t :bit :f64 :f32 :u8 :i8 :i64 :u64 :u32 :i32 :char :bchar :u2 :u16 :i16 :c128 :c64)))
+               (multiple-value-bind (et wt esz) (make-array-et-info et-kind)
+                 (declare (ignore wt esz))
+                 (return-from compile-builtin-make-array
+                   (compile-builtin-helper-call fn 'cl:make-array args env tail-p (list :shaped et 0 :0d))))))
            (cond
              ;; Inline constant-size zero/default raw typed vectors directly to nursery :alloc-vec
              ((and (not adj-val) (not has-fp)
@@ -5572,8 +5599,17 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                seen)))
                (trivial-self (and (eq vi vj)
                                   (member kw '(:= :<= :>=))
-                                  (type-subtypep (ir-val-type vi) :integer))))
-          (unless (or dup trivial-self)
+                                  (type-subtypep (ir-val-type vi) :integer)))
+               (const-true (and (ir-val-const-p vi) (ir-val-const-p vj)
+                                (realp (ir-val-const-val vi)) (realp (ir-val-const-val vj))
+                                (case kw
+                                  (:< (< (ir-val-const-val vi) (ir-val-const-val vj)))
+                                  (:<= (<= (ir-val-const-val vi) (ir-val-const-val vj)))
+                                  (:> (> (ir-val-const-val vi) (ir-val-const-val vj)))
+                                  (:>= (>= (ir-val-const-val vi) (ir-val-const-val vj)))
+                                  (:= (= (ir-val-const-val vi) (ir-val-const-val vj)))
+                                  (:/= (/= (ir-val-const-val vi) (ir-val-const-val vj)))))))
+          (unless (or dup trivial-self const-true)
             (push pair filtered)
             (push (cons vi vj) seen))))
       (setf pairs (nreverse filtered)))

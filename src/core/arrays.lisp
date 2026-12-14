@@ -1482,7 +1482,8 @@
                     `(col::%make-typed-contents-nd ',shape ,(length shape)
                                                    ,wt ,esz ,(getf keys :initial-contents))))))))
         ((and (eq et 'bit) (subsetp seen '(:element-type :initial-element))
-              (or (typep shape '(integer 0 (1073741824))) (eq shape :dynamic)))
+              (or (and (typep shape '(integer 0 (1073741824))) (> shape 512))
+                  (eq shape :dynamic)))
          (let ((d (gensym "N-")) (ie-b (assoc :initial-element bindings)))
            (return-from %specialize-array-constructor
              (cond
@@ -1517,6 +1518,13 @@
               (subsetp seen '(:element-type :adjustable :fill-pointer :initial-element))
               (or (member :fill-pointer seen) (member :adjustable seen))
               (member (getf keys :adjustable) '(nil t))
+              ;; Let frontend.lisp compile constant-size non-narrow adjustable/fill-pointer
+              ;; vectors natively so exact :arr1-* IR types & inline nursery alloc are preserved.
+              (not (and (null width)
+                        (typep shape '(integer 0 (1073741824)))
+                        (let ((fp (getf keys :fill-pointer)))
+                          (or (member fp '(nil t))
+                              (and (integerp fp) (<= 0 fp shape))))))
               (not (and (member et '(character base-char)) (typep shape '(integer 0 (1073741824)))
                         (let ((fp (getf keys :fill-pointer)))
                           (or (member fp '(nil t)) (and (integerp fp) (<= 0 fp shape))))))
@@ -1566,11 +1574,7 @@
                    (equal et '(complex double-float)) (equal et '(complex single-float)))
               (let ((axes (if (and (consp dims) (eq (car dims) 'list)) (cdr dims) shape)))
                 (and (consp axes) (consp (cdr axes)) (integerp (%list-length-or-dotted axes))
-                     (or (cddr axes) (eq et 'single-float)
-                         (and integer-type
-                              (not (member et '((unsigned-byte 2) (unsigned-byte 8) (unsigned-byte 16)
-                                               (unsigned-byte 32) (signed-byte 16) (signed-byte 64))
-                                           :test #'equal))))))
+                     (or (cddr axes) width)))
               (subsetp seen '(:element-type :initial-element)))
          (return-from %specialize-array-constructor
            `(%make-typed-array ,dims ',et ,(getf keys :initial-element)
