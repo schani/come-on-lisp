@@ -910,6 +910,18 @@
         (when (and (not (ir-insn-dead-p in)) (eq (ir-insn-op in) :phi))
           (incf count))))))
 
+(defun mv-preserving-insn-p (insn)
+  (or (ir-insn-dead-p insn)
+      (mv-preserving-op-p (ir-insn-op insn))
+      (and (member (ir-insn-op insn)
+                   '(:const-nil :const-t :const-tagged :const-i64 :const-f64 :const-f32 :const-pool :const-char))
+           (let* ((d (ir-insn-dst insn))
+                  (loc (and d (ir-val-loc d))))
+             (or (null d) (null loc) (eq (car loc) :remat) (eq (car loc) :fp)
+                 (and (eq (car loc) :gp)
+                      (let ((r (cadr loc)))
+                        (and (/= r 0) (not (<= 1 r 3)) (/= r 6)))))))))
+
 (defun mv-live-at-pos-p (v0 bb start-idx visited mv-phis)
   (let ((def0 (and v0 (ir-val-def v0))))
     (when (and def0 (not (member bb visited :test #'eq)))
@@ -924,8 +936,7 @@
                             (and (eq dop :phi)
                                  mv-phis
                                  (gethash prev mv-phis))))))
-                   ((or (ir-insn-dead-p prev)
-                        (mv-preserving-op-p (ir-insn-op prev))))
+                   ((mv-preserving-insn-p prev))
                    (t (return-from mv-live-at-pos-p nil))))
         ;; Reached start of BB without clobbering MVs; trace across single-pred unconditional :br
         (let ((preds (ir-block-preds bb)))
@@ -971,8 +982,7 @@ must materialize (x0=val, x6=1) before branching."
                                                              (- (length (ir-block-insns pbb)) 2)
                                                              nv)))))))
                                    (return-from collect-from nil))
-                                  ((or (ir-insn-dead-p prev)
-                                       (mv-preserving-op-p (ir-insn-op prev))))
+                                  ((mv-preserving-insn-p prev))
                                   (t (return-from collect-from nil))))
                        (let ((preds (ir-block-preds bb)))
                          (when (and (= (length preds) 1)

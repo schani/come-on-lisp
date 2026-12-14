@@ -1,8 +1,8 @@
 # COL versus GNU CLISP
 
-COL is faster than compiled CLISP on **1,933 of 1,933 comparable rows**. GNU CLISP could not run 20 workloads as specified. The lowest ratio was **1.047×** on `strings7/capitalise-word-region`.
+COL is faster than compiled CLISP on **2,006 of 2,006 comparable rows**. GNU CLISP could not run 20 workloads as specified. The lowest ratio was **1.047×** on `strings7/capitalise-word-region`.
 
-Apple M2 Max, 96 GB, macOS 26.7.3. GNU CLISP 2.49.92 (2018-02-18), Homebrew revision 1. SBCL 2.6.9. Suites through round 7 were measured December 10, 2026 at `abcf681`; round 8 was added and measured December 12, 2026 (all 160 comparable round 8 rows beat CLISP, geomean 39.98×, 0 rows below 1.05×); round 9 was added and measured December 12, 2026 (all 135 comparable round 9 rows beat CLISP, geomean 36.87×, 0 rows below 1.05×); round 10 was added and measured December 13, 2026 (all 89 comparable round 10 rows beat CLISP, geomean 29.16×, 0 rows below 1.05×); round 11 was added and measured December 13, 2026 (all 74 comparable round 11 rows beat CLISP, geomean 41.25×, 0 rows below 1.05×). The Maxima row was measured December 9, 2026 at `0c128a8` plus the CLISP-round fixes.
+Apple M2 Max, 96 GB, macOS 26.7.3. GNU CLISP 2.49.92 (2018-02-18), Homebrew revision 1. SBCL 2.6.9. Suites through round 7 were measured December 10, 2026 at `abcf681`; round 8 was added and measured December 12, 2026 (all 160 comparable round 8 rows beat CLISP, geomean 39.98×, 0 rows below 1.05×); round 9 was added and measured December 12, 2026 (all 135 comparable round 9 rows beat CLISP, geomean 36.87×, 0 rows below 1.05×); round 10 was added and measured December 13, 2026 (all 89 comparable round 10 rows beat CLISP, geomean 29.16×, 0 rows below 1.05×); round 11 was added and measured December 13, 2026 (all 74 comparable round 11 rows beat CLISP, geomean 41.25×, 0 rows below 1.05×); round 12 was added and measured December 14, 2026 (all 73 comparable round 12 rows beat CLISP, geomean 32.25×, 0 rows below 1.05×). The Maxima row was measured December 9, 2026 at `0c128a8` plus the CLISP-round fixes.
 
 ## Suite geomeans
 
@@ -25,6 +25,7 @@ Each ratio divides the shortest compiled CLISP elapsed time by the shortest COL 
 | round9 | 135 | 135 | 36.87× |
 | round10 | 89 | 89 | 29.16× |
 | round11 | 74 | 74 | 41.25× |
+| round12 | 73 | 73 | 32.25× |
 | maxima | 2 | 2 | 7.49× |
 
 ## Rows below 1.05×
