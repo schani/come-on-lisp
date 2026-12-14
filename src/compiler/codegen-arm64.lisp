@@ -9327,17 +9327,42 @@ must materialize (x0=val, x6=1) before branching."
                (emit-add-imm buf rd ptr +tag-other+)))
            (store-gp-dst ctx dst rd))))
       (:alloc-small-string
-       (destructuring-bind (n code) aux
-         (let ((size (align16 (+ 8 (* n 4))))
+       (destructuring-bind (n code &optional base-p) aux
+         (let ((size (if base-p (align16 (+ 9 n)) (align16 (+ 8 (* n 4)))))
                (rd (dst-gp-reg dst +reg-tmp0+)))
            (emit-inline-alloc ctx size (fn-live-tagged-mask fn insn)
              (lambda (ptr)
-               (emit-mov-imm buf +reg-tmp0+ (make-hdr +wt-simple-string+ n))
+               (emit-mov-imm buf +reg-tmp0+
+                             (make-hdr (if base-p +wt-simple-base-string+ +wt-simple-string+) n))
                (emit-str-imm buf +reg-tmp0+ ptr 0)
-               (emit-mov-imm buf +reg-tmp0+ (logior code (ash code 32)))
-               (loop for off from 8 below (- size 8) by 16 do
-                 (emit-stp buf +reg-tmp0+ +reg-tmp0+ ptr off))
-               (emit-str-imm buf +reg-tmp0+ ptr (- size 8))
+               (let ((fill64 (if base-p
+                                 (* (logand code #xff) #x0101010101010101)
+                                 (logior code (ash code 32)))))
+                 (emit-mov-imm buf +reg-tmp0+ fill64)
+                 (cond
+                   ((>= size 48)
+                    ;; 8B at +8, then 32B NEON STP Q30, Q30 stores from +16 (+fp-tmp0+ = v30)
+                    (emit-str-imm buf +reg-tmp0+ ptr 8)
+                    (asm-emit32 buf (if base-p #x4e010e1e #x4e040e1e)) ; dup v30.{16b|4s}, w16
+                    (let ((off 16))
+                      (loop while (<= (+ off 32) size) do
+                        (asm-emit32 buf (logior #xad000000
+                                                (ash (ash off -4) 15)
+                                                (ash 30 10)
+                                                (ash ptr 5)
+                                                30))
+                        (incf off 32))
+                      (when (< off size)
+                        (asm-emit32 buf (logior #x3d800000
+                                                (ash (ash off -4) 10)
+                                                (ash ptr 5)
+                                                30)))))
+                   (t
+                    (loop for off from 8 below (- size 8) by 16 do
+                      (emit-stp buf +reg-tmp0+ +reg-tmp0+ ptr off))
+                    (emit-str-imm buf +reg-tmp0+ ptr (- size 8)))))
+               (when base-p
+                 (emit-strb-imm buf 31 ptr (+ 8 n)))
                (emit-add-imm buf rd ptr +tag-other+)))
            (store-gp-dst ctx dst rd))))
       (:alloc-vec
@@ -9629,6 +9654,8 @@ must materialize (x0=val, x6=1) before branching."
                  (= aux col-abi::+rt-ascii-character-name+)
                  (= aux col-abi::+rt-parse-integer-window+)
                  (= aux col-abi::+rt-wide-case-prefix+)
+                 (= aux 453)
+                 (= aux 455)
                  (= aux col-abi::+rt-find-stream-byte+)
                  (= aux col-abi::+rt-copy-stream-bytes+)
                  (= aux col-abi::+rt-read-stream-small-integer+)

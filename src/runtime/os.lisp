@@ -1527,14 +1527,58 @@
     (if (= (got-call "_memcmp" p q n) 0) (u64 th +th-t+) (u64 th +th-nil+))))
 
 (defun emit-case-prefix (buf mixed)
-  (let ((batch (asm-make-label buf)) (scalar (asm-make-label buf))
+  (let ((batch16 (asm-make-label buf)) (batch4 (asm-make-label buf))
+        (batch (asm-make-label buf)) (scalar (asm-make-label buf))
         (loop (asm-make-label buf)) (next (asm-make-label buf)) (done (asm-make-label buf)))
     (emit-sub-imm buf 1 1 (- +tag-other+ 8))
     (emit-add-shifted buf 1 1 2 (if mixed 2 0) 1)
     (emit-sub-imm buf 3 3 (- +tag-other+ 8))
     (emit-add-shifted buf 3 3 4 0 1)
     (emit-movz buf 0 0 0)
-    (emit-cmp-imm buf 5 8) ; four UTF-32 code points
+    (when mixed
+      ;; 16-char ASCII NEON fast path for base-string vs wide-string
+      (emit-cmp-imm buf 5 32)
+      (emit-b-cond buf +cc-lo+ batch4)
+      (emit-sub-imm buf 9 5 30)
+      (asm-emit32 buf #x4f01e410) ; movi v16.16b, #32
+      (asm-emit32 buf #x4f03e431) ; movi v17.16b, #97
+      (asm-emit32 buf #x4f00e732) ; movi v18.16b, #25
+      (asm-bind-label buf batch16)
+      (asm-emit32 buf #x3dc00020) ; ldr q0, [x1]
+      (asm-emit32 buf #xad400861) ; ldp q1, q2, [x3]
+      (asm-emit32 buf #xad411063) ; ldp q3, q4, [x3, #32]
+      (asm-emit32 buf #x4ea21c27) ; orr v7.16b, v1.16b, v2.16b
+      (asm-emit32 buf #x4ea31ce7) ; orr v7.16b, v7.16b, v3.16b
+      (asm-emit32 buf #x4ea41ce7) ; orr v7.16b, v7.16b, v4.16b
+      (asm-emit32 buf #x6f3904e7) ; ushr v7.4s, v7.4s, #7
+      (asm-emit32 buf #x6eb0a8e7) ; umaxv s7, v7.4s
+      (asm-emit32 buf #x1e2600e7) ; fmov w7, s7
+      (emit-cbnz buf 7 batch4)
+      (asm-emit32 buf #x0e612821) ; xtn v1.4h, v1.4s
+      (asm-emit32 buf #x4e612841) ; xtn2 v1.8h, v2.4s
+      (asm-emit32 buf #x0e612863) ; xtn v3.4h, v3.4s
+      (asm-emit32 buf #x4e612883) ; xtn2 v3.8h, v4.4s
+      (asm-emit32 buf #x0e212821) ; xtn v1.8b, v1.8h
+      (asm-emit32 buf #x4e212861) ; xtn2 v1.16b, v3.8h
+      (asm-emit32 buf #x6e218c02) ; cmeq v2.16b, v0.16b, v1.16b
+      (asm-emit32 buf #x6e211c03) ; eor v3.16b, v0.16b, v1.16b
+      (asm-emit32 buf #x6e308c63) ; cmeq v3.16b, v3.16b, v16.16b
+      (asm-emit32 buf #x4eb01c04) ; orr v4.16b, v0.16b, v16.16b
+      (asm-emit32 buf #x6e318485) ; sub v5.16b, v4.16b, v17.16b
+      (asm-emit32 buf #x6e253e45) ; cmhs v5.16b, v18.16b, v5.16b
+      (asm-emit32 buf #x4e251c63) ; and v3.16b, v3.16b, v5.16b
+      (asm-emit32 buf #x4ea31c42) ; orr v2.16b, v2.16b, v3.16b
+      (asm-emit32 buf #x6e31a842) ; uminv b2, v2.16b
+      (asm-emit32 buf #x0e013c46) ; umov w6, v2.b[0]
+      (emit-cbz buf 6 batch4)
+      (emit-add-imm buf 1 1 16)
+      (emit-add-imm buf 3 3 64)
+      (emit-add-imm buf 0 0 32)
+      (emit-cmp-reg buf 0 9)
+      (emit-b-cond buf +cc-lo+ batch16))
+    (asm-bind-label buf batch4)
+    (emit-sub-reg buf 8 5 0)
+    (emit-cmp-imm buf 8 8) ; four UTF-32 code points
     (emit-b-cond buf +cc-lo+ scalar)
     ;; Equal lanes need no folding. Bit 5 toggles case for A..Z, À..Ö and Ø..Þ.
     (emit-sub-imm buf 8 5 6)
@@ -1603,6 +1647,101 @@
 (defsysasm rt-mixed-case-prefix (buf ctx)
   (declare (ignore ctx))
   (emit-case-prefix buf t))
+
+(defsysasm rt-base-case-prefix (buf ctx)
+  (declare (ignore ctx))
+  (let ((batch32 (asm-make-label buf)) (batch16-chk (asm-make-label buf))
+        (scalar (asm-make-label buf)) (loop (asm-make-label buf))
+        (next (asm-make-label buf)) (done (asm-make-label buf)))
+    (emit-sub-imm buf 1 1 (- +tag-other+ 8))
+    (emit-add-shifted buf 1 1 2 2 1) ; + (start1 >> 1)
+    (emit-sub-imm buf 3 3 (- +tag-other+ 8))
+    (emit-add-shifted buf 3 3 4 2 1) ; + (start2 >> 1)
+    (emit-movz buf 0 0 0)
+    (emit-cmp-imm buf 5 32)
+    (emit-b-cond buf +cc-lo+ scalar)
+    (asm-emit32 buf #x4f01e410) ; movi v16.16b, #32
+    (asm-emit32 buf #x4f03e431) ; movi v17.16b, #97
+    (asm-emit32 buf #x4f00e732) ; movi v18.16b, #25
+    (emit-cmp-imm buf 5 64)
+    (emit-b-cond buf +cc-lo+ batch16-chk)
+    (emit-sub-imm buf 9 5 62)
+    (asm-bind-label buf batch32)
+    ;; Chunk 0 (bytes 0..15)
+    (asm-emit32 buf #x3dc00020) ; ldr q0, [x1]
+    (asm-emit32 buf #x3dc00061) ; ldr q1, [x3]
+    (asm-emit32 buf #x6e218c02) ; cmeq v2.16b, v0.16b, v1.16b
+    (asm-emit32 buf #x6e211c03) ; eor v3.16b, v0.16b, v1.16b
+    (asm-emit32 buf #x6e308c63) ; cmeq v3.16b, v3.16b, v16.16b
+    (asm-emit32 buf #x4eb01c04) ; orr v4.16b, v0.16b, v16.16b
+    (asm-emit32 buf #x6e318485) ; sub v5.16b, v4.16b, v17.16b
+    (asm-emit32 buf #x6e253e45) ; cmhs v5.16b, v18.16b, v5.16b
+    (asm-emit32 buf #x4e251c63) ; and v3.16b, v3.16b, v5.16b
+    (asm-emit32 buf #x4ea31c42) ; orr v2.16b, v2.16b, v3.16b
+    ;; Chunk 1 (bytes 16..31)
+    (asm-emit32 buf #x3dc00424) ; ldr q4, [x1, #16]
+    (asm-emit32 buf #x3dc00465) ; ldr q5, [x3, #16]
+    (asm-emit32 buf #x6e258c86) ; cmeq v6.16b, v4.16b, v5.16b
+    (asm-emit32 buf #x6e251c83) ; eor v3.16b, v4.16b, v5.16b
+    (asm-emit32 buf #x6e308c63) ; cmeq v3.16b, v3.16b, v16.16b
+    (asm-emit32 buf #x4eb01c84) ; orr v4.16b, v4.16b, v16.16b
+    (asm-emit32 buf #x6e318485) ; sub v5.16b, v4.16b, v17.16b
+    (asm-emit32 buf #x6e253e45) ; cmhs v5.16b, v18.16b, v5.16b
+    (asm-emit32 buf #x4e251c63) ; and v3.16b, v3.16b, v5.16b
+    (asm-emit32 buf #x4ea31cc6) ; orr v6.16b, v6.16b, v3.16b
+    ;; Combine both 16-byte chunks
+    (asm-emit32 buf #x4e261c42) ; and v2.16b, v2.16b, v6.16b
+    (asm-emit32 buf #x6e31a842) ; uminv b2, v2.16b
+    (asm-emit32 buf #x0e013c46) ; umov w6, v2.b[0]
+    (emit-cbz buf 6 batch16-chk)
+    (emit-add-imm buf 1 1 32)
+    (emit-add-imm buf 3 3 32)
+    (emit-add-imm buf 0 0 64)
+    (emit-cmp-reg buf 0 9)
+    (emit-b-cond buf +cc-lo+ batch32)
+    (asm-bind-label buf batch16-chk)
+    (emit-sub-reg buf 8 5 0)
+    (emit-cmp-imm buf 8 32)
+    (emit-b-cond buf +cc-lo+ scalar)
+    (asm-emit32 buf #x3dc00020) ; ldr q0, [x1]
+    (asm-emit32 buf #x3dc00061) ; ldr q1, [x3]
+    (asm-emit32 buf #x6e218c02) ; cmeq v2.16b, v0.16b, v1.16b
+    (asm-emit32 buf #x6e211c03) ; eor v3.16b, v0.16b, v1.16b
+    (asm-emit32 buf #x6e308c63) ; cmeq v3.16b, v3.16b, v16.16b
+    (asm-emit32 buf #x4eb01c04) ; orr v4.16b, v0.16b, v16.16b
+    (asm-emit32 buf #x6e318485) ; sub v5.16b, v4.16b, v17.16b
+    (asm-emit32 buf #x6e253e45) ; cmhs v5.16b, v18.16b, v5.16b
+    (asm-emit32 buf #x4e251c63) ; and v3.16b, v3.16b, v5.16b
+    (asm-emit32 buf #x4ea31c42) ; orr v2.16b, v2.16b, v3.16b
+    (asm-emit32 buf #x6e31a842) ; uminv b2, v2.16b
+    (asm-emit32 buf #x0e013c46) ; umov w6, v2.b[0]
+    (emit-cbz buf 6 scalar)
+    (emit-add-imm buf 1 1 16)
+    (emit-add-imm buf 3 3 16)
+    (emit-add-imm buf 0 0 32)
+    (emit-b buf batch16-chk)
+    (asm-bind-label buf scalar)
+    (emit-cmp-reg buf 0 5)
+    (emit-b-cond buf +cc-hs+ done)
+    (asm-bind-label buf loop)
+    (emit-ldurb buf 6 1 0)
+    (emit-ldurb buf 7 3 0)
+    (emit-eor-reg buf 7 6 7)
+    (emit-cbz buf 7 next)
+    (emit-cmp-imm buf 7 32)
+    (emit-b-cond buf +cc-ne+ done)
+    (emit-orr-imm buf 6 6 32)
+    (emit-sub-imm buf 6 6 97)
+    (emit-cmp-imm buf 6 25)
+    (emit-b-cond buf +cc-hi+ done)
+    (asm-bind-label buf next)
+    (emit-add-imm buf 1 1 1)
+    (emit-add-imm buf 3 3 1)
+    (emit-add-imm buf 0 0 2)
+    (emit-cmp-reg buf 0 5)
+    (emit-b-cond buf +cc-lo+ loop)
+    (asm-bind-label buf done)
+    (emit-ret buf)))
 
 (defsysfun rt-ascii-character-name (th string start end trie)
   (let ((p (+ (logand string +untag-mask+) 8 (lsr start 1)))
@@ -3162,6 +3301,7 @@
     (set-u64 rt (* 8 452) (func-addr rt-search-octets))
     (set-u64 rt (* 8 453) (func-addr rt-mixed-case-prefix))
     (set-u64 rt (* 8 454) (func-addr rt-hash-wide-words))
+    (set-u64 rt (* 8 455) (func-addr rt-base-case-prefix))
     (set-u64 rt (* 8 374) (func-addr rt-displaced-vector))
     (set-u64 rt (* 8 154) (func-addr rt-reverse-words))
     (set-u64 rt (* 8 275) (func-addr rt-scan-ascii-line))

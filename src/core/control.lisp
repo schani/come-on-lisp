@@ -1724,7 +1724,7 @@
                        (values nil nil)))
                  (values nil nil))))))))
 
-(defun %expand-typecase-fast (keyform clauses error-p &optional env custom-default-fn)
+(defun %expand-typecase-fast (keyform clauses error-p &optional env custom-default-fn retry-lbl)
   (unless (and (fboundp '%element-type-to-wt) (fboundp '%narrow-array-width)
                (>= (length clauses) 3))
     (return-from %expand-typecase-fast nil))
@@ -1889,13 +1889,18 @@
             (push (cdr cl) shared-tail)
             (push `(return-from ,blk ,(cdr (assoc (car cl) clause-bodies))) shared-tail))
           (push def-lbl shared-tail)
-          (push `(return-from ,blk ,default-form) shared-tail)
-          `(block ,blk
-             (let ((,kv ,keyform))
-               (tagbody
-                 (cond ,@(nreverse outer-arms))
-                 ,@(nreverse wt-tail)
-                 ,@(nreverse shared-tail)))))))))
+          (push (if retry-lbl default-form `(return-from ,blk ,default-form)) shared-tail)
+          (let ((inner `(let ((,kv ,keyform))
+                          (tagbody
+                            (cond ,@(nreverse outer-arms))
+                            ,@(nreverse wt-tail)
+                            ,@(nreverse shared-tail)))))
+            (if retry-lbl
+                `(block ,blk
+                   (tagbody
+                    ,retry-lbl
+                      ,inner))
+                `(block ,blk ,inner))))))))
 
 (defmacro typecase (keyform &rest clauses &environment env)
   (or (and (fboundp '%expand-typecase-fast) (%expand-typecase-fast keyform clauses nil env))
@@ -1933,12 +1938,9 @@
                      (lambda (kv exp-type)
                        `(let ((,nv (%ccase-type-error ,kv ',exp-type)))
                           (setf ,keyplace ,nv)
-                          (go ,lp)))))))
-    (if fast
-        `(block ,blk
-           (tagbody
-            ,lp
-              (return-from ,blk ,fast)))
+                          (go ,lp)))
+                     lp))))
+    (or fast
         (let ((kv (gensym "CTKEY-"))
               (types (mapcar #'car clauses)))
           `(block ,blk

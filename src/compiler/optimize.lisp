@@ -4401,6 +4401,8 @@
                     (:checked-char-set
                      (destructuring-bind (val str idx) args
                        (let* ((def (ir-val-def (ir-copy-source str)))
+                              (base-p (and def (eq (ir-insn-op def) :alloc-small-string)
+                                           (third (ir-insn-aux def))))
                               (size (and def
                                          (case (ir-insn-op def)
                                            (:alloc-small-string (first (ir-insn-aux def)))
@@ -4409,13 +4411,21 @@
                                                        (= (length (ir-insn-args def)) 2))
                                               (let ((dim (second (ir-insn-args def))))
                                                 (and (ir-val-const-p dim) (ir-val-const-val dim)))))))))
-                         (if (and (typep size '(integer 0 (#x40000000))) (eq (ir-val-type val) :character))
-                             (let ((code (ir-new-val fn :type :fixnum))
-                                   (off (checked-index idx (word-constant size) size)))
-                               (push-i :unbox-char code (list val) nil)
-                               (push-i :aset-u32-raw nil (list str off (ensure-i64 code)) nil)
-                               (push-i :copy dst (list val) nil))
-                             (vector-push-extend insn new)))))
+                         (cond
+                           ((and (not base-p) (typep size '(integer 0 (#x40000000))) (eq (ir-val-type val) :character))
+                            (let ((code (ir-new-val fn :type :fixnum))
+                                  (off (checked-index idx (word-constant size) size)))
+                              (push-i :unbox-char code (list val) nil)
+                              (push-i :aset-u32-raw nil (list str off (ensure-i64 code)) nil)
+                              (push-i :copy dst (list val) nil)))
+                           ((and base-p (typep size '(integer 0 (#x40000000))) (eq (ir-val-type val) :character)
+                                 (<= (character-code-limit val) 255))
+                            (let ((code (ir-new-val fn :type :fixnum))
+                                  (off (checked-index idx (word-constant size) size)))
+                              (push-i :unbox-char code (list val) nil)
+                              (push-i :aset-u8-raw nil (list str off (ensure-i64 code)) nil)
+                              (push-i :copy dst (list val) nil)))
+                           (t (vector-push-extend insn new))))))
                     (:checked-char
                      (let* ((str (first args)) (idx (second args)) (def (ir-val-def str))
                             (literal (and def (eq (ir-insn-op def) :const-pool)
