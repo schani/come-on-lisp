@@ -435,10 +435,28 @@
                            (member op '(defun defmacro defmethod defgeneric defstruct defclass
                                         define-compiler-macro define-setf-expander defsetf
                                         deftype define-condition define-method-combination
-                                        lambda function macrolet symbol-macrolet eval-when
+                                        macrolet symbol-macrolet eval-when
                                         load-time-value in-package defpackage)
                                    :test #'eq))
                        nil)
+                      ((eq op 'function)
+                       (and (consp (cdr x)) (null (cddr x))
+                            (let ((spec (cadr x)))
+                              (or (cl-user::%valid-function-name-p spec)
+                                  (and (consp spec) (eq (car spec) 'lambda)
+                                       (consp (cdr spec)) (listp (cadr spec))
+                                       (walk-ll-inits (cadr spec))
+                                       (walk-list (cddr spec)))))))
+                      ((eq op 'lambda)
+                       (and (consp (cdr x)) (listp (cadr x))
+                            (walk-ll-inits (cadr x))
+                            (walk-list (cddr x))))
+                      ((eq op 'loop)
+                       (multiple-value-bind (limit-kind var start-expr limit-expr step-expr action body-expr)
+                           (cl-user::%feval-parse-simple-loop (cdr x))
+                         (declare (ignore var action))
+                         (and limit-kind
+                              (walk start-expr) (walk limit-expr) (walk step-expr) (walk body-expr))))
                       ((or (eq op 'typecase) (eq op 'etypecase))
                        (and (consp (cdr x))
                             (walk (cadr x))
@@ -522,7 +540,7 @@
 
          ((block catch tagbody labels flet multiple-value-bind multiple-value-call
            multiple-value-prog1 unwind-protect dotimes dolist values setq setf
-           typecase etypecase destructuring-bind prog1 prog2 the locally progv)
+           typecase etypecase destructuring-bind prog1 prog2 the locally progv loop)
           (if (and (null *macrolet-definition-env*)
                    (eq *macroexpand-hook* #'funcall)
                    (jit-feval-eligible-p form))
