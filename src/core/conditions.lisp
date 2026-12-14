@@ -647,54 +647,76 @@
     (when r (funcall (%inst-ref r 1) value))))
 
 ;; ASSERT & CHECK-TYPE
+(defun %assert-retry-simple (test-form)
+  (restart-case
+      (error "The assertion ~S failed." test-form)
+    (continue ()
+      :report "Retry the assertion.")))
+
+(defun %assert-retry-datum (datum &rest args)
+  (restart-case
+      (apply #'error datum args)
+    (continue ()
+      :report "Retry the assertion.")))
+
+(defun %check-type-error (val typespec)
+  (restart-case
+      (error 'type-error :datum val :expected-type typespec)
+    (store-value (new-value)
+      :report "Store a new value."
+      :interactive (lambda () (list (eval (read *query-io*))))
+      new-value)))
+
 (defmacro assert (test-form &optional places datum &rest args &environment env)
-  (let ((done (gensym "ASSERT-DONE-"))
-        (again (gensym "ASSERT-"))
+  (let ((again (gensym "ASSERT-"))
         (value (gensym "VALUE-"))
         (place (gensym "PLACE-")))
-    `(block ,done
-       (tagbody
-        ,again
-          (when ,test-form (return-from ,done nil))
-          (restart-case
+    (if (null places)
+        `(unless ,test-form
+           (tagbody
+            ,again
               ,(if datum
-                   `(error ,datum ,@args)
-                   `(error "The assertion ~S failed." ',test-form))
-            (continue ()
-              :report "Retry the assertion.")
-            ,@(when places
-                `((store-value (,value &optional (,place ',(car places)))
-                    :report "Store a new value and retry the assertion."
-                    (cond
-                      ,@(mapcar (lambda (p)
-                                  (multiple-value-bind (vars vals stores writer reader)
-                                      (%col-get-setf-expansion p env)
-                                    (declare (ignore reader))
-                                    `((equal ,place ',p)
-                                      (let* ,(mapcar #'list vars vals)
-                                        (multiple-value-bind ,stores ,value ,writer)))))
-                                places)
-                      (t (%type-error ,place '(member ,@places))))))))
-          (go ,again)))))
+                   `(%assert-retry-datum ,datum ,@args)
+                   `(%assert-retry-simple ',test-form))
+              (unless ,test-form (go ,again))))
+        `(unless ,test-form
+           (tagbody
+            ,again
+              (restart-case
+                  ,(if datum
+                       `(error ,datum ,@args)
+                       `(error "The assertion ~S failed." ',test-form))
+                (continue ()
+                  :report "Retry the assertion.")
+                (store-value (,value &optional (,place ',(car places)))
+                  :report "Store a new value and retry the assertion."
+                  (cond
+                    ,@(mapcar (lambda (p)
+                                (multiple-value-bind (vars vals stores writer reader)
+                                    (%col-get-setf-expansion p env)
+                                  (declare (ignore reader))
+                                  `((equal ,place ',p)
+                                    (let* ,(mapcar #'list vars vals)
+                                      (multiple-value-bind ,stores ,value ,writer)))))
+                              places)
+                    (t (%type-error ,place '(member ,@places))))))
+              (unless ,test-form (go ,again)))))))
 
 (defmacro check-type (place typespec &optional string &environment env)
   (declare (ignore string))
   (multiple-value-bind (vars vals stores writer reader)
       (%col-get-setf-expansion place env)
-    (let ((done (gensym "CHECK-DONE-"))
-          (val (gensym "CTV-"))
-          (new (gensym "NEW-"))
+    (let ((val (gensym "CTV-"))
           (again (gensym "CHECK-")))
-      `(let* ,(mapcar #'list vars vals)
-         (block ,done
-           (tagbody
-            ,again
-              (let ((,val ,reader))
-                (when (typep ,val ',typespec) (return-from ,done nil))
-                (restart-case
-                    (error 'type-error :datum ,val :expected-type ',typespec)
-                  (store-value (,new)
-                    :report "Store a new value."
-                    :interactive (lambda () (list (eval (read *query-io*))))
-                    (multiple-value-bind ,stores ,new ,writer))))
-              (go ,again)))))))
+      (let ((body
+              `(let ((,val ,reader))
+                 (unless (typep ,val ',typespec)
+                   (tagbody
+                    ,again
+                      (multiple-value-bind ,stores (%check-type-error ,val ',typespec)
+                        ,writer)
+                      (setq ,val ,reader)
+                      (unless (typep ,val ',typespec) (go ,again)))))))
+        (if vars
+            `(let* ,(mapcar #'list vars vals) ,body)
+            body)))))
