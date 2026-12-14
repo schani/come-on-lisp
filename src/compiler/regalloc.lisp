@@ -52,9 +52,9 @@
       :cmp-generic :br-cmp-generic
       :ash-imm-generic :ash-generic :checked-vector-ref :check-list
       :logand-generic :logior-generic :logxor-generic
-      :aref-generic :aref2-generic :aset-generic :aset2-generic :checked-char :checked-unbox-char :checked-svset :length-generic
+      :aref-generic :aref2-generic :aset-generic :aset2-generic :checked-char :checked-unbox-char :checked-box-char :checked-svset :length-generic
       :vector-push-extend :vector-push :vector-pop :checked-sym-val :check-array-axis :generic-minmax :mod-generic :abs-generic
-      :div-generic :sqrt-generic :alloc-list-vector :check-slot-type :check-structure :structure-match-cell :select-struct-i64 :require-structure-match :checked-char-set :checked-i64-set :f64-round-integer :f32-round-integer :f32->f64-checked :s64-neg-checked :f64-floor-div-int :integer-bit-test :require-fixnum-interval :require-specialized-vector :checked-bit-word :checked-char-code :fx-sdiv-checked :u64-udiv-checked :s64-sdiv-checked :u64-urem-checked :s64-srem-checked :s64-smod-checked :boole-generic :aref-arr1-f64-raw :aref-arr1-f32-raw :aref-arr1-resolved :aref-arr1-int-raw :aref-arr1-int-resolved :aset-arr1-raw :aset-arr1-resolved)
+      :div-generic :sqrt-generic :alloc-list-vector :check-slot-type :check-structure :structure-match-cell :select-struct-i64 :require-structure-match :checked-char-set :checked-i64-set :f64-round-integer :f32-round-integer :f32->f64-checked :f64->f32-checked :float-sf-generic :logtest-generic :s64-neg-checked :f64-floor-div-int :integer-bit-test :require-fixnum-interval :require-specialized-vector :checked-bit-word :checked-char-code :fx-sdiv-checked :u64-udiv-checked :s64-sdiv-checked :u64-urem-checked :s64-srem-checked :s64-smod-checked :boole-generic :aref-arr1-f64-raw :aref-arr1-f32-raw :aref-arr1-resolved :aref-arr1-int-raw :aref-arr1-int-resolved :aref-arr1-c128-part :aref-arr1-c128-part-resolved :aref-arr1-c64-raw :aref-arr1-c64-resolved :aset-arr1-raw :aset-arr1-resolved)
      t)
     (otherwise nil)))
 

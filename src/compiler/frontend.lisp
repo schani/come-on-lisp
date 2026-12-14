@@ -408,6 +408,7 @@
   param-types   ; list of declared param types (for :contified)
   cont-join-bb  ; optional join ir-block for non-tail :contified labels
   cont-res-vid  ; optional result local var-id for non-tail :contified labels
+  cont-clone-info ; optional (fdefs inner-env body-env) for per-site :contified-clone labels
   inline-info)  ; optional (ll decls body def-env) for small non-recursive flet inlining
 
 (defstruct block-binding
@@ -996,6 +997,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                  (setf cur next)))))
 
 (defvar *compiler-macro-depth* 0)
+(defvar *active-compiler-macros* nil)
 (defvar *compiler-macro-cache* nil)
 
 (defun env-notinline-p (env fn-name)
@@ -1060,6 +1062,13 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                         (null (cddr (second target))))
                    (second target) (car form))))
       (when (and env
+                 (eq op 'cl:float) (= (length form) 3)
+                 (typep (third form) 'single-float))
+        (return-from try-compiler-macroexpand (values form nil)))
+      (when (and env
+                 (eq op 'cl:logtest) (= (length form) 3))
+        (return-from try-compiler-macroexpand (values form nil)))
+      (when (and env
                  (member op '(cl:floor cl:ceiling cl:round cl:truncate
                               cl:ffloor cl:fceiling cl:fround cl:ftruncate))
                  (consp (cdr form)) (null (cddr form)))
@@ -1089,6 +1098,45 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                          (if (and binding (eq decl :top))
                              (var-binding-type binding)
                              decl)))))))
+          ;; Skip the single-float fast-path compiler macro for (+ a b c ...) when
+          ;; any operand is statically declared non-single-float, avoiding dead
+          ;; %sfloatp branches whose join phi widens integer sums and blocks
+          ;; ir-lower-masked-arithmetic.
+          (when (and (eq op 'cl:+) (<= 3 (length (cdr form)) 8)
+                     (every #'symbolp (cdr form))
+                     (some (lambda (a)
+                             (let ((ty (lexical-var-type a)))
+                               (and ty (not (member ty '(:top :number :real :float :single-float))))))
+                           (cdr form)))
+            (return-from try-compiler-macroexpand (values form nil)))
+          ;; Skip %logcount-compiler-macro when the argument is a word-sized ldb/mask-field/logand
+          ;; so optimize.lisp compiles directly to unboxed ARM64 UBFX/AND + FMOV + CNT + ADDV.
+          (when (and (eq op 'cl:logcount) (consp (cdr form)) (null (cddr form)) (consp (second form)))
+            (labels ((word-int-form-p (x)
+                       (cond
+                         ((integerp x) (<= (- (ash 1 63)) x (1- (ash 1 64))))
+                         ((symbolp x) (member (lexical-var-type x) '(:fixnum :s64 :u64)))
+                         ((and (consp x) (eq (car x) 'cl:the) (consp (cdr x)))
+                          (member (parse-cl-type (second x)) '(:fixnum :s64 :u64)))
+                         ((and (consp x) (eq (car x) 'cl:aref) (consp (cdr x)) (symbolp (second x)))
+                          (member (lexical-var-type (second x))
+                                  '(:vec-u64 :vec-i64 :vec-u32 :vec-i32 :vec-u16 :vec-i16
+                                    :vec-u8 :vec-i8 :vec-u2 :simple-bit-vec
+                                    :arr1-u64 :arr1-i64 :arr1-u32 :arr1-i32 :arr1-u16 :arr1-i16
+                                    :arr1-u8 :arr1-i8 :arr1-u2)))
+                         (t nil))))
+              (let ((arg (second form)))
+                (when (or (and (member (car arg) '(cl:ldb cl:mask-field)) (= (length arg) 3)
+                               (consp (second arg)) (eq (car (second arg)) 'cl:byte) (= (length (second arg)) 3)
+                               (integerp (second (second arg))) (integerp (third (second arg)))
+                               (<= 0 (second (second arg)) 64)
+                               (<= 0 (third (second arg)) 64)
+                               (<= (+ (second (second arg)) (third (second arg))) 64)
+                               (word-int-form-p (third arg)))
+                          (and (eq (car arg) 'cl:logand) (= (length arg) 3)
+                               (word-int-form-p (second arg))
+                               (word-int-form-p (third arg))))
+                  (return-from try-compiler-macroexpand (values form nil))))))
           ;; Fixed-dimension array metadata specialization (array-total-size,
           ;; array-in-bounds-p, array-row-major-index) for statically shaped arrays.
           (when (and (member op '(cl:array-total-size cl:array-in-bounds-p cl:array-row-major-index))
@@ -1267,11 +1315,13 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
 
 (defun labels-exits-single-valued-p (form fnames env)
   "Check that every non-recursive exit path of FORM is single-valued."
-  (let ((exp (col-macroexpand form env)))
+  (let ((exp (if (and (consp form) (eq (car form) 'cl:multiple-value-bind))
+                 form
+                 (col-macroexpand form env))))
     (cond
       ((atom exp) t)
       ((member (car exp) fnames :test #'eq) t)
-      ((member (car exp) '(cl:quote cl:return-from cl:go cl:throw cl:setq)) t)
+      ((member (car exp) '(cl:quote cl:return-from cl:go cl:throw cl:setq cl:tagbody)) t)
       ((eq (car exp) 'cl:if)
        (and (labels-exits-single-valued-p (third exp) fnames env)
             (labels-exits-single-valued-p (fourth exp) fnames env)))
@@ -1279,6 +1329,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
        (labels-exits-single-valued-p (car (last (cdr exp))) fnames env))
       ((member (car exp) '(cl:let cl:let*))
        (multiple-value-bind (d doc lb) (split-declarations-and-body (cddr exp))
+         (declare (ignore d doc))
+         (labels-exits-single-valued-p (car (last lb)) fnames env)))
+      ((eq (car exp) 'cl:multiple-value-bind)
+       (multiple-value-bind (d doc lb) (split-declarations-and-body (cdddr exp))
          (declare (ignore d doc))
          (labels-exits-single-valued-p (car (last lb)) fnames env)))
       ((eq (car exp) 'cl:locally)
@@ -1629,7 +1683,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                           (t
                            (multiple-value-bind (cm-exp cm-p) (try-compiler-macroexpand exp wenv)
                              (if cm-p
-                                 (let ((*compiler-macro-depth* (+ (the fixnum *compiler-macro-depth*) 1)))
+                                 (let ((*compiler-macro-depth* (+ (the fixnum *compiler-macro-depth*) 1))
+                                       (*active-compiler-macros* (cons (car exp) *active-compiler-macros*)))
                                    (walk cm-exp bound depth udepth active-blocks active-nlx wenv))
                                  (dolist (a (cdr exp)) (walk a bound depth udepth active-blocks active-nlx wenv))))))))))))
              (walk-lambda (ll body outer-bound depth active-blocks wenv &optional body-block)
@@ -3162,8 +3217,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
          (multiple-value-bind (vs bb) (compile-args-list args env)
            (let ((pkg (emit-const-literal fn bb 'cl-user::*keyword-package*)))
              (values t (ir-emit fn bb :keywordp :args (list (first vs) pkg) :type :symbol) bb)))))
-      (:char-code
-       (when (and (= n 1) (eq op-sym 'cl:char-code)
+      ((:char-code :char-int)
+       (when (and (= n 1) (member op-sym '(cl:char-code cl:char-int))
                   (not (eq (ir-func-name fn) op-sym)))
          (multiple-value-bind (vs bb) (compile-args-list args env)
            (values t (emit-character-code fn bb env (first vs)) bb))))
@@ -3172,9 +3227,12 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
          (multiple-value-bind (vs bb) (compile-args-list args env)
            (values t (ir-emit fn bb :box-char :args vs :rep :tagged :type :character) bb))))
       (:code-char
-       (when (and (= n 1) (= (comp-env-safety env) 0))
+       (when (and (= n 1) (eq op-sym 'cl:code-char)
+                  (not (eq (ir-func-name fn) op-sym)))
          (multiple-value-bind (vs bb) (compile-args-list args env)
-           (values t (ir-emit fn bb :box-char :args vs :rep :tagged :type :character) bb))))
+           (if (= (comp-env-safety env) 0)
+               (values t (ir-emit fn bb :box-char :args vs :rep :tagged :type :character) bb)
+               (values t (ir-emit fn bb :checked-box-char :args vs :rep :tagged :type :top) bb)))))
       (:values
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (if tail-p
@@ -4270,16 +4328,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                        (if (and def (eq (ir-insn-op def) :sym-fn) (ir-insn-aux def))
                            (list 'function (ir-insn-aux def))
                            callee) env)))
-           (when (and name (not (eq name 'cl:funcall)) (not (eq name (ir-func-name fn))))
-             (if (not (compiler-macro-function name))
-                 (multiple-value-bind (v bb) (compile-form (cons name (cdr args)) env tail-p)
-                   (return-from try-compile-builtin (values t v bb)))
-                 (let ((nkw (sym-kw name)))
-                   (when nkw
-                     (multiple-value-bind (handled v bb)
-                         (try-compile-builtin name nkw (cdr args) env tail-p)
-                       (when handled
-                         (return-from try-compile-builtin (values t v bb)))))))))
+           (when (and name (not (eq name 'cl:funcall)) (not (eq name (ir-func-name fn)))
+                      (not (member name *active-compiler-macros* :test #'equal)))
+             (multiple-value-bind (v bb) (compile-form (cons name (cdr args)) env tail-p)
+               (return-from try-compile-builtin (values t v bb)))))
          (when (and (consp (first args)) (eq (caar args) 'cl:funcall))
            (let ((expanded (inline-curried-call args env)))
              (when expanded
@@ -5647,9 +5699,23 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                          (walk-progn (cdr args) in-tail))
                         (:return-from
                          (when (cdr args) (walk (second args) nil)))
+                        (:multiple-value-bind
+                         (dolist (v (first args))
+                           (when (and (symbolp v) (env-special-p env v))
+                             (return-from tail-contifiable-labels-p nil)))
+                         (walk (second args) nil)
+                         (multiple-value-bind (d doc lb) (split-declarations-and-body (cddr args))
+                           (declare (ignore doc))
+                           (when (decls-have-special-p d)
+                             (return-from tail-contifiable-labels-p nil))
+                           (walk-progn lb in-tail)))
+                        (:tagbody
+                         (dolist (item args)
+                           (when (consp item) (walk item nil))))
+                        (:go nil)
                         ((:flet :labels :macrolet :symbol-macrolet :unwind-protect :catch
-                          :throw :progv :tagbody :go :function :lambda :load-time-value
-                          :multiple-value-bind :multiple-value-prog1 :multiple-value-call)
+                          :throw :progv :function :lambda :load-time-value
+                          :multiple-value-prog1 :multiple-value-call)
                          (return-from tail-contifiable-labels-p nil))
                         (otherwise
                          (let ((ae (assoc op arity-map :test #'eq)))
@@ -5666,7 +5732,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                  (incf body-tail-calls))
                                 (allow-nontail-body
                                  (incf body-nontail-calls)
-                                 (when (> body-nontail-calls 1)
+                                 (when (> (+ body-nontail-calls body-tail-calls) 4)
                                    (return-from tail-contifiable-labels-p nil)))
                                 (t (return-from tail-contifiable-labels-p nil)))
                               (dolist (a args) (walk a nil)))
@@ -5679,8 +5745,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
           (declare (ignore d doc))
           (walk-progn lb t)))
       (cond
-        ((and (> body-nontail-calls 0) (= body-tail-calls 0))
+        ((and (= body-nontail-calls 1) (= body-tail-calls 0))
          :single-nontail)
+        ((and (> body-nontail-calls 0) (<= (+ body-nontail-calls body-tail-calls) 4))
+         :multi-nontail)
         ((and (= body-nontail-calls 0) (> (+ body-tail-calls fdef-calls) 0))
          :tail)
         (t nil)))))
@@ -6157,20 +6225,39 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                          (body-env (apply-declarations inner-env decls))
                          (lifted-caps (unless (comp-env-specials body-env)
                                         (analyze-local-fdefs fdefs is-labels body env)))
-                         (cont-mode (when (and is-labels lifted-caps
-                                               (or (and tail-p
-                                                        (= (comp-env-bind-depth body-env) 0)
-                                                        (= (comp-env-unwind-depth body-env) 0)
-                                                        (= (comp-env-uwp-depth body-env) 0))
-                                                   (not tail-p)))
-                                      (tail-contifiable-labels-p fdefs body inner-env (not tail-p)))))
+                         (cont-mode (when (and is-labels lifted-caps)
+                                      (tail-contifiable-labels-p fdefs body inner-env t))))
                     (cond
+                      ((and (or (eq cont-mode :multi-nontail)
+                                (and (eq cont-mode :single-nontail) tail-p))
+                            (<= (inline-tree-size fdefs 200) 160)
+                            (let ((fnames (mapcar #'first fdefs)))
+                              (every (lambda (fd)
+                                       (multiple-value-bind (fd-decls fd-doc fd-forms)
+                                           (split-declarations-and-body (cddr fd) t)
+                                         (declare (ignore fd-decls fd-doc))
+                                         (labels-exits-single-valued-p (car (last fd-forms)) fnames inner-env)))
+                                     fdefs)))
+                       ;; Per-call-site contification for small multi-call-site tail-recursive LABELS.
+                       (let ((clone-fbs nil)
+                             (cinfo (list fdefs inner-env body-env)))
+                         (dolist (fd fdefs)
+                           (let* ((fname (first fd))
+                                  (arity (length (second fd))))
+                             (push (make-fn-binding :name fname :kind :contified-clone
+                                                    :min-args arity :max-args arity
+                                                    :cont-clone-info cinfo)
+                                   clone-fbs)))
+                         (let ((cont-env-body (copy-env body-env
+                                                        :fns (append clone-fbs (comp-env-fns body-env)))))
+                           (compile-progn body cont-env-body tail-p))))
                       ((and cont-mode
                             (or (and tail-p (eq cont-mode :tail)
                                      (= (comp-env-bind-depth body-env) 0)
                                      (= (comp-env-unwind-depth body-env) 0)
                                      (= (comp-env-uwp-depth body-env) 0))
                                 (and (not tail-p)
+                                     (member cont-mode '(:tail :single-nontail))
                                      (let ((fnames (mapcar #'first fdefs)))
                                        (every (lambda (fd)
                                                 (multiple-value-bind (fd-decls fd-doc fd-forms)
@@ -6905,13 +6992,14 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                   (declare (ignore doc))
                   (multiple-value-bind (v0 cur-bb)
                       (if (and *jit-runtime-mode* (= (length vars) 2) (consp val-form)
-                               (eq (car val-form) 'cl:floor) (= (length val-form) 3)
+                               (member (car val-form) '(cl:floor cl:truncate)) (= (length val-form) 3)
                                (typep (third val-form) '(integer 2 #x3fffffffffffffff))
-                               (standard-call-name '(function cl:floor) env))
+                               (standard-call-name (list 'function (car val-form)) env))
                           ;; Preserve the pair for range specialization after loop SSA construction.
                           (multiple-value-bind (vs bb) (compile-args-list (cdr val-form) env)
-                            (let ((sym (emit-const-literal fn bb 'cl:floor)))
-                              (values (ir-emit fn bb :call-sym :args (cons sym vs) :aux 'cl:floor
+                            (let* ((op (car val-form))
+                                   (sym (emit-const-literal fn bb op)))
+                              (values (ir-emit fn bb :call-sym :args (cons sym vs) :aux op
                                                :type :integer) bb)))
                           (compile-form val-form env nil))
                     (let ((vals (list v0))
@@ -7098,6 +7186,92 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                (values (nreverse out-vals) cbb)))
                            (compile-args-list (if direct args (cdr args)) env))
                      (cond
+                       ((eq (fn-binding-kind local-fb) :contified-clone)
+                        (destructuring-bind (all-fdefs c-inner-env c-body-env)
+                            (fn-binding-cont-clone-info local-fb)
+                          (let* ((fnames (mapcar #'first all-fdefs))
+                                 (reachable (list (fn-binding-name local-fb)))
+                                 (worklist (list (fn-binding-name local-fb))))
+                            (labels ((scan-refs (x)
+                                       (cond
+                                         ((symbolp x)
+                                          (when (and (member x fnames :test #'eq)
+                                                     (not (member x reachable :test #'eq)))
+                                            (push x reachable)
+                                            (push x worklist)))
+                                         ((consp x)
+                                          (unless (eq (car x) 'quote)
+                                            (scan-refs (car x))
+                                            (scan-refs (cdr x)))))))
+                              (loop while worklist do
+                                (let* ((cur (pop worklist))
+                                       (fd (find cur all-fdefs :key #'first :test #'eq)))
+                                  (when fd (scan-refs (cddr fd))))))
+                            (let* ((sub-fdefs (remove-if-not (lambda (fd) (member (first fd) reachable :test #'eq))
+                                                             all-fdefs))
+                                   (site-join-bb (ir-new-block fn :labels-join))
+                                   (site-res-vid (new-local-var-id fn))
+                                   (cont-fbs-inner nil)
+                                   (cont-entries nil)
+                                   (target-fb nil))
+                              (dolist (fd sub-fdefs)
+                                (let* ((fname (first fd))
+                                       (ll (second fd))
+                                       (arity (length ll))
+                                       (entry-bb (ir-new-block fn fname))
+                                       (vids (loop repeat arity collect (new-local-var-id fn)))
+                                       (ptypes
+                                         (multiple-value-bind (fd-decls fd-doc fd-forms)
+                                             (split-declarations-and-body (cddr fd) t)
+                                           (declare (ignore fd-doc fd-forms))
+                                           (let ((decl-env (apply-declarations c-inner-env fd-decls t)))
+                                             (mapcar (lambda (p) (env-var-type decl-env p c-inner-env)) ll))))
+                                       (fb-inner (make-fn-binding :name fname :kind :contified
+                                                                  :min-args arity :max-args arity
+                                                                  :entry-bb entry-bb :param-vids vids
+                                                                  :param-types ptypes)))
+                                  (when (eq fname (fn-binding-name local-fb))
+                                    (setf target-fb fb-inner))
+                                  (push fb-inner cont-fbs-inner)
+                                  (push (list fd entry-bb vids) cont-entries)))
+                              (loop for av in arg-vals
+                                    for vid in (fn-binding-param-vids target-fb)
+                                    for pty in (fn-binding-param-types target-fb) do
+                                (let ((sv (if (and pty (not (eq pty :top))
+                                                   (not (eq (ir-val-type av) pty))
+                                                   (type-subtypep pty (ir-val-type av)))
+                                              (ir-emit fn cur-bb :copy :args (list av)
+                                                       :rep (ir-val-rep av) :type pty)
+                                              av)))
+                                  (ir-emit fn cur-bb :var-set :args (list sv) :aux vid :has-dst nil)))
+                              (ir-emit fn cur-bb :br :aux (fn-binding-entry-bb target-fb) :has-dst nil)
+                              (let ((cont-env-inner (copy-env c-body-env
+                                                              :fns (append cont-fbs-inner (comp-env-fns c-body-env)))))
+                                (dolist (entry (nreverse cont-entries))
+                                  (destructuring-bind (fd entry-bb vids) entry
+                                    (multiple-value-bind (fd-decls fd-doc fd-forms)
+                                        (split-declarations-and-body (cddr fd) t)
+                                      (declare (ignore fd-doc))
+                                      (let* ((base-fenv (copy-env c-inner-env
+                                                                  :fns (comp-env-fns cont-env-inner)
+                                                                  :cur-bb entry-bb))
+                                             (decl-env (apply-declarations base-fenv fd-decls t))
+                                             (pvars nil))
+                                        (loop for p in (second fd) for vid in vids do
+                                          (let ((pty (env-var-type decl-env p c-inner-env)))
+                                            (push (make-var-binding :name p :kind :local :var-id vid
+                                                                    :type pty :owner-fn fn)
+                                                  pvars)))
+                                        (let ((fd-env (copy-env decl-env
+                                                                :vars (append (nreverse pvars)
+                                                                              (comp-env-vars decl-env)))))
+                                          (multiple-value-bind (rv ebb)
+                                              (compile-form (list* 'cl:block (first fd) fd-forms) fd-env nil)
+                                            (unless (ir-block-terminated-p ebb)
+                                              (ir-emit fn ebb :var-set :args (list rv) :aux site-res-vid :has-dst nil)
+                                              (ir-emit fn ebb :br :aux site-join-bb :has-dst nil)))))))))
+                              (values (ir-emit fn site-join-bb :var-get :aux site-res-vid :rep :tagged :type :top)
+                                      site-join-bb)))))
                        ((eq (fn-binding-kind local-fb) :contified)
                         (loop for av in arg-vals
                               for vid in (fn-binding-param-vids local-fb)
@@ -7239,7 +7413,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                    cur-bb)))))
                    (multiple-value-bind (cm-exp cm-p) (try-compiler-macroexpand exp env)
                      (if cm-p
-                         (let ((*compiler-macro-depth* (+ (the fixnum *compiler-macro-depth*) 1)))
+                         (let ((*compiler-macro-depth* (+ (the fixnum *compiler-macro-depth*) 1))
+                               (*active-compiler-macros* (cons op *active-compiler-macros*)))
                            (compile-form cm-exp env tail-p))
                          (multiple-value-bind (handled res-v next-bb)
                              (if (and (eq op (ir-func-name fn))
