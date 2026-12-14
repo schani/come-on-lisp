@@ -54,7 +54,7 @@
       :logand-generic :logior-generic :logxor-generic
       :aref-generic :aref2-generic :aset-generic :aset2-generic :checked-char :checked-unbox-char :checked-box-char :checked-svset :length-generic
       :vector-push-extend :vector-push :vector-pop :checked-sym-val :check-array-axis :generic-minmax :mod-generic :abs-generic
-      :div-generic :sqrt-generic :alloc-list-vector :check-slot-type :check-structure :structure-match-cell :select-struct-i64 :require-structure-match :checked-char-set :checked-i64-set :f64-round-integer :f32-round-integer :f32->f64-checked :f64->f32-checked :float-sf-generic :logtest-generic :s64-neg-checked :f64-floor-div-int :integer-bit-test :require-fixnum-interval :require-specialized-vector :checked-bit-word :checked-char-code :fx-sdiv-checked :u64-udiv-checked :s64-sdiv-checked :u64-urem-checked :s64-srem-checked :s64-smod-checked :boole-generic :aref-arr1-f64-raw :aref-arr1-f32-raw :aref-arr1-resolved :aref-arr1-int-raw :aref-arr1-int-resolved :aref-arr1-c128-part :aref-arr1-c128-part-resolved :aref-arr1-c64-raw :aref-arr1-c64-resolved :aset-arr1-raw :aset-arr1-resolved)
+      :div-generic :sqrt-generic :alloc-list-vector :alloc-bit-vec :vector-pop-f64 :vector-pop-u64 :vector-pop-c128-im :vector-push-raw :fill-raw-vec :check-slot-type :check-structure :structure-match-cell :select-struct-i64 :require-structure-match :checked-char-set :checked-i64-set :f64-round-integer :f32-round-integer :f32->f64-checked :f64->f32-checked :float-sf-generic :logtest-generic :s64-neg-checked :f64-rem-from-q :f64-int-from-q :f64-fround-div-q :f32-div-rem :integer-bit-test :require-fixnum-interval :require-specialized-vector :checked-bit-word :checked-char-code :fx-sdiv-checked :u64-udiv-checked :s64-sdiv-checked :u64-urem-checked :s64-srem-checked :s64-smod-checked :boole-generic :aref-arr1-f64-raw :aref-arr1-f32-raw :aref-arr1-resolved :aref-arr1-int-raw :aref-arr1-int-resolved :aref-arr1-c128-part :aref-arr1-c128-part-resolved :aref-arr1-c64-raw :aref-arr1-c64-resolved :aset-arr1-raw :aset-arr1-resolved)
      t)
     (otherwise nil)))
 
@@ -71,7 +71,7 @@
       :df-sqrt :df-abs :df-neg
       :alloc-small-string :alloc-instance :alloc-symbol :alloc-ratio :alloc-complex :alloc-func :short-list-vector
       :alloc-wide-string-for-overwrite
-      :rest-list :call-c-f64 :alloc-small-array :alloc-list-vector :alloc-narrow-integer :f64-round-integer :s64-neg-checked :f64-floor-div-int :fexp-checked :guarded-libm :box-known-high :alloc-vector-elements :prime-fixnum-quotient)
+      :rest-list :call-c-f64 :alloc-small-array :alloc-list-vector :alloc-bit-vec :alloc-narrow-integer :f64-round-integer :s64-neg-checked :f64-rem-from-q :f64-int-from-q :f64-fround-div-q :vector-push-raw :fexp-checked :guarded-libm :box-known-high :alloc-vector-elements :prime-fixnum-quotient)
      t)
     (:alloc-sized-sv (inline-simple-vector-length args))
     ((:add-generic :sub-generic)
@@ -102,7 +102,7 @@
                 (:imul (shifted-add-multiply-shift b))
                 (:br-mask (col-asm::encode-logical-imm64 cv))
                 ((:obj-ref :obj-set :raw-u64-ref :raw-u64-set) (<= -1 cv 4094))
-                ((:br-cmp :inc-if-i64 :select-i64 :cset-i64)
+                ((:br-cmp :inc-if-i64 :select-i64 :select-f64 :cset-i64)
                  (let ((v (if (eq (ir-val-rep b) :i64) cv (* 2 cv))))
                    (<= 0 v 4095)))
                 (t nil)))))))))
@@ -204,7 +204,7 @@
                :fadd :fsub :fmul :fdiv
                :fneg :fabs :fsqrt
                :f32-add :f32-sub :f32-mul :f32-div :insert-word-field
-               :call :call-sym :call-self :inc-if-i64 :select-i64 :fmul-masked :fdiv-masked :imadd)))
+               :call :call-sym :call-self :inc-if-i64 :select-i64 :select-f64 :fmul-masked :fdiv-masked :imadd)))
 
 (defun val-unused-after-insn-p (bb insn val)
   (let ((seen nil))
@@ -751,9 +751,15 @@
                       (let ((tgt (if (or (eq op :call-self) (eq op :tail-call-self))
                                      fn
                                      (ir-insn-aux insn))))
-                        (values args (if (and tgt (local-extra-reg-args-p tgt)) 10 6))))
+                        (if (and tgt (ir-func-local-unboxed-p tgt))
+                            (values (loop for a in args for r in (ir-func-param-reps tgt)
+                                          unless (member r '(:f64 :f32)) collect a)
+                                    6)
+                            (values args (if (and tgt (local-extra-reg-args-p tgt)) 10 6)))))
                      ((:values :ret-mv) (values args 4))
-                     (:ret (values args 1))
+                     (:ret (if (and (ir-func-local-unboxed-p fn) (eq (ir-func-ret-rep fn) :f64))
+                               (values nil 0)
+                               (values args 1)))
                      (t (values nil 0)))
                  (loop for value in values for r below limit
                        do (setf (svref hints (ir-val-id value))
@@ -804,9 +810,12 @@
                                         (unless ht (setf ht (make-hash-table :test 'eq)))
                                         (setf (gethash v ht) t)
                                         (let ((def (ir-val-def v)))
-                                          (when (and def (eq (ir-insn-op def) :phi))
-                                            (dolist (pair (ir-insn-aux def))
-                                              (mark-mv-val (cdr pair))))))))
+                                          (when def
+                                            (case (ir-insn-op def)
+                                              (:copy (mark-mv-val (first (ir-insn-args def))))
+                                              (:phi
+                                               (dolist (pair (ir-insn-aux def))
+                                                 (mark-mv-val (cdr pair))))))))))
                              (loop for bb across (ir-func-blocks fn) do
                                (loop for in across (ir-block-insns bb)
                                      for op = (ir-insn-op in) do
@@ -1164,13 +1173,21 @@
                         (setf free-callee (delete hint-reg free-callee :count 1) chosen hint-reg))
                        (free-callee (setf chosen (pop free-callee)))))
                     (t
-                     (cond
-                       ((and hint-reg (member hint-reg free-caller))
-                        (setf free-caller (delete hint-reg free-caller :count 1) chosen hint-reg))
-                       ((and hint-reg (member hint-reg free-callee))
-                        (setf free-callee (delete hint-reg free-callee :count 1) chosen hint-reg))
-                       (free-caller (setf chosen (pop free-caller)))
-                       (free-callee (setf chosen (pop free-callee))))))
+                     (let ((need-low-fp (and (eq (ir-val-type v) :complex-f32)
+                                             (ir-val-def v)
+                                             (eq (ir-insn-op (ir-val-def v)) :phi))))
+                       (cond
+                         ((and hint-reg (member hint-reg free-caller))
+                          (setf free-caller (delete hint-reg free-caller :count 1) chosen hint-reg))
+                         ((and hint-reg (member hint-reg free-callee))
+                          (setf free-callee (delete hint-reg free-callee :count 1) chosen hint-reg))
+                         ((and need-low-fp (find-if (lambda (r) (< r 16)) free-caller))
+                          (let ((r (find-if (lambda (r) (< r 16)) free-caller)))
+                            (setf free-caller (delete r free-caller :count 1) chosen r)))
+                         ((and need-low-fp free-callee)
+                          (setf chosen (pop free-callee)))
+                         (free-caller (setf chosen (pop free-caller)))
+                         (free-callee (setf chosen (pop free-callee)))))))
                   (if chosen
                       (progn
                         (when (member chosen callee-fp)

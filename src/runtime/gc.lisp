@@ -1139,7 +1139,13 @@
                (incf i 1))))
           (skip-zero nil)
           (t
-           (got-call "_memset" (+ p 8) 0 (- sz 8))))
+           (let ((nbytes (- sz 8)))
+             (if (u<= nbytes 512)
+                 (let ((q (+ p 8)) (end (+ p sz)))
+                   (while (u< q end)
+                     (set-u64 q 0 0)
+                     (incf q 8)))
+                 (got-call "_memset" (+ p 8) 0 nbytes)))))
         (logior p +tag-other+)))))
 
 (defsysfun col-alloc-bstring-cstr (th s len)
