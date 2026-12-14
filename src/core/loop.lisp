@@ -638,10 +638,16 @@
                                      (index (gensym "LINDEX-"))
                                      (unused-v (gensym "LUN-"))
                                      (deleted-v (gensym "LDEL-"))
-                                     (entry (gensym "LENTRY-"))
+                                     (key-v (gensym "LHKEY-"))
+                                     (val-v (gensym "LHVAL-"))
                                      (scan-lbl (gensym "LHSCAN-"))
+                                     (wscan-lbl (gensym "LHWSCAN-"))
                                      (hit-lbl (gensym "LHHIT-"))
                                      (found-v (gensym "LHFND-"))
+                                     (need-key (or (%loop-kw-in what '("HASH-KEY" "HASH-KEYS"))
+                                                   (and using-var (%loop-kw-in using-kind '("HASH-KEY" "HASH-KEYS")))))
+                                     (need-val (or (not (%loop-kw-in what '("HASH-KEY" "HASH-KEYS")))
+                                                   (and using-var (not (%loop-kw-in using-kind '("HASH-KEY" "HASH-KEYS"))))))
                                      (is-par (or parallelp (%loop-kw-p (peek) "AND"))))
                                  (add-binding ht-v `(let ((ht ,target))
                                                        (unless (hash-table-p ht)
@@ -657,7 +663,8 @@
                                  (add-binding index 0)
                                  (add-binding unused-v '(%make-unused))
                                  (add-binding deleted-v '(%make-deleted))
-                                 (add-binding entry nil)
+                                 (when need-key (add-binding key-v nil))
+                                 (when need-val (add-binding val-v nil))
                                  (push `(type fixnum ,end-v ,index) loop-decls)
                                  (dolist (v (%loop-dvar-vars var))
                                    (register-user-var v)
@@ -668,42 +675,55 @@
                                      (push (list v nil) driver-bindings)))
                                  (push
                                   `(locally (declare (optimize (speed 3) (safety 0)))
-                                     (if ,sparse
-                                         (let ((,found-v (the fixnum (%ht-next-sparse-index ,keys ,index))))
-                                           (declare (fixnum ,found-v))
-                                           (when (< ,found-v 0) (go %loop-end))
-                                           (setq ,entry (%svref ,keys ,found-v)
-                                                 ,index (+ ,found-v 1)))
-                                         (tagbody
-                                          ,scan-lbl
-                                            (when (>= ,index ,end-v) (go %loop-end))
-                                            (let ((,found-v (%svref ,keys ,index)))
-                                              (setq ,index (+ ,index 1))
-                                              (when (if ,weak
-                                                        (%weak-entry-p ,found-v)
-                                                        (and (not (eq ,found-v ,unused-v))
-                                                             (not (eq ,found-v ,deleted-v))))
-                                                (setq ,entry ,found-v)
-                                                (go ,hit-lbl)))
-                                            (go ,scan-lbl)
-                                          ,hit-lbl)))
+                                     (cond
+                                       (,sparse
+                                        (let ((,found-v (the fixnum (%ht-next-sparse-index ,keys ,index))))
+                                          (declare (fixnum ,found-v))
+                                          (when (< ,found-v 0) (go %loop-end))
+                                          ,@(when need-key `((setq ,key-v (%svref ,keys ,found-v))))
+                                          ,@(when need-val `((setq ,val-v (%svref ,vals ,found-v))))
+                                          (setq ,index (+ ,found-v 1))))
+                                       (,weak
+                                        (tagbody
+                                         ,wscan-lbl
+                                           (when (>= ,index ,end-v) (go %loop-end))
+                                           (let ((,found-v (%svref ,keys ,index)))
+                                             (setq ,index (+ ,index 1))
+                                             (when (%weak-entry-p ,found-v)
+                                               ,@(when need-key `((setq ,key-v (%inst-ref ,found-v 0))))
+                                               ,@(when need-val `((setq ,val-v (%inst-ref ,found-v 1))))
+                                               (go ,hit-lbl)))
+                                           (go ,wscan-lbl)
+                                         ,hit-lbl))
+                                       (t
+                                        (tagbody
+                                         ,scan-lbl
+                                           (when (>= ,index ,end-v) (go %loop-end))
+                                           (let ((,found-v (%svref ,keys ,index)))
+                                             (when (and (not (eq ,found-v ,unused-v))
+                                                        (not (eq ,found-v ,deleted-v)))
+                                               ,@(when need-key `((setq ,key-v ,found-v)))
+                                               ,@(when need-val `((setq ,val-v (%svref ,vals ,index))))
+                                               (setq ,index (+ ,index 1))
+                                               (go ,hit-lbl)))
+                                           (setq ,index (+ ,index 1))
+                                           (go ,scan-lbl)
+                                         ,hit-lbl))))
                                   pre-tests)
-                                 (let ((key `(if ,weak (%inst-ref ,entry 0) ,entry))
-                                       (value `(if ,weak (%inst-ref ,entry 1) (%svref ,vals (- ,index 1)))))
-                                   (if is-par
-                                       (progn
-                                         (assign-driver var (if is-key key value))
-                                         (when using-var
-                                           (assign-driver using-var
-                                                          (if (%loop-kw-in using-kind '("HASH-KEY" "HASH-KEYS"))
-                                                              key value))))
-                                       (progn
-                                         (push (%loop-dvar-assign var (if is-key key value)) driver-assignments)
-                                         (when using-var
-                                           (push (%loop-dvar-assign using-var
-                                                                    (if (%loop-kw-in using-kind '("HASH-KEY" "HASH-KEYS"))
-                                                                        key value))
-                                                 driver-assignments)))))))
+                                 (if is-par
+                                     (progn
+                                       (assign-driver var (if is-key key-v val-v))
+                                       (when using-var
+                                         (assign-driver using-var
+                                                        (if (%loop-kw-in using-kind '("HASH-KEY" "HASH-KEYS"))
+                                                            key-v val-v))))
+                                     (progn
+                                       (push (%loop-dvar-assign var (if is-key key-v val-v)) driver-assignments)
+                                       (when using-var
+                                         (push (%loop-dvar-assign using-var
+                                                                  (if (%loop-kw-in using-kind '("HASH-KEY" "HASH-KEYS"))
+                                                                      key-v val-v))
+                                               driver-assignments))))))
                               ((%loop-kw-in what '("SYMBOL" "SYMBOLS" "PRESENT-SYMBOL" "PRESENT-SYMBOLS"
                                                    "EXTERNAL-SYMBOL" "EXTERNAL-SYMBOLS"))
                                (let ((ext-only (%loop-kw-in what '("EXTERNAL-SYMBOL" "EXTERNAL-SYMBOLS")))
@@ -720,7 +740,9 @@
                                      (phase-v (gensym "LPPH-"))
                                      (uses-v (gensym "LPUSES-"))
                                      (prev-exts (gensym "LPPREV-"))
+                                     (prev-foreign (gensym "LPFOR-"))
                                      (cur-ht-v (gensym "LPCURHT-"))
+                                     (cur-pkg-v (gensym "LPCURP-"))
                                      (seen-v (gensym "LPSEEN-"))
                                      (unused-v (gensym "LPUN-"))
                                      (deleted-v (gensym "LPDEL-"))
@@ -742,7 +764,9 @@
                                  (unless (or ext-only pres-only)
                                    (add-binding uses-v `(%obj-ref ,pkg-v 4))
                                    (add-binding prev-exts nil)
+                                   (add-binding prev-foreign nil)
                                    (add-binding cur-ht-v nil)
+                                   (add-binding cur-pkg-v nil)
                                    (add-binding seen-v `(when (cddddr ,uses-v) (make-hash-table :test 'eq))))
                                  (add-binding keys-v `(%obj-ref ,ext-ht 3))
                                  (add-binding vals-v `(%obj-ref ,ext-ht 4))
@@ -782,11 +806,15 @@
                                                   (go ,scan-lbl))
                                                  (,uses-v
                                                   (when (and ,cur-ht-v (null ,seen-v))
-                                                    (push ,cur-ht-v ,prev-exts))
+                                                    (push ,cur-ht-v ,prev-exts)
+                                                    (when (and (not ,prev-foreign)
+                                                               (member ,cur-pkg-v *%pkgs-with-foreign-exports* :test #'eq))
+                                                      (setq ,prev-foreign t)))
                                                   (let* ((up (car ,uses-v))
                                                          (ht (%obj-ref up 3)))
                                                     (setq ,uses-v (cdr ,uses-v)
                                                           ,phase-v 2
+                                                          ,cur-pkg-v up
                                                           ,cur-ht-v (unless (eq (%obj-ref ht 1) 0) ht)
                                                           ,keys-v (%obj-ref ht 3)
                                                           ,vals-v (%obj-ref ht 4)
@@ -812,12 +840,16 @@
                                                                            t)))
                                                                       (,prev-exts
                                                                        (let ((,sym-v (%svref ,vals-v (- ,idx-v 1))))
-                                                                         (do ((,p-v ,prev-exts (cdr ,p-v)))
-                                                                             ((null ,p-v) t)
-                                                                           (multiple-value-bind (,ps-v ,pf-v)
-                                                                               (col::%gethash3 ,k-v (car ,p-v) nil)
-                                                                             (when (and ,pf-v (eq ,ps-v ,sym-v))
-                                                                               (return nil))))))
+                                                                         (if (and (not ,prev-foreign)
+                                                                                  (not (null ,sym-v))
+                                                                                  (eq (%sym-pkg ,sym-v) ,cur-pkg-v))
+                                                                             t
+                                                                             (do ((,p-v ,prev-exts (cdr ,p-v)))
+                                                                                 ((null ,p-v) t)
+                                                                               (multiple-value-bind (,ps-v ,pf-v)
+                                                                                   (col::%gethash3 ,k-v (car ,p-v) nil)
+                                                                                 (when (and ,pf-v (eq ,ps-v ,sym-v))
+                                                                                   (return nil)))))))
                                                                       (t t)))))))
                                             (go ,hit-lbl)))
                                         (go ,scan-lbl)
