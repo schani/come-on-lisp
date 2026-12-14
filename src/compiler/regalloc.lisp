@@ -123,6 +123,21 @@
 ;;; Step 1: Split Critical Edges (for clean SSA phi lowering!)
 ;;; ============================================================================
 
+(defun split-phi-edge (fn bb succ rewrite-fn)
+  "If BB -> SUCC is a critical edge into a phi-bearing block, insert a split block and call REWRITE-FN."
+  (when (ir-block-p succ)
+    (let ((sins (ir-block-insns succ)))
+      (when (and (> (length sins) 0)
+                 (eq (ir-insn-op (aref sins 0)) :phi)
+                 (cdr (ir-block-preds succ)))
+        (let ((split (ir-new-block fn :crit-split)))
+          (ir-emit fn split :br :aux succ :has-dst nil)
+          (funcall rewrite-fn split)
+          (loop for ins across sins while (eq (ir-insn-op ins) :phi) do
+            (dolist (pair (ir-insn-aux ins))
+              (when (eq (car pair) bb) (setf (car pair) split))))
+          t)))))
+
 (defun split-critical-edges (fn)
   (declare (optimize (speed 3) (safety 0)))
   (let* ((blocks (ir-func-blocks fn))
@@ -136,62 +151,38 @@
              (term (and (> ni 0) (aref insns (- ni 1)))))
         (declare (type fixnum ni))
         (when (and term (eq (ir-insn-op term) :jump-table))
-          (let* ((aux (ir-insn-aux term))
-                 (seen nil))
-            (labels ((split-tgt (succ)
-                       (when (and (ir-block-p succ) (not (member succ seen)))
-                         (push succ seen)
-                         (let ((sins (ir-block-insns succ)))
-                           (when (and (> (length sins) 0)
-                                      (eq (ir-insn-op (aref sins 0)) :phi)
-                                      (cdr (ir-block-preds succ)))
-                             (setf split-any t)
-                             (let ((split (ir-new-block fn :crit-split)))
-                               (ir-emit fn split :br :aux succ :has-dst nil)
-                               (when (eq (car aux) succ) (setf (car aux) split))
-                               (let ((vec (cdr aux)))
-                                 (dotimes (j (length vec))
-                                   (when (eq (svref vec j) succ) (setf (svref vec j) split))))
-                               (loop for ins across sins
-                                     while (eq (ir-insn-op ins) :phi) do
-                                       (dolist (pair (ir-insn-aux ins))
-                                         (when (eq (car pair) bb) (setf (car pair) split))))))))))
+          (let ((aux (ir-insn-aux term)) (seen nil))
+            (flet ((split-tgt (succ)
+                     (when (and (ir-block-p succ) (not (member succ seen)))
+                       (push succ seen)
+                       (when (split-phi-edge fn bb succ
+                               (lambda (split)
+                                 (when (eq (car aux) succ) (setf (car aux) split))
+                                 (let ((vec (cdr aux)))
+                                   (dotimes (j (length vec))
+                                     (when (eq (svref vec j) succ) (setf (svref vec j) split))))))
+                         (setf split-any t)))))
               (split-tgt (car aux))
               (loop for succ across (cdr aux) do (split-tgt succ)))))
         (when (and term
                    (case (ir-insn-op term)
-                     ((:cond-br :br-cmp :br-cmp-generic :br-fcmp :br-tag :br-mask) t)
-                     (otherwise nil)))
+                     ((:cond-br :br-cmp :br-cmp-generic :br-fcmp :br-tag :br-mask) t)))
           (let* ((aux (ir-insn-aux term))
                  (pair-p (and (consp aux) (ir-block-p (car aux))))
                  (t1 (if pair-p (car aux) (second aux)))
                  (t2 (if pair-p (cdr aux) (third aux))))
             (flet ((maybe-split (succ)
-                     (when (ir-block-p succ)
-                       (let ((sins (ir-block-insns succ)))
-                         (when (and (> (length sins) 0)
-                                    (eq (ir-insn-op (aref sins 0)) :phi)
-                                    (cdr (ir-block-preds succ)))
-                           (setf split-any t)
-                           (let ((split (ir-new-block fn :crit-split)))
-                             (ir-emit fn split :br :aux succ :has-dst nil)
-                             (if pair-p
-                                 (progn
-                                   (when (eq (car aux) succ) (setf (car aux) split))
-                                   (when (eq (cdr aux) succ) (setf (cdr aux) split)))
-                                 (progn
-                                   (when (eq (second aux) succ) (setf (second aux) split))
-                                   (when (eq (third aux) succ) (setf (third aux) split))))
-                             (loop for phi-insn across sins
-                                   while (eq (ir-insn-op phi-insn) :phi) do
-                                     (dolist (pair (ir-insn-aux phi-insn))
-                                       (when (eq (car pair) bb)
-                                         (setf (car pair) split))))))))))
+                     (when (split-phi-edge fn bb succ
+                             (lambda (split)
+                               (if pair-p
+                                   (progn (when (eq (car aux) succ) (setf (car aux) split))
+                                          (when (eq (cdr aux) succ) (setf (cdr aux) split)))
+                                   (progn (when (eq (second aux) succ) (setf (second aux) split))
+                                          (when (eq (third aux) succ) (setf (third aux) split))))))
+                       (setf split-any t))))
               (maybe-split t1)
-              (unless (eq t2 t1)
-                (maybe-split t2)))))))
-    (when split-any
-      (ir-compute-rpo fn))))
+              (unless (eq t2 t1) (maybe-split t2)))))))
+    (when split-any (ir-compute-rpo fn))))
 
 ;;; ============================================================================
 ;;; Step 2: Live Interval Computation (with Exact Backward Dataflow Liveness!)
@@ -205,6 +196,24 @@
   (live-at-landing-p nil)
   (reg-class :tagged)) ; :tagged | :i64 | :fp
 
+(defun coalesce-safe-self-use-op-p (op)
+  "Return T if OP reads all its inputs before writing its destination register."
+  (member op '(:cons :car :cdr :copy
+               :iadd :isub :imul :idiv :imod
+               :iand :ior :ixor :ishl :ishr
+               :fadd :fsub :fmul :fdiv
+               :fneg :fabs :fsqrt
+               :f32-add :f32-sub :f32-mul :f32-div :insert-word-field
+               :call :call-sym :call-self :inc-if-i64 :select-i64 :fmul-masked :fdiv-masked :imadd)))
+
+(defun val-unused-after-insn-p (bb insn val)
+  (let ((seen nil))
+    (loop for ins across (ir-block-insns bb) do
+      (if seen
+          (when (member val (ir-insn-args ins) :test #'eq) (return-from val-unused-after-insn-p nil))
+          (when (eq ins insn) (setf seen t))))
+    t))
+
 (defun coalesce-inserted-field (table phi update intervals)
   ;; Allow chained in-place :insert-word-field updates on a loop phi to share phi's register
   ;; when each intermediate value has no uses after the next update in the chain.
@@ -213,33 +222,22 @@
         (bb (ir-insn-block update)))
     (cond
       ((eq op :insert-word-field)
-       ;; Walk backwards through chained :insert-word-field updates back to phi
        (let ((chain nil) (cur update))
          (loop
            (let* ((prev (first (ir-insn-args cur)))
                   (pdef (ir-val-def prev)))
              (cond
                ((eq prev phi)
-                ;; Check phi is not used after cur in bb
-                (let ((ok t) (seen nil))
-                  (loop for ins across (ir-block-insns bb) do
-                    (if seen
-                        (when (member phi (ir-insn-args ins) :test #'eq)
-                          (setf ok nil) (return))
-                        (when (eq ins cur) (setf seen t))))
-                  (when ok
-                    (dolist (v chain) (setf (gethash v table) phi))))
+                (when (val-unused-after-insn-p bb cur phi)
+                  (dolist (v chain) (setf (gethash v table) phi)))
                 (return))
                ((and pdef (eq (ir-insn-op pdef) :insert-word-field)
                      (eq (ir-insn-block pdef) bb)
-                     (<= (live-interval-end (svref intervals (ir-val-id prev)))
-                         (ir-insn-id cur)))
+                     (<= (live-interval-end (svref intervals (ir-val-id prev))) (ir-insn-id cur)))
                 (push prev chain)
                 (setf cur pdef))
                (t (return)))))))
       ((eq op :copy)
-       ;; Also coalesce through a local :copy (e.g. from type-narrowed loop parameter)
-       ;; directly into phi's register, avoiding spills and back-edge moves!
        (let* ((src (first args))
               (sdef (and src (ir-val-def src)))
               (siv (and src (svref intervals (ir-val-id src)))))
@@ -249,22 +247,9 @@
                     (not (member (ir-insn-op sdef) '(:phi :arg :arg-dyn :opt-arg :nargs :arg-dyn-idx)))
                     (<= (live-interval-end siv) (ir-insn-id update))
                     (or (not (member phi (ir-insn-args sdef) :test #'eq))
-                        (member (ir-insn-op sdef)
-                                '(:cons :car :cdr :copy
-                                  :iadd :isub :imul :idiv :imod
-                                  :iand :ior :ixor :ishl :ishr
-                                  :fadd :fsub :fmul :fdiv
-                                  :fneg :fabs :fsqrt
-                                  :f32-add :f32-sub :f32-mul :f32-div :insert-word-field
-                                  :call :call-sym :call-self :inc-if-i64 :select-i64 :fmul-masked :fdiv-masked :imadd))))
-           (let ((ok t) (seen nil))
-             (loop for ins across (ir-block-insns bb) do
-               (if seen
-                   (when (member phi (ir-insn-args ins) :test #'eq)
-                     (setf ok nil) (return))
-                   (when (eq ins sdef) (setf seen t))))
-             (when ok
-               (setf (gethash src table) phi))))))
+                        (coalesce-safe-self-use-op-p (ir-insn-op sdef)))
+                    (val-unused-after-insn-p bb sdef phi))
+           (setf (gethash src table) phi))))
       ((and (member op '(:iadd :isub :iand :ior :ixor)) (not (member phi args)))
        (dolist (v args)
          (let ((def (ir-val-def v)))
@@ -682,14 +667,7 @@
                                                      ;; If def uses pdst, require an op that reads all args before writing dst
                                                      (or (eq (ir-insn-op def) :phi)
                                                          (not (member pdst (ir-insn-args def) :test #'eq))
-                                                         (member (ir-insn-op def)
-                                                                 '(:cons :car :cdr :copy
-                                                                   :iadd :isub :imul :idiv :imod
-                                                                   :iand :ior :ixor :ishl :ishr
-                                                                   :fadd :fsub :fmul :fdiv
-                                                                   :fneg :fabs :fsqrt
-                                                                   :f32-add :f32-sub :f32-mul :f32-div :insert-word-field
-                                                                   :call :call-sym :call-self :inc-if-i64 :select-i64 :fmul-masked :fdiv-masked :imadd))))
+                                                         (coalesce-safe-self-use-op-p (ir-insn-op def))))
                                             ;; Check v is not live-in to any succ, not used by any other phi on pred->succ,
                                             ;; and pdst is not used in pred strictly after def!
                                             (let ((ok t)
@@ -704,16 +682,7 @@
                                                         (let ((opair (assoc pred (ir-insn-aux ophi) :test #'eq)))
                                                           (when (and opair (eq (cdr opair) v))
                                                             (setf ok nil))))))))
-                                              (when ok
-                                                (let ((seen-def nil))
-                                                  (loop for pins across (ir-block-insns pred) do
-                                                    (if seen-def
-                                                        (when (member pdst (ir-insn-args pins) :test #'eq)
-                                                          (setf ok nil)
-                                                          (return))
-                                                        (when (eq pins def)
-                                                          (setf seen-def t))))))
-                                              (when ok
+                                              (when (and ok (val-unused-after-insn-p pred def pdst))
                                                 (unless backedge-coalesce
                                                   (setf backedge-coalesce (make-hash-table :test 'eq)))
                                                 (coalesce-inserted-field backedge-coalesce pdst def iv-vec)

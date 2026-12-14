@@ -153,52 +153,30 @@
          (n (length consts))
          (cmap (ir-func-const-map fn)))
     (declare (type fixnum n))
-    (if (symbolp obj)
-        (let ((sym-ht (and cmap (car cmap))))
-          (cond
-            (sym-ht
-             (let ((existing (gethash obj sym-ht)))
-               (if existing
-                   existing
-                   (progn
-                     (vector-push-extend obj consts)
-                     (setf (gethash obj sym-ht) n)
-                     n))))
-            ((< n 12)
-             (dotimes (i n)
-               (when (eq (aref consts i) obj)
-                 (return-from ir-add-const i)))
-             (vector-push-extend obj consts)
-             n)
-            (t
-             (let ((ht (make-hash-table :test 'eq)))
+    (flet ((intern-in-ht (ht)
+             (or (gethash obj ht)
+                 (progn (vector-push-extend obj consts)
+                        (setf (gethash obj ht) n)))))
+      (if (symbolp obj)
+          (let ((sym-ht (and cmap (car cmap))))
+            (cond
+              (sym-ht (intern-in-ht sym-ht))
+              ((< n 12)
                (dotimes (i n)
-                 (let ((el (aref consts i)))
-                   (when (symbolp el)
-                     (setf (gethash el ht) i))))
-               (if cmap
-                   (setf (car cmap) ht)
-                   (setf (ir-func-const-map fn) (cons ht nil)))
-               (let ((existing (gethash obj ht)))
-                 (if existing
-                     existing
-                     (progn
-                       (vector-push-extend obj consts)
-                       (setf (gethash obj ht) n)
-                       n)))))))
-        (let* ((eq-ht (or (and cmap (cdr cmap))
-                          (let ((ht (make-hash-table :test 'eq)))
-                            (if cmap
-                                (setf (cdr cmap) ht)
-                                (setf (ir-func-const-map fn) (cons nil ht)))
-                            ht)))
-               (existing (gethash obj eq-ht)))
-          (if existing
-              existing
-              (progn
-                (vector-push-extend obj consts)
-                (setf (gethash obj eq-ht) n)
-                n))))))
+                 (when (eq (aref consts i) obj) (return-from ir-add-const i)))
+               (vector-push-extend obj consts)
+               n)
+              (t
+               (let ((ht (make-hash-table :test 'eq)))
+                 (dotimes (i n)
+                   (let ((el (aref consts i)))
+                     (when (symbolp el) (setf (gethash el ht) i))))
+                 (if cmap (setf (car cmap) ht) (setf (ir-func-const-map fn) (cons ht nil)))
+                 (intern-in-ht ht)))))
+          (intern-in-ht (or (and cmap (cdr cmap))
+                            (let ((ht (make-hash-table :test 'eq)))
+                              (if cmap (setf (cdr cmap) ht) (setf (ir-func-const-map fn) (cons nil ht)))
+                              ht)))))))
 
 (defun ir-terminator-op-p (op)
   (declare (optimize (speed 3) (safety 0)))
@@ -217,11 +195,8 @@
          (insn (%make-ir-insn op d args aux bb)))
     (when d (setf (ir-val-def d) insn))
     (vector-push-extend insn (ir-block-insns bb))
-    (case op
-      ((:br :cond-br :br-cmp :br-cmp-generic :br-fcmp :br-tag :jump-table :ret :ret-mv
-        :tail-call :tail-call-sym :tail-call-self :tail-call-local
-        :tail-apply-vec :throw :unreachable :br-mask)
-       (setf (ir-block-terminated-p bb) t)))
+    (when (ir-terminator-op-p op)
+      (setf (ir-block-terminated-p bb) t))
     (or d insn)))
 
 (defun ir-insert-at-front (bb insn)
