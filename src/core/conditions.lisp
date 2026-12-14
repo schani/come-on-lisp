@@ -529,6 +529,14 @@
          (case (car ,res)
            ,@(nreverse dispatch-clauses))))))
 
+(defun %ccase-type-error (datum expected-type)
+  (restart-case
+      (error 'type-error :datum datum :expected-type expected-type)
+    (store-value (new-value)
+      :report "Supply a new value."
+      :interactive (lambda () (list (eval (read))))
+      new-value)))
+
 (defmacro with-simple-restart ((name format-control &rest format-args) &body forms)
   (let ((exit (gensym "RESTART")) (stream (gensym "STREAM")))
     `(block ,exit

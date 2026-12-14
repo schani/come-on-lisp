@@ -4662,6 +4662,8 @@
   (unless (integerp a) (%type-error a 'integer))
   (unless (integerp b) (%type-error b 'integer))
   (if (and (fixnump a) (fixnump b)) (%fixnum-logand a b) (%rt-call 8 a b)))
+(defun %add-mask2 (a b mask) (%logand2 (%add2 a b) mask))
+(defun %sub-mask2 (a b mask) (%logand2 (%sub2 a b) mask))
 (defun %logior2 (a b)
   (unless (integerp a) (%type-error a 'integer))
   (unless (integerp b) (%type-error b 'integer))

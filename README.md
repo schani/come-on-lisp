@@ -35,11 +35,11 @@ Each figure is the geometric mean of COL's speed relative to SBCL, so 100% means
 | `benchmarks/maxima/`: compiling Maxima 5.50.0 | 1 | 403% | |
 | `benchmarks/maxima/`: Maxima test suite (15,551 tests) | 1 | 138% | |
 | `benchmarks/adversarial.lisp` | 29 | 203% | 98% (2d-fixnum-aref) |
-| `benchmarks/adversarial-rounds/` (rounds 1–10) | 1812 | 241–384% | 80%⁴ |
+| `benchmarks/adversarial-rounds/` (rounds 1–11) | 1886 | 228–384% | 80%⁴ |
 
 ⁴ Excluding `seq/subseq-concatenate-100k` and `str/string-upcase-100k`, where SBCL skips most of the measured work. The OS-bound rows `stream5/ub8-partial-seek-roundtrip` and `thread5/condition-ping-pong` vary by up to 50% between runs; their best times are ahead of SBCL.
 
-Against compiled GNU CLISP 2.49.92, COL is faster on all 1,859 benchmarks CLISP can run (slowest: 105%, `strings7/capitalise-word-region`; round 10 geomean 29.2×); see [`benchmarks/clisp/`](benchmarks/clisp/README.md).
+Against compiled GNU CLISP 2.49.92, COL is faster on all 1,933 benchmarks CLISP can run (slowest: 105%, `strings7/capitalise-word-region`; round 11 geomean 41.3×); see [`benchmarks/clisp/`](benchmarks/clisp/README.md).
 
 The adversarial rounds are micro-benchmarks written specifically to find operations where COL loses to SBCL; each round's losses were then fixed. Run one with `--load benchmarks/adversarial-rounds/round3.lisp`; `--eval '(defvar *adv-only* "hash3/")'` before it selects benchmarks by name.
 

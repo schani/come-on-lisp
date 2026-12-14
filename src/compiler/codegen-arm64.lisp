@@ -4134,6 +4134,36 @@ must materialize (x0=val, x6=1) before branching."
                   (emit-b buf done-lbl))
                 (cg-ctx-cold-stubs ctx))))
 
+       (:add-mask-generic
+        ;; (logand (+|- a b) mask) where mask = 2^k - 1 (1 <= k <= 62).
+        ;; Exact for all fixnums even on 63-bit fixnum wraparound!
+        (destructuring-bind (kind . mask) aux
+          (let* ((a (first args)) (b (second args))
+                 (ra (val-gp-reg ctx a 14))
+                 (rb (val-gp-reg ctx b 15))
+                 (rd (dst-gp-reg dst +reg-tmp0+))
+                 (slow-lbl (asm-make-label buf))
+                 (done-lbl (asm-make-label buf))
+                 (sym (if (eq kind :add) 'cl-user::%add-mask2 'cl-user::%sub-mask2)))
+            (emit-orr-reg buf +reg-tmp0+ ra rb)
+            (if (> (length (ir-func-blocks fn)) 64)
+                (progn (emit-tst-imm buf +reg-tmp0+ 1) (emit-b-cond buf +cc-ne+ slow-lbl))
+                (emit-tbnz buf +reg-tmp0+ 0 slow-lbl))
+            (if (eq kind :add)
+                (emit-add-reg buf +reg-tmp0+ ra rb)
+                (emit-sub-reg buf +reg-tmp0+ ra rb))
+            (emit-and-imm buf rd +reg-tmp0+ (box-fixnum mask))
+            (asm-bind-label buf done-lbl)
+            (store-gp-dst ctx dst rd)
+            (push (lambda ()
+                    (asm-bind-label buf slow-lbl)
+                    (emit-cold-stub-call ctx insn
+                                         (lambda ()
+                                           (emit-setup-call-args ctx (list a b))
+                                           (emit-mov-imm buf 2 (box-fixnum mask)))
+                                         3 sym rd)
+                    (emit-b buf done-lbl))
+                  (cg-ctx-cold-stubs ctx)))))
        ((:logand-generic :logior-generic :logxor-generic)
         (let* ((a (first args)) (b (second args))
                (mask (and (eq op :logand-generic)
@@ -4403,9 +4433,8 @@ must materialize (x0=val, x6=1) before branching."
              (rd (dst-gp-reg dst +reg-tmp0+)))
          (emit-and-imm buf +reg-tmp0+ ra (lognot 15))
          (emit-ldr-imm buf +reg-tmp0+ +reg-tmp0+ 0)
-         (emit-lsr-imm buf +reg-tmp0+ +reg-tmp0+ 4)
-         (emit-and-imm buf rd +reg-tmp0+ #xFF)
-         (emit-lsl-imm buf rd rd 1)
+         (emit-lsr-imm buf +reg-tmp0+ +reg-tmp0+ 3)
+         (emit-and-imm buf rd +reg-tmp0+ #x1FE)
          (store-gp-dst ctx dst rd)))
       (:hdr-data
        (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))

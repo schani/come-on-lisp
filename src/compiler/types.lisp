@@ -148,7 +148,7 @@
        (simple-vector :simple-vector)
        (simple-base-string :simple-bstring)
        (base-string :string)
-       (simple-string :simple-string)
+       (simple-string :string)
        (string :string)
        (simple-bit-vector :simple-bit-vec)
        (bit-vector :vector)
@@ -251,7 +251,7 @@
                         (t (list :shaped kind 0 axes)))))))
          (simple-vector :simple-vector)
          (simple-base-string :simple-bstring)
-         (simple-string :simple-string)
+         (simple-string :string)
          (string :string)
          (simple-bit-vector :simple-bit-vec)
          (vector
