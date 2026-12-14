@@ -43,6 +43,70 @@
 ;;;   :package        - package
 ;;;   :stream         - stream
 
+(defun cl-type-fixnum-bounds (spec)
+  "If CL type specifier SPEC is a bounded fixnum subtype, return (values lo hi), else (values nil nil)."
+  #+col
+  (when (and (boundp 'cl-user::*deftype-expanders*)
+             (gethash (if (consp spec) (car spec) spec) cl-user::*deftype-expanders*))
+    (setq spec (cl-user::%expand-deftype spec)))
+  (let ((fmin (- (ash 1 62)))
+        (fmax (1- (ash 1 62))))
+    (cond
+      ((eq spec 'bit) (values 0 1))
+      ((not (consp spec)) (values nil nil))
+      (t
+       (case (car spec)
+         (integer
+          (let* ((raw-lo (second spec))
+                 (raw-hi (third spec))
+                 (lo (if (and (consp raw-lo) (integerp (car raw-lo)) (null (cdr raw-lo)))
+                         (1+ (car raw-lo)) raw-lo))
+                 (hi (if (and (consp raw-hi) (integerp (car raw-hi)) (null (cdr raw-hi)))
+                         (1- (car raw-hi)) raw-hi)))
+            (if (and (integerp lo) (integerp hi) (<= fmin lo hi fmax))
+                (values lo hi)
+                (values nil nil))))
+         (mod
+          (let ((n (second spec)))
+            (if (and (integerp n) (<= 1 n (ash 1 62)))
+                (values 0 (1- n))
+                (values nil nil))))
+         (unsigned-byte
+          (let ((bits (second spec)))
+            (if (and (integerp bits) (<= 1 bits 62))
+                (values 0 (1- (ash 1 bits)))
+                (values nil nil))))
+         (signed-byte
+          (let ((bits (second spec)))
+            (if (and (integerp bits) (<= 1 bits 63))
+                (let ((half (ash 1 (1- bits))))
+                  (values (- half) (1- half)))
+                (values nil nil))))
+         (eql
+          (let ((x (second spec)))
+            (if (and (integerp x) (<= fmin x fmax))
+                (values x x)
+                (values nil nil))))
+         (member
+          (let ((elts (cdr spec)))
+            (if (and elts (every (lambda (x) (and (integerp x) (<= fmin x fmax))) elts))
+                (let ((lo (first elts)) (hi (first elts)))
+                  (dolist (x (cdr elts) (values lo hi))
+                    (when (< x lo) (setf lo x))
+                    (when (> x hi) (setf hi x))))
+                (values nil nil))))
+         (and
+          (let ((lo nil) (hi nil))
+            (dolist (sub (cdr spec))
+              (multiple-value-bind (slo shi) (cl-type-fixnum-bounds sub)
+                (when (and slo shi)
+                  (setf lo (if lo (max lo slo) slo)
+                        hi (if hi (min hi shi) shi)))))
+            (if (and lo hi (<= lo hi))
+                (values lo hi)
+                (values nil nil))))
+         (t (values nil nil)))))))
+
 (defun parse-cl-type (spec)
   "Normalize a CL type specifier into an internal compiler type keyword."
   #+col
@@ -104,11 +168,21 @@
      (let ((head (car spec)))
        (case head
          (integer
-          (let ((lo (second spec)) (hi (third spec)))
-            (if (and (integerp lo) (integerp hi)
-                     (>= lo (- (ash 1 62))) (<= hi (1- (ash 1 62))))
-                :fixnum
-                :integer)))
+          (let* ((raw-lo (second spec))
+                 (raw-hi (third spec))
+                 (lo (if (and (consp raw-lo) (integerp (car raw-lo)) (null (cdr raw-lo)))
+                         (1+ (car raw-lo)) raw-lo))
+                 (hi (if (and (consp raw-hi) (integerp (car raw-hi)) (null (cdr raw-hi)))
+                         (1- (car raw-hi)) raw-hi)))
+            (cond
+              ((and (integerp lo) (integerp hi))
+               (cond ((> lo hi) :bottom)
+                     ((and (>= lo (- (ash 1 62))) (<= hi (1- (ash 1 62)))) :fixnum)
+                     ((and (>= lo (- (ash 1 63))) (<= hi (1- (ash 1 63)))) :s64)
+                     ((and (>= lo 0) (<= hi (1- (ash 1 64)))) :u64)
+                     (t :integer)))
+              (t :integer))))
+         (cons :cons)
          (mod
           (let ((n (second spec)))
             (if (and (integerp n) (<= n (ash 1 62))) :fixnum :integer)))
@@ -180,28 +254,40 @@
          (simple-string :simple-string)
          (string :string)
          (simple-bit-vector :simple-bit-vec)
-         (vector :vector)
+         (vector
+          (if (cdr spec)
+              (parse-cl-type (list 'array (second spec) '(*)))
+              :vector))
          (array
           (let ((et (second spec))
                 (dims (third spec)))
-            (if (or (eql dims 1)
-                    (and (consp dims) (= (length dims) 1)))
-                (cond
-                  ((equal (parse-cl-type et) :double-float) :arr1-f64)
-                  ((equal (parse-cl-type et) :single-float) :arr1-f32)
-                  ((equal et '(unsigned-byte 32)) :arr1-u32)
-                  ((equal et '(signed-byte 32)) :arr1-i32)
-                  ((equal et '(unsigned-byte 8)) :arr1-u8)
-                  ((equal et '(signed-byte 8)) :arr1-i8)
-                  ((or (equal et '(signed-byte 64)) (eq et 'fixnum)) :arr1-i64)
-                  ((equal et '(unsigned-byte 64)) :arr1-u64)
-                  (t :vector))
-                :array)))
+            (cond
+              ((or (eql dims 1)
+                   (and (consp dims) (= (length dims) 1)))
+               (cond
+                 ((equal (parse-cl-type et) :double-float) :arr1-f64)
+                 ((equal (parse-cl-type et) :single-float) :arr1-f32)
+                 ((equal et '(unsigned-byte 32)) :arr1-u32)
+                 ((equal et '(signed-byte 32)) :arr1-i32)
+                 ((equal et '(unsigned-byte 8)) :arr1-u8)
+                 ((equal et '(signed-byte 8)) :arr1-i8)
+                 ((or (equal et '(signed-byte 64)) (eq et 'fixnum)) :arr1-i64)
+                 ((equal et '(unsigned-byte 64)) :arr1-u64)
+                 (t :vector)))
+              ((or (eql dims 2)
+                   (and (consp dims) (consp (cdr dims)) (null (cddr dims))
+                        (every (lambda (d) (or (typep d '(integer 0 *)) (eq d '*))) dims)))
+               (let* ((axes (if (eql dims 2) '(* *) dims))
+                      (kind (parse-cl-type (list 'simple-array et '(*)))))
+                 (if (or (null kind) (member kind '(:array :vector :vec-u31-header)))
+                     :array
+                     (list :arr2 kind (second axes) (first axes)))))
+              (t :array))))
          (member
-          (if (= (length (cdr spec)) 1)
-              (type-of-literal (second spec))
-              :top))
+          (reduce #'type-join (mapcar #'type-of-literal (cdr spec)) :initial-value :bottom))
          (eql (type-of-literal (second spec)))
+         (and
+          (reduce #'type-meet (mapcar #'parse-cl-type (cdr spec)) :initial-value :top))
          (or
           (reduce #'type-join (mapcar #'parse-cl-type (cdr spec)) :initial-value :bottom))
          (values (parse-cl-type (second spec)))
@@ -231,7 +317,11 @@
   (or (eq a :bottom)
       (eq b :top)
       (eq a b)
-      (and (consp a) (member (first a) '(:structure :matrix :shaped)) (equal a b))
+      (and (consp a) (member (first a) '(:structure :matrix :shaped :arr2)) (equal a b))
+      (and (consp b) (eq (first b) :arr2) (consp a) (member (first a) '(:matrix :arr2))
+           (eq (second a) (second b))
+           (or (eq (third b) '*) (eql (third a) (third b)))
+           (or (eq (fourth b) '*) (eql (fourth a) (fourth b))))
       (case b
         (:integer (member a '(:fixnum :s64 :u64)))
         (:s64 (eq a :fixnum))
@@ -254,7 +344,7 @@
                              :vec-i64 :vec-u64 :vec-i32 :vec-u32 :vec-i8 :vec-u8
                              :simple-bstring :simple-string :string :simple-bit-vec :checked-i64-vector :checked-u8-vector
                              :vec-i16 :vec-u16 :vec-u2 :vec-c128)))
-        (:array (or (type-subtypep a :vector) (and (consp a) (member (car a) '(:matrix :shaped))) (eq a :array)))
+        (:array (or (type-subtypep a :vector) (and (consp a) (member (car a) '(:matrix :shaped :arr2))) (eq a :array)))
         (t nil))))
 
 (defun type-join (a b)

@@ -614,7 +614,7 @@
         t))))
 
 (defmacro nth-value (n form)
-  (if (and (integerp n) (<= 0 n 7))
+  (if (and (integerp n) (<= 0 n 16))
       (let* ((vars (loop repeat (1+ n) collect (gensym)))
              (result (car (last vars))))
         `(locally
@@ -1238,10 +1238,17 @@
 (defmacro ecase (keyform &rest clauses)
   (%expand-case keyform clauses t))
 
+(defun %ccase-type-error (datum expected-type)
+  (restart-case
+      (error 'type-error :datum datum :expected-type expected-type)
+    (store-value (new-value)
+      :report "Supply a new value."
+      :interactive (lambda () (list (eval (read))))
+      new-value)))
+
 (defmacro ccase (keyplace &rest clauses)
   (let ((lp (gensym "CCLP-"))
-        (blk (gensym "CCBLK-"))
-        (nv (gensym "CNV-")))
+        (blk (gensym "CCBLK-")))
     `(block ,blk
        (tagbody
         ,lp
@@ -1249,11 +1256,7 @@
             ,(%expand-case keyplace clauses t
                            (lambda (kv exp-type)
                              `(progn
-                                (restart-case
-                                    (error 'type-error :datum ,kv :expected-type ',exp-type)
-                                  (store-value (,nv)
-                                    :interactive (lambda () (list (eval (read))))
-                                    (setf ,keyplace ,nv)))
+                                (setf ,keyplace (%ccase-type-error ,kv ',exp-type))
                                 (go ,lp)))))))))
 
 (defmacro typecase (keyform &rest clauses)
@@ -1284,7 +1287,6 @@
   (let* ((kv (gensym "CTKEY-"))
          (lp (gensym "CTLP-"))
          (blk (gensym "CTBLK-"))
-         (nv (gensym "CTNV-"))
          (types (mapcar #'car clauses)))
     `(block ,blk
        (tagbody
@@ -1297,11 +1299,7 @@
                          (body (or (cdr clause) '(nil))))
                      `((typep ,kv ',tp) (return-from ,blk (progn ,@body)))))
                  clauses)
-              (t (restart-case
-                     (error 'type-error :datum ,kv :expected-type '(or ,@types))
-                   (store-value (,nv)
-                     :interactive (lambda () (list (eval (read))))
-                     (setf ,keyplace ,nv))))))
+              (t (setf ,keyplace (%ccase-type-error ,kv '(or ,@types))))))
           (go ,lp)))))
 
 ;;; ============================================================================
@@ -1650,17 +1648,26 @@
   (defun %single-value-reader-p (form)
     (or (symbolp form)
         (and (consp form)
-             (member (car form)
-                     '(car cdr caar cadr cdar cddr
-                       caaar caadr cadar caddr cdaar cdadr cddar cdddr
-                       caaaar caaadr caadar caaddr cadaar cadadr caddar cadddr
-                       cdaaar cdaadr cdadar cdaddr cddaar cddadr cdddar cddddr
-                       first second third fourth fifth sixth seventh eighth ninth tenth rest
-                       nth aref svref elt char schar bit sbit row-major-aref
-                       slot-value symbol-value symbol-plist get getf ldb mask-field
-                       subseq fill-pointer fdefinition symbol-function
-                       %inst-ref %svref %obj-ref)
-                     :test #'eq))))
+             (or (member (car form)
+                         '(car cdr caar cadr cdar cddr
+                           caaar caadr cadar caddr cdaar cdadr cddar cdddr
+                           caaaar caaadr caadar caaddr cadaar cadadr caddar cadddr
+                           cdaaar cdaadr cdadar cdaddr cddaar cddadr cdddar cddddr
+                           first second third fourth fifth sixth seventh eighth ninth tenth rest
+                           nth aref svref elt char schar bit sbit row-major-aref
+                           slot-value symbol-value symbol-plist get getf ldb mask-field
+                           subseq fill-pointer fdefinition symbol-function
+                           %inst-ref %svref %obj-ref)
+                         :test #'eq)
+                 (and (symbolp (car form))
+                      (let ((pkg (find-package "COL-COMP")))
+                        (and pkg
+                             (or (let ((s (find-symbol "*COMPILE-STRUCT-ACCESSORS*" pkg)))
+                                   (and s (boundp s) (hash-table-p (symbol-value s))
+                                        (gethash (car form) (symbol-value s))))
+                                 (let ((s (find-symbol "*JIT-STRUCT-ACCESSORS*" pkg)))
+                                   (and s (boundp s) (hash-table-p (symbol-value s))
+                                        (gethash (car form) (symbol-value s))))))))))))
 
   (defun %expand-shift-places (places env rotate-p new-value)
     (let ((bindings nil)
