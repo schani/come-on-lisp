@@ -390,7 +390,8 @@
   elem-info     ; optional (elem-ty lo hi) for declared array element types
   origin        ; definition-site binding of a lifted capture
   expansion     ; for :symbol-macro
-  owner-fn)     ; owning ir-func
+  owner-fn      ; owning ir-func
+  lambda-info)  ; optional (lam-form vars fns macros blocks tags) for immutable local lambda bindings
 
 (defstruct fn-binding
   name
@@ -1004,6 +1005,47 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
        (member fn-name (comp-env-notinline env) :test #'equal)
        t))
 
+(defun form-mentions-any-sym-p (form syms)
+  (when syms
+    (cond
+      ((symbolp form) (and (member form syms :test #'eq) t))
+      ((consp form)
+       (if (eq (car form) 'quote)
+           nil
+           (or (form-mentions-any-sym-p (car form) syms)
+               (form-mentions-any-sym-p (cdr form) syms))))
+      (t nil))))
+
+(defun resolve-local-lambda-form (sym env)
+  "If SYM is an immutable local variable bound to a literal lambda in the same
+   ir-func and no intervening binding shadows any symbol used in that lambda,
+   return the lambda form; otherwise NIL."
+  (declare (special *analysis-active* *mutated-vars*))
+  (when (and env (symbolp sym) *analysis-active*
+             (not (and *mutated-vars* (gethash sym *mutated-vars*))))
+    (let ((vb (env-find-var env sym)))
+      (when (and vb (eq (var-binding-kind vb) :local)
+                 (eq (var-binding-owner-fn vb) (comp-env-cur-fn env))
+                 (var-binding-lambda-info vb))
+        (destructuring-bind (lam def-vars def-fns def-macros def-blocks def-tags)
+            (var-binding-lambda-info vb)
+          (when (and (eq (comp-env-blocks env) def-blocks)
+                     (eq (comp-env-tagbodies env) def-tags))
+            ;; Collect all intervening lexical bindings between def-env and env.
+            (let ((shadowed nil)
+                  (ok t))
+              (flet ((collect-prefix (cur tail key-fn)
+                       (loop for cell on cur
+                             until (eq cell tail)
+                             do (let ((k (funcall key-fn (car cell))))
+                                  (when (symbolp k) (push k shadowed)))
+                             finally (unless (eq cell tail) (setf ok nil)))))
+                (collect-prefix (comp-env-vars env) def-vars #'var-binding-name)
+                (when ok (collect-prefix (comp-env-fns env) def-fns #'fn-binding-name))
+                (when ok (collect-prefix (comp-env-macros env) def-macros #'car)))
+              (when (and ok (not (form-mentions-any-sym-p lam shadowed)))
+                lam))))))))
+
 (defun try-compiler-macroexpand (form env)
   "Expand a global compiler macro for FORM if applicable and not NOTINLINE."
   (declare (optimize (speed 3) (safety 0)))
@@ -1017,12 +1059,38 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                         (consp (cdr (second target))) (symbolp (second (second target)))
                         (null (cddr (second target))))
                    (second target) (car form))))
+      (when (and env
+                 (member op '(cl:floor cl:ceiling cl:round cl:truncate
+                              cl:ffloor cl:fceiling cl:fround cl:ftruncate))
+                 (consp (cdr form)) (null (cddr form)))
+        (let ((arg (second form)))
+          (when (or (typep arg 'single-float)
+                    (typep arg 'double-float)
+                    (and (symbolp arg)
+                         (let* ((decl (env-var-type env arg))
+                                (binding (env-find-var env arg))
+                                (ty (if (and binding (eq decl :top))
+                                        (var-binding-type binding)
+                                        decl)))
+                           (member ty '(:single-float :double-float))))
+                    (and (consp arg) (eq (car arg) 'cl:the) (consp (cdr arg))
+                         (member (parse-cl-type (second arg)) '(:single-float :double-float))))
+            (return-from try-compiler-macroexpand (values form nil)))))
       (unless (or (and env (comp-env-fns env)
                        (or (env-find-fn env (car form)) (env-find-fn env op)))
                   (env-notinline-p env op)
                   (and (not (eq op (car form))) (env-notinline-p env (car form))))
         (let ((cmf (cl:compiler-macro-function op)))
           (when cmf
+            ;; Propagate immutable local lambda binding into MAPHASH compiler macro
+            (when (and env (eq op 'cl:maphash) (consp (cdr form)) (consp (cddr form))
+                       (null (cdddr form)) (symbolp (second form)))
+              (let ((lam (resolve-local-lambda-form (second form) env)))
+                (when lam
+                  (let* ((sub-form (list 'cl:maphash (list 'function lam) (third form)))
+                         (expanded (funcall cmf sub-form (comp-env->macro-env env))))
+                    (unless (eq expanded sub-form)
+                      (return-from try-compiler-macroexpand (values expanded t)))))))
             (let ((ht (expansion-cache-table *compiler-macro-cache* env)))
               (when ht
                 (multiple-value-bind (cached hit) (gethash form ht)
@@ -1760,6 +1828,12 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
 ;;; ============================================================================
 
 (defun primary-value-form (form env)
+  (when (and *jit-runtime-mode* (consp form) (eq (car form) 'cl:shiftf)
+             (not (env-find-fn env 'cl:shiftf))
+             (not (assoc 'cl:shiftf (comp-env-macros env))))
+    (multiple-value-bind (exp expanded) (col-macroexpand-1 form env)
+      (when expanded
+        (return-from primary-value-form (primary-value-form exp env)))))
   (when (and *jit-runtime-mode* (consp form) (member (car form) '(progn let let*)))
     (let ((body (if (eq (car form) 'progn) (cdr form) (cddr form))))
       (when (and (consp (car body)) (eq (caar body) 'declare))
@@ -2151,7 +2225,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
         (dolist (group groups body) (setq body (append group (list body))))))))
 
 (defun inline-list-map (name args env &optional output-tail)
-  (let* ((lambda-form (literal-lambda (first args)))
+  (let* ((lambda-form (or (literal-lambda (first args))
+                          (resolve-local-lambda-form (first args) env)))
          (callee (or lambda-form (standard-call-name (first args) env)))
          (lists (cdr args))
          (cursors (loop repeat (length lists) collect (gensym "CURSOR")))
@@ -2284,12 +2359,21 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (:%instancep
        (multiple-value-bind (vs bb) (compile-args-list args env)
          (values t (ir-emit fn bb :instancep :args vs :rep :tagged :type :symbol) bb)))
-      ((:simple-vector-p :%otherp-wt)
-       (when (or (and (= n 1) (eq op-sym 'cl:simple-vector-p))
-                 (and (= n 2) (eq op-sym 'cl-user::%otherp-wt) (typep (second args) '(integer 0 255))))
-         (multiple-value-bind (obj bb) (compile-form (first args) env nil)
-           (values t (ir-emit fn bb :other-widetag-p :args (list obj)
-                              :aux (if (= n 1) +wt-simple-vector+ (second args)) :type :symbol) bb))))
+      ((:simple-vector-p :%otherp-wt :hash-table-p :packagep :readtablep :pathnamep :random-state-p)
+       (let ((wt (cond
+                   ((and (= n 1) (eq op-sym 'cl:simple-vector-p)) +wt-simple-vector+)
+                   ((and (= n 2) (eq op-sym 'cl-user::%otherp-wt) (typep (second args) '(integer 0 255))) (second args))
+                   ((and (= n 1) (not (env-notinline-p env op-sym)))
+                    (case op-sym
+                      (cl:hash-table-p 21)
+                      (cl:packagep 22)
+                      (cl:readtablep 24)
+                      (cl:pathnamep 25)
+                      (cl:random-state-p 26))))))
+         (when wt
+           (multiple-value-bind (obj bb) (compile-form (first args) env nil)
+             (values t (ir-emit fn bb :other-widetag-p :args (list obj)
+                                :aux wt :type :symbol) bb)))))
       (:stringp
        (when (and (= n 1) (eq op-sym 'cl:stringp) (not (eq (ir-func-name fn) 'cl:stringp)))
          (multiple-value-bind (obj bb) (compile-form (first args) env nil)
@@ -4122,7 +4206,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
              (when expanded
                (multiple-value-bind (v bb) (compile-form expanded env tail-p)
                  (return-from try-compile-builtin (values t v bb))))))
-         (let ((lam (literal-lambda (first args))))
+         (let ((lam (or (literal-lambda (first args))
+                        (resolve-local-lambda-form (first args) env))))
            (when lam
              (multiple-value-bind (v bb) (compile-form (cons lam (cdr args)) env tail-p)
                (return-from try-compile-builtin (values t v bb)))))
@@ -4465,18 +4550,34 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                          (allow-other-p (parsed-ll-allow-other-keys-p pll))
                          (check-unknown-p (and validate-p (not allow-other-p))))
                     (if (or (>= (length keys) 2) validate-p)
-                        ;; Single-pass O(M) keyword argument scan (leftmost keyword wins!)
+                        ;; Single-pass right-to-left O(M) keyword argument scan (leftmost overwrites rightmost!)
                         (let* ((nkeys (length keys))
                                (scan-vids (loop repeat nkeys collect (new-local-var-id inner-fn)))
+                               (const-init-flags
+                                 (loop for k in keys
+                                       collect (and (null (fourth k))
+                                                    (const-literal-form-p (third k)))))
+                               (has-dup-kw
+                                 (let ((seen nil))
+                                   (loop for k in keys
+                                         for kw = (first k)
+                                         when (member kw seen :test #'eq) return t
+                                         do (push kw seen))))
+                               (use-hash-p
+                                 (and (>= nkeys 6) (<= nkeys 120)
+                                      (not has-dup-kw)
+                                      *jit-runtime-mode*
+                                      (not *cold-compiling*)
+                                      (fboundp 'cl-user::%make-sym-case-table)))
                                (aok-vid (when check-unknown-p (new-local-var-id inner-fn)))
                                (bad-vid (when check-unknown-p (new-local-var-id inner-fn)))
                                (idx-vid (new-local-var-id inner-fn))
                                (nargs-v (ir-emit inner-fn cur-bb :nargs :rep :i64 :type :fixnum))
                                (unb-v (ir-emit inner-fn cur-bb :const-tagged :aux +unbound+ :rep :tagged :type :top))
-                               (start-tag (emit-const-literal inner-fn cur-bb key-start))
                                (ks-i64 (ir-emit inner-fn cur-bb :const-i64 :aux key-start :rep :i64 :type :fixnum))
                                (zero-i64 (ir-emit inner-fn cur-bb :const-i64 :aux 0 :rep :i64 :type :fixnum))
                                (has-kw-bb (ir-new-block inner-fn :key-has-kw))
+                               (prehdr-bb (ir-new-block inner-fn :key-prehdr))
                                (hdr-bb (ir-new-block inner-fn :key-scan-hdr))
                                (body-bb (ir-new-block inner-fn :key-scan-body))
                                (step-bb (ir-new-block inner-fn :key-scan-step))
@@ -4484,8 +4585,12 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                (done-bb (ir-new-block inner-fn :key-scan-done)))
                           (setf (ir-val-const-p ks-i64) t (ir-val-const-val ks-i64) key-start
                                 (ir-val-const-p zero-i64) t (ir-val-const-val zero-i64) 0)
-                          (dolist (sv scan-vids)
-                            (ir-emit inner-fn cur-bb :var-set :args (list unb-v) :aux sv :has-dst nil))
+                          ;; Pre-initialize constant-default keys directly (skipping post-loop diamonds!)
+                          (loop for k in keys for sv in scan-vids for ci in const-init-flags do
+                            (let ((iv (if ci
+                                          (emit-const-literal inner-fn cur-bb (const-literal-form-val (third k)))
+                                          unb-v)))
+                              (ir-emit inner-fn cur-bb :var-set :args (list iv) :aux sv :has-dst nil)))
                           (when check-unknown-p
                             (ir-emit inner-fn cur-bb :var-set :args (list unb-v) :aux aok-vid :has-dst nil)
                             (ir-emit inner-fn cur-bb :var-set :args (list unb-v) :aux bad-vid :has-dst nil))
@@ -4495,7 +4600,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                                   :aux :> :rep :tagged :type :symbol)))
                             (ir-emit inner-fn cur-bb :cond-br :args (list any-kw)
                                      :aux (cons has-kw-bb done-bb) :has-dst nil)
-                            ;; Odd keyword count check when validate-p
+                            ;; Odd keyword count check when validate-p; init idx = last pair start
                             (if validate-p
                                 (let ((one-odd (ir-emit inner-fn has-kw-bb :const-i64 :aux 1 :rep :i64 :type :fixnum))
                                       (odd-bb (ir-new-block inner-fn :key-odd-err))
@@ -4511,91 +4616,159 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                       (ir-emit inner-fn odd-bb :call-sym :args (list err-sym-v fn-name-v)
                                                :aux 'cl-user::%key-odd-error :rep :tagged :type :top)
                                       (ir-emit inner-fn odd-bb :ret :args (list (emit-const-literal inner-fn odd-bb nil)) :has-dst nil))
-                                    (ir-emit inner-fn even-bb :var-set :args (list start-tag) :aux idx-vid :has-dst nil)
-                                    (ir-emit inner-fn even-bb :br :aux hdr-bb :has-dst nil)))
-                                (progn
-                                  (ir-emit inner-fn has-kw-bb :var-set :args (list start-tag) :aux idx-vid :has-dst nil)
-                                  (ir-emit inner-fn has-kw-bb :br :aux hdr-bb :has-dst nil))))
-                          ;; hdr-bb: while idx + 1 < nargs
+                                    (let ((two-i (ir-emit inner-fn even-bb :const-i64 :aux 2 :rep :i64 :type :fixnum)))
+                                      (setf (ir-val-const-p two-i) t (ir-val-const-val two-i) 2)
+                                      (let* ((last-i (ir-emit inner-fn even-bb :isub :args (list nargs-v two-i) :rep :i64 :type :fixnum))
+                                             (last-tag (ir-emit inner-fn even-bb :box-fixnum :args (list last-i) :rep :tagged :type :fixnum)))
+                                        (ir-emit inner-fn even-bb :var-set :args (list last-tag) :aux idx-vid :has-dst nil)
+                                        (ir-emit inner-fn even-bb :br :aux prehdr-bb :has-dst nil)))))
+                                (let ((mask-even (ir-emit inner-fn has-kw-bb :const-i64 :aux -2 :rep :i64 :type :fixnum))
+                                      (two-i (ir-emit inner-fn has-kw-bb :const-i64 :aux 2 :rep :i64 :type :fixnum)))
+                                  (setf (ir-val-const-p mask-even) t (ir-val-const-val mask-even) -2
+                                        (ir-val-const-p two-i) t (ir-val-const-val two-i) 2)
+                                  (let* ((even-rem (ir-emit inner-fn has-kw-bb :iand :args (list rem-i64 mask-even) :rep :i64 :type :fixnum))
+                                         (end-i (ir-emit inner-fn has-kw-bb :iadd :args (list ks-i64 even-rem) :rep :i64 :type :fixnum))
+                                         (last-i (ir-emit inner-fn has-kw-bb :isub :args (list end-i two-i) :rep :i64 :type :fixnum))
+                                         (last-tag (ir-emit inner-fn has-kw-bb :box-fixnum :args (list last-i) :rep :tagged :type :fixnum)))
+                                    (ir-emit inner-fn has-kw-bb :var-set :args (list last-tag) :aux idx-vid :has-dst nil)
+                                    (ir-emit inner-fn has-kw-bb :br :aux prehdr-bb :has-dst nil)))))
+                          ;; hdr-bb: while idx >= key-start
                           (let* ((idx-tag (ir-emit inner-fn hdr-bb :var-get :aux idx-vid :rep :tagged :type :fixnum))
                                  (idx-i64 (ir-emit inner-fn hdr-bb :unbox-fixnum :args (list idx-tag) :rep :i64 :type :fixnum))
-                                 (one-i64 (ir-emit inner-fn hdr-bb :const-i64 :aux 1 :rep :i64 :type :fixnum)))
-                            (setf (ir-val-const-p one-i64) t (ir-val-const-val one-i64) 1)
-                            (let* ((idx1-i64 (ir-emit inner-fn hdr-bb :iadd :args (list idx-i64 one-i64) :rep :i64 :type :fixnum))
-                                   (has-pair (ir-emit inner-fn hdr-bb :icmp-bool :args (list idx1-i64 nargs-v)
-                                                      :aux :< :rep :tagged :type :symbol)))
-                              (ir-emit inner-fn hdr-bb :cond-br :args (list has-pair)
-                                       :aux (cons body-bb post-bb) :has-dst nil)
-                              ;; body-bb: load k = arg[idx], v = arg[idx+1], dispatch on k
-                              (let* ((k-val (ir-emit inner-fn body-bb :arg-dyn-idx :args (list idx-i64)
-                                                     :rep :tagged :type :top))
-                                     (v-val (ir-emit inner-fn body-bb :arg-dyn-idx :args (list idx1-i64)
-                                                     :rep :tagged :type :top))
-                                     (miss-bb (if check-unknown-p
-                                                  (ir-new-block inner-fn :key-miss)
-                                                  step-bb))
-                                     (chk-bb body-bb))
-                                (if (= nkeys 0)
-                                    (ir-emit inner-fn chk-bb :br :aux miss-bb :has-dst nil)
-                                    (loop for k in keys for sv in scan-vids for j from 0 do
-                                      (let* ((kw (first k))
-                                             (next-bb (if (< j (1- nkeys))
-                                                          (ir-new-block inner-fn :key-chk)
-                                                          miss-bb))
-                                             (hit-bb (ir-new-block inner-fn :key-hit))
-                                             (set-bb (ir-new-block inner-fn :key-set))
-                                             (kw-v (emit-const-literal inner-fn chk-bb kw))
-                                             (eqv (ir-emit inner-fn chk-bb :eq :args (list k-val kw-v)
-                                                           :rep :tagged :type :symbol)))
-                                        (ir-emit inner-fn chk-bb :cond-br :args (list eqv)
-                                                 :aux (cons hit-bb next-bb) :has-dst nil)
-                                        ;; Only store if still +unbound+ (leftmost keyword wins!)
-                                        (let* ((cur-v (ir-emit inner-fn hit-bb :var-get :aux sv :rep :tagged :type :top))
-                                               (still-unb (ir-emit inner-fn hit-bb :eq-imm :args (list cur-v)
-                                                                   :aux +unbound+ :rep :tagged :type :symbol)))
-                                          (ir-emit inner-fn hit-bb :cond-br :args (list still-unb)
-                                                   :aux (cons set-bb step-bb) :has-dst nil))
-                                        (ir-emit inner-fn set-bb :var-set :args (list v-val) :aux sv :has-dst nil)
-                                        (when (and check-unknown-p (eq kw :allow-other-keys))
-                                          (ir-emit inner-fn set-bb :var-set :args (list v-val) :aux aok-vid :has-dst nil))
-                                        (ir-emit inner-fn set-bb :br :aux step-bb :has-dst nil)
-                                        (setf chk-bb next-bb))))
-                                ;; miss-bb: check :allow-other-keys else record unknown key
-                                (when check-unknown-p
-                                  (let* ((aok-kw-v (emit-const-literal inner-fn miss-bb :allow-other-keys))
-                                         (is-aok (ir-emit inner-fn miss-bb :eq :args (list k-val aok-kw-v)
-                                                          :rep :tagged :type :symbol))
-                                         (aok-hit-bb (ir-new-block inner-fn :key-aok-hit))
-                                         (aok-set-bb (ir-new-block inner-fn :key-aok-set))
-                                         (bad-hit-bb (ir-new-block inner-fn :key-bad-hit))
-                                         (bad-set-bb (ir-new-block inner-fn :key-bad-set)))
-                                    (ir-emit inner-fn miss-bb :cond-br :args (list is-aok)
-                                             :aux (cons aok-hit-bb bad-hit-bb) :has-dst nil)
-                                    ;; Record leftmost :allow-other-keys value
-                                    (let* ((cur-aok (ir-emit inner-fn aok-hit-bb :var-get :aux aok-vid :rep :tagged :type :top))
-                                           (aok-unb (ir-emit inner-fn aok-hit-bb :eq-imm :args (list cur-aok)
-                                                             :aux +unbound+ :rep :tagged :type :symbol)))
-                                      (ir-emit inner-fn aok-hit-bb :cond-br :args (list aok-unb)
-                                               :aux (cons aok-set-bb step-bb) :has-dst nil))
-                                    (ir-emit inner-fn aok-set-bb :var-set :args (list v-val) :aux aok-vid :has-dst nil)
-                                    (ir-emit inner-fn aok-set-bb :br :aux step-bb :has-dst nil)
-                                    ;; Record leftmost unknown key
-                                    (let* ((cur-bad (ir-emit inner-fn bad-hit-bb :var-get :aux bad-vid :rep :tagged :type :top))
-                                           (bad-unb (ir-emit inner-fn bad-hit-bb :eq-imm :args (list cur-bad)
-                                                             :aux +unbound+ :rep :tagged :type :symbol)))
-                                      (ir-emit inner-fn bad-hit-bb :cond-br :args (list bad-unb)
-                                               :aux (cons bad-set-bb step-bb) :has-dst nil))
-                                    (ir-emit inner-fn bad-set-bb :var-set :args (list k-val) :aux bad-vid :has-dst nil)
-                                    (ir-emit inner-fn bad-set-bb :br :aux step-bb :has-dst nil))))
-                              ;; step-bb: idx += 2
-                              (let ((two-i64 (ir-emit inner-fn step-bb :const-i64 :aux 2 :rep :i64 :type :fixnum)))
-                                (setf (ir-val-const-p two-i64) t (ir-val-const-val two-i64) 2)
-                                (let* ((nxt-i64 (ir-emit inner-fn step-bb :iadd :args (list idx-i64 two-i64)
-                                                         :rep :i64 :type :fixnum))
-                                       (nxt-tag (ir-emit inner-fn step-bb :box-fixnum :args (list nxt-i64)
-                                                         :rep :tagged :type :fixnum)))
-                                  (ir-emit inner-fn step-bb :var-set :args (list nxt-tag) :aux idx-vid :has-dst nil)
-                                  (ir-emit inner-fn step-bb :br :aux hdr-bb :has-dst nil)))))
+                                 (has-pair (ir-emit inner-fn hdr-bb :icmp-bool :args (list idx-i64 ks-i64)
+                                                    :aux :>= :rep :tagged :type :symbol)))
+                            (ir-emit inner-fn hdr-bb :cond-br :args (list has-pair)
+                                     :aux (cons body-bb post-bb) :has-dst nil)
+                            ;; body-bb: load k = arg[idx], dispatch on k (defer v = arg[idx+1] until hit for hash!)
+                            (let* ((k-val (ir-emit inner-fn body-bb :arg-dyn-idx :args (list idx-i64)
+                                                   :rep :tagged :type :top))
+                                   (miss-bb (if check-unknown-p
+                                                (ir-new-block inner-fn :key-miss)
+                                                step-bb)))
+                              (cond
+                                ((= nkeys 0)
+                                 (ir-emit inner-fn prehdr-bb :br :aux hdr-bb :has-dst nil)
+                                 (let ((one-i64 (ir-emit inner-fn body-bb :const-i64 :aux 1 :rep :i64 :type :fixnum)))
+                                   (setf (ir-val-const-p one-i64) t (ir-val-const-val one-i64) 1)
+                                   (let* ((idx1-i64 (ir-emit inner-fn body-bb :iadd :args (list idx-i64 one-i64) :rep :i64 :type :fixnum))
+                                          (v-val (ir-emit inner-fn body-bb :arg-dyn-idx :args (list idx1-i64)
+                                                          :rep :tagged :type :top)))
+                                     (ir-emit inner-fn body-bb :br :aux miss-bb :has-dst nil)
+                                     (when check-unknown-p
+                                       (let* ((aok-kw-v (emit-const-literal inner-fn miss-bb :allow-other-keys))
+                                              (is-aok (ir-emit inner-fn miss-bb :eq :args (list k-val aok-kw-v)
+                                                               :rep :tagged :type :symbol))
+                                              (aok-set-bb (ir-new-block inner-fn :key-aok-set))
+                                              (bad-set-bb (ir-new-block inner-fn :key-bad-set)))
+                                         (ir-emit inner-fn miss-bb :cond-br :args (list is-aok)
+                                                  :aux (cons aok-set-bb bad-set-bb) :has-dst nil)
+                                         (ir-emit inner-fn aok-set-bb :var-set :args (list v-val) :aux aok-vid :has-dst nil)
+                                         (ir-emit inner-fn aok-set-bb :br :aux step-bb :has-dst nil)
+                                         (ir-emit inner-fn bad-set-bb :var-set :args (list k-val) :aux bad-vid :has-dst nil)
+                                         (ir-emit inner-fn bad-set-bb :br :aux step-bb :has-dst nil))))))
+                                (use-hash-p
+                                 ;; O(1) hash probe + jump-table dispatch; table hoisted into prehdr-bb;
+                                 ;; v-val loaded ONLY on a hit!
+                                 (let* ((add-aok (and check-unknown-p
+                                                      (not (find :allow-other-keys keys :key #'first))))
+                                        (ntbl (if add-aok (1+ nkeys) nkeys))
+                                        (cap (let ((c 16))
+                                               (loop while (< c (* 8 ntbl)) do (setf c (* c 2)))
+                                               c))
+                                        (mask2 (* 2 (1- cap)))
+                                        (kvec (make-array ntbl))
+                                        (vvec (make-array ntbl))
+                                        (arm-vec (make-array ntbl)))
+                                   (loop for k in keys for j from 0 do
+                                     (setf (svref kvec j) (first k)
+                                           (svref vvec j) j))
+                                   (when add-aok
+                                     (setf (svref kvec nkeys) :allow-other-keys
+                                           (svref vvec nkeys) nkeys))
+                                   (let* ((tbl-obj (if *fasl-ltv-collector*
+                                                       (funcall *fasl-ltv-collector*
+                                                                `(cl-user::%make-sym-case-table ',kvec ',vvec ,cap))
+                                                       (funcall (symbol-function 'cl-user::%make-sym-case-table)
+                                                                kvec vvec cap)))
+                                          (tbl-v (emit-const-literal inner-fn prehdr-bb tbl-obj)))
+                                     (ir-emit inner-fn prehdr-bb :br :aux hdr-bb :has-dst nil)
+                                     (let ((one-i64 (ir-emit inner-fn body-bb :const-i64 :aux 1 :rep :i64 :type :fixnum)))
+                                       (setf (ir-val-const-p one-i64) t (ir-val-const-val one-i64) 1)
+                                       (let* ((idx1-i64 (ir-emit inner-fn body-bb :iadd :args (list idx-i64 one-i64) :rep :i64 :type :fixnum))
+                                              (v-val (ir-emit inner-fn body-bb :arg-dyn-idx :args (list idx1-i64)
+                                                              :rep :tagged :type :top))
+                                              (hit-v (ir-emit inner-fn body-bb :sym-case-probe
+                                                              :args (list tbl-v k-val)
+                                                              :aux mask2 :rep :tagged :type :top)))
+                                         (loop for k in keys for sv in scan-vids for j from 0 do
+                                           (let ((set-bb (ir-new-block inner-fn :key-set)))
+                                             (setf (svref arm-vec j) set-bb)
+                                             (ir-emit inner-fn set-bb :var-set :args (list v-val) :aux sv :has-dst nil)
+                                             (when (and check-unknown-p (eq (first k) :allow-other-keys))
+                                               (ir-emit inner-fn set-bb :var-set :args (list v-val) :aux aok-vid :has-dst nil))
+                                             (ir-emit inner-fn set-bb :br :aux step-bb :has-dst nil)))
+                                         (when add-aok
+                                           (let ((aok-set-bb (ir-new-block inner-fn :key-aok-set)))
+                                             (setf (svref arm-vec nkeys) aok-set-bb)
+                                             (ir-emit inner-fn aok-set-bb :var-set :args (list v-val) :aux aok-vid :has-dst nil)
+                                             (ir-emit inner-fn aok-set-bb :br :aux step-bb :has-dst nil)))
+                                         (ir-emit inner-fn body-bb :jump-table
+                                                  :args (list hit-v)
+                                                  :aux (cons miss-bb arm-vec) :has-dst nil)
+                                         (when check-unknown-p
+                                           ;; miss-bb: guaranteed unknown key (:allow-other-keys is in hash table!)
+                                           (ir-emit inner-fn miss-bb :var-set :args (list k-val) :aux bad-vid :has-dst nil)
+                                           (ir-emit inner-fn miss-bb :br :aux step-bb :has-dst nil)))))))
+                                (t
+                                 ;; Compact linear check chain (right-to-left: unconditional overwrite, leftmost wins!)
+                                 (ir-emit inner-fn prehdr-bb :br :aux hdr-bb :has-dst nil)
+                                 (let ((one-i64 (ir-emit inner-fn body-bb :const-i64 :aux 1 :rep :i64 :type :fixnum)))
+                                   (setf (ir-val-const-p one-i64) t (ir-val-const-val one-i64) 1)
+                                   (let* ((idx1-i64 (ir-emit inner-fn body-bb :iadd :args (list idx-i64 one-i64) :rep :i64 :type :fixnum))
+                                          (v-val (ir-emit inner-fn body-bb :arg-dyn-idx :args (list idx1-i64)
+                                                          :rep :tagged :type :top))
+                                          (chk-bb body-bb)
+                                          (seen-kws nil))
+                                     (loop for k in keys for sv in scan-vids for j from 0 do
+                                       (let* ((kw (first k))
+                                              (next-bb (if (< j (1- nkeys))
+                                                           (ir-new-block inner-fn :key-chk)
+                                                           miss-bb)))
+                                         (if (member kw seen-kws :test #'eq)
+                                             (ir-emit inner-fn chk-bb :br :aux next-bb :has-dst nil)
+                                             (let* ((set-bb (ir-new-block inner-fn :key-set))
+                                                    (kw-v (emit-const-literal inner-fn chk-bb kw))
+                                                    (eqv (ir-emit inner-fn chk-bb :eq :args (list k-val kw-v)
+                                                                  :rep :tagged :type :symbol)))
+                                               (push kw seen-kws)
+                                               (ir-emit inner-fn chk-bb :cond-br :args (list eqv)
+                                                        :aux (cons set-bb next-bb) :has-dst nil)
+                                               (ir-emit inner-fn set-bb :var-set :args (list v-val) :aux sv :has-dst nil)
+                                               (when (and check-unknown-p (eq kw :allow-other-keys))
+                                                 (ir-emit inner-fn set-bb :var-set :args (list v-val) :aux aok-vid :has-dst nil))
+                                               (ir-emit inner-fn set-bb :br :aux step-bb :has-dst nil)))
+                                         (setf chk-bb next-bb)))
+                                     (when check-unknown-p
+                                       (let* ((aok-kw-v (emit-const-literal inner-fn miss-bb :allow-other-keys))
+                                              (is-aok (ir-emit inner-fn miss-bb :eq :args (list k-val aok-kw-v)
+                                                               :rep :tagged :type :symbol))
+                                              (aok-set-bb (ir-new-block inner-fn :key-aok-set))
+                                              (bad-set-bb (ir-new-block inner-fn :key-bad-set)))
+                                         (ir-emit inner-fn miss-bb :cond-br :args (list is-aok)
+                                                  :aux (cons aok-set-bb bad-set-bb) :has-dst nil)
+                                         (ir-emit inner-fn aok-set-bb :var-set :args (list v-val) :aux aok-vid :has-dst nil)
+                                         (ir-emit inner-fn aok-set-bb :br :aux step-bb :has-dst nil)
+                                         (ir-emit inner-fn bad-set-bb :var-set :args (list k-val) :aux bad-vid :has-dst nil)
+                                         (ir-emit inner-fn bad-set-bb :br :aux step-bb :has-dst nil))))))))
+                            ;; step-bb: idx -= 2
+                            (let ((two-i64 (ir-emit inner-fn step-bb :const-i64 :aux 2 :rep :i64 :type :fixnum)))
+                              (setf (ir-val-const-p two-i64) t (ir-val-const-val two-i64) 2)
+                              (let* ((nxt-i64 (ir-emit inner-fn step-bb :isub :args (list idx-i64 two-i64)
+                                                       :rep :i64 :type :fixnum))
+                                     (nxt-tag (ir-emit inner-fn step-bb :box-fixnum :args (list nxt-i64)
+                                                       :rep :tagged :type :fixnum)))
+                                (ir-emit inner-fn step-bb :var-set :args (list nxt-tag) :aux idx-vid :has-dst nil)
+                                (ir-emit inner-fn step-bb :br :aux hdr-bb :has-dst nil))))
                           ;; post-bb: if unknown key seen and leftmost :allow-other-keys is unbound/nil -> signal error!
                           (if check-unknown-p
                               (let* ((bad-v (ir-emit inner-fn post-bb :var-get :aux bad-vid :rep :tagged :type :top))
@@ -4622,46 +4795,53 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                               (ir-emit inner-fn post-bb :br :aux done-bb :has-dst nil))
                           ;; done-bb: evaluate defaults left-to-right and bind variables
                           (setf cur-bb done-bb)
-                          (loop for k in keys for sv in scan-vids do
+                          (loop for k in keys for sv in scan-vids for ci in const-init-flags do
                             (destructuring-bind (kw kvar kinit ksvar) k
                               (declare (ignore kw))
-                              (let* ((ty (env-var-type cur-env kvar outer-env))
-                                     (vid (new-local-var-id inner-fn))
-                                     (svid (when ksvar (new-local-var-id inner-fn)))
-                                     (found-v (ir-emit inner-fn cur-bb :var-get :aux sv :rep :tagged :type :top))
-                                     (is-unb (ir-emit inner-fn cur-bb :eq-imm :args (list found-v)
-                                                      :aux +unbound+ :rep :tagged :type :symbol))
-                                     (def-bb (ir-new-block inner-fn :key-default))
-                                     (sup-bb (ir-new-block inner-fn :key-supplied))
-                                     (join-bb (ir-new-block inner-fn :key-join)))
-                                (ir-emit inner-fn cur-bb :cond-br :args (list is-unb)
-                                         :aux (cons def-bb sup-bb) :has-dst nil)
-                                (ir-emit inner-fn sup-bb :var-set :args (list found-v) :aux vid :has-dst nil)
-                                (when svid
-                                  (ir-emit inner-fn sup-bb :var-set
-                                           :args (list (emit-const-literal inner-fn sup-bb t))
-                                           :aux svid :has-dst nil))
-                                (ir-emit inner-fn sup-bb :br :aux join-bb :has-dst nil)
-                                (multiple-value-bind (dv d-bb)
-                                    (compile-form kinit (copy-env cur-env :cur-bb def-bb) nil)
-                                  (ir-emit inner-fn d-bb :var-set :args (list dv) :aux vid :has-dst nil)
-                                  (when svid
-                                    (ir-emit inner-fn d-bb :var-set
-                                             :args (list (emit-const-literal inner-fn d-bb nil))
-                                             :aux svid :has-dst nil))
-                                  (ir-emit inner-fn d-bb :br :aux join-bb :has-dst nil))
-                                (setf cur-bb join-bb)
-                                (let ((fv (ir-emit inner-fn cur-bb :var-get :aux vid :rep :tagged :type ty)))
-                                  (multiple-value-bind (ne sb)
-                                      (bind-new-var (env-with-bb cur-env cur-bb) kvar fv :decl-type ty)
-                                    (setf cur-env ne)
-                                    (when sb (incf n-special-binds))))
-                                (when ksvar
-                                  (let ((fsv (ir-emit inner-fn cur-bb :var-get :aux svid :rep :tagged :type :symbol)))
-                                    (multiple-value-bind (ne sb)
-                                        (bind-new-var (env-with-bb cur-env cur-bb) ksvar fsv :decl-type :symbol)
-                                      (setf cur-env ne)
-                                      (when sb (incf n-special-binds)))))))))
+                              (let ((ty (env-var-type cur-env kvar outer-env)))
+                                (if ci
+                                    ;; Constant default already initialized in scan-vid!
+                                    (let ((fv (ir-emit inner-fn cur-bb :var-get :aux sv :rep :tagged :type ty)))
+                                      (multiple-value-bind (ne sb)
+                                          (bind-new-var (env-with-bb cur-env cur-bb) kvar fv :decl-type ty)
+                                        (setf cur-env ne)
+                                        (when sb (incf n-special-binds))))
+                                    (let* ((vid (new-local-var-id inner-fn))
+                                           (svid (when ksvar (new-local-var-id inner-fn)))
+                                           (found-v (ir-emit inner-fn cur-bb :var-get :aux sv :rep :tagged :type :top))
+                                           (is-unb (ir-emit inner-fn cur-bb :eq-imm :args (list found-v)
+                                                            :aux +unbound+ :rep :tagged :type :symbol))
+                                           (def-bb (ir-new-block inner-fn :key-default))
+                                           (sup-bb (ir-new-block inner-fn :key-supplied))
+                                           (join-bb (ir-new-block inner-fn :key-join)))
+                                      (ir-emit inner-fn cur-bb :cond-br :args (list is-unb)
+                                               :aux (cons def-bb sup-bb) :has-dst nil)
+                                      (ir-emit inner-fn sup-bb :var-set :args (list found-v) :aux vid :has-dst nil)
+                                      (when svid
+                                        (ir-emit inner-fn sup-bb :var-set
+                                                 :args (list (emit-const-literal inner-fn sup-bb t))
+                                                 :aux svid :has-dst nil))
+                                      (ir-emit inner-fn sup-bb :br :aux join-bb :has-dst nil)
+                                      (multiple-value-bind (dv d-bb)
+                                          (compile-form kinit (copy-env cur-env :cur-bb def-bb) nil)
+                                        (ir-emit inner-fn d-bb :var-set :args (list dv) :aux vid :has-dst nil)
+                                        (when svid
+                                          (ir-emit inner-fn d-bb :var-set
+                                                   :args (list (emit-const-literal inner-fn d-bb nil))
+                                                   :aux svid :has-dst nil))
+                                        (ir-emit inner-fn d-bb :br :aux join-bb :has-dst nil))
+                                      (setf cur-bb join-bb)
+                                      (let ((fv (ir-emit inner-fn cur-bb :var-get :aux vid :rep :tagged :type ty)))
+                                        (multiple-value-bind (ne sb)
+                                            (bind-new-var (env-with-bb cur-env cur-bb) kvar fv :decl-type ty)
+                                          (setf cur-env ne)
+                                          (when sb (incf n-special-binds))))
+                                      (when ksvar
+                                        (let ((fsv (ir-emit inner-fn cur-bb :var-get :aux svid :rep :tagged :type :symbol)))
+                                          (multiple-value-bind (ne sb)
+                                              (bind-new-var (env-with-bb cur-env cur-bb) ksvar fsv :decl-type :symbol)
+                                            (setf cur-env ne)
+                                            (when sb (incf n-special-binds)))))))))))
                         ;; Single &key parameter (safety 0): compact :key-lookup
                         (dolist (k keys)
                           (destructuring-bind (kw kvar kinit ksvar) k
@@ -5772,9 +5952,16 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                             :elem-info ei)
                             (setf body-env ne)
                             (when sb (incf n-spec))
-                            (when (and (not sb) (not (ir-val-const-p iv))
+                            (when (and (not sb)
                                        (not (and *mutated-vars* (gethash sym *mutated-vars*))))
-                              (refine-declared-argument fn cur-bb sym iv decls (comp-env-safety body-env))))))
+                              (let ((lam (literal-lambda init)))
+                                (when (and lam (comp-env-vars body-env)
+                                           (eq (var-binding-kind (car (comp-env-vars body-env))) :local))
+                                  (setf (var-binding-lambda-info (car (comp-env-vars body-env)))
+                                        (list lam (comp-env-vars env) (comp-env-fns env)
+                                              (comp-env-macros env) (comp-env-blocks env) (comp-env-tagbodies env)))))
+                              (unless (ir-val-const-p iv)
+                                (refine-declared-argument fn cur-bb sym iv decls (comp-env-safety body-env)))))))
                       (multiple-value-bind (res end-bb)
                           (compile-progn body body-env (and tail-p (= n-spec 0)))
                         (when (and (> n-spec 0) (not (ir-block-terminated-p end-bb)))
@@ -5802,11 +5989,20 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                 (bind-new-var (env-with-bb cur-env next-bb) v iv
                                               :decl-type (env-var-type decl-env v env)
                                               :elem-info ei)
-                              (setf cur-env ne)
-                              (when sb (incf n-spec))
-                              (when (and (not sb) (not (ir-val-const-p iv))
-                                         (not (and *mutated-vars* (gethash v *mutated-vars*))))
-                                (refine-declared-argument fn next-bb v iv decls (comp-env-safety decl-env))))))))
+                              (let ((prev-env cur-env))
+                                (setf cur-env ne)
+                                (when sb (incf n-spec))
+                                (when (and (not sb)
+                                           (not (and *mutated-vars* (gethash v *mutated-vars*))))
+                                  (let ((lam (literal-lambda init)))
+                                    (when (and lam (comp-env-vars cur-env)
+                                               (eq (var-binding-kind (car (comp-env-vars cur-env))) :local))
+                                      (setf (var-binding-lambda-info (car (comp-env-vars cur-env)))
+                                            (list lam (comp-env-vars prev-env) (comp-env-fns prev-env)
+                                                  (comp-env-macros prev-env) (comp-env-blocks prev-env)
+                                                  (comp-env-tagbodies prev-env)))))
+                                  (unless (ir-val-const-p iv)
+                                    (refine-declared-argument fn next-bb v iv decls (comp-env-safety decl-env))))))))))
                     (multiple-value-bind (res end-bb)
                         (compile-progn body (hide-special-lexicals cur-env) (and tail-p (= n-spec 0)))
                       (when (and (> n-spec 0) (not (ir-block-terminated-p end-bb)))
@@ -6527,7 +6723,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                      (single-valued-numeric-result-p v1)
                                      (and def1 (eq def1 last1)
                                           (member (ir-insn-op def1)
-                                                  '(:car :cdr :svref :aref-generic :aref2-generic
+                                                  '(:car :cdr :svref :svref-raw :aref-generic :aref2-generic
                                                     :checked-vector-ref :checked-char
                                                     :inst-ref :inst-ref-i64 :inst-ref-u64 :inst-ref-s64
                                                     :inst-ref-f64 :inst-ref-f32 :obj-ref :sym-val))))))

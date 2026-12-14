@@ -54,7 +54,7 @@
       :logand-generic :logior-generic :logxor-generic
       :aref-generic :aref2-generic :aset-generic :aset2-generic :checked-char :checked-unbox-char :checked-svset :length-generic
       :vector-push-extend :vector-push :vector-pop :checked-sym-val :check-array-axis :generic-minmax :mod-generic :abs-generic
-      :div-generic :sqrt-generic :alloc-list-vector :check-slot-type :check-structure :structure-match-cell :select-struct-i64 :require-structure-match :checked-char-set :checked-i64-set :f64-round-integer :f64-floor-div-int :integer-bit-test :require-fixnum-interval :require-specialized-vector :checked-bit-word :checked-char-code :fx-sdiv-checked :u64-udiv-checked :s64-sdiv-checked :u64-urem-checked :s64-srem-checked :s64-smod-checked :boole-generic :aref-arr1-f64-raw :aref-arr1-f32-raw :aref-arr1-resolved :aref-arr1-int-raw :aref-arr1-int-resolved :aset-arr1-raw :aset-arr1-resolved)
+      :div-generic :sqrt-generic :alloc-list-vector :check-slot-type :check-structure :structure-match-cell :select-struct-i64 :require-structure-match :checked-char-set :checked-i64-set :f64-round-integer :f32-round-integer :f32->f64-checked :s64-neg-checked :f64-floor-div-int :integer-bit-test :require-fixnum-interval :require-specialized-vector :checked-bit-word :checked-char-code :fx-sdiv-checked :u64-udiv-checked :s64-sdiv-checked :u64-urem-checked :s64-srem-checked :s64-smod-checked :boole-generic :aref-arr1-f64-raw :aref-arr1-f32-raw :aref-arr1-resolved :aref-arr1-int-raw :aref-arr1-int-resolved :aset-arr1-raw :aset-arr1-resolved)
      t)
     (otherwise nil)))
 
@@ -71,7 +71,7 @@
       :df-sqrt :df-abs :df-neg
       :alloc-small-string :alloc-instance :alloc-symbol :alloc-ratio :alloc-complex :alloc-func :short-list-vector
       :alloc-wide-string-for-overwrite
-      :rest-list :call-c-f64 :alloc-small-array :alloc-list-vector :alloc-narrow-integer :f64-round-integer :f64-floor-div-int :fexp-checked :guarded-libm :box-known-high :alloc-vector-elements :prime-fixnum-quotient)
+      :rest-list :call-c-f64 :alloc-small-array :alloc-list-vector :alloc-narrow-integer :f64-round-integer :s64-neg-checked :f64-floor-div-int :fexp-checked :guarded-libm :box-known-high :alloc-vector-elements :prime-fixnum-quotient)
      t)
     (:alloc-sized-sv (inline-simple-vector-length args))
     ((:add-generic :sub-generic)
@@ -102,7 +102,7 @@
                 (:imul (shifted-add-multiply-shift b))
                 (:br-mask (col-asm::encode-logical-imm64 cv))
                 ((:obj-ref :obj-set :raw-u64-ref :raw-u64-set) (<= -1 cv 4094))
-                ((:br-cmp :inc-if-i64)
+                ((:br-cmp :inc-if-i64 :select-i64 :cset-i64)
                  (let ((v (if (eq (ir-val-rep b) :i64) cv (* 2 cv))))
                    (<= 0 v 4095)))
                 (t nil)))))))))
@@ -116,9 +116,7 @@
       ((eq op :phi) nil)
       ((or (eq op :call-sym) (eq op :tail-call-sym)) (cdr args))
       ((insn-skip-second-arg-p op args)
-       (if (cddr args)
-           (list (first args) (third args))
-           (list (first args))))
+       (cons (first args) (cddr args)))
       (t args))))
 
 ;;; ============================================================================
@@ -402,7 +400,7 @@
                            (dolist (a (cdr args)) (note-use a)))
                           ((insn-skip-second-arg-p op args)
                            (note-use (car args))
-                           (when (cddr args) (note-use (caddr args))))
+                           (dolist (a (cddr args)) (note-use a)))
                           (t
                            (dolist (a args) (note-use a))))
                         (when dst
@@ -577,10 +575,12 @@
                      (boff (* bidx nw))
                      (landing-p (member bb landing-blocks :test #'eq)))
                 (declare (type fixnum bs be boff))
-                ;; Poll at the destination of a backward edge, after incoming phi moves.
+                ;; Poll at the destination of a backward edge, after incoming phi moves
+                ;; (bounded compiler-generated :key-scan-hdr loops never allocate or diverge).
                 (setf (ir-block-safepoint-p bb)
-                      (some (lambda (pred) (>= (ir-block-rpo-num pred) bidx))
-                            (ir-block-preds bb))
+                      (and (not (eq (ir-block-name bb) :key-scan-hdr))
+                           (some (lambda (pred) (>= (ir-block-rpo-num pred) bidx))
+                                 (ir-block-preds bb)))
                       (ir-block-safepoint-roots bb) nil)
                 (when (ir-block-safepoint-p bb)
                   (setf (ir-func-has-cold-stubs-p fn) t)
@@ -633,7 +633,7 @@
                            (dolist (a (cdr args)) (extend-id (ir-val-id a) p p)))
                           ((insn-skip-second-arg-p op args)
                            (extend-id (ir-val-id (car args)) p p)
-                           (when (cddr args) (extend-id (ir-val-id (caddr args)) p p)))
+                           (dolist (a (cddr args)) (extend-id (ir-val-id a) p p)))
                           (t
                            (dolist (a args) (extend-id (ir-val-id a) p p))))))))))
 
@@ -674,11 +674,14 @@
                                               (v-iv (svref iv-vec (ir-val-id v))))
                                           (when (and def v-iv
                                                      (eq (ir-insn-block def) pred)
-                                                     (not (member (ir-insn-op def) '(:phi :arg :arg-dyn :opt-arg :nargs :arg-dyn-idx)))
+                                                     (not (member (ir-insn-op def) '(:arg :arg-dyn :opt-arg :nargs :arg-dyn-idx)))
+                                                     (or (not (eq (ir-insn-op def) :phi))
+                                                         (not (bit-set-p li pidx pdst-id)))
                                                      (<= (live-interval-end v-iv) (aref bb-end pidx))
                                                      (not (bit-set-p lo pidx pdst-id))
                                                      ;; If def uses pdst, require an op that reads all args before writing dst
-                                                     (or (not (member pdst (ir-insn-args def) :test #'eq))
+                                                     (or (eq (ir-insn-op def) :phi)
+                                                         (not (member pdst (ir-insn-args def) :test #'eq))
                                                          (member (ir-insn-op def)
                                                                  '(:cons :car :cdr :copy
                                                                    :iadd :isub :imul :idiv :imod
@@ -1029,6 +1032,18 @@
                                          (let ((r (the fixnum (cadr ploc))))
                                            (when (or (not mv-prot) (< r 1) (> r 3))
                                              r)))))
+                                   ;; Forward join-block phi hint: prefer an incoming value's register if free.
+                                   (when (and def (eq (ir-insn-op def) :phi))
+                                     (dolist (pair (ir-insn-aux def))
+                                       (let* ((inv (cdr pair))
+                                              (iloc (and inv (ir-val-loc inv))))
+                                         (when (and iloc (eq (car iloc) :gp))
+                                           (let ((r (the fixnum (cadr iloc))))
+                                             (when (and (reg-compatible-p r rc crosses mv-prot)
+                                                        (member r (if crosses
+                                                                      (if (eq rc :tagged) free-ct free-cu)
+                                                                      free-caller)))
+                                               (return r)))))))
                                    (let ((r (svref outgoing (ir-val-id v))))
                                      (when (and r (not crosses) (or (not mv-prot) (zerop r) (> r 3)))
                                        r))))
