@@ -1395,13 +1395,137 @@
                                           (if vp (prog1 (car vp) (setq vp (cdr vp)))
                                               (if is-rot first-val last-val)))))))))))
 
-           (psetq
+           ((psetq psetf)
             (fast-macro (do ((p args (cddr p))) ((null p) t)
                           (unless (and (consp p) (consp (cdr p)) (plain-sym-place-p (car p))) (return nil)))
               (let ((pairs nil))
                 (do ((p args (cddr p))) ((null p)) (push (cons (car p) (ev (cadr p))) pairs))
                 (dolist (pair (nreverse pairs) nil)
                   (write-sym-place (car pair) (lex-cell (car pair)) (cdr pair))))))
+
+           (ignore-errors
+            (fast-macro t
+              (handler-case (%feval-progn args vars fns blocks tags)
+                (error (c) (values nil c)))))
+
+           (handler-case
+            (fast-macro (and (consp args)
+                             (do ((cs (cdr args) (cdr cs))) ((null cs) t)
+                               (unless (consp cs) (return nil))
+                               (let ((c (car cs)))
+                                 (unless (and (consp c) (not (eq (car c) :no-error))
+                                              (consp (cdr c)) (listp (cadr c))
+                                              (or (null (cadr c))
+                                                  (and (null (cddr (cadr c)))
+                                                       (symbolp (caadr c)) (caadr c)
+                                                       (= (%fixnum-logand (%sym-flags (caadr c)) 2) 0))))
+                                   (return nil)))))
+              (let ((expr (car args))
+                    (clauses (cdr args)))
+                (cond
+                  ((null clauses) (ev expr))
+                  ((null (cdr clauses))
+                   (let* ((cl (car clauses))
+                          (tspec (car cl))
+                          (cvars (cadr cl))
+                          (cbody (cddr cl)))
+                     (block hc-done
+                       (let* ((cluster (cons (list (cons tspec nil)) *%handler-clusters*))
+                              (cond-obj (catch cluster
+                                          (return-from hc-done
+                                            (let ((*%handler-clusters* cluster))
+                                              (ev expr))))))
+                         (multiple-value-bind (cforms decl-sp) (%feval-skip-decls cbody)
+                           (let ((body-vars vars))
+                             (dolist (sp decl-sp)
+                               (push (cons sp *%feval-special-marker*) body-vars))
+                             (if cvars
+                                 (let ((cv (car cvars)))
+                                   (if (or (/= (%fixnum-logand (%sym-flags cv) 1) 0)
+                                           (and decl-sp (member cv decl-sp :test #'eq)))
+                                       (progv (list cv) (list cond-obj)
+                                         (%feval-progn cforms (cons (cons cv *%feval-special-marker*) body-vars) fns blocks tags))
+                                       (%feval-progn cforms (cons (cons cv cond-obj) body-vars) fns blocks tags)))
+                                 (%feval-progn cforms body-vars fns blocks tags))))))))
+                  (t
+                   (let ((entries nil) (idx 0))
+                     (declare (fixnum idx))
+                     (dolist (cl clauses)
+                       (push (cons (car cl) idx) entries)
+                       (incf idx))
+                     (block hc-done
+                       (let* ((cluster (cons (nreverse entries) *%handler-clusters*))
+                              (caught (catch cluster
+                                        (return-from hc-done
+                                          (let ((*%handler-clusters* cluster))
+                                            (ev expr)))))
+                              (cl (nth (car caught) clauses))
+                              (cond-obj (cdr caught))
+                              (cvars (cadr cl))
+                              (cbody (cddr cl)))
+                         (multiple-value-bind (cforms decl-sp) (%feval-skip-decls cbody)
+                           (let ((body-vars vars))
+                             (dolist (sp decl-sp)
+                               (push (cons sp *%feval-special-marker*) body-vars))
+                             (if cvars
+                                 (let ((cv (car cvars)))
+                                   (if (or (/= (%fixnum-logand (%sym-flags cv) 1) 0)
+                                           (and decl-sp (member cv decl-sp :test #'eq)))
+                                       (progv (list cv) (list cond-obj)
+                                         (%feval-progn cforms (cons (cons cv *%feval-special-marker*) body-vars) fns blocks tags))
+                                       (%feval-progn cforms (cons (cons cv cond-obj) body-vars) fns blocks tags)))
+                                 (%feval-progn cforms body-vars fns blocks tags))))))))))))
+
+           (with-output-to-string
+            (fast-macro (and (consp args) (consp (car args))
+                             (let ((spec (car args)))
+                               (and (symbolp (car spec)) (car spec)
+                                    (= (%fixnum-logand (%sym-flags (car spec)) 2) 0)
+                                    (or (null (cdr spec))
+                                        (and (consp (cdr spec))
+                                             (or (null (cddr spec))
+                                                 (and (consp (cddr spec))
+                                                      (eq (caddr spec) :element-type)
+                                                      (consp (cdddr spec))
+                                                      (null (cddddr spec)))))))))
+              (let* ((spec (car args))
+                     (var (car spec))
+                     (has-str (consp (cdr spec)))
+                     (str-form (and has-str (cadr spec)))
+                     (kw-tail (and has-str (cddr spec)))
+                     (et-form (and kw-tail (cadr kw-tail))))
+                (multiple-value-bind (forms decl-sp) (%feval-skip-decls (cdr args))
+                  (let* ((str-val (when str-form (ev str-form)))
+                         (et-val (when (and et-form (not (and (null str-val) (equal et-form ''character))))
+                                   (ev et-form)))
+                         (stream (cond
+                                   (str-val
+                                    (%alloc-stream :string-out :output (array-element-type str-val)
+                                                   nil str-val 0 0 nil :target-output))
+                                   ((or (null et-form) (equal et-form ''character))
+                                    (%alloc-stream :string-out :output 'character nil
+                                                   (%alloc-base-string-for-overwrite 32) 0 32 nil :narrow-output))
+                                   (t (make-string-output-stream :element-type et-val))))
+                         (body-vars vars))
+                    (dolist (sp decl-sp)
+                      (push (cons sp *%feval-special-marker*) body-vars))
+                    (if (or (/= (%fixnum-logand (%sym-flags var) 1) 0)
+                            (and decl-sp (member var decl-sp :test #'eq)))
+                        (progv (list var) (list stream)
+                          (let ((nvars (cons (cons var *%feval-special-marker*) body-vars)))
+                            (unwind-protect
+                                 (if str-val
+                                     (%feval-progn forms nvars fns blocks tags)
+                                     (progn (%feval-progn forms nvars fns blocks tags)
+                                            (get-output-stream-string stream)))
+                              (%set-stream-open-p stream nil))))
+                        (let ((nvars (cons (cons var stream) body-vars)))
+                          (unwind-protect
+                               (if str-val
+                                   (%feval-progn forms nvars fns blocks tags)
+                                   (progn (%feval-progn forms nvars fns blocks tags)
+                                          (get-output-stream-string stream)))
+                            (%set-stream-open-p stream nil)))))))))
 
            (pushnew
             (fast-macro (and (consp args) (consp (cdr args)) (plain-sym-place-p (cadr args)))

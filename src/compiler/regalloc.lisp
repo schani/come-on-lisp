@@ -52,9 +52,9 @@
       :cmp-generic :br-cmp-generic
       :ash-imm-generic :ash-generic :checked-vector-ref :check-list
       :logand-generic :logior-generic :logxor-generic
-      :aref-generic :aref2-generic :aset-generic :aset2-generic :checked-char :checked-unbox-char :checked-box-char :checked-svset :length-generic
+      :aref-generic :aref2-generic :aset-generic :aset2-generic :checked-char :checked-unbox-char :checked-box-char :checked-svset :length-generic :last1
       :vector-push-extend :vector-push :vector-pop :checked-sym-val :check-array-axis :generic-minmax :mod-generic :abs-generic
-      :div-generic :sqrt-generic :alloc-list-vector :alloc-bit-vec :vector-pop-f64 :vector-pop-u64 :vector-pop-c128-im :vector-push-raw :fill-raw-vec :check-slot-type :check-structure :structure-match-cell :select-struct-i64 :require-structure-match :checked-char-set :checked-i64-set :f64-round-integer :f32-round-integer :f32->f64-checked :f64->f32-checked :float-sf-generic :logtest-generic :s64-neg-checked :f64-rem-from-q :f64-int-from-q :f64-fround-div-q :f32-div-rem :integer-bit-test :require-fixnum-interval :require-specialized-vector :checked-bit-word :checked-char-code :fx-sdiv-checked :u64-udiv-checked :s64-sdiv-checked :u64-urem-checked :s64-srem-checked :s64-smod-checked :boole-generic :boole-dyn-generic :iboole-dyn :aref-arr1-f64-raw :aref-arr1-f32-raw :aref-arr1-resolved :aref-arr1-int-raw :aref-arr1-int-resolved :aref-arr1-c128-part :aref-arr1-c128-part-resolved :aref-arr1-c64-raw :aref-arr1-c64-resolved :aset-arr1-raw :aset-arr1-resolved)
+      :div-generic :sqrt-generic :alloc-list-vector :alloc-bit-vec :vector-pop-f64 :vector-pop-u64 :vector-pop-c128-im :vector-push-raw :fill-raw-vec :check-slot-type :check-structure :structure-match-cell :select-struct-i64 :require-structure-match :checked-char-set :checked-i64-set :f64-round-integer :f32-round-integer :f32->f64-checked :f64->f32-checked :float-sf-generic :logtest-generic :s64-neg-checked :f64-rem-from-q :f64-int-from-q :f64-fround-div-q :f32-rem-from-q :f32-int-from-q :f32-fround-div-q :f32-div-rem :integer-bit-test :require-fixnum-interval :require-specialized-vector :checked-bit-word :checked-char-code :fx-sdiv-checked :u64-udiv-checked :s64-sdiv-checked :u64-urem-checked :s64-srem-checked :s64-smod-checked :boole-generic :boole-dyn-generic :iboole-dyn :aref-arr1-f64-raw :aref-arr1-f32-raw :aref-arr1-resolved :aref-arr1-int-raw :aref-arr1-int-resolved :aref-arr1-c128-part :aref-arr1-c128-part-resolved :aref-arr1-c64-raw :aref-arr1-c64-resolved :aset-arr1-raw :aset-arr1-resolved)
      t)
     (otherwise nil)))
 
@@ -199,7 +199,7 @@
 (defun coalesce-safe-self-use-op-p (op)
   "Return T if OP reads all its inputs before writing its destination register."
   (member op '(:cons :car :cdr :copy
-               :iadd :isub :imul :idiv :imod
+               :iadd :isub :imul :idiv :udiv :imod :ror64
                :iand :ior :ixor :ishl :ishr
                :fadd :fsub :fmul :fdiv
                :fneg :fabs :fsqrt
@@ -787,7 +787,7 @@
            (member (ir-insn-op insn)
                    '(:arg :phi :copy :const-i64 :const-tagged :const-nil :const-t
                      :box-fixnum :unbox-fixnum :iadd :isub :imul :iand :ior :ixor :iboole :u64-minmax
-                     :inot :ineg :iadd32 :isub32 :ror32 :ishl-imm :ishr-imm :iushr-imm
+                     :inot :ineg :iadd32 :isub32 :ror32 :ror64 :ishl-imm :ishr-imm :iushr-imm
                      :word-logical-imm :extract-word-field :iadd-shifted :iinteger-length
                      :br :br-cmp :br-mask :ret))))))
 

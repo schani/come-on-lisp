@@ -494,11 +494,46 @@
                        (and (consp (cdr x)) (consp (cddr x))
                             (do ((p (cdr x) (cdr p))) ((null (cdr p)) (walk (car p) in-loop t))
                               (unless (and (consp p) (plain-sym-place-p (car p))) (return nil)))))
-                      ((eq op 'psetq)
+                      ((member op '(psetq psetf) :test #'eq)
                        (do ((p (cdr x) (cddr p))) ((null p) t)
                          (unless (and (consp p) (consp (cdr p)) (plain-sym-place-p (car p))
                                       (walk (cadr p) in-loop (or in-store (special-p (car p)))))
                            (return nil))))
+                      ((eq op 'ignore-errors)
+                       (walk-list (cdr x) in-loop in-store))
+                      ((eq op 'handler-case)
+                       (and (consp (cdr x))
+                            (walk (cadr x) in-loop in-store)
+                            (do ((cs (cddr x) (cdr cs))) ((null cs) t)
+                              (unless (consp cs) (return nil))
+                              (let ((c (car cs)))
+                                (unless (and (consp c) (not (eq (car c) :no-error))
+                                             (consp (cdr c)) (listp (cadr c))
+                                             (or (null (cadr c))
+                                                 (and (null (cddr (cadr c)))
+                                                      (symbolp (caadr c)) (caadr c)))
+                                             (let ((b (cddr c)))
+                                               (do () ((not (and (consp b) (consp (car b)) (eq (caar b) 'declare))))
+                                                 (setq b (cdr b)))
+                                               (walk-list b in-loop in-store)))
+                                  (return nil))))))
+                      ((eq op 'with-output-to-string)
+                       (and (consp (cdr x)) (consp (cadr x))
+                            (let ((spec (cadr x)))
+                              (and (symbolp (car spec)) (car spec)
+                                   (or (null (cdr spec))
+                                       (and (consp (cdr spec))
+                                            (walk (cadr spec) in-loop nil)
+                                            (or (null (cddr spec))
+                                                (and (consp (cddr spec))
+                                                     (eq (caddr spec) :element-type)
+                                                     (consp (cdddr spec))
+                                                     (null (cddddr spec))
+                                                     (walk (cadddr spec) in-loop nil)))))
+                                   (let ((b (cddr x)))
+                                     (do () ((not (and (consp b) (consp (car b)) (eq (caar b) 'declare))))
+                                       (setq b (cdr b)))
+                                     (walk-list b in-loop in-store))))))
                       ((eq op 'pushnew)
                        (and (consp (cdr x)) (consp (cddr x))
                             (plain-sym-place-p (caddr x))
@@ -520,7 +555,8 @@
                       ((and (macro-function op)
                             (not (member op '(when unless and or cond case ecase
                                               prog1 prog2 incf decf push pop pushnew
-                                              rotatef shiftf psetq remf
+                                              rotatef shiftf psetq psetf remf
+                                              handler-case ignore-errors with-output-to-string
                                               multiple-value-bind multiple-value-list
                                               multiple-value-setq nth-value
                                               dotimes dolist do do* return)
@@ -585,7 +621,8 @@
 
            ((block catch tagbody labels flet multiple-value-bind multiple-value-call
              multiple-value-prog1 unwind-protect dotimes dolist values setq setf
-             rotatef shiftf psetq pushnew remf cond when unless and or case
+             rotatef shiftf psetq psetf pushnew remf handler-case ignore-errors
+             with-output-to-string cond when unless and or case
              typecase etypecase destructuring-bind prog1 prog2 the locally progv loop)
             (if (and (null *macrolet-definition-env*)
                      (eq *macroexpand-hook* #'funcall)
