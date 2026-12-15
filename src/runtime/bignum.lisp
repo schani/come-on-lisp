@@ -2176,9 +2176,9 @@
     (emit-b buf (sys-get-fn-label ctx 'integer-divmod-general))))
 
 (defsysfun integer-divmod-general (th av bv floorp)
-  ;; A negative mode returns only the floor remainder. Publish secondary
-  ;; values for the other modes after the last possible collection.
-  (when (and (>= floorp 0) (= (logand av 15) +tag-other+) (= (logand bv 1) 0) (/= bv 0))
+  ;; A negative mode returns only the remainder: -1 for mod, -2 for rem.
+  ;; Publish secondary values for the other modes after the last possible collection.
+  (when (and (= (logand av 15) +tag-other+) (= (logand bv 1) 0) (/= bv 0))
     (let* ((p (logand av +untag-mask+)) (hdr (u64 p 0))
            (n (lsr (logand hdr (lognot +bignum-sign-bit+)) 12)))
       (when (and (= (logand (lsr hdr 4) 255) +wt-bignum+) (u<= n 32))
@@ -2190,6 +2190,11 @@
                           (let* ((x (u64 p 8)) (word (udiv x d)))
                             (set-u64 quotient 0 word) (- x (* word d)))
                           (call bn-div-1-preinv-asm quotient (+ p 8) n dn (call bn-invert-limb-asm dn) s))))
+              (when (< floorp 0)
+                (when (= r 0) (return 0))
+                (when (and (= floorp -1) (/= negative 0))
+                  (setq r (- d r)))
+                (return (shl (if (if (= floorp -1) (< b 0) (< hdr 0)) (- 0 r) r) 1)))
               (when (and (/= r 0)
                          (or (and (= floorp 2) (/= negative 0))
                              (and (= floorp 4) (= negative 0))))
@@ -2213,6 +2218,8 @@
         (when (or (= na 0) (< (call cmp-mag a na b nb) 0))
           (when (= floorp -1)
             (return (if (and negative na) (call col-bignum-add th av bv) av)))
+          (when (= floorp -2)
+            (return av))
           (when (and (= floorp 2) (/= negative 0) (/= na 0))
             (let ((r (call col-bignum-add th av bv)))
               (set-u64 (u64 th +th-mv-buf+) 0 r)
@@ -2236,8 +2243,8 @@
                   (when (u< j nb)
                     (setq qn (call bn-increment q qn))
                     (call sub-mag r b nb r nb))))
-              (when (= floorp -1)
-                (let ((rv (call normalize-limbs th r nb negb)))
+              (when (< floorp 0)
+                (let ((rv (call normalize-limbs th r nb (if (= floorp -1) negb nega))))
                   (when (/= q sq) (got-call "_free" q))
                   (when (/= r sr) (got-call "_free" r))
                   (return rv)))
@@ -2275,8 +2282,8 @@
         0))))
 
 (defsysconst +rt-integer-mod+ 413)
-(defsysfun rt-integer-mod (th av bv)
-  (call integer-divmod-general th av bv -1))
+(defsysfun rt-integer-mod (th av bv mode)
+  (call integer-divmod-general th av bv (if (= mode 0) -1 -2)))
 
 (defsysfun rt-bignum-trunc (th av bv)
   (let ((q (call rt-integer-divmod th av bv 0)))
