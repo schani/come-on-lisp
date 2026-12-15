@@ -2699,17 +2699,7 @@
          `(let ((,a ,(cadr arg1)) (,b ,(caddr arg1)))
             (or (%rt-call 112 ,a ,b ',(%mod-product-data d))
                 (locally (declare (notinline mod)) (mod (* ,a ,b) ,d))))))
-      (t
-       (let ((x (gensym)) (y (gensym)) (r (gensym)))
-         `(let ((,x ,arg1) (,y ,d))
-            (if (and (%fixnump ,x) (%fixnump ,y) (> (the fixnum ,y) 0))
-                (locally (declare (optimize (speed 3) (safety 0)))
-                  ,(if modp
-                       `(let ((,r (%fixnum-rem ,x ,y)))
-                          (declare (fixnum ,r))
-                          (if (< ,r 0) (+ ,r (the fixnum ,y)) ,r))
-                       `(%fixnum-rem ,x ,y)))
-                (locally (declare (notinline ,op)) (,op ,x ,y)))))))))
+      (t form))))
 
 (setf (compiler-macro-function 'rem) #'%rem-mod-compiler-macro
       (compiler-macro-function 'mod) #'%rem-mod-compiler-macro)
