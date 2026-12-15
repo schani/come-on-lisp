@@ -99,7 +99,7 @@
          (needs-frame (or (ir-func-has-calls-p fn)
                           (ir-func-has-allocs-p fn)
                           (> n-tsp 0) (> n-usp 0)
-                          (and (> (ir-func-min-args fn) 6) (not (local-extra-reg-args-p fn)))
+                          (and (> (ir-func-min-args fn) 6) (not (local-no-stack-args-p fn)))
                           ct cu cf varargs
                           (ir-func-sub-funcs fn)
                           (ir-func-local-funcs fn)
@@ -688,7 +688,7 @@
     (when (and (not (ir-func-has-varargs-p fn)) (null (ir-block-preds entry))
                (not (ir-block-safepoint-p entry))
                (not (ir-func-minimal-frame-p fn))
-               (not (local-extra-reg-args-p fn))
+               (not (local-no-stack-args-p fn))
                (or (eq op :cond-br)
                    (and (member op '(:br-cmp :br-cmp-generic)) (member (car aux) '(:= :/= :< :<= :> :>=)))
                    (and (eq op :br-tag) (member (car aux) '(:cons :symbol :list :fixnum))))
@@ -765,9 +765,26 @@
       (let ((gp 0) (fp 0))
         (loop for r in (ir-func-param-reps fn) for i from 0 do
           (if (= i idx)
-              (return (if (member r '(:f64 :f32)) (values :fp fp) (values :gp gp)))
+              (return (if (member r '(:f64 :f32))
+                          (values :fp fp)
+                          (values :gp (local-arg-gp-reg gp))))
               (if (member r '(:f64 :f32)) (incf fp) (incf gp)))))
       (values :gp (if (< idx 6) idx (local-arg-gp-reg idx)))))
+
+(defun local-ret-reg-info (fn idx)
+  "Return (values reg-class reg-num) for IDX-th return value of unboxed local FN."
+  (let ((reps (ir-func-ret-reps fn)))
+    (if reps
+        (let ((gp 0) (fp 0))
+          (loop for r in reps for i from 0 do
+            (if (= i idx)
+                (return (if (member r '(:f64 :f32))
+                            (values :fp fp)
+                            (values :gp gp)))
+                (if (member r '(:f64 :f32)) (incf fp) (incf gp)))))
+        (if (member (ir-func-ret-rep fn) '(:f64 :f32))
+            (values :fp 0)
+            (values :gp 0)))))
 
 (defun emit-prologue (ctx)
   (let* ((fn (cg-ctx-fn ctx))
@@ -858,7 +875,7 @@
              (emit-add-shifted buf +reg-tmp0+ +reg-tmp0+ +reg-tmp1+ 0 16)
              (emit-mov-imm buf +reg-tmp1+ base-desc)
              (emit-add-reg buf +reg-tmp0+ +reg-tmp0+ +reg-tmp1+))
-            ((and (> (ir-func-min-args fn) 6) (not (local-extra-reg-args-p fn)))
+            ((and (> (ir-func-min-args fn) 6) (not (local-no-stack-args-p fn)))
              (emit-mov-imm buf +reg-tmp0+
                            (logior base-desc (ash (- (ir-func-min-args fn) 6) 16))))
             (t
@@ -2210,6 +2227,7 @@ must materialize (x0=val, x6=1) before branching."
 (defun arr1-elem-info (kind)
   (ecase kind
     (:arr1-f64  (values +wt-vec-f64+ 3))
+    (:arr1-sv   (values +wt-simple-vector+ 3))
     (:arr1-f32  (values +wt-vec-f32+ 2))
     (:arr1-u32  (values +wt-vec-u32+ 2))
     (:arr1-i32  (values +wt-vec-i32+ 2))
@@ -2270,7 +2288,7 @@ must materialize (x0=val, x6=1) before branching."
           (:arr1-i16 (col-asm::emit-ldursh buf rd +reg-tmp0+ -3))
           (:arr1-u8  (emit-ldurb buf rd +reg-tmp0+ -3))
           (:arr1-i8  (col-asm::emit-ldursb buf rd +reg-tmp0+ -3))
-          ((:arr1-i64 :arr1-u64) (emit-ldur buf rd +reg-tmp0+ -3))))))
+          ((:arr1-i64 :arr1-u64 :arr1-sv) (emit-ldur buf rd +reg-tmp0+ -3))))))
 
 (defun emit-arr1-slow-aref-call (ctx insn rank2p)
   (let ((buf (cg-ctx-buf ctx))
@@ -2302,18 +2320,21 @@ must materialize (x0=val, x6=1) before branching."
      (emit-orr-reg buf +reg-tmp0+ +reg-tmp0+ +reg-tmp1+)
      (emit-fmov-x-to-d buf reg +reg-tmp0+))
     (:int
-     (if (member kind '(:arr1-i64 :arr1-u64))
-         (let ((big (asm-make-label buf)) (ok (asm-make-label buf)))
-           (emit-tbnz buf +reg-tmp0+ 0 big)
-           (emit-asr-imm buf reg +reg-tmp0+ 1)
-           (emit-b buf ok)
-           (asm-bind-label buf big)
-           (emit-ldur buf +reg-tmp1+ +reg-tmp0+ -11)
-           (emit-ldur buf reg +reg-tmp0+ -3)
-           (emit-tbz buf +reg-tmp1+ 63 ok)
-           (emit-neg buf reg reg)
-           (asm-bind-label buf ok))
-         (emit-asr-imm buf reg +reg-tmp0+ 1)))))
+     (cond
+       ((eq kind :arr1-sv)
+        (unless (= reg +reg-tmp0+) (emit-mov-reg buf reg +reg-tmp0+)))
+       ((member kind '(:arr1-i64 :arr1-u64))
+        (let ((big (asm-make-label buf)) (ok (asm-make-label buf)))
+          (emit-tbnz buf +reg-tmp0+ 0 big)
+          (emit-asr-imm buf reg +reg-tmp0+ 1)
+          (emit-b buf ok)
+          (asm-bind-label buf big)
+          (emit-ldur buf +reg-tmp1+ +reg-tmp0+ -11)
+          (emit-ldur buf reg +reg-tmp0+ -3)
+          (emit-tbz buf +reg-tmp1+ 63 ok)
+          (emit-neg buf reg reg)
+          (asm-bind-label buf ok)))
+       (t (emit-asr-imm buf reg +reg-tmp0+ 1))))))
 
 (defun emit-arr1-read (ctx insn resolved-p)
   (let* ((buf (cg-ctx-buf ctx))
@@ -2967,8 +2988,17 @@ must materialize (x0=val, x6=1) before branching."
     (case aux (:mask-zero +cc-eq+) (:mask-nonzero +cc-ne+) (t (cmp-op-to-arm64-cc aux)))))
 
 (defun emit-boole-alu (buf code rd ra rb clear-tag-p)
-  "Emit ARM64 bitwise op for CL BOOLE codes 9..15; clear low fixnum tag bit when CLEAR-TAG-P."
+  "Emit ARM64 bitwise op for CL BOOLE codes 0..15; clear low fixnum tag bit when CLEAR-TAG-P."
   (ecase code
+    (0  (emit-mov-imm buf rd 0))
+    (1  (emit-mov-imm buf rd (if clear-tag-p -2 -1)))
+    (2  (unless (= rd ra) (emit-mov-reg buf rd ra)))
+    (3  (unless (= rd rb) (emit-mov-reg buf rd rb)))
+    (4  (emit-mvn buf rd ra))
+    (5  (emit-mvn buf rd rb))
+    (6  (emit-and-reg buf rd ra rb))
+    (7  (emit-orr-reg buf rd ra rb))
+    (8  (emit-eor-reg buf rd ra rb))
     (9  (asm-emit32 buf (logior #xCA200000 (ash (logand rb 31) 16) (ash (logand ra 31) 5) (logand rd 31)))) ; eon
     (10 (emit-and-reg buf rd ra rb) (emit-mvn buf rd rd))
     (11 (emit-orr-reg buf rd ra rb) (emit-mvn buf rd rd))
@@ -2976,8 +3006,47 @@ must materialize (x0=val, x6=1) before branching."
     (13 (emit-bic-reg buf rd ra rb))
     (14 (asm-emit32 buf (logior #xAA200000 (ash (logand ra 31) 16) (ash (logand rb 31) 5) (logand rd 31)))) ; orn rd, rb, ra
     (15 (asm-emit32 buf (logior #xAA200000 (ash (logand rb 31) 16) (ash (logand ra 31) 5) (logand rd 31))))) ; orn rd, ra, rb
-  (when (and clear-tag-p (not (or (= code 12) (= code 13))))
+  (when (and clear-tag-p (member code '(4 5 9 10 11 14 15)))
     (emit-and-imm buf rd rd -2)))
+
+(defun emit-boole-dyn-body (ctx buf opv av bv rd slow-lbl op-tagged-p check-ab-tagged-p clear-tag-p)
+  "Emit branchless ANF evaluation of (boole op a b) into RD using scratch x14, x15, x16, x17."
+  (let ((rop (val-gp-reg ctx opv 14)))
+    (cond
+      (op-tagged-p
+       (emit-tbnz buf rop 0 slow-lbl)
+       (emit-cmp-imm buf rop 30)
+       (emit-b-cond buf +cc-hi+ slow-lbl)
+       (emit-lsl-imm buf +reg-tmp0+ rop 1))
+      (t
+       (unless (and (ir-val-lo opv) (ir-val-hi opv)
+                    (<= 0 (ir-val-lo opv) (ir-val-hi opv) 15))
+         (emit-cmp-imm buf rop 15)
+         (emit-b-cond buf +cc-hi+ slow-lbl))
+       (emit-lsl-imm buf +reg-tmp0+ rop 2)))
+    ;; Packed 4-bit ANF coefficients (k3,k2,k1,k0) for CL BOOLE 0..15.
+    ;; Factor as (k0 ^ (k2 & rb)) ^ ((k1 ^ (k3 & rb)) & ra) so ra (often a loop-carried
+    ;; accumulator) sits on a minimal 2-cycle critical path!
+    (emit-mov-imm buf 14 #xDBACF976E8534210)
+    (emit-lsr-reg buf 14 14 +reg-tmp0+)
+    (let ((rb (val-gp-reg ctx bv 15)))
+      (when check-ab-tagged-p (emit-tbnz buf rb 0 slow-lbl))
+      ;; m1 = k1 ^ (k3 & rb) in +reg-tmp0+
+      (emit-sbfm buf +reg-tmp0+ 14 3 3)
+      (emit-sbfm buf +reg-tmp1+ 14 1 1)
+      (emit-and-reg buf +reg-tmp0+ +reg-tmp0+ rb)
+      (emit-eor-reg buf +reg-tmp0+ +reg-tmp0+ +reg-tmp1+)
+      ;; t0 = k0 ^ (k2 & rb) in +reg-tmp1+
+      (emit-sbfm buf +reg-tmp1+ 14 2 2)
+      (emit-sbfm buf 14 14 0 0)
+      (emit-and-reg buf +reg-tmp1+ +reg-tmp1+ rb)
+      (emit-eor-reg buf +reg-tmp1+ +reg-tmp1+ 14)
+      ;; Combine with ra in 2 instructions!
+      (let ((ra (val-gp-reg ctx av 14)))
+        (when check-ab-tagged-p (emit-tbnz buf ra 0 slow-lbl))
+        (emit-and-reg buf +reg-tmp0+ +reg-tmp0+ ra)
+        (emit-eor-reg buf rd +reg-tmp0+ +reg-tmp1+)
+        (when clear-tag-p (emit-and-imm buf rd rd -2))))))
 
 (defun emit-mv-pack (ctx buf args)
   "Pack ARGS into x0..x3, th->mv_buf, and set +reg-nargs+."
@@ -3636,12 +3705,55 @@ must materialize (x0=val, x6=1) before branching."
          (emit-boole-alu buf aux rd ra rb t)
          (asm-bind-label buf done)
          (store-gp-dst ctx dst rd)
-         (emit-deferred-cold-call ctx insn slow done 2
-                                  (ecase aux
-                                    (9 'cl:logeqv) (10 'cl:lognand) (11 'cl:lognor)
-                                    (12 'cl:logandc1) (13 'cl:logandc2)
-                                    (14 'cl:logorc1) (15 'cl:logorc2))
-                                  :dst-reg rd)))
+         (if (<= aux 5)
+             (emit-deferred-cold-call ctx insn slow done 3 'cl:boole
+                                      :setup (lambda ()
+                                               (let ((pairs nil))
+                                                 (loop for i from 1 to 2 for v in args do
+                                                   (when (ir-val-loc v)
+                                                     (push (cons (list :gp i) (ir-val-loc v)) pairs)))
+                                                 (when pairs (emit-parallel-moves ctx pairs nil))
+                                                 (emit-mov-imm buf 0 (* 2 aux))))
+                                      :dst-reg rd)
+             (emit-deferred-cold-call ctx insn slow done 2
+                                      (ecase aux
+                                        (6 'cl:logand) (7 'cl:logior) (8 'cl:logxor)
+                                        (9 'cl:logeqv) (10 'cl:lognand) (11 'cl:lognor)
+                                        (12 'cl:logandc1) (13 'cl:logandc2)
+                                        (14 'cl:logorc1) (15 'cl:logorc2))
+                                      :dst-reg rd))))
+      (:boole-dyn-generic
+       (let ((rd (dst-gp-reg dst +reg-tmp0+))
+             (slow (asm-make-label buf))
+             (done (asm-make-label buf)))
+         (emit-boole-dyn-body ctx buf (first args) (second args) (third args)
+                              rd slow t t t)
+         (asm-bind-label buf done)
+         (store-gp-dst ctx dst rd)
+         (emit-deferred-cold-call ctx insn slow done 3 'cl:boole :dst-reg rd)))
+      (:iboole-dyn
+       (let* ((opv (first args))
+              (op-tagged-p (not (eq (ir-val-rep opv) :i64)))
+              (rd (dst-gp-reg dst +reg-tmp0+))
+              (slow (asm-make-label buf))
+              (done (asm-make-label buf)))
+         (emit-boole-dyn-body ctx buf opv (second args) (third args)
+                              rd slow op-tagged-p nil nil)
+         (asm-bind-label buf done)
+         (store-gp-dst ctx dst rd)
+         (push (lambda ()
+                 (asm-bind-label buf slow)
+                 (emit-cold-stub-call ctx insn
+                                      (lambda ()
+                                        (let ((r (val-gp-reg ctx opv 0)))
+                                          (unless (= r 0) (emit-mov-reg buf 0 r)))
+                                        (unless op-tagged-p (emit-lsl-imm buf 0 0 1))
+                                        (emit-mov-imm buf 1 0)
+                                        (emit-mov-imm buf 2 0))
+                                      3 'cl:boole)
+                 (emit-asr-imm buf rd 0 1)
+                 (emit-b buf done))
+               (cg-ctx-cold-stubs ctx))))
       (:fixnum-signum
        (let ((a (val-gp-reg ctx (first args) +reg-tmp0+))
              (rd (dst-gp-reg dst +reg-tmp0+)))
@@ -7832,6 +7944,25 @@ must materialize (x0=val, x6=1) before branching."
            (fixnum (emit-tbnz buf value 0 bad))
            (double-float (emit-other-widetag-test buf value +wt-double-float+)
                          (emit-b-cond buf +cc-ne+ bad))
+           (single-float (emit-and-imm buf +reg-tmp0+ value #xff)
+                         (emit-cmp-imm buf +reg-tmp0+ +subtag-sfloat+)
+                         (emit-b-cond buf +cc-ne+ bad))
+           (:c128
+            (emit-check-other-hdr buf value +reg-tmp0+ +wt-complex+ bad)
+            (emit-ldur buf +reg-tmp0+ value -3)
+            (emit-check-other-hdr buf +reg-tmp0+ +reg-tmp1+ +wt-double-float+ bad)
+            (emit-ldur buf +reg-tmp0+ value 5)
+            (emit-check-other-hdr buf +reg-tmp0+ +reg-tmp1+ +wt-double-float+ bad))
+           (:c64
+            (emit-check-other-hdr buf value +reg-tmp0+ +wt-complex+ bad)
+            (emit-ldur buf +reg-tmp0+ value -3)
+            (emit-and-imm buf +reg-tmp1+ +reg-tmp0+ #xff)
+            (emit-cmp-imm buf +reg-tmp1+ +subtag-sfloat+)
+            (emit-b-cond buf +cc-ne+ bad)
+            (emit-ldur buf +reg-tmp0+ value 5)
+            (emit-and-imm buf +reg-tmp1+ +reg-tmp0+ #xff)
+            (emit-cmp-imm buf +reg-tmp1+ +subtag-sfloat+)
+            (emit-b-cond buf +cc-ne+ bad))
            (:u64
             (let ((ok (asm-make-label buf)) (big (asm-make-label buf)))
               (emit-tbnz buf value 0 big)
@@ -8986,7 +9117,10 @@ must materialize (x0=val, x6=1) before branching."
          (emit-bl buf (ir-func-asm-fast-entry-label tgt))
          (when (> sb 0) (emit-add-sp buf sb))
          (when dst
-           (if (and (ir-func-local-unboxed-p tgt) (eq (ir-func-ret-rep tgt) :f64))
+           (if (and (ir-func-local-unboxed-p tgt)
+                    (or (member (ir-func-ret-rep tgt) '(:f64 :f32))
+                        (and (ir-func-ret-reps tgt)
+                             (member (first (ir-func-ret-reps tgt)) '(:f64 :f32)))))
                (store-fp-dst ctx dst 0)
                (store-gp-dst ctx dst 0)))))
 
@@ -9043,12 +9177,13 @@ must materialize (x0=val, x6=1) before branching."
               (tgt (when (or (eq op :tail-call-self) (eq op :tail-call-local))
                      (if (eq op :tail-call-self) fn aux)))
               (tgt-extra-p (and tgt (local-extra-reg-args-p tgt)))
-              (in-extra (if (or (ir-func-has-varargs-p fn) (cg-ctx-leaf-p ctx) (local-extra-reg-args-p fn))
+              (tgt-unboxed-p (and tgt (ir-func-local-unboxed-p tgt)))
+              (in-extra (if (or (ir-func-has-varargs-p fn) (cg-ctx-leaf-p ctx) (local-no-stack-args-p fn))
                             0
                             (max 0 (- (ir-func-min-args fn) 6))))
-              (can-reuse-stack-p (and (not tgt-extra-p) (> n 6) (<= (- n 6) in-extra))))
+              (can-reuse-stack-p (and (not tgt-extra-p) (not tgt-unboxed-p) (> n 6) (<= (- n 6) in-extra))))
          (cond
-           ((or (<= n 6) tgt-extra-p can-reuse-stack-p)
+           ((or (<= n 6) tgt-extra-p tgt-unboxed-p can-reuse-stack-p)
             ;; True tail call! For > 6 stack args, overwrite incoming stack args [fp+16..];
             ;; for local extra-reg args (7..10), parallel-move directly into x0..x5, x8..x11!
             (when can-reuse-stack-p
@@ -9073,8 +9208,8 @@ must materialize (x0=val, x6=1) before branching."
                 (push (cons (list :gp +reg-fn+) (ir-val-loc (first args))) pairs))
               (when pairs (emit-parallel-moves ctx pairs nil))
               (when fp-pairs (emit-parallel-moves ctx fp-pairs t)))
-            (let* ((fn-stack-args (if (local-extra-reg-args-p fn) 0 (max 0 (- (ir-func-min-args fn) 6))))
-                   (tgt-stack-args (if (and tgt (local-extra-reg-args-p tgt)) 0 (if tgt (max 0 (- (ir-func-min-args tgt) 6)) -1)))
+            (let* ((fn-stack-args (if (local-no-stack-args-p fn) 0 (max 0 (- (ir-func-min-args fn) 6))))
+                   (tgt-stack-args (if (and tgt (local-no-stack-args-p tgt)) 0 (if tgt (max 0 (- (ir-func-min-args tgt) 6)) -1)))
                    (reuse-frame-p (and tgt
                                        (ir-func-minimal-frame-p fn)
                                        (ir-func-minimal-frame-p tgt)
@@ -9198,6 +9333,16 @@ must materialize (x0=val, x6=1) before branching."
          (emit-call-global-sym ctx 'cl-user::%values-list-slow)
          (asm-bind-label buf done)
          (when dst (store-gp-dst ctx dst 0))))
+
+      (:mv-ref-raw
+       ;; Standalone fallback (normally fused with preceding :call-local/:call-self in emit-block-insns).
+       (let* ((cdef (ir-val-def (first args)))
+              (tgt (and cdef (if (eq (ir-insn-op cdef) :call-self) fn (ir-insn-aux cdef)))))
+         (when (and dst tgt)
+           (multiple-value-bind (cls reg) (local-ret-reg-info tgt aux)
+             (if (eq cls :fp)
+                 (store-fp-dst ctx dst reg)
+                 (store-gp-dst ctx dst reg))))))
 
       (:mv-ref
        (unless (may-have-secondary-values-p (first args))
@@ -9908,7 +10053,7 @@ must materialize (x0=val, x6=1) before branching."
       (:ret
        (let ((v0 (first args)))
          (cond
-           ((and (ir-func-local-unboxed-p fn) (eq (ir-func-ret-rep fn) :f64))
+           ((and (ir-func-local-unboxed-p fn) (member (ir-func-ret-rep fn) '(:f64 :f32)))
             (let ((da (val-fp-reg ctx v0 0)))
               (emit-fmov-d buf 0 da)
               (emit-epilogue ctx nil)))
@@ -9924,8 +10069,20 @@ must materialize (x0=val, x6=1) before branching."
               (emit-epilogue ctx t))))))
 
       (:ret-mv
-       (emit-mv-pack ctx buf args)
-       (emit-epilogue ctx nil))
+       (if (and (ir-func-local-unboxed-p fn) (ir-func-ret-reps fn))
+           (let ((gp-pairs nil) (fp-pairs nil))
+             (loop for i from 0 for a in args do
+               (when (ir-val-loc a)
+                 (multiple-value-bind (cls reg) (local-ret-reg-info fn i)
+                   (if (eq cls :fp)
+                       (push (cons (list :fp reg) (ir-val-loc a)) fp-pairs)
+                       (push (cons (list :gp reg) (ir-val-loc a)) gp-pairs)))))
+             (when gp-pairs (emit-parallel-moves ctx gp-pairs nil))
+             (when fp-pairs (emit-parallel-moves ctx fp-pairs t))
+             (emit-epilogue ctx nil))
+           (progn
+             (emit-mv-pack ctx buf args)
+             (emit-epilogue ctx nil))))
 
       (:unreachable nil)
       (otherwise (return-from emit-unwind-and-control-insn nil)))
@@ -10387,6 +10544,53 @@ must materialize (x0=val, x6=1) before branching."
                  (progn
                    (emit-insn ctx bb insn)
                    (incf ii)))))
+          ((and (member (ir-insn-op insn) '(:call-self :call-local))
+                (let ((tgt (if (eq (ir-insn-op insn) :call-self) fn (ir-insn-aux insn))))
+                  (and tgt (ir-func-local-unboxed-p tgt) (ir-func-ret-reps tgt))))
+           (let* ((tgt (if (eq (ir-insn-op insn) :call-self) fn (ir-insn-aux insn)))
+                  (args (ir-insn-args insn))
+                  (dst (ir-insn-dst insn))
+                  (gp-in nil) (fp-in nil))
+             (loop for i from 0 below (length args) for a in args do
+               (when (ir-val-loc a)
+                 (multiple-value-bind (cls reg) (local-arg-reg-info tgt i)
+                   (if (eq cls :fp)
+                       (push (cons (list :fp reg) (ir-val-loc a)) fp-in)
+                       (push (cons (list :gp reg) (ir-val-loc a)) gp-in)))))
+             (when gp-in (emit-parallel-moves ctx gp-in nil))
+             (when fp-in (emit-parallel-moves ctx fp-in t))
+             (emit-mov-reg buf +reg-fn+ +reg-cur-fn+)
+             (emit-bl buf (ir-func-asm-fast-entry-label tgt))
+             ;; Collect contiguous :mv-ref-raw consumers and unpack all return regs atomically!
+             (let ((j (1+ ii)) (mv-insns nil))
+               (loop while (< j ninsns) do
+                 (let ((ins (aref insns j)))
+                   (cond
+                     ((ir-insn-dead-p ins) (incf j))
+                     ((and (eq (ir-insn-op ins) :mv-ref-raw)
+                           (eq (first (ir-insn-args ins)) dst))
+                      (push ins mv-insns)
+                      (incf j))
+                     (t (return)))))
+               (let ((gp-out nil) (fp-out nil) (mlocs nil))
+                 (dolist (mi (nreverse mv-insns))
+                   (let* ((mdst (ir-insn-dst mi))
+                          (mloc (and mdst (ir-val-loc mdst))))
+                     (when mloc
+                       (push mloc mlocs)
+                       (multiple-value-bind (cls reg) (local-ret-reg-info tgt (ir-insn-aux mi))
+                         (if (eq cls :fp)
+                             (push (cons mloc (list :fp reg)) fp-out)
+                             (push (cons mloc (list :gp reg)) gp-out))))))
+                 (let ((dloc (and dst (ir-val-loc dst))))
+                   (when (and dloc (not (member dloc mlocs :test #'equal)))
+                     (multiple-value-bind (cls reg) (local-ret-reg-info tgt 0)
+                       (if (eq cls :fp)
+                           (push (cons dloc (list :fp reg)) fp-out)
+                           (push (cons dloc (list :gp reg)) gp-out)))))
+                 (when gp-out (emit-parallel-moves ctx gp-out nil))
+                 (when fp-out (emit-parallel-moves ctx fp-out t)))
+               (setf ii j))))
           ((eq (ir-insn-op insn) :call)
            (emit-general-call-insn ctx insn)
            (incf ii))
@@ -10405,7 +10609,7 @@ must materialize (x0=val, x6=1) before branching."
        (= (ir-func-n-tagged-spills lf) 0)
        (= (ir-func-n-unboxed-spills lf) 0)
        (not (cache-code-object-p lf))
-       (or (and (> (ir-func-min-args lf) 6) (not (local-extra-reg-args-p lf)))
+       (or (and (> (ir-func-min-args lf) 6) (not (local-no-stack-args-p lf)))
            (ir-func-has-calls-p lf)
            (ir-func-has-allocs-p lf)
            (ir-func-has-cold-stubs-p lf)

@@ -53,6 +53,19 @@
                  (1- (car raw-hi)) raw-hi)))
     (values lo hi)))
 
+(defun cl-type-nonneg-float-p (spec)
+  "Return T if CL type specifier SPEC is a float subtype bounded below by >= 0."
+  #+col
+  (when (and (boundp 'cl-user::*deftype-expanders*)
+             (gethash (if (consp spec) (car spec) spec) cl-user::*deftype-expanders*))
+    (setq spec (cl-user::%expand-deftype spec)))
+  (when (and (consp spec)
+             (member (car spec) '(double-float long-float single-float short-float float))
+             (cdr spec))
+    (let ((lo (second spec)))
+      (or (and (realp lo) (>= lo 0))
+          (and (consp lo) (null (cdr lo)) (realp (car lo)) (>= (car lo) 0))))))
+
 (defun cl-type-fixnum-bounds (spec)
   "If CL type specifier SPEC is a bounded fixnum subtype, return (values lo hi), else (values nil nil)."
   #+col
@@ -130,6 +143,7 @@
 
 (defun simple-vec-to-arr1-type (skind)
   (case skind
+    (:simple-vector :arr1-sv)
     (:vec-f64 :arr1-f64) (:vec-f32 :arr1-f32)
     (:vec-u32 :arr1-u32) (:vec-i32 :arr1-i32)
     (:vec-u16 :arr1-u16) (:vec-i16 :arr1-i16)
@@ -169,7 +183,8 @@
        ((function compiled-function) :function)
        (simple-vector :simple-vector)
        (simple-base-string :simple-bstring)
-       ((base-string simple-string string) :string)
+       (simple-string :any-simple-string)
+       ((base-string string) :string)
        (simple-bit-vector :simple-bit-vec)
        (bit-vector :arr1-bit)
        (vector :vector)
@@ -249,7 +264,8 @@
                       (t (list :shaped kind 0 axes)))))))
        (simple-vector :simple-vector)
        (simple-base-string :simple-bstring)
-       ((simple-string string) :string)
+       (simple-string :any-simple-string)
+       (string :string)
        (simple-bit-vector :simple-bit-vec)
        (bit-vector :arr1-bit)
        (vector (if (cdr spec) (parse-cl-type (list 'array (second spec) '(*))) :vector))
@@ -336,7 +352,9 @@
         (:number (member a '(:complex-f64 :complex-f32 :fixnum :s64 :u64 :integer :double-float :single-float :float :real)))
         (:list (member a '(:null :cons)))
         (:symbol (eq a :null))
-        (:string (member a '(:simple-bstring :simple-string)))
+        (:any-simple-string (member a '(:simple-bstring :simple-string)))
+        (:string (member a '(:simple-bstring :simple-string :any-simple-string)))
+        (:arr1-sv (eq a :simple-vector))
         (:arr1-f64 (eq a :vec-f64))
         (:arr1-f32 (eq a :vec-f32))
         (:arr1-u32 (eq a :vec-u32))
@@ -351,11 +369,11 @@
         (:arr1-c128 (eq a :vec-c128))
         (:arr1-c64 (eq a :vec-c64))
         (:arr1-bit (eq a :simple-bit-vec))
-        (:vector (member a '(:simple-vector :vec-c64 :vec-f64 :vec-f32
+        (:vector (member a '(:simple-vector :arr1-sv :vec-c64 :vec-f64 :vec-f32
                              :arr1-f64 :arr1-f32 :arr1-u32 :arr1-i32 :arr1-u16 :arr1-i16
                              :arr1-u8 :arr1-i8 :arr1-u2 :arr1-i64 :arr1-u64 :arr1-c128 :arr1-c64 :arr1-bit
                              :vec-i64 :vec-u64 :vec-i32 :vec-u32 :vec-i8 :vec-u8
-                             :simple-bstring :simple-string :string :simple-bit-vec :checked-i64-vector :checked-u8-vector
+                             :simple-bstring :simple-string :any-simple-string :string :simple-bit-vec :checked-i64-vector :checked-u8-vector
                              :vec-i16 :vec-u16 :vec-u2 :vec-c128)))
         (:array (or (type-subtypep a :vector) (and (consp a) (member (car a) '(:matrix :shaped :arr2 :arr3 :arr4))) (eq a :array)))
         (t nil))))
@@ -372,6 +390,7 @@
     ((and (type-subtypep a :real) (type-subtypep b :real)) :real)
     ((and (type-subtypep a :number) (type-subtypep b :number)) :number)
     ((and (type-subtypep a :list) (type-subtypep b :list)) :list)
+    ((and (type-subtypep a :any-simple-string) (type-subtypep b :any-simple-string)) :any-simple-string)
     ((and (type-subtypep a :string) (type-subtypep b :string)) :string)
     ((and (type-subtypep a :vector) (type-subtypep b :vector)) :vector)
     ((and (type-subtypep a :array) (type-subtypep b :array)) :array)
@@ -395,6 +414,7 @@
 (defun specialized-vec-element-type (vec-ty)
   (case vec-ty
     (:simple-vector :top)
+    (:arr1-sv :top)
     (:vec-f64 :double-float)
     (:vec-f32 :single-float)
     (:arr1-f64 :double-float)
@@ -415,5 +435,6 @@
     ((:vec-u8 :checked-u8-vector) :fixnum)
     (:simple-bstring :character)
     (:simple-string :character)
+    (:any-simple-string :character)
     (:simple-bit-vec :fixnum)
     (t :top)))
