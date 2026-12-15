@@ -91,37 +91,38 @@
     (t (or (%loop-form-mentions-sym-skip-minmax-p (car form) sym)
            (%loop-form-mentions-sym-skip-minmax-p (cdr form) sym)))))
 
+(defun %loop-emit-minmax (is-max v seen df-v expr)
+  (let ((op (if is-max '> '<))
+        (g (gensym (if is-max "LMX-" "LMN-"))))
+    (if df-v
+        `(let ((,g ,expr))
+           (cond
+             ((= ,seen 1)
+              (if (%otherp-wt ,g 4)
+                  (when (,op (the double-float ,g) ,df-v)
+                    (setq ,df-v (the double-float ,g)))
+                  (progn
+                    (setq ,v ,df-v ,seen 2)
+                    (when (,op ,g ,v) (setq ,v ,g)))))
+             ((= ,seen 0)
+              (if (%otherp-wt ,g 4)
+                  (setq ,df-v (the double-float ,g) ,seen 1)
+                  (setq ,v ,g ,seen 2)))
+             (t
+              (when (,op ,g ,v) (setq ,v ,g)))))
+        `(let ((,g ,expr))
+           (when (or (null ,seen) (,op ,g ,v))
+             (setq ,v ,g ,seen t))))))
+
 (defun %loop-rewrite-named-minmax (form split-set)
   (cond
     ((atom form) form)
     ((eq (car form) 'quote) form)
     ((eq (car form) :%named-minmax)
-     (let* ((is-max (second form))
-            (v (third form))
-            (seen (fourth form))
-            (df-v (fifth form))
-            (expr (sixth form))
-            (op (if is-max '> '<))
-            (g (gensym (if is-max "LMX-" "LMN-"))))
-       (if (member v split-set :test #'eq)
-           `(let ((,g ,expr))
-              (cond
-                ((= ,seen 1)
-                 (if (%otherp-wt ,g 4)
-                     (when (,op (the double-float ,g) ,df-v)
-                       (setq ,df-v (the double-float ,g)))
-                     (progn
-                       (setq ,v ,df-v ,seen 2)
-                       (when (,op ,g ,v) (setq ,v ,g)))))
-                ((= ,seen 0)
-                 (if (%otherp-wt ,g 4)
-                     (setq ,df-v (the double-float ,g) ,seen 1)
-                     (setq ,v ,g ,seen 2)))
-                (t
-                 (when (,op ,g ,v) (setq ,v ,g)))))
-           `(let ((,g ,expr))
-              (when (or (null ,seen) (,op ,g ,v))
-                (setq ,v ,g ,seen t))))))
+     (let ((v (third form)))
+       (%loop-emit-minmax (second form) v (fourth form)
+                          (when (member v split-set :test #'eq) (fifth form))
+                          (sixth form))))
     (t (let ((a (%loop-rewrite-named-minmax (car form) split-set))
              (d (%loop-rewrite-named-minmax (cdr form) split-set)))
          (if (and (eq a (car form)) (eq d (cdr form)))
@@ -168,22 +169,16 @@
     ((null pat) nil)
     ((symbolp pat) `(setq ,pat ,val-expr))
     ((consp pat)
-     (if (and (symbolp val-expr) (not (null val-expr)))
-         `(progn
-            ,@(when (car pat) (list (%loop-dvar-assign (car pat) `(car ,val-expr))))
-            ,@(when (cdr pat)
-                (if (and (consp (cdr pat)) (null (cddr pat)) (symbolp (cadr pat)))
-                    (when (cadr pat)
-                      (list `(setq ,(cadr pat) (cadr ,val-expr))))
-                    (list (%loop-dvar-assign (cdr pat) `(cdr ,val-expr))))))
-         (let ((g (gensym "LD-")))
-           `(let ((,g ,val-expr))
-              ,@(when (car pat) (list (%loop-dvar-assign (car pat) `(car ,g))))
-              ,@(when (cdr pat)
-                  (if (and (consp (cdr pat)) (null (cddr pat)) (symbolp (cadr pat)))
-                      (when (cadr pat)
-                        (list `(setq ,(cadr pat) (cadr ,g))))
-                      (list (%loop-dvar-assign (cdr pat) `(cdr ,g)))))))))
+     (flet ((assign-parts (ref)
+              (append (when (car pat) (list (%loop-dvar-assign (car pat) `(car ,ref))))
+                      (when (cdr pat)
+                        (if (and (consp (cdr pat)) (null (cddr pat)) (symbolp (cadr pat)))
+                            (when (cadr pat) (list `(setq ,(cadr pat) (cadr ,ref))))
+                            (list (%loop-dvar-assign (cdr pat) `(cdr ,ref))))))))
+       (if (and (symbolp val-expr) (not (null val-expr)))
+           `(progn ,@(assign-parts val-expr))
+           (let ((g (gensym "LD-")))
+             `(let ((,g ,val-expr)) ,@(assign-parts g))))))
     (t nil)))
 
 (defun %loop-direct-step-fn (step-expr env)
@@ -300,71 +295,45 @@
                ((member kind '(:bool :bool-nil)) :bool)
                (t kind)))
            (ensure-acc (kind into-var &optional type)
-             (if into-var
-                 (let ((found (assoc into-var named-accs)))
-                   (if found
-                       (progn
-                         (unless (eq (acc-group (first (cdr found))) (acc-group kind))
-                           (error 'simple-program-error
-                                  :format-control "Incompatible LOOP accumulation clauses into ~S: ~S and ~S"
-                                  :format-arguments (list into-var (first (cdr found)) kind)))
-                         (cdr found))
-                       (let* ((minmax-split (and (member kind '(:maximize :minimize))
-                                                 (null type)
-                                                 (consp env) (eq (car env) :%col-env)))
-                              (tail (when (member kind '(:collect :append :nconc :maximize :minimize))
-                                      (make-symbol "LTAIL")))
-                              (df-v (when minmax-split (make-symbol "LDFACC")))
-                              (init (cond ((member kind '(:sum :count :maximize :minimize))
-                                           (cond ((and type (member type '(double-float long-float))) 0.0d0)
-                                                 ((and type (member type '(single-float short-float float))) 0.0f0)
-                                                 ((and type (subtypep type 'float)) (coerce 0 type))
-                                                 (t 0)))
-                                          (t nil)))
-                              (entry (if df-v (list kind into-var tail df-v) (list kind into-var tail))))
-                         (register-user-var into-var)
-                         (push (list into-var init) bindings)
-                         (when (and type (member type '(fixnum double-float single-float)))
-                           (push `(type ,type ,into-var) loop-decls))
-                         (if df-v
-                             (push (list into-var tail df-v) named-minmax-candidates)
-                             (when tail (push (list tail nil) bindings)))
-                         (push (cons into-var entry) named-accs)
-                         entry)))
-                 (if default-acc
+             (let ((existing (if into-var (cdr (assoc into-var named-accs)) default-acc)))
+               (when existing
+                 (unless (eq (acc-group (first existing)) (acc-group kind))
+                   (error 'simple-program-error
+                          :format-control "Incompatible LOOP accumulation clauses~@[ into ~S~]: ~S and ~S"
+                          :format-arguments (list into-var (first existing) kind)))
+                 (return-from ensure-acc existing))
+               (let* ((v (or into-var (make-symbol "LACC")))
+                      (list-acc (eq (acc-group kind) :list))
+                      (minmax-split (and (member kind '(:maximize :minimize))
+                                         (null type) (consp env) (eq (car env) :%col-env)))
+                      (tail (when (member kind '(:collect :append :nconc :maximize :minimize))
+                              (make-symbol "LTAIL")))
+                      (df-v (when minmax-split (make-symbol "LDFACC")))
+                      (init (when (member kind '(:sum :count :maximize :minimize))
+                              (cond ((and type (member type '(double-float long-float))) 0.0d0)
+                                    ((and type (member type '(single-float short-float float))) 0.0f0)
+                                    ((and type (subtypep type 'float)) (coerce 0 type))
+                                    (t 0))))
+                      (entry (if df-v (list kind v tail df-v) (list kind v tail))))
+                 (when into-var (register-user-var into-var))
+                 (push (list v (if (and (not into-var) list-acc) '(cons nil nil) init)) bindings)
+                 (when (and (or into-var (not list-acc)) type (member type '(fixnum double-float single-float)))
+                   (push `(type ,type ,v) loop-decls))
+                 (if into-var
                      (progn
-                       (unless (eq (acc-group (first default-acc)) (acc-group kind))
-                         (error 'simple-program-error
-                                :format-control "Incompatible LOOP accumulation clauses: ~S and ~S"
-                                :format-arguments (list (first default-acc) kind)))
-                       default-acc)
-                     (let* ((v (make-symbol "LACC"))
-                            (minmax-split (and (member kind '(:maximize :minimize))
-                                               (null type)
-                                               (consp env) (eq (car env) :%col-env)))
-                            (tail (when (member kind '(:collect :append :nconc :maximize :minimize))
-                                    (make-symbol "LTAIL")))
-                            (df-v (when minmax-split (make-symbol "LDFACC")))
-                            (init (cond ((member kind '(:sum :count :maximize :minimize))
-                                         (cond ((and type (member type '(double-float long-float))) 0.0d0)
-                                               ((and type (member type '(single-float short-float float))) 0.0f0)
-                                               ((and type (subtypep type 'float)) (coerce 0 type))
-                                               (t 0)))
-                                        (t nil)))
-                            (entry (if df-v (list kind v tail df-v) (list kind v tail))))
-                       (let ((list-acc (eq (acc-group kind) :list)))
-                         (push (list v (if list-acc '(cons nil nil) init)) bindings)
-                         (when (and (not list-acc) type (member type '(fixnum double-float single-float)))
-                           (push `(type ,type ,v) loop-decls))
-                         (when df-v
-                           (push (list df-v 0.0d0) bindings)
-                           (push `(type double-float ,df-v) loop-decls))
-                         (when tail
-                           (push (list tail (cond (list-acc v) (minmax-split 0) (t nil))) bindings)
-                           (when minmax-split
-                             (push `(type fixnum ,tail) loop-decls))))
-                       (setq default-acc entry)
-                       entry)))))
+                       (if df-v
+                           (push (list into-var tail df-v) named-minmax-candidates)
+                           (when tail (push (list tail nil) bindings)))
+                       (push (cons into-var entry) named-accs))
+                     (progn
+                       (when df-v
+                         (push (list df-v 0.0d0) bindings)
+                         (push `(type double-float ,df-v) loop-decls))
+                       (when tail
+                         (push (list tail (cond (list-acc v) (minmax-split 0) (t nil))) bindings)
+                         (when minmax-split (push `(type fixnum ,tail) loop-decls)))
+                       (setq default-acc entry)))
+                 entry))))
 
       (let ((cond-it-var nil)
             (cond-it-used nil))
@@ -498,104 +467,38 @@
                         (setq cur (%loop-maybe-skip-type cur))
                         `(setq ,v (+ ,v ,expr))))
 
-                     ;; MAXIMIZE / MAXIMIZING
-                     (:maximize
-                      (let* ((expr (resolve-it (next)))
+                     ;; MAXIMIZE / MINIMIZE
+                     ((:maximize :minimize)
+                      (let* ((is-max (eq tag :maximize))
+                             (expr (resolve-it (next)))
                              (into (when (%loop-kw-p (peek) "INTO") (next) (next)))
-                             (acc (ensure-acc :maximize into (%loop-parse-type cur)))
+                             (acc (ensure-acc tag into (%loop-parse-type cur)))
                              (v (second acc))
                              (seen (third acc))
-                             (df-v (fourth acc))
-                             (g (gensym "LMX-")))
+                             (df-v (fourth acc)))
                         (setq cur (%loop-maybe-skip-type cur))
-                        (cond
-                          ((and into df-v)
-                           (list :%named-minmax t v seen df-v expr))
-                          (df-v
-                           `(let ((,g ,expr))
-                              (cond
-                                ((= ,seen 1)
-                                 (if (%otherp-wt ,g 4)
-                                     (when (> (the double-float ,g) ,df-v)
-                                       (setq ,df-v (the double-float ,g)))
-                                     (progn
-                                       (setq ,v ,df-v ,seen 2)
-                                       (when (> ,g ,v) (setq ,v ,g)))))
-                                ((= ,seen 0)
-                                 (if (%otherp-wt ,g 4)
-                                     (setq ,df-v (the double-float ,g) ,seen 1)
-                                     (setq ,v ,g ,seen 2)))
-                                (t
-                                 (when (> ,g ,v) (setq ,v ,g))))))
-                          (t
-                           `(let ((,g ,expr))
-                              (when (or (null ,seen) (> ,g ,v))
-                                (setq ,v ,g ,seen t)))))))
-
-                     ;; MINIMIZE / MINIMIZING
-                     (:minimize
-                      (let* ((expr (resolve-it (next)))
-                             (into (when (%loop-kw-p (peek) "INTO") (next) (next)))
-                             (acc (ensure-acc :minimize into (%loop-parse-type cur)))
-                             (v (second acc))
-                             (seen (third acc))
-                             (df-v (fourth acc))
-                             (g (gensym "LMN-")))
-                        (setq cur (%loop-maybe-skip-type cur))
-                        (cond
-                          ((and into df-v)
-                           (list :%named-minmax nil v seen df-v expr))
-                          (df-v
-                           `(let ((,g ,expr))
-                              (cond
-                                ((= ,seen 1)
-                                 (if (%otherp-wt ,g 4)
-                                     (when (< (the double-float ,g) ,df-v)
-                                       (setq ,df-v (the double-float ,g)))
-                                     (progn
-                                       (setq ,v ,df-v ,seen 2)
-                                       (when (< ,g ,v) (setq ,v ,g)))))
-                                ((= ,seen 0)
-                                 (if (%otherp-wt ,g 4)
-                                     (setq ,df-v (the double-float ,g) ,seen 1)
-                                     (setq ,v ,g ,seen 2)))
-                                (t
-                                 (when (< ,g ,v) (setq ,v ,g))))))
-                          (t
-                           `(let ((,g ,expr))
-                              (when (or (null ,seen) (< ,g ,v))
-                                (setq ,v ,g ,seen t)))))))
+                        (if (and into df-v)
+                            (list :%named-minmax is-max v seen df-v expr)
+                            (%loop-emit-minmax is-max v seen df-v expr))))
 
                      ;; ALWAYS / NEVER / THEREIS
-                     (:always
+                     ((:always :never :thereis)
                       (let ((expr (next)))
                         (when (and default-acc (not (member (first default-acc) '(:bool :bool-nil))))
                           (error 'simple-program-error
-                                 :format-control "Incompatible LOOP accumulation clauses: ~S and ALWAYS"
-                                 :format-arguments (list (first default-acc))))
-                        (setq default-acc (list :bool nil nil))
-                        `(unless ,expr (return-from ,block-name nil))))
-
-                     (:never
-                      (let ((expr (next)))
-                        (when (and default-acc (not (member (first default-acc) '(:bool :bool-nil))))
-                          (error 'simple-program-error
-                                 :format-control "Incompatible LOOP accumulation clauses: ~S and NEVER"
-                                 :format-arguments (list (first default-acc))))
-                        (setq default-acc (list :bool nil nil))
-                        `(when ,expr (return-from ,block-name nil))))
-
-                     (:thereis
-                      (let ((expr (next))
-                            (g (gensym "LTH-")))
-                        (when (and default-acc (not (member (first default-acc) '(:bool :bool-nil))))
-                          (error 'simple-program-error
-                                 :format-control "Incompatible LOOP accumulation clauses: ~S and THEREIS"
-                                 :format-arguments (list (first default-acc))))
-                        (unless default-acc
-                          (setq default-acc (list :bool-nil nil nil)))
-                        `(let ((,g ,expr))
-                           (when ,g (return-from ,block-name ,g)))))
+                                 :format-control "Incompatible LOOP accumulation clauses: ~S and ~A"
+                                 :format-arguments (list (first default-acc) tag)))
+                        (case tag
+                          (:always
+                           (setq default-acc (list :bool nil nil))
+                           `(unless ,expr (return-from ,block-name nil)))
+                          (:never
+                           (setq default-acc (list :bool nil nil))
+                           `(when ,expr (return-from ,block-name nil)))
+                          (:thereis
+                           (unless default-acc (setq default-acc (list :bool-nil nil nil)))
+                           (let ((g (gensym "LTH-")))
+                             `(let ((,g ,expr)) (when ,g (return-from ,block-name ,g))))))))
 
                      ;; WHEN / UNLESS / IF [ ... AND ... ] [ ELSE ... AND ... ] [ END ]
                      ((:when :unless :if)
@@ -673,14 +576,15 @@
                      (setq var-type ts cur rem))
                    (let ((prep (next)))
                      (cond
-                       ;; FOR v IN list [BY step-fn]
-                       ((%loop-kw-p prep "IN")
-                        (let* ((list-expr (next))
+                       ;; FOR v IN/ON list [BY step-fn]
+                       ((or (%loop-kw-p prep "IN") (%loop-kw-p prep "ON"))
+                        (let* ((is-in (%loop-kw-p prep "IN"))
+                               (list-expr (next))
                                (has-by (%loop-kw-p (peek) "BY"))
                                (raw-step (when has-by (next) (next)))
                                (direct-step (when has-by (%loop-direct-step-fn raw-step env)))
                                (step-fn raw-step)
-                               (cell (gensym "LIN-"))
+                               (cell (gensym (if is-in "LIN-" "LON-")))
                                (is-par (or parallelp (%loop-kw-p (peek) "AND"))))
                           (add-binding cell list-expr)
                           (when (and has-by (not direct-step))
@@ -688,42 +592,22 @@
                               (add-binding fn step-fn)
                               (setq step-fn fn)))
                           (dolist (v (%loop-dvar-vars var)) (register-user-var v))
-                          (dolist (binding (%loop-dvar-bindings var `(car ,cell)))
+                          (dolist (binding (%loop-dvar-bindings var (if is-in `(car ,cell) cell)))
                             (push binding driver-bindings))
-                          (push `(when (null ,cell) (go %loop-end)) pre-tests)
-                          (if is-par
-                              (assign-driver var `(car ,cell))
-                              (push (%loop-dvar-assign var `(car ,cell)) driver-assignments))
-                          (push (cond
-                                  (direct-step `(setq ,cell (,direct-step ,cell)))
-                                  (has-by `(setq ,cell (funcall ,step-fn ,cell)))
-                                  (t `(setq ,cell (cdr ,cell))))
-                                step-forms)))
-
-                       ;; FOR v ON list [BY step-fn]
-                       ((%loop-kw-p prep "ON")
-                        (let* ((list-expr (next))
-                               (has-by (%loop-kw-p (peek) "BY"))
-                               (raw-step (when has-by (next) (next)))
-                               (direct-step (when has-by (%loop-direct-step-fn raw-step env)))
-                               (step-fn raw-step)
-                               (cell (gensym "LON-")))
-                          (add-binding cell list-expr)
-                          (when (and has-by (not direct-step))
-                            (let ((fn (gensym "STEP-")))
-                              (add-binding fn step-fn)
-                              (setq step-fn fn)))
-                          (dolist (v (%loop-dvar-vars var)) (register-user-var v))
-                          (dolist (binding (%loop-dvar-bindings var cell))
-                            (push binding driver-bindings))
-                          (if (or parallelp (%loop-kw-p (peek) "AND"))
+                          (if is-in
                               (progn
-                                (assign-driver var `(and (consp ,cell) ,cell))
-                                (push `(unless (consp ,cell) (go %loop-end)) driver-limits))
-                              (push `(if (consp ,cell)
-                                         ,(%loop-dvar-assign var cell)
-                                         (progn ,(%loop-dvar-assign var nil) (go %loop-end)))
-                                    pre-tests))
+                                (push `(when (null ,cell) (go %loop-end)) pre-tests)
+                                (if is-par
+                                    (assign-driver var `(car ,cell))
+                                    (push (%loop-dvar-assign var `(car ,cell)) driver-assignments)))
+                              (if is-par
+                                  (progn
+                                    (assign-driver var `(and (consp ,cell) ,cell))
+                                    (push `(unless (consp ,cell) (go %loop-end)) driver-limits))
+                                  (push `(if (consp ,cell)
+                                             ,(%loop-dvar-assign var cell)
+                                             (progn ,(%loop-dvar-assign var nil) (go %loop-end)))
+                                        pre-tests)))
                           (push (cond
                                   (direct-step `(setq ,cell (,direct-step ,cell)))
                                   (has-by `(setq ,cell (funcall ,step-fn ,cell)))
@@ -936,10 +820,7 @@
                                    (add-binding int-mask `(the fixnum (%obj-ref ,int-ht 8)))
                                    (push `(type fixnum ,ext-mask ,int-mask) loop-decls)
                                    (add-binding uses-v `(%obj-ref ,pkg-v 4))
-                                   (add-binding no-sf `(and ,uses-v
-                                                            (null (%obj-ref ,pkg-v 6))
-                                                            (not (member ,pkg-v *%pkgs-with-imports* :test #'eq))
-                                                            (not (member ,pkg-v *%pkgs-with-foreign-exports* :test #'eq)))))
+                                   (add-binding no-sf `(and ,uses-v (%pkg-no-shadow-or-foreign-p ,pkg-v))))
                                  (add-binding keys-v ext-keys)
                                  (add-binding vals-v `(%obj-ref ,ext-ht 4))
                                  (add-binding end-v `(if ,has-ext (the fixnum (%hdr-data ,keys-v)) 0))
@@ -995,14 +876,8 @@
                                                                     (let ((,sym-v (%svref ,vals-v (- ,idx-v 1))))
                                                                       (and (not (null ,sym-v))
                                                                            (not (eq (%sym-pkg ,sym-v) ,pkg-v)))))
-                                                               (and (or (not ,has-ext)
-                                                                        (if (and (%otherp-wt ,k-v 9) (< (the fixnum (%hdr-data ,k-v)) 128))
-                                                                            (< (the fixnum (%ht-probe-equal-bstring ,k-v ,ext-keys ,ext-mask)) 0)
-                                                                            (not (nth-value 1 (col::%gethash3 ,k-v ,ext-ht nil)))))
-                                                                    (or (not ,has-int)
-                                                                        (if (and (%otherp-wt ,k-v 9) (< (the fixnum (%hdr-data ,k-v)) 128))
-                                                                            (< (the fixnum (%ht-probe-equal-bstring ,k-v ,int-keys ,int-mask)) 0)
-                                                                            (not (nth-value 1 (col::%gethash3 ,k-v ,int-ht nil))))))))))
+                                                               (and (or (not ,has-ext) (%pkg-key-absent-p ,k-v ,ext-ht ,ext-keys ,ext-mask))
+                                                                    (or (not ,has-int) (%pkg-key-absent-p ,k-v ,int-ht ,int-keys ,int-mask)))))))
                                             (go ,hit-lbl)))
                                         (go ,scan-lbl)
                                       ,hit-lbl))
@@ -1020,80 +895,39 @@
                               (end-kind nil)
                               (dir :up)
                               (prep-bindings nil))
-                          (flet ((handle-num-kw (ntag)
-                                   (let ((expr (next)))
-                                     (case ntag
-                                       (:from
-                                        (if (numberp expr)
-                                            (setq start-var expr)
-                                            (let ((g (make-symbol "LSTART")))
-                                              (setq start-var g)
-                                              (push (list g expr) prep-bindings))))
-                                       (:downfrom
-                                        (if (numberp expr)
-                                            (setq start-var expr dir :down)
-                                            (let ((g (make-symbol "LSTART")))
-                                              (setq start-var g dir :down)
-                                              (push (list g expr) prep-bindings))))
-                                       (:to
-                                        (if (numberp expr)
-                                            (setq lim-var expr end-kind :to)
-                                            (let ((g (make-symbol "LLIM")))
-                                              (setq lim-var g end-kind :to)
-                                              (push (list g expr) prep-bindings))))
-                                       (:below
-                                        (if (numberp expr)
-                                            (setq lim-var expr end-kind :below)
-                                            (let ((g (make-symbol "LLIM")))
-                                              (setq lim-var g end-kind :below)
-                                              (push (list g expr) prep-bindings))))
-                                       (:downto
-                                        (if (numberp expr)
-                                            (setq lim-var expr end-kind :downto dir :down)
-                                            (let ((g (make-symbol "LLIM")))
-                                              (setq lim-var g end-kind :downto dir :down)
-                                              (push (list g expr) prep-bindings))))
-                                       (:above
-                                        (if (numberp expr)
-                                            (setq lim-var expr end-kind :above dir :down)
-                                            (let ((g (make-symbol "LLIM")))
-                                              (setq lim-var g end-kind :above dir :down)
-                                              (push (list g expr) prep-bindings))))
-                                       (:by
-                                        (if (numberp expr)
-                                            (setq stp-var expr)
-                                            (let ((g (make-symbol "LSTEP")))
-                                              (setq stp-var g)
-                                              (push (list g expr) prep-bindings))))))))
-                            (handle-num-kw (gethash (symbol-name prep) *%loop-num-preps*))
-                            (tagbody
-                             nlp
-                               (let* ((pk (peek))
-                                      (nt (and (symbolp pk) (gethash (symbol-name pk) *%loop-num-preps*))))
-                                 (when nt
-                                   (next)
-                                   (handle-num-kw nt)
-                                   (go nlp)))))
+                          (flet ((bind-num (expr prefix)
+                                   (if (numberp expr)
+                                       expr
+                                       (let ((g (make-symbol prefix)))
+                                         (push (list g expr) prep-bindings)
+                                         g))))
+                            (flet ((handle-num-kw (ntag)
+                                     (let ((expr (next)))
+                                       (case ntag
+                                         (:from (setq start-var (bind-num expr "LSTART")))
+                                         (:downfrom (setq start-var (bind-num expr "LSTART") dir :down))
+                                         ((:to :below) (setq lim-var (bind-num expr "LLIM") end-kind ntag))
+                                         ((:downto :above) (setq lim-var (bind-num expr "LLIM") end-kind ntag dir :down))
+                                         (:by (setq stp-var (bind-num expr "LSTEP")))))))
+                              (handle-num-kw (gethash (symbol-name prep) *%loop-num-preps*))
+                              (tagbody
+                               nlp
+                                 (let* ((pk (peek))
+                                        (nt (and (symbolp pk) (gethash (symbol-name pk) *%loop-num-preps*))))
+                                   (when nt
+                                     (next)
+                                     (handle-num-kw nt)
+                                     (go nlp))))))
                           ;; Bind preposition temps in exact left-to-right source order!
                           (dolist (pb (nreverse prep-bindings))
                             (add-binding (first pb) (second pb)))
                           (let* ((cnt-var (make-symbol "LNUM"))
                                  (sv (or stp-var 1))
                                  (num-type
-                                   (when (and var-type (member var-type '(fixnum double-float single-float) :test #'eq))
-                                     (cond
-                                       ((eq var-type 'fixnum)
-                                        (when (and (or (null start-var) (typep start-var 'fixnum) (symbolp start-var))
-                                                   (or (typep sv 'fixnum) (symbolp sv)))
-                                          'fixnum))
-                                       ((eq var-type 'double-float)
-                                        (when (and (or (null start-var) (typep start-var 'double-float) (symbolp start-var))
-                                                   (or (typep sv 'double-float) (symbolp sv)))
-                                          'double-float))
-                                       ((eq var-type 'single-float)
-                                        (when (and (or (null start-var) (typep start-var 'single-float) (symbolp start-var))
-                                                   (or (typep sv 'single-float) (symbolp sv)))
-                                          'single-float)))))
+                                   (when (and var-type (member var-type '(fixnum double-float single-float) :test #'eq)
+                                              (or (null start-var) (typep start-var var-type) (symbolp start-var))
+                                              (or (typep sv var-type) (symbolp sv)))
+                                     var-type))
                                  (init-v (if start-var start-var
                                              (case num-type
                                                (double-float 0.0d0)
@@ -1154,50 +988,33 @@
                                 (next)
                                 (go wlp)))
                            (setq group (nreverse group))
-                           (if (null (cdr group))
-                               ;; Single WITH clause: bind directly
-                               (let* ((item (car group))
-                                      (wvar (first item))
-                                      (ts (second item))
-                                      (has-init (third item))
-                                      (winit (fourth item)))
-                                 (dolist (v (%loop-dvar-vars wvar)) (register-user-var v))
-                                 (cond
-                                   ((not has-init)
-                                    (dolist (pair (%loop-dvar-typed-bindings wvar ts))
-                                      (add-binding (car pair) (cadr pair))))
-                                   ((symbolp wvar)
-                                    (add-binding (or wvar (gensym "LWITH-")) winit))
-                                   (t
-                                    (dolist (pair (%loop-dvar-bindings wvar winit))
-                                      (add-binding (car pair) (cadr pair))))))
-                               ;; Parallel WITH ... AND ...: evaluate all inits into temps first!
-                               (let ((temps nil))
-                                 (dolist (item group)
-                                   (let ((wvar (first item))
-                                         (ts (second item))
-                                         (has-init (third item))
-                                         (winit (fourth item)))
-                                     (dolist (v (%loop-dvar-vars wvar)) (register-user-var v))
-                                     (if has-init
-                                         (let ((g (gensym "LWITH-")))
-                                           (add-binding g winit)
-                                           (push (list wvar ts t g) temps))
-                                         (push (list wvar ts nil nil) temps))))
-                                 (dolist (item (nreverse temps))
-                                   (let ((wvar (first item))
-                                         (ts (second item))
-                                         (has-init (third item))
-                                         (g (fourth item)))
-                                     (cond
-                                       ((not has-init)
-                                        (dolist (pair (%loop-dvar-typed-bindings wvar ts))
-                                          (add-binding (car pair) (cadr pair))))
-                                       ((symbolp wvar)
-                                        (when wvar (add-binding wvar g)))
-                                       (t
-                                        (dolist (pair (%loop-dvar-bindings wvar g))
-                                          (add-binding (car pair) (cadr pair)))))))))))
+                           (flet ((bind-with-item (wvar ts has-init val-expr need-anon-p)
+                                    (cond
+                                      ((not has-init)
+                                       (dolist (pair (%loop-dvar-typed-bindings wvar ts))
+                                         (add-binding (car pair) (cadr pair))))
+                                      ((symbolp wvar)
+                                       (when (or wvar need-anon-p)
+                                         (add-binding (or wvar (gensym "LWITH-")) val-expr)))
+                                      (t
+                                       (dolist (pair (%loop-dvar-bindings wvar val-expr))
+                                         (add-binding (car pair) (cadr pair)))))))
+                             (if (null (cdr group))
+                                 (destructuring-bind (wvar ts has-init winit) (car group)
+                                   (dolist (v (%loop-dvar-vars wvar)) (register-user-var v))
+                                   (bind-with-item wvar ts has-init winit t))
+                                 (let ((temps nil))
+                                   (dolist (item group)
+                                     (destructuring-bind (wvar ts has-init winit) item
+                                       (dolist (v (%loop-dvar-vars wvar)) (register-user-var v))
+                                       (if has-init
+                                           (let ((g (gensym "LWITH-")))
+                                             (add-binding g winit)
+                                             (push (list wvar ts t g) temps))
+                                           (push (list wvar ts nil nil) temps))))
+                                   (dolist (item (nreverse temps))
+                                     (destructuring-bind (wvar ts has-init g) item
+                                       (bind-with-item wvar ts has-init g nil))))))))
 
                         (:for
                          (next)

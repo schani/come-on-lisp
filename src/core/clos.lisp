@@ -214,28 +214,30 @@
     (%svset sd 11 doc)
     sd))
 
-(defun col-mop::slot-definition-name (sd)
-  (if (%slot-def-p sd) (svref sd 2) (%raw-slot-value sd 'col-mop::%name)))
-(defun col-mop::slot-definition-initargs (sd)
-  (if (%slot-def-p sd) (svref sd 3) (if (%raw-slot-boundp sd 'col-mop::%initargs) (%raw-slot-value sd 'col-mop::%initargs) nil)))
-(defun col-mop::slot-definition-initform (sd)
-  (if (%slot-def-p sd) (svref sd 4) (if (%raw-slot-boundp sd 'col-mop::%initform) (%raw-slot-value sd 'col-mop::%initform) nil)))
-(defun col-mop::slot-definition-initfunction (sd)
-  (if (%slot-def-p sd) (svref sd 5) (if (%raw-slot-boundp sd 'col-mop::%initfunction) (%raw-slot-value sd 'col-mop::%initfunction) nil)))
-(defun col-mop::slot-definition-allocation (sd)
-  (if (%slot-def-p sd) (svref sd 6) (if (%raw-slot-boundp sd 'col-mop::%allocation) (%raw-slot-value sd 'col-mop::%allocation) :instance)))
-(defun col-mop::slot-definition-type (sd)
-  (if (%slot-def-p sd) (svref sd 7) (if (%raw-slot-boundp sd 'col-mop::%type) (%raw-slot-value sd 'col-mop::%type) t)))
-(defun col-mop::slot-definition-readers (sd)
-  (if (%slot-def-p sd) (svref sd 8) (if (%raw-slot-boundp sd 'col-mop::%readers) (%raw-slot-value sd 'col-mop::%readers) nil)))
-(defun col-mop::slot-definition-writers (sd)
-  (if (%slot-def-p sd) (svref sd 9) (if (%raw-slot-boundp sd 'col-mop::%writers) (%raw-slot-value sd 'col-mop::%writers) nil)))
-(defun col-mop::slot-definition-location (sd)
-  (if (%slot-def-p sd) (svref sd 10) (if (%raw-slot-boundp sd 'col-mop::%location) (%raw-slot-value sd 'col-mop::%location) nil)))
+(defmacro %define-sd-readers (&rest specs)
+  `(progn
+     ,@(mapcar (lambda (s)
+                 (destructuring-bind (name idx slot &optional (default nil def-p)) s
+                   `(defun ,name (sd)
+                      (if (%slot-def-p sd) (svref sd ,idx)
+                          ,(if def-p
+                               `(if (%raw-slot-boundp sd ',slot) (%raw-slot-value sd ',slot) ,default)
+                               `(%raw-slot-value sd ',slot))))))
+               specs)))
+
+(%define-sd-readers
+  (col-mop::slot-definition-name 2 col-mop::%name)
+  (col-mop::slot-definition-initargs 3 col-mop::%initargs nil)
+  (col-mop::slot-definition-initform 4 col-mop::%initform nil)
+  (col-mop::slot-definition-initfunction 5 col-mop::%initfunction nil)
+  (col-mop::slot-definition-allocation 6 col-mop::%allocation :instance)
+  (col-mop::slot-definition-type 7 col-mop::%type t)
+  (col-mop::slot-definition-readers 8 col-mop::%readers nil)
+  (col-mop::slot-definition-writers 9 col-mop::%writers nil)
+  (col-mop::slot-definition-location 10 col-mop::%location nil)
+  (%sd-doc 11 col-mop::%documentation nil))
 (defun %sd-set-location (sd loc)
   (if (%slot-def-p sd) (%svset sd 10 loc) (%raw-set-slot-value loc sd 'col-mop::%location)))
-(defun %sd-doc (sd)
-  (if (%slot-def-p sd) (svref sd 11) (if (%raw-slot-boundp sd 'col-mop::%documentation) (%raw-slot-value sd 'col-mop::%documentation) nil)))
 
 ;;; ============================================================================
 ;;; EQL Specializer Metaobject (Simple-Vector: #(:%clos-eql-spec object))
@@ -605,6 +607,11 @@
 
 (defun %standard-discriminator-p (d)
   (eq (svref d 4) (car (second (gethash (svref d 8) *clos-funcallable-instances*)))))
+
+(defmacro %gf-standard-p (d &optional no-eql)
+  `(and (not (%svref ,d 7)) (%standard-discriminator-p ,d)
+        ,@(when no-eql `((null (%svref ,d 6))))
+        (equal (%svref ,d 13) '(standard))))
 
 (defun %custom-dispatch-p (gf)
   (or (not (eq (svref gf 12) *class-standard-generic-function*))
@@ -1045,196 +1052,117 @@
         `(lambda () ,form))))
 
 (defmacro defclass (name superclasses slot-specs &rest options)
-  (unless (and (symbolp name) (not (null name)))
-    (error 'simple-program-error
-           :format-control "DEFCLASS: invalid class name ~S"
-           :format-arguments (list name)))
-  (when (get name '%declaration-name) (error "~S names a declaration" name))
-  (unless (listp superclasses)
-    (error 'simple-program-error
-           :format-control "DEFCLASS ~S: superclasses must be a list, got ~S"
-           :format-arguments (list name superclasses)))
-  (let ((parsed-slots nil)
-        (seen-slots nil)
-        (struct-slots nil)
-        (default-initargs nil)
-        (seen-def-inits nil)
-        (seen-class-opts nil)
-        (metaclass-opt nil)
-        (extra-opts nil))
-    (dolist (opt options)
-      (unless (consp opt)
-        (error 'simple-program-error
-               :format-control "DEFCLASS ~S: invalid class option ~S"
-               :format-arguments (list name opt)))
-      (let ((ok (car opt)))
-        (when (member ok seen-class-opts :test #'eq)
-          (error 'simple-program-error
-                 :format-control "DEFCLASS ~S: duplicate class option ~S"
-                 :format-arguments (list name ok)))
-        (push ok seen-class-opts)
-        (cond
-          ((eq ok :default-initargs)
-           (let ((p (cdr opt)))
-             (tagbody
-              dlp
-                (when (null p) (go ddn))
-                (when (null (cdr p))
-                  (error 'simple-program-error
-                         :format-control "DEFCLASS ~S: odd number of :DEFAULT-INITARGS"
-                         :format-arguments (list name)))
-                (let ((ik (car p)))
-                  (when (member ik seen-def-inits :test #'eq)
-                    (error 'simple-program-error
-                           :format-control "DEFCLASS ~S: duplicate :DEFAULT-INITARG ~S"
-                           :format-arguments (list name ik)))
-                  (push ik seen-def-inits)
-                  (push `(list ',ik ',(cadr p) ,(%class-initfunction-form (cadr p))) default-initargs))
-                (setq p (cddr p))
-                (go dlp)
-              ddn)))
-          ((eq ok :metaclass)
-           (unless (and (consp (cdr opt)) (null (cddr opt)))
-             (error 'simple-program-error
-                    :format-control "DEFCLASS ~S: malformed :METACLASS option ~S"
-                    :format-arguments (list name opt)))
-           (setq metaclass-opt (second opt)))
-          ((eq ok :documentation)
-           (unless (and (consp (cdr opt)) (null (cddr opt)) (stringp (cadr opt)))
-             (error 'simple-program-error
-                    :format-control "DEFCLASS ~S: malformed :DOCUMENTATION option ~S"
-                    :format-arguments (list name opt))))
-          ((member ok '(:name :direct-superclasses :direct-slots :direct-default-initargs))
-           (error 'simple-program-error :format-control "Invalid DEFCLASS option ~S"
-                  :format-arguments (list ok)))
-          (t
-           (push `',ok extra-opts)
-           (push `',(cdr opt) extra-opts)))))
-    (dolist (spec slot-specs)
-      (let* ((sname (if (consp spec) (car spec) spec))
-             (opts (if (consp spec) (cdr spec) nil))
-             (initargs nil)
-             (has-initform nil)
-             (has-alloc nil)
-             (has-type nil)
-             (has-doc nil)
-             (initform nil)
-             (allocation :instance)
-             (stype t)
-             (doc nil)
-             (readers nil)
-             (writers nil)
-             (extra-slot-opts nil))
-        (unless (and (symbolp sname) (not (null sname)) (not (keywordp sname)) (not (eq sname t)))
-          (error 'simple-program-error
-                 :format-control "DEFCLASS ~S: invalid slot name ~S"
-                 :format-arguments (list name sname)))
-        (when (member sname seen-slots :test #'eq)
-          (error 'simple-program-error
-                 :format-control "DEFCLASS ~S: duplicate slot name ~S"
-                 :format-arguments (list name sname)))
-        (push sname seen-slots)
-        (let ((p opts))
-          (tagbody
-           olp
-             (when (null p) (go odn))
-             (when (null (cdr p))
-               (error 'simple-program-error
-                      :format-control "DEFCLASS ~S: odd number of slot options for ~S"
-                      :format-arguments (list name sname)))
-             (let ((k (car p)) (v (cadr p)))
-               (case k
-                 (:initarg (push v initargs))
-                 (:initform
-                  (when has-initform
-                    (error 'simple-program-error
-                           :format-control "DEFCLASS ~S: duplicate :INITFORM for slot ~S"
-                           :format-arguments (list name sname)))
-                  (setq has-initform t initform v))
-                 (:allocation
-                  (when has-alloc
-                    (error 'simple-program-error
-                           :format-control "DEFCLASS ~S: duplicate :ALLOCATION for slot ~S"
-                           :format-arguments (list name sname)))
-                  (setq has-alloc t allocation v))
-                 (:type
-                  (when has-type
-                    (error 'simple-program-error
-                           :format-control "DEFCLASS ~S: duplicate :TYPE for slot ~S"
-                           :format-arguments (list name sname)))
-                  (setq has-type t stype v))
-                 (:documentation
-                  (when has-doc
-                    (error 'simple-program-error
-                           :format-control "DEFCLASS ~S: duplicate :DOCUMENTATION for slot ~S"
-                           :format-arguments (list name sname)))
-                  (setq has-doc t doc v))
-                 (:reader (push v readers))
-                 (:writer (push v writers))
-                 (:accessor (push v readers) (push (list 'setf v) writers))
-                 ((:name :readers :writers :initargs :initfunction)
-                  (error 'simple-program-error :format-control "Invalid slot option ~S"
-                         :format-arguments (list k)))
-                 (otherwise
-                  (when (member metaclass-opt '(nil standard-class))
-                    (error 'simple-program-error :format-control "Unknown slot option ~S" :format-arguments (list k)))
-                  (let ((cell (assoc k extra-slot-opts :test #'eq)))
-                    (if cell
-                        (rplacd cell (cons v (cdr cell)))
-                        (push (list k v) extra-slot-opts))))))
-             (setq p (cddr p))
-             (go olp)
-           odn))
-        (when (eq metaclass-opt 'structure-class)
-          (push (list sname initform stype nil (not has-initform)) struct-slots))
-        (setq readers (nreverse readers)
-              writers (nreverse writers))
-        (let ((extra-slot-forms nil))
-          (dolist (entry (nreverse extra-slot-opts))
-            (push (list 'quote (car entry)) extra-slot-forms)
-            (push (list 'quote (if (null (cddr entry)) (cadr entry) (nreverse (cdr entry))))
-                  extra-slot-forms))
-          (push `(list :name ',sname
-                       :initargs ',(nreverse initargs)
-                       :initform ',initform
-                       :initfunction ,(when has-initform
-                                        (%class-initfunction-form initform))
-                       :allocation ',allocation
-                       :type ',stype
-                       :readers ',readers
-                       :writers ',writers
-                       :documentation ,doc
-                       ,@(nreverse extra-slot-forms))
-                parsed-slots))))
-    (when (eq metaclass-opt 'structure-class)
-      (let* ((parent (first superclasses))
-             (inherited (third (%get-struct-info parent)))
-             (own (nreverse struct-slots)))
-        (when (or (cdr superclasses)
-                  (and parent (not (eq parent 'structure-object)) (null (%get-struct-info parent))))
-          (error "Invalid structure superclasses ~S" superclasses))
-        (setq struct-slots
-              (append (mapcar (lambda (slot)
-                                (let ((override (assoc (car slot) own)))
-                                  (if (and override (not (fifth override))) override slot)))
-                              inherited)
-                      (remove-if (lambda (slot) (assoc (car slot) inherited)) own)))
-        (%record-struct-info name parent struct-slots)))
-    `(progn
-       ,@(when (eq metaclass-opt 'structure-class)
-           `((eval-when (:compile-toplevel :load-toplevel :execute)
-               (%record-struct-info ',name ',(first superclasses) ',struct-slots))))
-       (eval-when (:compile-toplevel)
-         (when (fboundp '%ensure-class-ct)
-           (%ensure-class-ct ',name ',superclasses ',metaclass-opt)))
-       (col-mop::ensure-class ',name :direct-superclasses ',superclasses
-                              :direct-slots (list ,@(nreverse parsed-slots))
-                              :direct-default-initargs (list ,@(nreverse default-initargs))
-                              ,@(when metaclass-opt `(:metaclass ',metaclass-opt))
-                              ,@(when (assoc :documentation options)
-                                  `(:documentation ,(second (assoc :documentation options))))
-                              ,@(nreverse extra-opts))
-       (locally (declare (notinline find-class)) (find-class ',name)))))
+  (flet ((pe (fmt &rest args)
+           (error 'simple-program-error :format-control fmt :format-arguments args)))
+    (unless (and (symbolp name) (not (null name)))
+      (pe "DEFCLASS: invalid class name ~S" name))
+    (when (get name '%declaration-name) (error "~S names a declaration" name))
+    (unless (listp superclasses)
+      (pe "DEFCLASS ~S: superclasses must be a list, got ~S" name superclasses))
+    (let ((parsed-slots nil) (seen-slots nil) (struct-slots nil)
+          (default-initargs nil) (seen-def-inits nil) (seen-class-opts nil)
+          (metaclass-opt nil) (extra-opts nil))
+      (dolist (opt options)
+        (unless (consp opt) (pe "DEFCLASS ~S: invalid class option ~S" name opt))
+        (let ((ok (car opt)))
+          (when (member ok seen-class-opts :test #'eq)
+            (pe "DEFCLASS ~S: duplicate class option ~S" name ok))
+          (push ok seen-class-opts)
+          (cond
+            ((eq ok :default-initargs)
+             (do ((p (cdr opt) (cddr p))) ((null p))
+               (when (null (cdr p)) (pe "DEFCLASS ~S: odd number of :DEFAULT-INITARGS" name))
+               (let ((ik (car p)))
+                 (when (member ik seen-def-inits :test #'eq)
+                   (pe "DEFCLASS ~S: duplicate :DEFAULT-INITARG ~S" name ik))
+                 (push ik seen-def-inits)
+                 (push `(list ',ik ',(cadr p) ,(%class-initfunction-form (cadr p))) default-initargs))))
+            ((eq ok :metaclass)
+             (unless (and (consp (cdr opt)) (null (cddr opt)))
+               (pe "DEFCLASS ~S: malformed :METACLASS option ~S" name opt))
+             (setq metaclass-opt (second opt)))
+            ((eq ok :documentation)
+             (unless (and (consp (cdr opt)) (null (cddr opt)) (stringp (cadr opt)))
+               (pe "DEFCLASS ~S: malformed :DOCUMENTATION option ~S" name opt)))
+            ((member ok '(:name :direct-superclasses :direct-slots :direct-default-initargs))
+             (pe "Invalid DEFCLASS option ~S" ok))
+            (t (push `',ok extra-opts) (push `',(cdr opt) extra-opts)))))
+      (dolist (spec slot-specs)
+        (let* ((sname (if (consp spec) (car spec) spec))
+               (opts (if (consp spec) (cdr spec) nil))
+               (initargs nil) (has-initform nil) (has-alloc nil) (has-type nil) (has-doc nil)
+               (initform nil) (allocation :instance) (stype t) (doc nil)
+               (readers nil) (writers nil) (extra-slot-opts nil))
+          (unless (and (symbolp sname) (not (null sname)) (not (keywordp sname)) (not (eq sname t)))
+            (pe "DEFCLASS ~S: invalid slot name ~S" name sname))
+          (when (member sname seen-slots :test #'eq)
+            (pe "DEFCLASS ~S: duplicate slot name ~S" name sname))
+          (push sname seen-slots)
+          (macrolet ((set-once (flag var opt-name)
+                       `(progn
+                          (when ,flag (pe "DEFCLASS ~S: duplicate ~A for slot ~S" name ,opt-name sname))
+                          (setq ,flag t ,var v))))
+            (do ((p opts (cddr p))) ((null p))
+              (when (null (cdr p)) (pe "DEFCLASS ~S: odd number of slot options for ~S" name sname))
+              (let ((k (car p)) (v (cadr p)))
+                (case k
+                  (:initarg (push v initargs))
+                  (:initform (set-once has-initform initform ":INITFORM"))
+                  (:allocation (set-once has-alloc allocation ":ALLOCATION"))
+                  (:type (set-once has-type stype ":TYPE"))
+                  (:documentation (set-once has-doc doc ":DOCUMENTATION"))
+                  (:reader (push v readers))
+                  (:writer (push v writers))
+                  (:accessor (push v readers) (push (list 'setf v) writers))
+                  ((:name :readers :writers :initargs :initfunction) (pe "Invalid slot option ~S" k))
+                  (otherwise
+                   (when (member metaclass-opt '(nil standard-class))
+                     (pe "Unknown slot option ~S" k))
+                   (let ((cell (assoc k extra-slot-opts :test #'eq)))
+                     (if cell (rplacd cell (cons v (cdr cell)))
+                         (push (list k v) extra-slot-opts))))))))
+          (when (eq metaclass-opt 'structure-class)
+            (push (list sname initform stype nil (not has-initform)) struct-slots))
+          (let ((extra-slot-forms nil))
+            (dolist (entry (nreverse extra-slot-opts))
+              (push (list 'quote (car entry)) extra-slot-forms)
+              (push (list 'quote (if (null (cddr entry)) (cadr entry) (nreverse (cdr entry))))
+                    extra-slot-forms))
+            (push `(list :name ',sname :initargs ',(nreverse initargs) :initform ',initform
+                         :initfunction ,(when has-initform (%class-initfunction-form initform))
+                         :allocation ',allocation :type ',stype
+                         :readers ',(nreverse readers) :writers ',(nreverse writers)
+                         :documentation ,doc ,@(nreverse extra-slot-forms))
+                  parsed-slots))))
+      (when (eq metaclass-opt 'structure-class)
+        (let* ((parent (first superclasses))
+               (inherited (third (%get-struct-info parent)))
+               (own (nreverse struct-slots)))
+          (when (or (cdr superclasses)
+                    (and parent (not (eq parent 'structure-object)) (null (%get-struct-info parent))))
+            (error "Invalid structure superclasses ~S" superclasses))
+          (setq struct-slots
+                (append (mapcar (lambda (slot)
+                                  (let ((override (assoc (car slot) own)))
+                                    (if (and override (not (fifth override))) override slot)))
+                                inherited)
+                        (remove-if (lambda (slot) (assoc (car slot) inherited)) own)))
+          (%record-struct-info name parent struct-slots)))
+      `(progn
+         ,@(when (eq metaclass-opt 'structure-class)
+             `((eval-when (:compile-toplevel :load-toplevel :execute)
+                 (%record-struct-info ',name ',(first superclasses) ',struct-slots))))
+         (eval-when (:compile-toplevel)
+           (when (fboundp '%ensure-class-ct)
+             (%ensure-class-ct ',name ',superclasses ',metaclass-opt)))
+         (col-mop::ensure-class ',name :direct-superclasses ',superclasses
+                                :direct-slots (list ,@(nreverse parsed-slots))
+                                :direct-default-initargs (list ,@(nreverse default-initargs))
+                                ,@(when metaclass-opt `(:metaclass ',metaclass-opt))
+                                ,@(when (assoc :documentation options)
+                                    `(:documentation ,(second (assoc :documentation options))))
+                                ,@(nreverse extra-opts))
+         (locally (declare (notinline find-class)) (find-class ',name))))))
 
 ;;; ============================================================================
 ;;; Slot Access, Funcallable Instances & Instance Creation
@@ -1318,157 +1246,95 @@
   `(and (%instancep ,object) (eq (%inst-layout ,object) ,class)
         (eq (%inst-ref ,object 1) ,slots) (eq (%svref ,class 5) ,slots)))
 
-(defun %raw-slot-value (inst slot-name)
-  (cond
-    ;; Class object with custom metaclass slots
-    ((%clos-class-p inst)
-     (let ((ms (%cls-meta-slots inst))
-           (mc (%cls-metaclass inst)))
-       (when ms
-         (multiple-value-bind (v found) (gethash slot-name ms)
-           (when found
-             (if (eq v *%clos-unbound-slot*)
-                 (return-from %raw-slot-value (values (slot-unbound mc inst slot-name)))
-                 (return-from %raw-slot-value v)))))
-       (%ensure-finalized mc)
-       (if (gethash slot-name (%cls-slot-map mc))
-           (values (slot-unbound mc inst slot-name))
-           (values (slot-missing mc inst slot-name 'slot-value)))))
-    ;; Standard/funcallable instance or struct instance
-    (t
-     (let ((real (%unwrap-clos-instance inst)))
-       (unless real
-         (error "SLOT-VALUE: ~S is not a CLOS or structure instance" inst))
-       (let ((lay (%inst-layout real)))
-         (cond
-           ((%clos-class-p lay)
-            (%ensure-instance-up-to-date real inst)
-            (let ((idx (gethash slot-name (%cls-slot-map lay))))
-              (cond
-                (idx
-                 (let* ((svec (%inst-ref real 0))
-                        (val (svref svec idx)))
-                   (if (eq val *%clos-unbound-slot*)
-                       (values (slot-unbound lay inst slot-name))
-                       val)))
-                (t
-                 (let ((cell (gethash slot-name (%cls-class-slots lay))))
-                   (if cell
-                       (let ((val (car cell)))
-                         (if (eq val *%clos-unbound-slot*)
-                             (values (slot-unbound lay inst slot-name))
-                             val))
-                       (values (slot-missing lay inst slot-name 'slot-value))))))))
-           ((simple-vector-p lay)
-            ;; Struct instance
-            (let ((pos (position slot-name (svref lay 2) :test #'eq)))
-              (if pos
-                  (let ((value (%inst-ref real pos)))
-                    (if (eq value *%clos-unbound-slot*) (slot-unbound (class-of inst) inst slot-name) value))
-                  (error "SLOT-VALUE: slot ~S missing from struct ~S" slot-name inst))))
-           (t (error "SLOT-VALUE: invalid instance ~S" inst))))))))
+(defmacro %define-raw-slot-op (name params err-prefix meta-body clos-idx clos-cell clos-missing struct-body &optional bad-lay)
+  `(defun ,name ,params
+     (if (%clos-class-p inst)
+         ,meta-body
+         (let ((real (%unwrap-clos-instance inst)))
+           (unless real (error ,(concatenate 'string err-prefix ": ~S is not a CLOS or structure instance") inst))
+           (let ((lay (%inst-layout real)))
+             (cond
+               ((%clos-class-p lay)
+                (let ((svec (%ensure-instance-up-to-date real inst))
+                      (idx (gethash slot-name (%cls-slot-map lay))))
+                  (declare (ignorable svec))
+                  (if idx
+                      ,clos-idx
+                      (let ((cell (gethash slot-name (%cls-class-slots lay))))
+                        (if cell ,clos-cell ,clos-missing)))))
+               ,@(when struct-body
+                   `(((simple-vector-p lay)
+                      (let ((pos (position slot-name (svref lay 2) :test #'eq)))
+                        ,struct-body))))
+               (t ,(or bad-lay `(error ,(concatenate 'string err-prefix ": invalid instance ~S") inst)))))))))
 
-(defun %raw-set-slot-value (new-val inst slot-name)
-  (cond
-    ((%clos-class-p inst)
-     (unless (slot-exists-p inst slot-name)
-       (slot-missing (class-of inst) inst slot-name 'setf new-val)
-       (return-from %raw-set-slot-value new-val))
-     (let ((ms (%cls-meta-slots inst)))
-       (unless ms
-         (setq ms (make-hash-table :test 'eq))
-         (%svset inst 17 ms))
-       (setf (gethash slot-name ms) new-val)
-       new-val))
-    (t
-     (let ((real (%unwrap-clos-instance inst)))
-       (unless real
-         (error "(SETF SLOT-VALUE): ~S is not a CLOS or structure instance" inst))
-       (let ((lay (%inst-layout real)))
-         (cond
-           ((%clos-class-p lay)
-            (%ensure-instance-up-to-date real inst)
-            (let ((idx (gethash slot-name (%cls-slot-map lay))))
-              (cond
-                (idx
-                 (let ((svec (%inst-ref real 0)))
-                   (%svset svec idx new-val)
-                   new-val))
-                (t
-                 (let ((cell (gethash slot-name (%cls-class-slots lay))))
-                   (if cell
-                       (progn (rplaca cell new-val) new-val)
-                       (progn (slot-missing lay inst slot-name 'setf new-val) new-val)))))))
-           ((simple-vector-p lay)
-            (let ((pos (position slot-name (svref lay 2) :test #'eq)))
-              (if pos
-                  (progn (%inst-set real pos new-val) new-val)
-                  (error "(SETF SLOT-VALUE): slot ~S missing from struct ~S" slot-name inst))))
-           (t (error "(SETF SLOT-VALUE): invalid instance ~S" inst))))))))
+(%define-raw-slot-op %raw-slot-value (inst slot-name) "SLOT-VALUE"
+  (let ((ms (%cls-meta-slots inst)) (mc (%cls-metaclass inst)))
+    (when ms
+      (multiple-value-bind (v found) (gethash slot-name ms)
+        (when found
+          (return-from %raw-slot-value
+            (if (eq v *%clos-unbound-slot*) (values (slot-unbound mc inst slot-name)) v)))))
+    (%ensure-finalized mc)
+    (if (gethash slot-name (%cls-slot-map mc))
+        (values (slot-unbound mc inst slot-name))
+        (values (slot-missing mc inst slot-name 'slot-value))))
+  (let ((val (svref svec idx)))
+    (if (eq val *%clos-unbound-slot*) (values (slot-unbound lay inst slot-name)) val))
+  (let ((val (car cell)))
+    (if (eq val *%clos-unbound-slot*) (values (slot-unbound lay inst slot-name)) val))
+  (values (slot-missing lay inst slot-name 'slot-value))
+  (if pos
+      (let ((value (%inst-ref real pos)))
+        (if (eq value *%clos-unbound-slot*) (slot-unbound (class-of inst) inst slot-name) value))
+      (error "SLOT-VALUE: slot ~S missing from struct ~S" slot-name inst)))
 
-(defun %raw-slot-boundp (inst slot-name)
-  (cond
-    ((%clos-class-p inst)
-     (unless (slot-exists-p inst slot-name)
-       (return-from %raw-slot-boundp (values (slot-missing (class-of inst) inst slot-name 'slot-boundp))))
-     (let ((ms (%cls-meta-slots inst)))
-       (if ms
-           (multiple-value-bind (v found) (gethash slot-name ms)
-             (and found (not (eq v *%clos-unbound-slot*))))
-           nil)))
-    (t
-     (let ((real (%unwrap-clos-instance inst)))
-       (unless real
-         (error "SLOT-BOUNDP: ~S is not a CLOS instance" inst))
-       (let ((lay (%inst-layout real)))
-         (cond
-           ((%clos-class-p lay)
-            (%ensure-instance-up-to-date real inst)
-            (let ((idx (gethash slot-name (%cls-slot-map lay))))
-              (cond
-                (idx (not (eq (svref (%inst-ref real 0) idx) *%clos-unbound-slot*)))
-                (t
-                 (let ((cell (gethash slot-name (%cls-class-slots lay))))
-                   (if cell
-                       (not (eq (car cell) *%clos-unbound-slot*))
-                       (not (null (slot-missing lay inst slot-name 'slot-boundp)))))))))
-           ((simple-vector-p lay)
-            (let ((pos (position slot-name (svref lay 2) :test #'eq)))
-              (when pos
-                (or (and (>= (the fixnum (%hdr-data lay)) 10)
-                         (%fixnump (%svref lay 7))
-                         (< (the fixnum pos) 60)
-                         (/= (the fixnum (%fixnum-logand (%fixnum-ash (the fixnum (%svref lay 7)) (- (the fixnum pos))) 1)) 0))
-                    (not (eq (%inst-ref real pos) *%clos-unbound-slot*))))))
-           (t nil)))))))
+(%define-raw-slot-op %raw-set-slot-value (new-val inst slot-name) "(SETF SLOT-VALUE)"
+  (progn
+    (unless (slot-exists-p inst slot-name)
+      (slot-missing (class-of inst) inst slot-name 'setf new-val)
+      (return-from %raw-set-slot-value new-val))
+    (let ((ms (%cls-meta-slots inst)))
+      (unless ms (setq ms (make-hash-table :test 'eq)) (%svset inst 17 ms))
+      (setf (gethash slot-name ms) new-val)
+      new-val))
+  (progn (%svset svec idx new-val) new-val)
+  (progn (rplaca cell new-val) new-val)
+  (progn (slot-missing lay inst slot-name 'setf new-val) new-val)
+  (if pos
+      (progn (%inst-set real pos new-val) new-val)
+      (error "(SETF SLOT-VALUE): slot ~S missing from struct ~S" slot-name inst)))
 
-(defun %raw-slot-makunbound (inst slot-name)
-  (cond
-    ((%clos-class-p inst)
-     (unless (slot-exists-p inst slot-name)
-       (slot-missing (class-of inst) inst slot-name 'slot-makunbound)
-       (return-from %raw-slot-makunbound inst))
-     (let ((ms (%cls-meta-slots inst)))
-       (when ms (setf (gethash slot-name ms) *%clos-unbound-slot*)))
-     inst)
-    (t
-     (let ((real (%unwrap-clos-instance inst)))
-       (unless real
-         (error "SLOT-MAKUNBOUND: ~S is not a CLOS instance" inst))
-       (let ((lay (%inst-layout real)))
-         (if (%clos-class-p lay)
-             (let ((svec (%ensure-instance-up-to-date real inst))
-                   (idx (gethash slot-name (%cls-slot-map lay))))
-               (cond
-                 (idx
-                  (%svset svec idx *%clos-unbound-slot*)
-                  inst)
-                 (t
-                  (let ((cell (gethash slot-name (%cls-class-slots lay))))
-                    (if cell
-                        (progn (rplaca cell *%clos-unbound-slot*) inst)
-                        (progn (slot-missing lay inst slot-name 'slot-makunbound) inst))))))
-             (error "SLOT-MAKUNBOUND: ~S is not a CLOS instance" inst)))))))
+(%define-raw-slot-op %raw-slot-boundp (inst slot-name) "SLOT-BOUNDP"
+  (progn
+    (unless (slot-exists-p inst slot-name)
+      (return-from %raw-slot-boundp (values (slot-missing (class-of inst) inst slot-name 'slot-boundp))))
+    (let ((ms (%cls-meta-slots inst)))
+      (when ms
+        (multiple-value-bind (v found) (gethash slot-name ms)
+          (and found (not (eq v *%clos-unbound-slot*)))))))
+  (not (eq (svref svec idx) *%clos-unbound-slot*))
+  (not (eq (car cell) *%clos-unbound-slot*))
+  (not (null (slot-missing lay inst slot-name 'slot-boundp)))
+  (when pos
+    (or (and (>= (the fixnum (%hdr-data lay)) 10) (%fixnump (%svref lay 7)) (< (the fixnum pos) 60)
+             (/= (the fixnum (%fixnum-logand (%fixnum-ash (the fixnum (%svref lay 7)) (- (the fixnum pos))) 1)) 0))
+        (not (eq (%inst-ref real pos) *%clos-unbound-slot*))))
+  nil)
+
+(%define-raw-slot-op %raw-slot-makunbound (inst slot-name) "SLOT-MAKUNBOUND"
+  (progn
+    (unless (slot-exists-p inst slot-name)
+      (slot-missing (class-of inst) inst slot-name 'slot-makunbound)
+      (return-from %raw-slot-makunbound inst))
+    (let ((ms (%cls-meta-slots inst)))
+      (when ms (setf (gethash slot-name ms) *%clos-unbound-slot*)))
+    inst)
+  (progn (%svset svec idx *%clos-unbound-slot*) inst)
+  (progn (rplaca cell *%clos-unbound-slot*) inst)
+  (progn (slot-missing lay inst slot-name 'slot-makunbound) inst)
+  nil
+  (error "SLOT-MAKUNBOUND: ~S is not a CLOS instance" inst))
 
 (defun %missing-slot-entry (cls layout obj name operation)
   (let* ((fn #'slot-missing) (gf (%gf-desc-of fn))
@@ -1485,60 +1351,42 @@
               (vector cls :missing layout generation fn emf))))))))
 
 (defun %refresh-slot-site (cls name site &optional inline-structure object (operation 'slot-value))
-  (unless (%clos-class-p cls)
-    (return-from %refresh-slot-site
-      (when (and inline-structure (simple-vector-p cls)
-                 (or (= (%hdr-data cls) 7)
-                     (and (> (%hdr-data cls) 9) (eq (%svref cls 9) :%structure-lineage))))
-        (let* ((table (cdr site))
-               (bucket (%fixnum-logand (%fixnum-logxor (%fixnum-ash (%obj-bits cls) -5)
-                                                       (%fixnum-ash (%obj-bits cls) -10))
-                                       31))
-               (first (car site))
-               (existing (if (and first (eq (%svref first 0) cls))
-                             first
-                             (and table (%svref table bucket)))))
-          (when (and existing (eq (%svref existing 0) cls)
-                     (eq (%svref existing 1) (%svref cls 5)))
-            (return-from %refresh-slot-site existing))
-          (let* ((index (position name (%svref cls 2) :test #'eq))
-                 (raw-p (and index (>= (the fixnum (%hdr-data cls)) 10)
-                             (%fixnump (%svref cls 7))
-                             (< (the fixnum index) 60)
-                             (/= (the fixnum (%fixnum-logand (%fixnum-ash (the fixnum (%svref cls 7)) (- (the fixnum index))) 1)) 0)))
-                 (entry (cond ((and index (not raw-p))
-                               ;; Negative locations refer to inline structure storage.
-                               (vector cls (%svref cls 5) (lognot index)))
-                              ((and index raw-p (eq operation :exists))
-                               (vector cls (%svref cls 5) (lognot index)))
-                              ((eq operation :exists)
-                               (vector cls (%svref cls 5) :absent)))))
-            (when entry
-              (if (or (null first) (eq (%svref first 0) cls))
-                  (setf (car site) entry)
-                  (progn
-                    (unless table
-                      (setq table (make-array 32 :initial-element nil))
-                      (setf (cdr site) table))
-                    (%svset table bucket entry)))
-              entry))))))
-  (let* ((table (cdr site)) (bucket (%fixnum-logand (%cls-id cls) 31))
-         (first (car site))
-         (entry (if (and first (eq (%svref first 0) cls)) first (and table (%svref table bucket))))
-         (layout (%cls-eslots cls)))
-    (when (and entry (eq (%svref entry 0) cls)
-               (or (eq (%svref entry 1) layout)
-                   (and (eq (%svref entry 1) :missing) (eq (%svref entry 2) layout)
-                        (eq (%svref entry 3) *clos-dispatch-generation*) (eq (%svref entry 4) #'slot-missing))))
-      (return-from %refresh-slot-site entry))
-    (let ((idx (gethash name (%cls-slot-map cls))))
-      (setq entry (cond (idx (vector cls layout idx))
+  (let* ((clos-p (%clos-class-p cls))
+         (table (cdr site))
+         (first (car site)))
+    (unless (or clos-p
+                (and inline-structure (simple-vector-p cls)
+                     (or (= (%hdr-data cls) 7)
+                         (and (> (%hdr-data cls) 9) (eq (%svref cls 9) :%structure-lineage)))))
+      (return-from %refresh-slot-site nil))
+    (let* ((bucket (if clos-p
+                       (%fixnum-logand (%cls-id cls) 31)
+                       (%fixnum-logand (%fixnum-logxor (%fixnum-ash (%obj-bits cls) -5)
+                                                       (%fixnum-ash (%obj-bits cls) -10)) 31)))
+           (entry (if (and first (eq (%svref first 0) cls)) first (and table (%svref table bucket))))
+           (layout (%svref cls 5)))
+      (when (and entry (eq (%svref entry 0) cls)
+                 (or (eq (%svref entry 1) layout)
+                     (and clos-p (eq (%svref entry 1) :missing) (eq (%svref entry 2) layout)
+                          (eq (%svref entry 3) *clos-dispatch-generation*)
+                          (eq (%svref entry 4) #'slot-missing))))
+        (return-from %refresh-slot-site entry))
+      (setq entry
+            (if clos-p
+                (let ((idx (gethash name (%cls-slot-map cls))))
+                  (cond (idx (vector cls layout idx))
                         ((let ((cell (gethash name (%cls-class-slots cls))))
                            (when cell (vector cls layout cell))))
-                        ((eq operation :exists)
-                         (vector cls layout :absent))
-                        (object
-                         (%missing-slot-entry cls layout object name operation))))
+                        ((eq operation :exists) (vector cls layout :absent))
+                        (object (%missing-slot-entry cls layout object name operation))))
+                (let* ((index (position name (%svref cls 2) :test #'eq))
+                       (raw-p (and index (>= (the fixnum (%hdr-data cls)) 10)
+                                   (%fixnump (%svref cls 7)) (< (the fixnum index) 60)
+                                   (/= (the fixnum (%fixnum-logand (%fixnum-ash (the fixnum (%svref cls 7)) (- (the fixnum index))) 1)) 0))))
+                  (cond ((and index (or (not raw-p) (eq operation :exists)))
+                         ;; Negative locations refer to inline structure storage.
+                         (vector cls layout (lognot index)))
+                        ((eq operation :exists) (vector cls layout :absent))))))
       (when entry
         (if (or (null (car site)) (eq (%svref (car site) 0) cls))
             (setf (car site) entry)
@@ -1547,41 +1395,33 @@
               (%svset table bucket entry)))
         entry))))
 
-(defun slot-value (inst slot-name)
-  (if *%clos-custom-svuc-p*
-      (let* ((cls (class-of inst))
-             (slotd (%find-effective-slotd cls slot-name)))
-        (if slotd
-            (col-mop::slot-value-using-class cls inst slotd)
-            (values (slot-missing cls inst slot-name 'slot-value))))
-      (%raw-slot-value inst slot-name)))
+(defmacro %define-public-slot-op (name params svuc-form missing-form raw-form)
+  `(defun ,name ,params
+     (if *%clos-custom-svuc-p*
+         (let* ((cls (class-of inst))
+                (slotd (%find-effective-slotd cls slot-name)))
+           (if slotd ,svuc-form ,missing-form))
+         ,raw-form)))
 
-(defun (setf slot-value) (new-val inst slot-name)
-  (if *%clos-custom-svuc-p*
-      (let* ((cls (class-of inst))
-             (slotd (%find-effective-slotd cls slot-name)))
-        (if slotd
-            (funcall #'(setf col-mop::slot-value-using-class) new-val cls inst slotd)
-            (progn (slot-missing cls inst slot-name 'setf new-val) new-val)))
-      (%raw-set-slot-value new-val inst slot-name)))
+(%define-public-slot-op slot-value (inst slot-name)
+  (col-mop::slot-value-using-class cls inst slotd)
+  (values (slot-missing cls inst slot-name 'slot-value))
+  (%raw-slot-value inst slot-name))
 
-(defun slot-boundp (inst slot-name)
-  (if *%clos-custom-svuc-p*
-      (let* ((cls (class-of inst))
-             (slotd (%find-effective-slotd cls slot-name)))
-        (if slotd
-            (col-mop::slot-boundp-using-class cls inst slotd)
-            (not (null (slot-missing cls inst slot-name 'slot-boundp)))))
-      (%raw-slot-boundp inst slot-name)))
+(%define-public-slot-op (setf slot-value) (new-val inst slot-name)
+  (funcall #'(setf col-mop::slot-value-using-class) new-val cls inst slotd)
+  (progn (slot-missing cls inst slot-name 'setf new-val) new-val)
+  (%raw-set-slot-value new-val inst slot-name))
 
-(defun slot-makunbound (inst slot-name)
-  (if *%clos-custom-svuc-p*
-      (let* ((cls (class-of inst))
-             (slotd (%find-effective-slotd cls slot-name)))
-        (if slotd
-            (col-mop::slot-makunbound-using-class cls inst slotd)
-            (progn (slot-missing cls inst slot-name 'slot-makunbound) inst)))
-      (%raw-slot-makunbound inst slot-name)))
+(%define-public-slot-op slot-boundp (inst slot-name)
+  (col-mop::slot-boundp-using-class cls inst slotd)
+  (not (null (slot-missing cls inst slot-name 'slot-boundp)))
+  (%raw-slot-boundp inst slot-name))
+
+(%define-public-slot-op slot-makunbound (inst slot-name)
+  (col-mop::slot-makunbound-using-class cls inst slotd)
+  (progn (slot-missing cls inst slot-name 'slot-makunbound) inst)
+  (%raw-slot-makunbound inst slot-name))
 
 (defun slot-exists-p (inst slot-name)
   (cond
@@ -1913,7 +1753,6 @@
          (supplied (loop for k in keys collect (gensym)))
          (keys (append keys (mapcar #'first missing)))
          (protocol (second *clos-standard-init-methods*))
-         (desc (%gf-desc-of (car protocol)))
          (layout (%cls-eslots class))
          (args (append supplied (loop for d in missing collect (gensym))))
          (dynamic-def-inits nil)
@@ -1934,30 +1773,23 @@
                               (not (eq (svref sd 5) (gethash (svref sd 4) *literal-slot-initializers*))))))
          (orig-plist (loop for k in orig-keys for a in supplied append (list k a)))
          (plist (loop for k in keys for a in args append (list k a))))
-    (let* ((shared-protocol (third *clos-standard-init-methods*))
-           (d (%gf-desc-of (car shared-protocol))) (standard nil))
-      (unless (and (not (%svref d 7)) (%standard-discriminator-p d)
-                   (null (%svref d 6)) (equal (%svref d 13) '(standard)))
-        (return-from %compile-slot-constructor nil))
-      (dolist (m (%compute-applicable-methods-internal d '(nil t) (list class (class-of t))))
-        (cond ((member m (cdr shared-protocol)) (setq standard t))
-              ((equal (%inst-ref m 2) '(:before)) (push m befores))
-              ((equal (%inst-ref m 2) '(:after)) (push m shared-afters))
-              (t (return-from %compile-slot-constructor nil))))
-      (unless standard (return-from %compile-slot-constructor nil)))
-    (unless (and (not (svref desc 7)) (%standard-discriminator-p desc)
-                 (null (svref desc 6)) (equal (svref desc 13) '(standard)))
-      (return-from %compile-slot-constructor nil))
-    (let ((primary nil))
-      (dolist (m (%compute-applicable-methods-internal desc '(nil) (list class)))
-        (cond ((member m (cdr protocol)) (setq primary t))
-              ((equal (%inst-ref m 2) '(:before)) (push m init-befores))
-              ((equal (%inst-ref m 2) '(:after)) (push m afters))
-              ((and (equal (%inst-ref m 2) '(:around))
-                    (or (consp (%inst-ref m 9)) (functionp (%inst-ref m 11))))
-               (push m arounds))
-              (t (return-from %compile-slot-constructor nil))))
-      (unless primary (return-from %compile-slot-constructor nil)))
+    (flet ((scan-proto (proto proto-args proto-classes allow-around-p)
+             (let ((d (%gf-desc-of (car proto))) (prim nil) (bs nil) (as nil) (ars nil))
+               (unless (%gf-standard-p d t) (return-from %compile-slot-constructor nil))
+               (dolist (m (%compute-applicable-methods-internal d proto-args proto-classes))
+                 (cond ((member m (cdr proto)) (setq prim t))
+                       ((equal (%inst-ref m 2) '(:before)) (push m bs))
+                       ((equal (%inst-ref m 2) '(:after)) (push m as))
+                       ((and allow-around-p (equal (%inst-ref m 2) '(:around))
+                             (or (consp (%inst-ref m 9)) (functionp (%inst-ref m 11))))
+                        (push m ars))
+                       (t (return-from %compile-slot-constructor nil))))
+               (unless prim (return-from %compile-slot-constructor nil))
+               (values bs as ars))))
+      (multiple-value-bind (sb sa) (scan-proto (third *clos-standard-init-methods*) '(nil t) (list class (class-of t)) nil)
+        (setq befores sb shared-afters sa))
+      (multiple-value-bind (ib ia ar) (scan-proto protocol '(nil) (list class) t)
+        (setq init-befores ib afters ia arounds ar)))
     (let ((has-befores (or init-befores befores)))
       (dotimes (i (length layout))
         (let* ((sd (svref layout i)))
@@ -1977,13 +1809,12 @@
                       (fn (push `(unless (slot-boundp ,obj ',(svref sd 2))
                                    (setf (slot-value ,obj ',(svref sd 2)) (funcall ',fn))) deferred)))
                 (cond
-                  (arg
-                   (push `(%svset ,slots ,location ,(nth arg args)) writes))
+                  (arg (push `(%svset ,slots ,location ,(nth arg args)) writes))
                   ((and lit-fn (or (not dynamic-defaults) (not (or has-befores arounds))))
-                   (if (or has-befores arounds)
-                       (push `(when (eq (%svref ,slots ,location) *%clos-unbound-slot*)
-                                (%svset ,slots ,location ',value)) writes)
-                       (push `(%svset ,slots ,location ',value) writes)))
+                   (push (if (or has-befores arounds)
+                             `(when (eq (%svref ,slots ,location) *%clos-unbound-slot*)
+                                (%svset ,slots ,location ',value))
+                             `(%svset ,slots ,location ',value)) writes))
                   ((and fn (not (or has-befores arounds)))
                    (let ((tmp (gensym "INIT-")))
                      (push `(let ((,tmp (funcall ',fn)))
@@ -1992,12 +1823,10 @@
                                   (setf (slot-value ,obj ',(svref sd 2)) ,tmp)))
                            deferred)
                      (push `(%svset ,slots ,location *%clos-unbound-slot*) writes)))
-                  (fn
-                   (push `(unless (slot-boundp ,obj ',(svref sd 2))
-                            (setf (slot-value ,obj ',(svref sd 2)) (funcall ',fn))) deferred))
-                  (t
-                   (unless (or has-befores arounds)
-                     (push `(%svset ,slots ,location *%clos-unbound-slot*) writes))))))))
+                  (fn (push `(unless (slot-boundp ,obj ',(svref sd 2))
+                               (setf (slot-value ,obj ',(svref sd 2)) (funcall ',fn))) deferred))
+                  (t (unless (or has-befores arounds)
+                       (push `(%svset ,slots ,location *%clos-unbound-slot*) writes))))))))
       ;; Validate initargs against both slot initargs AND applicable method keywords!
       (let ((allowed-keys (cons :allow-other-keys (mapcar #'car (%cls-initargs class))))
             (allow-others nil))
@@ -2010,158 +1839,93 @@
             (if aok-pos
                 (setq aok-guard (nth aok-pos args))
                 (return-from %compile-slot-constructor nil)))))
-      (flet ((call-init-method (m)
-               (let ((pos-fn (%inst-ref m 11))
-                     (factory (%inst-ref m 9)))
-                 (cond
-                   ((functionp pos-fn)
-                    `(funcall ',pos-fn #'%no-next-init-method nil ,obj ,@(%emit-positional-key-bindings m keys args)))
-                   ((functionp factory)
-                    `(funcall ',(funcall factory m nil) ,obj ,@plist))
-                   (t
-                    `(funcall ',(%inst-ref m 8) (list ,obj ,@plist) nil)))))
-             (call-shared-method (m)
-               (let ((pos-fn (%inst-ref m 11))
-                     (factory (%inst-ref m 9)))
-                 (cond
-                   ((functionp pos-fn)
-                    `(funcall ',pos-fn #'%no-next-init-method nil ,obj t ,@(%emit-positional-key-bindings m keys args)))
-                   ((functionp factory)
-                    `(funcall ',(funcall factory m nil) ,obj t ,@plist))
-                   (t
-                    `(funcall ',(%inst-ref m 8) (list ,obj t ,@plist) nil))))))
-        (when arounds
-          (when (every (lambda (m) (functionp (%inst-ref m 11))) arounds)
-            (let* ((core-init `(progn ,@(nreverse writes) ,@(nreverse shared) ,@(nreverse deferred)))
-                   (core-body
-                     `(progn
-                        ,@(loop for m in (reverse init-befores) collect (call-init-method m))
-                        ,@(loop for m in (reverse befores) collect (call-shared-method m))
-                        ,(if has-befores
-                             `(if (and (eq (%inst-layout ,obj) ',class) (eq (%svref ',class 5) ',layout)
-                                       (eq (%inst-ref ,obj 0) ,slots) (not *%clos-custom-svuc-p*))
-                                  ,core-init
-                                  (%default-shared-initialize ,obj t (list ,@plist)))
-                             core-init)
-                        ,@(loop for m in shared-afters collect (call-shared-method m))
-                        ,@(loop for m in afters collect (call-init-method m))
-                        ,obj))
-                   (rev-ib (reverse init-befores))
-                   (full-primary
-                     (lambda (inst &rest rest-args)
-                       (dolist (m rev-ib) (apply (%inst-ref m 4) inst rest-args))
-                       (multiple-value-prog1
-                           (apply #'shared-initialize inst t rest-args)
-                         (dolist (m afters) (apply (%inst-ref m 4) inst rest-args)))))
-                   (chain-expr core-body)
-                   (full-next full-primary))
-              (dolist (m arounds)
-                (let ((inner chain-expr)
-                      (fn-next full-next)
-                      (a0 (gensym)) (p0 (gensym)) (more (gensym)))
-                  (setq chain-expr
-                        `(funcall ',(%inst-ref m 11)
-                           (lambda (&optional (,a0 nil ,p0) &rest ,more)
-                             (if ,p0
-                                 (%call-method-next ',m ',fn-next (list ,obj ,@plist) (cons ,a0 ,more))
-                                 ,inner))
-                           t ,obj ,@(%emit-positional-key-bindings m keys args)))
-                  (when (functionp (%inst-ref m 9))
-                    (setq full-next (funcall (%inst-ref m 9) m fn-next)))))
-              (let ((body `(let ((,slots (%alloc-vec 8 ,n 8)) (,obj (%alloc-instance ',class 3)))
-                             ,@(loop for i below n collect `(%svset ,slots ,i *%clos-unbound-slot*))
-                             (%inst-set ,obj 0 ,slots)
-                             (%inst-set ,obj 1 ',layout)
-                             (%svset ',class 18 t)
-                             ,chain-expr
-                             ,obj)))
-                (let ((guarded (if dynamic-def-inits
-                                   `(if (and (eq *clos-dispatch-generation* ',*clos-dispatch-generation*)
-                                             (eq (%svref ',class 5) ',layout) (not *%clos-custom-svuc-p*))
-                                        ,body
-                                        (locally (declare (notinline make-instance))
-                                          (make-instance ',class ,@plist)))
-                                   body)))
-                  (return-from %compile-slot-constructor
-                    (eval `(lambda ,supplied
-                             (let* (,@defaults)
-                               ,(if aok-guard
-                                    `(if ,aok-guard
-                                         ,guarded
-                                         (locally (declare (notinline make-instance))
-                                           (make-instance ',class ,@orig-plist)))
-                                    guarded)))))))))
-          (when (or has-befores shared-afters afters
-                    (not (every (lambda (m) (consp (%inst-ref m 9))) arounds)))
-            (return-from %compile-slot-constructor nil))
-          (let* ((primary
-                   (eval `(lambda (,obj ,actual ,originalp)
-                            (if (and (eq *clos-dispatch-generation* ',*clos-dispatch-generation*)
-                                     (%instancep ,obj) (eq (%inst-layout ,obj) ',class)
-                                     (eq (%inst-ref ,obj 1) ',layout) (not *%clos-custom-svuc-p*)
-                                     (or ,originalp (%constructor-key-match-p ',keys ,actual)))
-                                (let ((,slots (%inst-ref ,obj 0))
-                                      ,@(loop for a in args for i from 1 by 2 collect `(,a (nth ,i ,actual))))
-                                  ,@(nreverse writes) ,@(nreverse shared) ,@(nreverse deferred) ,obj)
-                                (apply #'shared-initialize ,obj t ,actual)))))
-                 (initialize (dolist (m arounds primary)
-                               (setq primary (funcall (cdr (%inst-ref m 9)) m primary)))))
-            (let* ((body `(let ((,slots (%alloc-vec 8 ,n 8)) (,obj (%alloc-instance ',class 3)))
-                            ,@(loop for i below n collect `(%svset ,slots ,i *%clos-unbound-slot*))
-                            (%inst-set ,obj 0 ,slots)
-                            (%inst-set ,obj 1 ',layout)
-                            (%svset ',class 18 t)
-                            (funcall ',initialize ,obj (list ,@plist) t)
-                            ,obj))
-                   (guarded (if dynamic-def-inits
-                                `(if (and (eq *clos-dispatch-generation* ',*clos-dispatch-generation*)
-                                          (eq (%svref ',class 5) ',layout) (not *%clos-custom-svuc-p*))
-                                     ,body
-                                     (locally (declare (notinline make-instance))
-                                       (make-instance ',class ,@plist)))
-                                body)))
-              (return-from %compile-slot-constructor
-                (eval `(lambda ,supplied
-                         (let* (,@defaults)
-                           ,(if aok-guard
-                                `(if ,aok-guard
-                                     ,guarded
-                                     (locally (declare (notinline make-instance))
-                                       (make-instance ',class ,@orig-plist)))
-                                guarded))))))))
-        (let* ((construct
-                 `(let ((,slots (%alloc-vec 8 ,n 8)) (,obj (%alloc-instance ',class 3)))
-                    ,@(when has-befores `((dotimes (,i ,n) (%svset ,slots ,i *%clos-unbound-slot*))))
-                    (%inst-set ,obj 0 ,slots)
-                    (%inst-set ,obj 1 ',layout)
-                    (%svset ',class 18 t)
-                    ,@(loop for m in (reverse init-befores) collect (call-init-method m))
-                    ,@(loop for m in (reverse befores) collect (call-shared-method m))
-                    ,(let ((initialize `(progn ,@(nreverse writes) ,@(nreverse shared) ,@(nreverse deferred))))
-                       (if has-befores
-                           `(if (and (eq (%inst-layout ,obj) ',class) (eq (%svref ',class 5) ',layout)
-                                     (eq (%inst-ref ,obj 0) ,slots) (not *%clos-custom-svuc-p*))
-                                ,initialize
-                                (%default-shared-initialize ,obj t (list ,@plist)))
-                           initialize))
-                    ,@(loop for m in shared-afters collect (call-shared-method m))
-                    ,@(loop for m in afters collect (call-init-method m))
-                    ,obj))
-               (guarded (if dynamic-def-inits
-                            `(if (and (eq *clos-dispatch-generation* ',*clos-dispatch-generation*)
-                                      (eq (%svref ',class 5) ',layout) (not *%clos-custom-svuc-p*))
-                                 ,construct
-                                 (locally (declare (notinline make-instance))
-                                   (make-instance ',class ,@plist)))
-                            construct)))
-          (eval `(lambda ,supplied
-                   (let* (,@defaults)
-                     ,(if aok-guard
-                          `(if ,aok-guard
-                               ,guarded
-                               (locally (declare (notinline make-instance))
-                                 (make-instance ',class ,@orig-plist)))
-                          guarded)))))))))
+      (flet ((call-m (m extra)
+               (let ((pos-fn (%inst-ref m 11)) (factory (%inst-ref m 9)))
+                 (cond ((functionp pos-fn)
+                        `(funcall ',pos-fn #'%no-next-init-method nil ,obj ,@extra ,@(%emit-positional-key-bindings m keys args)))
+                       ((functionp factory)
+                        `(funcall ',(funcall factory m nil) ,obj ,@extra ,@plist))
+                       (t `(funcall ',(%inst-ref m 8) (list ,obj ,@extra ,@plist) nil)))))
+             (wrap-ctor (alloc-form)
+               (let ((guarded (if dynamic-def-inits
+                                  `(if (and (eq *clos-dispatch-generation* ',*clos-dispatch-generation*)
+                                            (eq (%svref ',class 5) ',layout) (not *%clos-custom-svuc-p*))
+                                       ,alloc-form
+                                       (locally (declare (notinline make-instance))
+                                         (make-instance ',class ,@plist)))
+                                  alloc-form)))
+                 (eval `(lambda ,supplied
+                          (let* (,@defaults)
+                            ,(if aok-guard
+                                 `(if ,aok-guard
+                                      ,guarded
+                                      (locally (declare (notinline make-instance))
+                                        (make-instance ',class ,@orig-plist)))
+                                 guarded))))))
+             (alloc-with (fill-mode init-forms)
+               `(let ((,slots (%alloc-vec 8 ,n 8)) (,obj (%alloc-instance ',class 3)))
+                  ,@(case fill-mode
+                      (:unrolled (loop for k below n collect `(%svset ,slots ,k *%clos-unbound-slot*)))
+                      (:loop `((dotimes (,i ,n) (%svset ,slots ,i *%clos-unbound-slot*)))))
+                  (%inst-set ,obj 0 ,slots)
+                  (%inst-set ,obj 1 ',layout)
+                  (%svset ',class 18 t)
+                  ,@init-forms
+                  ,obj)))
+        (let* ((core-init `(progn ,@(nreverse writes) ,@(nreverse shared) ,@(nreverse deferred)))
+               (core-steps
+                 `(,@(loop for m in (reverse init-befores) collect (call-m m nil))
+                   ,@(loop for m in (reverse befores) collect (call-m m '(t)))
+                   ,(if has-befores
+                        `(if (and (eq (%inst-layout ,obj) ',class) (eq (%svref ',class 5) ',layout)
+                                  (eq (%inst-ref ,obj 0) ,slots) (not *%clos-custom-svuc-p*))
+                             ,core-init
+                             (%default-shared-initialize ,obj t (list ,@plist)))
+                        core-init)
+                   ,@(loop for m in shared-afters collect (call-m m '(t)))
+                   ,@(loop for m in afters collect (call-m m nil)))))
+          (cond
+            ((and arounds (every (lambda (m) (functionp (%inst-ref m 11))) arounds))
+             (let* ((rev-ib (reverse init-befores))
+                    (chain-expr `(progn ,@core-steps ,obj))
+                    (full-next
+                      (lambda (inst &rest rest-args)
+                        (dolist (m rev-ib) (apply (%inst-ref m 4) inst rest-args))
+                        (multiple-value-prog1
+                            (apply #'shared-initialize inst t rest-args)
+                          (dolist (m afters) (apply (%inst-ref m 4) inst rest-args))))))
+               (dolist (m arounds)
+                 (let ((inner chain-expr) (fn-next full-next)
+                       (a0 (gensym)) (p0 (gensym)) (more (gensym)))
+                   (setq chain-expr
+                         `(funcall ',(%inst-ref m 11)
+                            (lambda (&optional (,a0 nil ,p0) &rest ,more)
+                              (if ,p0
+                                  (%call-method-next ',m ',fn-next (list ,obj ,@plist) (cons ,a0 ,more))
+                                  ,inner))
+                            t ,obj ,@(%emit-positional-key-bindings m keys args)))
+                   (when (functionp (%inst-ref m 9))
+                     (setq full-next (funcall (%inst-ref m 9) m fn-next)))))
+               (wrap-ctor (alloc-with :unrolled (list chain-expr)))))
+            (arounds
+             (when (or has-befores shared-afters afters
+                       (not (every (lambda (m) (consp (%inst-ref m 9))) arounds)))
+               (return-from %compile-slot-constructor nil))
+             (let* ((primary
+                      (eval `(lambda (,obj ,actual ,originalp)
+                               (if (and (eq *clos-dispatch-generation* ',*clos-dispatch-generation*)
+                                        (%instancep ,obj) (eq (%inst-layout ,obj) ',class)
+                                        (eq (%inst-ref ,obj 1) ',layout) (not *%clos-custom-svuc-p*)
+                                        (or ,originalp (%constructor-key-match-p ',keys ,actual)))
+                                   (let ((,slots (%inst-ref ,obj 0))
+                                         ,@(loop for a in args for k from 1 by 2 collect `(,a (nth ,k ,actual))))
+                                     ,core-init ,obj)
+                                   (apply #'shared-initialize ,obj t ,actual)))))
+                    (initialize (dolist (m arounds primary)
+                                  (setq primary (funcall (cdr (%inst-ref m 9)) m primary)))))
+               (wrap-ctor (alloc-with :unrolled `((funcall ',initialize ,obj (list ,@plist) t))))))
+            (t
+             (wrap-ctor (alloc-with (when has-befores :loop) core-steps)))))))))
 
 (defun %warm-slot-constructor (entry name keys)
   (let* ((class (cond ((symbolp name) (find-class name nil)) ((%clos-class-p name) name)))
@@ -2905,26 +2669,22 @@
                       (loop repeat nopt collect (list (gensym "OPT") nil (gensym "OPTP")))))
          (ll (if opt-specs `(,@req-params &optional ,@opt-specs) req-params))
          (bound-methods (make-hash-table :test 'eq)))
-    (labels ((method-fn (m)
+    (macrolet ((bail () '(return-from %compile-direct-method-form nil)))
+      (labels ((method-fn (m)
                (or (gethash m bound-methods)
                    (let ((factory (and (member m methods) (%inst-ref m 9))))
-                     (unless (functionp factory) (return-from %compile-direct-method-form nil))
+                     (unless (functionp factory) (bail))
                      (setf (gethash m bound-methods) (funcall factory m nil)))))
              (plain-lex-var-p (v)
-               (and v (symbolp v) (not (keywordp v)) (not (eq v t))
-                    (= (%fixnum-logand (%sym-flags v) 3) 0)))
+               (and v (symbolp v) (not (keywordp v)) (not (eq v t)) (= (%fixnum-logand (%sym-flags v) 3) 0)))
              (emit (expr call-args lex-vars)
                (cond ((atom expr)
-                      (if (or (constantp expr) (member expr lex-vars :test #'eq))
-                          expr
-                          (return-from %compile-direct-method-form nil)))
+                      (if (or (constantp expr) (member expr lex-vars :test #'eq)) expr (bail)))
                      ((eq (car expr) 'quote) expr)
                      ((and (eq (car expr) 'nth) (consp (cdr expr)) (consp (cddr expr)) (null (cdddr expr))
                            (fixnump (second expr)) (eq (third expr) '*%clos-current-args*))
                       (let ((idx (second expr)))
-                        (if (and (>= idx 0) (< idx (length call-args)))
-                            (nth idx call-args)
-                            nil)))
+                        (when (and (>= idx 0) (< idx (length call-args))) (nth idx call-args))))
                      ((and (eq (car expr) 'call-method) (null (third expr)))
                       `(funcall ',(method-fn (second expr)) ,@call-args))
                      ((and (eq (car expr) 'call-method) (consp (third expr)) (null (cdddr expr))
@@ -2934,55 +2694,38 @@
                      ((and (eq (car expr) 'make-method) (consp (cdr expr)) (null (cddr expr)))
                       (emit (second expr) call-args lex-vars))
                      ((or (eq (car expr) 'let) (eq (car expr) 'let*))
-                      (let ((seq-p (eq (car expr) 'let*))
-                            (bindings (second expr))
-                            (body (cddr expr))
-                            (out-bindings nil)
-                            (cur-vars lex-vars)
-                            (new-vars lex-vars))
-                        (unless (listp bindings) (return-from %compile-direct-method-form nil))
+                      (let ((seq-p (eq (car expr) 'let*)) (bindings (second expr)) (body (cddr expr))
+                            (out-bindings nil) (cur-vars lex-vars) (new-vars lex-vars))
+                        (unless (listp bindings) (bail))
                         (dolist (b bindings)
                           (let* ((v (if (consp b) (car b) b))
-                                 (init (if (and (consp b) (consp (cdr b)))
-                                           (if (null (cddr b))
-                                               (emit (cadr b) call-args (if seq-p cur-vars lex-vars))
-                                               (return-from %compile-direct-method-form nil))
-                                           nil)))
-                            (unless (plain-lex-var-p v) (return-from %compile-direct-method-form nil))
+                                 (init (when (and (consp b) (consp (cdr b)))
+                                         (if (null (cddr b))
+                                             (emit (cadr b) call-args (if seq-p cur-vars lex-vars))
+                                             (bail)))))
+                            (unless (plain-lex-var-p v) (bail))
                             (push (list v init) out-bindings)
-                            (if seq-p
-                                (push v cur-vars)
-                                (push v new-vars))))
-                        (let ((body-vars (if seq-p cur-vars new-vars))
-                              (decls nil))
+                            (if seq-p (push v cur-vars) (push v new-vars))))
+                        (let ((body-vars (if seq-p cur-vars new-vars)) (decls nil))
                           (do () ((not (and body (consp (car body)) (eq (caar body) 'declare))))
                             (let ((d (pop body)))
-                              (when (some (lambda (spec) (and (consp spec) (eq (car spec) 'special))) (cdr d))
-                                (return-from %compile-direct-method-form nil))
+                              (when (some (lambda (spec) (and (consp spec) (eq (car spec) 'special))) (cdr d)) (bail))
                               (push d decls)))
-                          `(,(car expr) ,(nreverse out-bindings)
-                            ,@(nreverse decls)
+                          `(,(car expr) ,(nreverse out-bindings) ,@(nreverse decls)
                             ,@(mapcar (lambda (f) (emit f call-args body-vars)) body)))))
                      ((eq (car expr) 'setq)
-                      (unless (evenp (length (cdr expr)))
-                        (return-from %compile-direct-method-form nil))
+                      (unless (evenp (length (cdr expr))) (bail))
                       (let ((pairs nil))
                         (do ((p (cdr expr) (cddr p))) ((null p))
-                          (unless (member (car p) lex-vars :test #'eq)
-                            (return-from %compile-direct-method-form nil))
-                          (push (car p) pairs)
-                          (push (emit (cadr p) call-args lex-vars) pairs))
+                          (unless (member (car p) lex-vars :test #'eq) (bail))
+                          (push (car p) pairs) (push (emit (cadr p) call-args lex-vars) pairs))
                         `(setq ,@(nreverse pairs))))
                      ((eq (car expr) 'block)
-                      (unless (and (consp (cdr expr)) (symbolp (second expr)))
-                        (return-from %compile-direct-method-form nil))
-                      `(block ,(second expr)
-                         ,@(mapcar (lambda (f) (emit f call-args lex-vars)) (cddr expr))))
+                      (unless (and (consp (cdr expr)) (symbolp (second expr))) (bail))
+                      `(block ,(second expr) ,@(mapcar (lambda (f) (emit f call-args lex-vars)) (cddr expr))))
                      ((eq (car expr) 'return-from)
-                      (unless (and (consp (cdr expr)) (symbolp (second expr)) (<= (length expr) 3))
-                        (return-from %compile-direct-method-form nil))
-                      (if (cddr expr)
-                          `(return-from ,(second expr) ,(emit (third expr) call-args lex-vars))
+                      (unless (and (consp (cdr expr)) (symbolp (second expr)) (<= (length expr) 3)) (bail))
+                      (if (cddr expr) `(return-from ,(second expr) ,(emit (third expr) call-args lex-vars))
                           `(return-from ,(second expr))))
                      ((and (member (car expr) '(min max)) (cdddr expr))
                       (let ((args (loop for f in (cdr expr) collect (gensym))))
@@ -2994,20 +2737,17 @@
                                (not (special-operator-p (car expr))) (not (macro-function (car expr)))))
                       (cons (car expr) (mapcar (lambda (x) (emit x call-args lex-vars)) (cdr expr))))
                      ((and (symbolp (car expr)) (macro-function (car expr))
-                           (not (eq (car expr) 'call-method))
-                           (not (eq (car expr) 'make-method)))
+                           (not (member (car expr) '(call-method make-method))))
                       (let ((expanded (macroexpand-1 expr)))
-                        (if (eq expanded expr)
-                            (return-from %compile-direct-method-form nil)
-                            (emit expanded call-args lex-vars))))
-                     (t (return-from %compile-direct-method-form nil))))
+                        (if (eq expanded expr) (bail) (emit expanded call-args lex-vars))))
+                     (t (bail))))
              (emit-opt-dispatch (k)
                (if (= k 0)
                    (emit form req-params nil)
                    `(if ,(third (nth (1- k) opt-specs))
                         ,(emit form (append req-params (mapcar #'first (subseq opt-specs 0 k))) nil)
                         ,(emit-opt-dispatch (1- k))))))
-      (eval `(lambda ,ll ,(emit-opt-dispatch nopt))))))
+      (eval `(lambda ,ll ,(emit-opt-dispatch nopt)))))))
 
 (defun %gf-optional-only-count (gf-desc)
   (if (svref gf-desc 10)
@@ -3122,30 +2862,23 @@
              (class (if reader (first classes) (second classes)))
              (slots (%cls-eslots class))
              (name (col-mop::slot-definition-name (%inst-ref method 7)))
-             (index (gethash name (%cls-slot-map class))))
-        (if index
-          (if reader
-              (lambda (object)
-                (if (and (not *%clos-custom-svuc-p*) (%current-instance-layout-p object class slots))
-                    (let ((v (%svref (%inst-ref object 0) index)))
-                      (if (eq v *%clos-unbound-slot*) (values (slot-unbound class object name)) v))
-                    (slot-value object name)))
-              (lambda (v object)
-                (if (and (not *%clos-custom-svuc-p*) (%current-instance-layout-p object class slots))
-                    (%svset (%inst-ref object 0) index v)
-                    (setf (slot-value object name) v))))
-          (let ((cell (gethash name (%cls-class-slots class))))
-            (when cell
-              (if reader
-                  (lambda (object)
-                    (if (and (not *%clos-custom-svuc-p*) (%current-instance-layout-p object class slots))
-                        (let ((v (car cell)))
-                          (if (eq v *%clos-unbound-slot*) (values (slot-unbound class object name)) v))
-                        (slot-value object name)))
-                  (lambda (v object)
-                    (if (and (not *%clos-custom-svuc-p*) (%current-instance-layout-p object class slots))
-                        (progn (rplaca cell v) v)
-                        (setf (slot-value object name) v)))))))))))
+             (index (gethash name (%cls-slot-map class)))
+             (cell (unless index (gethash name (%cls-class-slots class)))))
+        (when (or index cell)
+          (macrolet ((mk (r-expr w-expr)
+                       `(if reader
+                            (lambda (object)
+                              (if (and (not *%clos-custom-svuc-p*) (%current-instance-layout-p object class slots))
+                                  (let ((v ,r-expr))
+                                    (if (eq v *%clos-unbound-slot*) (values (slot-unbound class object name)) v))
+                                  (slot-value object name)))
+                            (lambda (v object)
+                              (if (and (not *%clos-custom-svuc-p*) (%current-instance-layout-p object class slots))
+                                  ,w-expr
+                                  (setf (slot-value object name) v))))))
+            (if index
+                (mk (%svref (%inst-ref object 0) index) (%svset (%inst-ref object 0) index v))
+                (mk (car cell) (progn (rplaca cell v) v)))))))))
 
 (defun %standard-effective-method (desc args classes)
   (let ((methods (%compute-applicable-methods-internal desc args classes)))
@@ -3226,57 +2959,36 @@
            (%binary-row-ref (cdr slot) (the fixnum (%svref (%dispatch-class a) 9))))))
       (t nil))))
 
+(defmacro %ternary-cache-base (c1 c2 c3)
+  `(%fixnum-logand
+    (%fixnum-ash (%fixnum-logxor (%fixnum-mul (the fixnum (%svref ,c1 9)) 31)
+                                 (%fixnum-logxor (%fixnum-mul (the fixnum (%svref ,c2 9)) 7)
+                                                 (the fixnum (%svref ,c3 9))))
+                 3)
+    248))
+
 (defun %gf-ternary-emf (gf a b c)
   (declare (optimize (speed 3) (safety 0)))
   (let ((cache (%svref gf 9)))
     (when (= (the fixnum (%hdr-data cache)) 256)
-      (let* ((c1 (%dispatch-class a))
-             (c2 (%dispatch-class b))
-             (c3 (%dispatch-class c))
-             (id1 (the fixnum (%svref c1 9)))
-             (id2 (the fixnum (%svref c2 9)))
-             (id3 (the fixnum (%svref c3 9)))
-             (base (%fixnum-logand
-                    (%fixnum-ash (%fixnum-logxor (%fixnum-mul id1 31)
-                                                 (%fixnum-logxor (%fixnum-mul id2 7) id3))
-                                 3)
-                    248)))
-        (declare (fixnum id1 id2 id3 base))
-        (cond
-          ((and (eq (%svref cache base) c1)
-                (eq (%svref cache (+ base 1)) c2)
-                (eq (%svref cache (+ base 2)) c3))
-           (%svref cache (+ base 3)))
-          ((and (eq (%svref cache (+ base 4)) c1)
-                (eq (%svref cache (+ base 5)) c2)
-                (eq (%svref cache (+ base 6)) c3))
-           (%svref cache (+ base 7))))))))
+      (let* ((c1 (%dispatch-class a)) (c2 (%dispatch-class b)) (c3 (%dispatch-class c))
+             (base (%ternary-cache-base c1 c2 c3)))
+        (declare (fixnum base))
+        (cond ((and (eq (%svref cache base) c1) (eq (%svref cache (+ base 1)) c2) (eq (%svref cache (+ base 2)) c3))
+               (%svref cache (+ base 3)))
+              ((and (eq (%svref cache (+ base 4)) c1) (eq (%svref cache (+ base 5)) c2) (eq (%svref cache (+ base 6)) c3))
+               (%svref cache (+ base 7))))))))
 
 (defun %ternary-cache-put (gf c1 c2 c3 emf)
   (declare (optimize (speed 3) (safety 0)))
   (let* ((old (%svref gf 9))
          (cache (if (= (the fixnum (%hdr-data old)) 256) old (%alloc-vec 8 256 8)))
-         (id1 (the fixnum (%svref c1 9)))
-         (id2 (the fixnum (%svref c2 9)))
-         (id3 (the fixnum (%svref c3 9)))
-         (base (%fixnum-logand
-                (%fixnum-ash (%fixnum-logxor (%fixnum-mul id1 31)
-                                             (%fixnum-logxor (%fixnum-mul id2 7) id3))
-                             3)
-                248)))
-    (declare (fixnum id1 id2 id3 base))
+         (base (%ternary-cache-base c1 c2 c3)))
+    (declare (fixnum base))
     (when (and (%svref cache base)
-               (not (and (eq (%svref cache base) c1)
-                         (eq (%svref cache (+ base 1)) c2)
-                         (eq (%svref cache (+ base 2)) c3))))
-      (%svset cache (+ base 4) (%svref cache base))
-      (%svset cache (+ base 5) (%svref cache (+ base 1)))
-      (%svset cache (+ base 6) (%svref cache (+ base 2)))
-      (%svset cache (+ base 7) (%svref cache (+ base 3))))
-    (%svset cache base c1)
-    (%svset cache (+ base 1) c2)
-    (%svset cache (+ base 2) c3)
-    (%svset cache (+ base 3) emf)
+               (not (and (eq (%svref cache base) c1) (eq (%svref cache (+ base 1)) c2) (eq (%svref cache (+ base 2)) c3))))
+      (dotimes (k 4) (%svset cache (+ base 4 k) (%svref cache (+ base k)))))
+    (%svset cache base c1) (%svset cache (+ base 1) c2) (%svset cache (+ base 2) c3) (%svset cache (+ base 3) emf)
     (unless (eq cache old) (%svset gf 9 cache))))
 
 (defun %binary-cache-row (row id emf)
@@ -3364,20 +3076,14 @@
                     (j (%cls-id (nth b1 classes)))
                     (row (%binary-cache-row (%cache-vector-ref cache id) j emf)))
                (%svset gf 9 (%cache-vector-set cache id row))))
-            (binary-eql0
-             (let* ((c0 (first classes))
-                    (j (%cls-id (second classes)))
-                    (slot (cdr e0)))
-               (if (and slot (eq (car slot) c0))
+            ((or binary-eql0 binary-eql1)
+             (let* ((entry (if binary-eql0 e0 e1))
+                    (ce (if binary-eql0 (first classes) (second classes)))
+                    (j (%cls-id (if binary-eql0 (second classes) (first classes))))
+                    (slot (cdr entry)))
+               (if (and slot (eq (car slot) ce))
                    (setf (cdr slot) (%binary-cache-row (cdr slot) j emf))
-                   (setf (cdr e0) (cons c0 (%binary-cache-row nil j emf))))))
-            (binary-eql1
-             (let* ((c1 (second classes))
-                    (j (%cls-id (first classes)))
-                    (slot (cdr e1)))
-               (if (and slot (eq (car slot) c1))
-                   (setf (cdr slot) (%binary-cache-row (cdr slot) j emf))
-                   (setf (cdr e1) (cons c1 (%binary-cache-row nil j emf))))))
+                   (setf (cdr entry) (cons ce (%binary-cache-row nil j emf))))))
             (t
              (setf (gethash key (svref gf 5)) emf)
              (when (and (= nreq 3) (null positions) (null tables))
@@ -3460,11 +3166,11 @@
             (setf (cdr site) (car site) (car site) entry)))))
     (apply fn args)))
 
-(defun %reader-site-miss (table fn obj shared)
+(defun %accessor-site-miss (table fn obj modes role args shared)
   (let* ((lay (%inst-layout obj))
          (len (%hdr-data table))
          (cell (cons nil nil))
-         (res (%call-site-miss cell fn '(:layout) :reader (list obj) shared)))
+         (res (%call-site-miss cell fn modes role args shared)))
     (when (car cell)
       (cond ((= len 128)
              (let ((idx (%fixnum-logand (%obj-bits lay) 126)))
@@ -3474,19 +3180,11 @@
              (%svset table (%fixnum-logand (%obj-bits lay) 63) (car cell)))))
     res))
 
+(defun %reader-site-miss (table fn obj shared)
+  (%accessor-site-miss table fn obj '(:layout) :reader (list obj) shared))
+
 (defun %writer-site-miss (table fn val obj shared)
-  (let* ((lay (%inst-layout obj))
-         (len (%hdr-data table))
-         (cell (cons nil nil))
-         (res (%call-site-miss cell fn '(:ignored :layout) :writer (list val obj) shared)))
-    (when (car cell)
-      (cond ((= len 128)
-             (let ((idx (%fixnum-logand (%obj-bits lay) 126)))
-               (%svset table (%fixnum-logior idx 1) (%svref table idx))
-               (%svset table idx (car cell))))
-            ((= len 64)
-             (%svset table (%fixnum-logand (%obj-bits lay) 63) (car cell)))))
-    res))
+  (%accessor-site-miss table fn obj '(:ignored :layout) :writer (list val obj) shared))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun %literal-dispatch-argument-p (form)
@@ -3700,6 +3398,16 @@
           ((every (lambda (m) (eq (nth i (%inst-ref m 3)) *class-t*)) (%svref gf 2)) :ignored)
           (t :class))))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %reconstruct-optional-rest (nvars pvars extra)
+    `(cond
+       ((not ,(first pvars)) nil)
+       (,(car (last pvars)) (list* ,@nvars ,extra))
+       (t (let ((acc nil))
+            ,@(loop for nv in (reverse nvars) for pv in (reverse pvars)
+                    collect `(when ,pv (push ,nv acc)))
+            acc)))))
+
 (defun %positional-keyword-effective-method (gf methods keys)
   (let* ((arity (%svref gf 1))
          (spec (or (%svref gf 13) '(standard)))
@@ -3712,7 +3420,10 @@
          (total-arity (length ll)))
     (unless (and definition (every (lambda (m) (functionp (%inst-ref m 11))) methods))
       (return-from %positional-keyword-effective-method nil))
-    (labels ((wrap-chain (chain-methods init-pos init-full)
+    (labels ((call-pos (m)
+               `(funcall ',(%inst-ref m 11) #'%no-next-init-method nil
+                         ,@params ,@(%emit-positional-key-bindings m keys values)))
+             (wrap-chain (chain-methods init-pos init-full)
                (let ((next init-pos) (full-next init-full))
                  (dolist (m (reverse chain-methods) (values next full-next))
                    (let* ((bindings (%emit-positional-key-bindings m keys values))
@@ -3730,15 +3441,7 @@
                                       (extra (gensym "EX"))
                                       (opt-ll (loop for nv in nvars for pv in pvars collect (list nv nil pv)))
                                       (req-nvars (subseq nvars 0 arity))
-                                      (kw-nvars (loop for p on (nthcdr arity nvars) by #'cddr collect (car p)))
-                                      (reconstruct
-                                        `(cond
-                                           ((not ,(first pvars)) nil)
-                                           (,(car (last pvars)) (list* ,@nvars ,extra))
-                                           (t (let ((acc nil))
-                                                ,@(loop for nv in (reverse nvars) for pv in (reverse pvars)
-                                                        collect `(when ,pv (push ,nv acc)))
-                                                acc)))))
+                                      (kw-nvars (loop for p on (nthcdr arity nvars) by #'cddr collect (car p))))
                                  `(lambda (&optional ,@opt-ll &rest ,extra)
                                     (cond
                                       ((not ,(first pvars)) (funcall ',cur-next ,@ll))
@@ -3747,7 +3450,8 @@
                                             ,@(loop for old in params for new in req-nvars collect `(eq ,old ,new))
                                             ,@(loop for k in keys for kn in kw-nvars collect `(eq ,kn ',k)))
                                        (funcall ',cur-next ,@nvars))
-                                      (t (%call-method-next ',m ',cur-full (list ,@ll) ,reconstruct))))))
+                                      (t (%call-method-next ',m ',cur-full (list ,@ll)
+                                           ,(%reconstruct-optional-rest nvars pvars extra)))))))
                               (t
                                (let ((a0 (gensym)) (p0 (gensym)) (more (gensym)))
                                  `(lambda (&optional (,a0 nil ,p0) &rest ,more)
@@ -3757,10 +3461,7 @@
                      (setq next
                            (eval `(lambda ,ll
                                     (declare (ignorable ,@keyword-params))
-                                    (funcall ',(%inst-ref m 11)
-                                             ,call-form
-                                             ,(not (null cur-next))
-                                             ,@params ,@bindings))))
+                                    (funcall ',(%inst-ref m 11) ,call-form ,(not (null cur-next)) ,@params ,@bindings))))
                      (setq full-next (funcall (%inst-ref m 9) m cur-full)))))))
       (cond
         ((eq (car definition) :short)
@@ -3776,11 +3477,8 @@
                      (t (return-from %positional-keyword-effective-method nil)))))
            (unless primaries (return-from %positional-keyword-effective-method nil))
            (setq arounds (nreverse arounds))
-           (unless (eq (second spec) :most-specific-last)
-             (setq primaries (nreverse primaries)))
-           (let* ((pcalls (loop for m in primaries collect
-                                `(funcall ',(%inst-ref m 11) #'%no-next-init-method nil
-                                          ,@params ,@(%emit-positional-key-bindings m keys values))))
+           (unless (eq (second spec) :most-specific-last) (setq primaries (nreverse primaries)))
+           (let* ((pcalls (mapcar #'call-pos primaries))
                   (core-form
                     (cond
                       ((and (fourth definition) (null (cdr pcalls))) (car pcalls))
@@ -3811,21 +3509,13 @@
                  afters (remove-if (lambda (m) (%inst-ref m 10)) (nreverse afters)))
            (multiple-value-bind (core-pos core-full) (wrap-chain primaries nil nil)
              (when (or befores afters)
-               (let ((rev-afters (reverse afters))
-                     (inner-pos core-pos)
-                     (inner-full core-full))
+               (let ((rev-afters (reverse afters)) (inner-pos core-pos) (inner-full core-full))
                  (setq core-pos
                        (eval `(lambda ,ll
                                 (declare (ignorable ,@keyword-params))
-                                ,@(loop for m in befores collect
-                                        `(funcall ',(%inst-ref m 11) #'%no-next-init-method nil
-                                                  ,@params ,@(%emit-positional-key-bindings m keys values)))
+                                ,@(mapcar #'call-pos befores)
                                 ,(if rev-afters
-                                     `(multiple-value-prog1
-                                          (funcall ',inner-pos ,@ll)
-                                        ,@(loop for m in rev-afters collect
-                                                `(funcall ',(%inst-ref m 11) #'%no-next-init-method nil
-                                                          ,@params ,@(%emit-positional-key-bindings m keys values))))
+                                     `(multiple-value-prog1 (funcall ',inner-pos ,@ll) ,@(mapcar #'call-pos rev-afters))
                                      `(funcall ',inner-pos ,@ll)))))
                  (let ((bfns (mapcar (lambda (m) (funcall (%inst-ref m 9) m nil)) befores))
                        (afns (mapcar (lambda (m) (funcall (%inst-ref m 9) m nil)) rev-afters)))
@@ -3834,9 +3524,7 @@
                            (dolist (bf bfns) (apply bf call-args))
                            (multiple-value-prog1 (apply inner-full call-args)
                              (dolist (af afns) (apply af call-args))))))))
-             (if arounds
-                 (nth-value 0 (wrap-chain arounds core-pos core-full))
-                 core-pos))))
+             (if arounds (nth-value 0 (wrap-chain arounds core-pos core-full)) core-pos))))
         (t nil)))))
 
 (defun %fill-method-site (fn args modes keys dispatch-keys)
@@ -4030,25 +3718,23 @@
       (when (and captured-function (null role)) (return-from %expand-gf-call form))
       (when (and (null role) (not (every (lambda (m) (functionp (%inst-ref m 9))) methods)))
         (return-from %expand-gf-call form))
-      (when role
-        (let ((lay (gensym "LAY")) (tbl (gensym "TBL")) (idx (gensym "IDX"))
-              (gen (gensym "GEN")) (eslots (gensym "ESLOTS")))
-          (let ((entry-check
-                  `(and (eq (%svref ,entry ,(if (eq role :writer) 3 2)) ,lay)
-                        (eq (%svref ,entry 0) ,gen)
-                        (eq (%svref ,entry 1) ,fn)
-                        (eq ,eslots (%svref ,entry 5)))))
+      (let ((call-bindings `(,@(when indirect `((,fn ,(or captured-function `(function ,name)))))
+                             ,@(mapcar #'list args forms)
+                             ,@(unless indirect `((,fn (function ,name)))))))
+        (when role
+          (let* ((lay (gensym "LAY")) (tbl (gensym "TBL")) (idx (gensym "IDX"))
+                 (gen (gensym "GEN")) (eslots (gensym "ESLOTS"))
+                 (entry-check
+                   `(and (eq (%svref ,entry ,(if (eq role :writer) 3 2)) ,lay)
+                         (eq (%svref ,entry 0) ,gen) (eq (%svref ,entry 1) ,fn)
+                         (eq ,eslots (%svref ,entry 5)))))
             (return-from %expand-gf-call
-              `(let* (,@(when indirect `((,fn ,(or captured-function `(function ,name)))))
-                       ,@(mapcar #'list args forms)
-                       ,@(unless indirect `((,fn (function ,name)))))
+              `(let* ,call-bindings
                  (if (%instancep ,object)
-                     (let* ((,lay (%inst-layout ,object))
-                            (,eslots (%inst-ref ,object 1))
+                     (let* ((,lay (%inst-layout ,object)) (,eslots (%inst-ref ,object 1))
                             (,gen *clos-dispatch-generation*)
                             (,tbl (load-time-value (make-array 128 :initial-element (make-array 6 :initial-element nil))))
-                            (,idx (%fixnum-logand (%obj-bits ,lay) 126))
-                            (,entry (%svref ,tbl ,idx)))
+                            (,idx (%fixnum-logand (%obj-bits ,lay) 126)) (,entry (%svref ,tbl ,idx)))
                        (block ,exit
                          (unless ,entry-check
                            (setq ,entry (%svref ,tbl (%fixnum-logior ,idx 1)))
@@ -4058,40 +3744,25 @@
                                     `(%writer-site-miss ,tbl ,fn ,(first args) ,object ,shared)
                                     `(%reader-site-miss ,tbl ,fn ,object ,shared)))))
                          ,hit))
-                     (funcall ,fn ,@args)))))))
-      `(let* (,@(when indirect `((,fn ,(or captured-function `(function ,name)))))
-               ,@(mapcar #'list args forms)
-               ,@(unless indirect `((,fn (function ,name))))
-               (,site (load-time-value (let ((empty (vector nil nil nil nil nil nil))) (cons empty empty))))
-               (,entry (car ,site)))
-         (block ,exit
-           (tagbody
-             ,@(loop for test in tests collect `(unless ,test (go ,first-miss)))
-             (go ,matched)
-             ,first-miss
-             ,@(when checks `((setq ,entry (cdr ,site))))
-             ,(if checks
-                  `(unless ,match
-                     ,(if role
-                          `(if (and ,current (%instancep ,object))
-                               (let* ((buckets (load-time-value
-                                                 (let ((v (make-array 32))
-                                                       (empty (vector nil nil nil nil nil nil)))
-                                                   (dotimes (i 32 v) (%svset v i (cons empty empty))))))
-                                      (,site (%svref buckets (%dispatch-key-hash (%inst-layout ,object) 31))))
-                                 (setq ,entry (car ,site))
-                                 (unless ,match (return-from ,exit (if ,current (funcall ,fn ,@args) ,miss))))
-                               (return-from ,exit ,miss))
-                          `(return-from ,exit
-                             (if ,current
-                                 ,(%expand-method-site name args (%site-dispatch-modes gf) nil fn)
-                                 ,miss))))
-                  `(return-from ,exit ,miss))
-             ,matched)
-           ,(if role
-                `(if (eq (%inst-ref ,object 1) (%svref ,entry 5))
-                     ,hit (funcall ,fn ,@args))
-                hit))))))
+                     (funcall ,fn ,@args))))))
+        `(let* (,@call-bindings
+                (,site (load-time-value (let ((empty (vector nil nil nil nil nil nil))) (cons empty empty))))
+                (,entry (car ,site)))
+           (block ,exit
+             (tagbody
+               ,@(loop for test in tests collect `(unless ,test (go ,first-miss)))
+               (go ,matched)
+               ,first-miss
+               ,@(when checks `((setq ,entry (cdr ,site))))
+               ,(if checks
+                    `(unless ,match
+                       (return-from ,exit
+                         (if ,current
+                             ,(%expand-method-site name args (%site-dispatch-modes gf) nil fn)
+                             ,miss)))
+                    `(return-from ,exit ,miss))
+               ,matched)
+             ,hit))))))
 
 (defun %install-gf-function (name fn)
   (when name
@@ -4103,19 +3774,30 @@
   fn)
 
 (defmacro %gf-trampoline-body (gf required rest)
-  (let* ((a (first required)) (b (second required))
+  (let* ((a (first required)) (b (second required)) (c (third required))
          (args (if rest `(list* ,@required ,rest) `(list ,@required))))
     `(let ((emf (unless (%svref ,gf 7)
-                  ,(if b
-                       `(cond ((%svref ,gf 3)
-                               (%gf-unary-emf ,gf (if (zerop (%svref ,gf 3)) ,a ,b)))
-                              (t (let ((tables (%svref ,gf 6)))
-                                   (if (null tables)
-                                       (%gf-binary-emf ,gf ,a ,b)
-                                       (%gf-binary-eql-emf ,gf tables ,a ,b)))))
-                       `(%gf-unary-emf ,gf ,a)))))
+                  ,(cond
+                     (c `(let ((positions (%svref ,gf 3)))
+                           (cond ((fixnump positions)
+                                  (%gf-unary-emf ,gf (case positions (0 ,a) (1 ,b) (t ,c))))
+                                 ((null (%svref ,gf 6))
+                                  (if (consp positions)
+                                      (%gf-binary-emf ,gf (if (zerop (car positions)) ,a ,b)
+                                                      (if (= 1 (cdr positions)) ,b ,c))
+                                      (%gf-ternary-emf ,gf ,a ,b ,c))))))
+                     (b `(cond ((%svref ,gf 3)
+                                (%gf-unary-emf ,gf (if (zerop (%svref ,gf 3)) ,a ,b)))
+                               (t (let ((tables (%svref ,gf 6)))
+                                    (if (null tables)
+                                        (%gf-binary-emf ,gf ,a ,b)
+                                        (%gf-binary-eql-emf ,gf tables ,a ,b))))))
+                     (t `(%gf-unary-emf ,gf ,a))))))
        (if emf
-           ,(if rest `(apply emf ,@required ,rest) `(funcall emf ,@required))
+           ,(if rest
+                (if c `(if ,rest (apply (the function emf) ,@required ,rest) (funcall (the function emf) ,@required))
+                    `(apply emf ,@required ,rest))
+                `(funcall ,(if c `(the function emf) 'emf) ,@required))
            (%gf-dispatch-slow ,gf ,args)))))
 
 (defun %make-gf-trampoline (gf nreq fixed-arity-p)
@@ -4128,30 +3810,8 @@
            (lambda (a b) (%gf-trampoline-body gf (a b) nil))
            (lambda (a b &rest more) (%gf-trampoline-body gf (a b) more))))
     (3 (if fixed-arity-p
-           (lambda (a b c)
-             (let* ((positions (%svref gf 3))
-                    (emf (unless (%svref gf 7)
-                           (cond ((fixnump positions)
-                                  (%gf-unary-emf gf (case positions (0 a) (1 b) (t c))))
-                                 ((null (%svref gf 6))
-                                  (if (consp positions)
-                                      (%gf-binary-emf gf (if (zerop (car positions)) a b)
-                                                      (if (= 1 (cdr positions)) b c))
-                                      (%gf-ternary-emf gf a b c)))))))
-               (if emf (funcall (the function emf) a b c) (%gf-dispatch-slow gf (list a b c)))))
-           (lambda (a b c &rest more)
-             (let* ((positions (%svref gf 3))
-                    (emf (unless (%svref gf 7)
-                           (cond ((fixnump positions)
-                                  (%gf-unary-emf gf (case positions (0 a) (1 b) (t c))))
-                                 ((null (%svref gf 6))
-                                  (if (consp positions)
-                                      (%gf-binary-emf gf (if (zerop (car positions)) a b)
-                                                      (if (= 1 (cdr positions)) b c))
-                                      (%gf-ternary-emf gf a b c)))))))
-               (if emf
-                   (if more (apply (the function emf) a b c more) (funcall (the function emf) a b c))
-                   (%gf-dispatch-slow gf (list* a b c more)))))))
+           (lambda (a b c) (%gf-trampoline-body gf (a b c) nil))
+           (lambda (a b c &rest more) (%gf-trampoline-body gf (a b c) more))))
     (otherwise
      (lambda (&rest args)
        (when (or (< (length args) nreq) (and fixed-arity-p (> (length args) nreq)))
@@ -4385,176 +4045,107 @@
       (when (member x '(&optional &rest &key &allow-other-keys))
         (return nil))))
   (defun %validate-gf-lambda-list (name ll)
-    (unless (listp ll)
-      (error 'simple-program-error
-             :format-control "DEFGENERIC ~S: invalid lambda-list ~S"
-             :format-arguments (list name ll)))
-    (let ((state :req)
-          (seen-vars nil))
-      (flet ((check-var (v)
-               (unless (and (symbolp v) (not (null v)) (not (keywordp v)) (not (eq v t)))
-                 (error 'simple-program-error
-                        :format-control "DEFGENERIC ~S: invalid parameter name ~S"
-                        :format-arguments (list name v)))
-               (when (member v seen-vars :test #'eq)
-                 (error 'simple-program-error
-                        :format-control "DEFGENERIC ~S: duplicate parameter ~S"
-                        :format-arguments (list name v)))
-               (push v seen-vars)))
-        (let ((cur ll))
-          (tagbody
-           lp
-             (when (null cur) (go dn))
-             (unless (consp cur)
-               (error 'simple-program-error
-                      :format-control "DEFGENERIC ~S: dotted lambda-list ~S"
-                      :format-arguments (list name ll)))
-             (let ((x (car cur)))
-               (cond
-                 ((eq x '&optional)
-                  (unless (eq state :req)
-                    (error 'simple-program-error
-                           :format-control "DEFGENERIC ~S: misplaced &OPTIONAL in ~S"
-                           :format-arguments (list name ll)))
-                  (setq state :opt))
-                 ((eq x '&rest)
-                  (unless (member state '(:req :opt))
-                    (error 'simple-program-error
-                           :format-control "DEFGENERIC ~S: misplaced &REST in ~S"
-                           :format-arguments (list name ll)))
-                  (setq state :rest))
-                 ((eq x '&key)
-                  (unless (member state '(:req :opt :after-rest))
-                    (error 'simple-program-error
-                           :format-control "DEFGENERIC ~S: misplaced &KEY in ~S"
-                           :format-arguments (list name ll)))
-                  (setq state :key))
-                 ((eq x '&allow-other-keys)
-                  (unless (eq state :key)
-                    (error 'simple-program-error
-                           :format-control "DEFGENERIC ~S: misplaced &ALLOW-OTHER-KEYS in ~S"
-                           :format-arguments (list name ll)))
-                  (setq state :aok))
-                 ((member x '(&aux &body &whole &environment))
-                  (error 'simple-program-error
-                         :format-control "DEFGENERIC ~S: ~S not allowed in generic function lambda-list"
-                         :format-arguments (list name x)))
-                 ((eq state :req)
-                  (check-var x))
-                 ((eq state :opt)
-                  (cond
-                    ((symbolp x) (check-var x))
-                    ((and (consp x) (null (cdr x))) (check-var (car x)))
-                    (t (error 'simple-program-error
-                              :format-control "DEFGENERIC ~S: default value not allowed for &OPTIONAL param ~S"
-                              :format-arguments (list name x)))))
-                 ((eq state :rest)
-                  (check-var x)
-                  (setq state :after-rest))
-                 ((eq state :after-rest)
-                  (error 'simple-program-error
-                         :format-control "DEFGENERIC ~S: extra parameter ~S after &REST"
-                         :format-arguments (list name x)))
-                 ((eq state :key)
-                  (cond
-                    ((symbolp x) (check-var x))
-                    ((and (consp x) (null (cdr x)))
-                     (let ((k (car x)))
-                       (if (consp k)
-                           (if (and (symbolp (car k)) (consp (cdr k)) (null (cddr k)))
-                               (check-var (cadr k))
-                               (error 'simple-program-error
-                                      :format-control "DEFGENERIC ~S: malformed &KEY param ~S"
-                                      :format-arguments (list name x)))
-                           (check-var k))))
-                    (t (error 'simple-program-error
-                              :format-control "DEFGENERIC ~S: default value not allowed for &KEY param ~S"
-                              :format-arguments (list name x)))))
-                 (t
-                  (error 'simple-program-error
-                         :format-control "DEFGENERIC ~S: unexpected element ~S in lambda-list"
-                         :format-arguments (list name x)))))
-             (setq cur (cdr cur))
-             (go lp)
-           dn))
-        (when (eq state :rest)
-          (error 'simple-program-error
-                 :format-control "DEFGENERIC ~S: missing parameter after &REST"
-                 :format-arguments (list name)))))))
+    (flet ((pe (fmt &rest args)
+             (error 'simple-program-error :format-control fmt :format-arguments args)))
+      (unless (listp ll) (pe "DEFGENERIC ~S: invalid lambda-list ~S" name ll))
+      (let ((state :req) (seen-vars nil))
+        (flet ((check-var (v)
+                 (unless (and (symbolp v) (not (null v)) (not (keywordp v)) (not (eq v t)))
+                   (pe "DEFGENERIC ~S: invalid parameter name ~S" name v))
+                 (when (member v seen-vars :test #'eq)
+                   (pe "DEFGENERIC ~S: duplicate parameter ~S" name v))
+                 (push v seen-vars)))
+          (do ((cur ll (cdr cur))) ((null cur))
+            (unless (consp cur) (pe "DEFGENERIC ~S: dotted lambda-list ~S" name ll))
+            (let ((x (car cur)))
+              (cond
+                ((eq x '&optional)
+                 (unless (eq state :req) (pe "DEFGENERIC ~S: misplaced &OPTIONAL in ~S" name ll))
+                 (setq state :opt))
+                ((eq x '&rest)
+                 (unless (member state '(:req :opt)) (pe "DEFGENERIC ~S: misplaced &REST in ~S" name ll))
+                 (setq state :rest))
+                ((eq x '&key)
+                 (unless (member state '(:req :opt :after-rest)) (pe "DEFGENERIC ~S: misplaced &KEY in ~S" name ll))
+                 (setq state :key))
+                ((eq x '&allow-other-keys)
+                 (unless (eq state :key) (pe "DEFGENERIC ~S: misplaced &ALLOW-OTHER-KEYS in ~S" name ll))
+                 (setq state :aok))
+                ((member x '(&aux &body &whole &environment))
+                 (pe "DEFGENERIC ~S: ~S not allowed in generic function lambda-list" name x))
+                ((eq state :req) (check-var x))
+                ((eq state :opt)
+                 (cond ((symbolp x) (check-var x))
+                       ((and (consp x) (null (cdr x))) (check-var (car x)))
+                       (t (pe "DEFGENERIC ~S: default value not allowed for &OPTIONAL param ~S" name x))))
+                ((eq state :rest) (check-var x) (setq state :after-rest))
+                ((eq state :after-rest) (pe "DEFGENERIC ~S: extra parameter ~S after &REST" name x))
+                ((eq state :key)
+                 (cond ((symbolp x) (check-var x))
+                       ((and (consp x) (null (cdr x)))
+                        (let ((k (car x)))
+                          (if (consp k)
+                              (if (and (symbolp (car k)) (consp (cdr k)) (null (cddr k)))
+                                  (check-var (cadr k))
+                                  (pe "DEFGENERIC ~S: malformed &KEY param ~S" name x))
+                              (check-var k))))
+                       (t (pe "DEFGENERIC ~S: default value not allowed for &KEY param ~S" name x))))
+                (t (pe "DEFGENERIC ~S: unexpected element ~S in lambda-list" name x)))))
+          (when (eq state :rest) (pe "DEFGENERIC ~S: missing parameter after &REST" name)))))))
 
 (defmacro defgeneric (name lambda-list &rest options)
   (%validate-gf-lambda-list name lambda-list)
-  (let ((nreq (%count-req-params lambda-list))
-        (fixed-p (%ll-fixed-arity-p lambda-list))
-        (req-names (%req-param-names lambda-list))
-        (method-forms nil)
-        (mc-spec nil)
-        (apo nil)
-        (declarations nil)
-        (method-class nil)
-        (gf-class nil)
-        (seen-opts nil))
-    (dolist (opt options)
-      (unless (consp opt)
-        (error 'simple-program-error
-               :format-control "DEFGENERIC ~S: invalid option ~S"
-               :format-arguments (list name opt)))
-      (let ((ok (car opt)))
-        (unless (member ok '(:method declare) :test #'eq)
-          (when (member ok seen-opts :test #'eq)
-            (error 'simple-program-error
-                   :format-control "DEFGENERIC ~S: duplicate option ~S"
-                   :format-arguments (list name ok)))
-          (push ok seen-opts))
-        (case ok
-          (:method (push `(defmethod ,name ,@(cdr opt)) method-forms))
-          (declare (setq declarations (append declarations (cdr opt))))
-          (:documentation
-           (unless (and (consp (cdr opt)) (null (cddr opt)) (stringp (cadr opt)))
-             (error 'simple-program-error
-                    :format-control "DEFGENERIC ~S: invalid :DOCUMENTATION option ~S"
-                    :format-arguments (list name opt))))
-          (:method-combination (setq mc-spec (cdr opt)))
-          (:generic-function-class (setq gf-class (second opt)))
-          (:method-class (setq method-class (second opt)))
-          (:argument-precedence-order
-           (let ((order (cdr opt))
-                 (seen-apo nil))
-             (unless (= (length order) (length req-names))
-               (error 'simple-program-error
-                      :format-control "DEFGENERIC ~S: :ARGUMENT-PRECEDENCE-ORDER must list every required param exactly once"
-                      :format-arguments (list name)))
-             (dolist (s order)
-               (when (or (not (member s req-names :test #'eq))
-                         (member s seen-apo :test #'eq))
-                 (error 'simple-program-error
-                        :format-control "DEFGENERIC ~S: invalid :ARGUMENT-PRECEDENCE-ORDER ~S"
-                        :format-arguments (list name order)))
-               (push s seen-apo))
-             (setq apo (mapcar (lambda (s) (position s req-names :test #'eq)) order))))
-          (otherwise
-           (error 'simple-program-error
-                  :format-control "DEFGENERIC ~S: unknown option ~S"
-                  :format-arguments (list name ok))))))
-    `(progn
-       (when *%clos-protocol-ready*
-         (let ((old (and (fboundp ',name) (fdefinition ',name))))
-           (dolist (method (gethash old *clos-inline-methods*))
-             (when (eq (%inst-ref method 6) old) (remove-method old method)))
-           (remhash old *clos-inline-methods*)))
-       (if *%clos-protocol-ready*
-           (ensure-generic-function ',name :lambda-list ',lambda-list
-             ,@(when apo `(:argument-precedence-order ',(cdr (assoc :argument-precedence-order options))))
-             ,@(when declarations `(:declarations ',declarations))
-             ,@(when (assoc :documentation options) `(:documentation ,(second (assoc :documentation options))))
-             ,@(when mc-spec `(:method-combination ',mc-spec))
-             ,@(when gf-class `(:generic-function-class ',gf-class))
-             ,@(when method-class `(:method-class ',method-class)))
-           (%ensure-generic-function ',name ,nreq ,fixed-p ',lambda-list ',mc-spec ',apo ',gf-class))
-       ,@(mapcar (lambda (form)
-                   `(push ,form (gethash (fdefinition ',name) *clos-inline-methods*)))
-                 (nreverse method-forms))
-       (fdefinition ',name))))
+  (flet ((pe (fmt &rest args)
+           (error 'simple-program-error :format-control fmt :format-arguments args)))
+    (let ((nreq (%count-req-params lambda-list))
+          (fixed-p (%ll-fixed-arity-p lambda-list))
+          (req-names (%req-param-names lambda-list))
+          (method-forms nil) (mc-spec nil) (apo nil)
+          (declarations nil) (method-class nil) (gf-class nil) (seen-opts nil))
+      (dolist (opt options)
+        (unless (consp opt) (pe "DEFGENERIC ~S: invalid option ~S" name opt))
+        (let ((ok (car opt)))
+          (unless (member ok '(:method declare) :test #'eq)
+            (when (member ok seen-opts :test #'eq) (pe "DEFGENERIC ~S: duplicate option ~S" name ok))
+            (push ok seen-opts))
+          (case ok
+            (:method (push `(defmethod ,name ,@(cdr opt)) method-forms))
+            (declare (setq declarations (append declarations (cdr opt))))
+            (:documentation
+             (unless (and (consp (cdr opt)) (null (cddr opt)) (stringp (cadr opt)))
+               (pe "DEFGENERIC ~S: invalid :DOCUMENTATION option ~S" name opt)))
+            (:method-combination (setq mc-spec (cdr opt)))
+            (:generic-function-class (setq gf-class (second opt)))
+            (:method-class (setq method-class (second opt)))
+            (:argument-precedence-order
+             (let ((order (cdr opt)) (seen-apo nil))
+               (unless (= (length order) (length req-names))
+                 (pe "DEFGENERIC ~S: :ARGUMENT-PRECEDENCE-ORDER must list every required param exactly once" name))
+               (dolist (s order)
+                 (when (or (not (member s req-names :test #'eq)) (member s seen-apo :test #'eq))
+                   (pe "DEFGENERIC ~S: invalid :ARGUMENT-PRECEDENCE-ORDER ~S" name order))
+                 (push s seen-apo))
+               (setq apo (mapcar (lambda (s) (position s req-names :test #'eq)) order))))
+            (otherwise (pe "DEFGENERIC ~S: unknown option ~S" name ok)))))
+      `(progn
+         (when *%clos-protocol-ready*
+           (let ((old (and (fboundp ',name) (fdefinition ',name))))
+             (dolist (method (gethash old *clos-inline-methods*))
+               (when (eq (%inst-ref method 6) old) (remove-method old method)))
+             (remhash old *clos-inline-methods*)))
+         (if *%clos-protocol-ready*
+             (ensure-generic-function ',name :lambda-list ',lambda-list
+               ,@(when apo `(:argument-precedence-order ',(cdr (assoc :argument-precedence-order options))))
+               ,@(when declarations `(:declarations ',declarations))
+               ,@(when (assoc :documentation options) `(:documentation ,(second (assoc :documentation options))))
+               ,@(when mc-spec `(:method-combination ',mc-spec))
+               ,@(when gf-class `(:generic-function-class ',gf-class))
+               ,@(when method-class `(:method-class ',method-class)))
+             (%ensure-generic-function ',name ,nreq ,fixed-p ',lambda-list ',mc-spec ',apo ',gf-class))
+         ,@(mapcar (lambda (form)
+                     `(push ,form (gethash (fdefinition ',name) *clos-inline-methods*)))
+                   (nreverse method-forms))
+         (fdefinition ',name)))))
 
 (defmacro %define-method-function (name qualifiers specs raw-lambda fixed-p sll doc
                                   &optional entry entry-form constant direct-slot keyword-entry &environment env)
@@ -4699,14 +4290,7 @@
               (same-class-checks
                 (loop for old in args for new in nvars for i from 0 collect
                       (%cnm-arg-compatible-form old new i eql-mask spec-mask am-cell)))
-              (reconstruct-more
-                `(cond
-                   ((not ,(first pvars)) nil)
-                   (,(car (last pvars)) (list* ,@nvars ,extra))
-                   (t (let ((acc nil))
-                        ,@(loop for nv in (reverse nvars) for pv in (reverse pvars)
-                                collect `(when ,pv (push ,nv acc)))
-                        acc))))
+              (reconstruct-more (%reconstruct-optional-rest nvars pvars extra))
               (entry
                 `(lambda ,args
                    (let ,(mapcar #'list vars args)
@@ -4866,109 +4450,89 @@
                 (cnm-args (gensym "CNM-ARGS-"))
                 (cnm-method (gensym))
                 (cnm-gf (gensym "CNM-GF-")))
-            (if has-init-ll
-                (let* ((meth-args (gensym "METH-ARGS-"))
-                       (method (gensym)) (next (gensym))
-                       (params (subseq rev-ll 0 (%count-req-params rev-ll)))
-                       (suffix (nthcdr (length params) rev-ll))
-                       (optional (eq (first suffix) '&optional))
-                       (rest-key-p (and (eq (first suffix) '&rest)
-                                        (symbolp (second suffix))
-                                        (eq (third suffix) '&key)))
-                       (rest-var (when rest-key-p (second suffix)))
-                       (key-tail (cond (rest-key-p (cdddr suffix))
-                                       ((eq (first suffix) '&key) (cdr suffix))
-                                       (optional (cdr suffix))))
-                       (factory (and (or optional (eq (car suffix) '&key) rest-key-p)
-                                     (every (lambda (p)
-                                              (or (and (not optional) (eq p '&allow-other-keys))
-                                                  (and (symbolp p) (not (member p lambda-list-keywords)))
-                                                  (and (consp p) (%literal-dispatch-argument-p (second p)))))
-                                            key-tail)
-                                     (gensym))))
-                  `(%define-method-function ',name ',qualifiers (list ,@(nreverse spec-exprs))
-                                (lambda (&rest ,meth-args)
-                                  (let ((,cnm-next *%clos-next-methods*)
-                                        (,cnm-args *%clos-current-args*)
-                                        (,cnm-method *%clos-current-method*)
-                                        (,cnm-gf *%clos-current-gf*))
-                                    (setq *%clos-next-methods* nil)
-                                    (flet ((next-method-p ()
-                                             (not (null ,cnm-next)))
-                                           (call-next-method (&rest %cnm-new-args)
-                                             (%invoke-next-method ,cnm-next ,cnm-args ,cnm-gf %cnm-new-args ,cnm-method)))
-                                      (apply (lambda ,method-ll
-                                               ,@decls
-                                               (block ,bname ,@forms))
-                                             ,meth-args))))
-                                ,fixed-p ',sll ,doc
-                                ,factory
-                                ,(when factory
-                                   `(%variable-method-entry ,method ,next ,params ,suffix
-                                      ,(nthcdr (length params) method-ll) ,decls (block ,bname ,@forms)))
-                                nil nil
-                                ,(when (and factory (not optional)
-                                            (or (null rest-var) (not (%symbol-referenced-p rest-var forms))))
-                                   `(%positional-keyword-entry ,params ,key-tail ,decls (block ,bname ,@forms) ,rest-var))))
-                (if fixed-p
-                    (let ((entry (gensym "METHOD-ENTRY")) (method (gensym "METHOD"))
-                          (args (mapcar (lambda (v) (declare (ignore v)) (gensym "ARG")) rev-ll)))
-                      `(%define-method-function ',name ',qualifiers (list ,@(nreverse spec-exprs))
-                         (lambda ,rev-ll
-                           (funcall (funcall ,entry *%clos-current-method* *%clos-next-methods*) ,@rev-ll))
-                         t ',sll ,doc ,entry
-                         (%fixed-method-entry ,method ,cnm-next ,rev-ll ,args ,decls
-                           (block ,bname ,@forms))
-                         ,(when (and (or (null qualifiers) (and (null decls) (member qualifiers '((:before) (:after)) :test #'equal)))
-                                     (null (cdr forms))
-                                     (%literal-dispatch-argument-p (car forms)))
-                            `(list ,(car forms)))
-                         ,(when (and (null decls) (null qualifiers) (null (cdr forms)))
-                            `',(%method-slot-access rev-ll (car forms)))))
-                    `(%define-method-function ',name ',qualifiers (list ,@(nreverse spec-exprs))
-                              (lambda ,rev-ll
-                                ,@decls
-                                (let ((,cnm-next *%clos-next-methods*)
-                                      (,cnm-args *%clos-current-args*)
-                                      (,cnm-method *%clos-current-method*)
-                                      (,cnm-gf *%clos-current-gf*))
-                                  (setq *%clos-next-methods* nil)
-                                  (flet ((next-method-p () (not (null ,cnm-next)))
-                                         (call-next-method (&rest %cnm-new-args)
-                                           (%invoke-next-method ,cnm-next ,cnm-args ,cnm-gf %cnm-new-args ,cnm-method)))
-                                    (block ,bname ,@forms))))
-                              ,fixed-p ',sll ,doc
-                              ,@(when (and (equal qualifiers '(:around)) (eq (second rev-ll) '&rest) (= (length rev-ll) 3))
-                                  `(,(gensym "METHOD-ENTRY")
-                                    (%rest-around-entry ,rev-ll ,decls (block ,bname ,@forms)))))))))))))
+            (flet ((wrap-cnm (inner)
+                     `(let ((,cnm-next *%clos-next-methods*)
+                            (,cnm-args *%clos-current-args*)
+                            (,cnm-method *%clos-current-method*)
+                            (,cnm-gf *%clos-current-gf*))
+                        (setq *%clos-next-methods* nil)
+                        (flet ((next-method-p () (not (null ,cnm-next)))
+                               (call-next-method (&rest %cnm-new-args)
+                                 (%invoke-next-method ,cnm-next ,cnm-args ,cnm-gf %cnm-new-args ,cnm-method)))
+                          ,inner))))
+              (cond
+                (has-init-ll
+                 (let* ((meth-args (gensym "METH-ARGS-"))
+                        (method (gensym)) (next (gensym))
+                        (params (subseq rev-ll 0 (%count-req-params rev-ll)))
+                        (suffix (nthcdr (length params) rev-ll))
+                        (optional (eq (first suffix) '&optional))
+                        (rest-key-p (and (eq (first suffix) '&rest) (symbolp (second suffix))
+                                         (eq (third suffix) '&key)))
+                        (rest-var (when rest-key-p (second suffix)))
+                        (key-tail (cond (rest-key-p (cdddr suffix))
+                                        ((eq (first suffix) '&key) (cdr suffix))
+                                        (optional (cdr suffix))))
+                        (factory (and (or optional (eq (car suffix) '&key) rest-key-p)
+                                      (every (lambda (p)
+                                               (or (and (not optional) (eq p '&allow-other-keys))
+                                                   (and (symbolp p) (not (member p lambda-list-keywords)))
+                                                   (and (consp p) (%literal-dispatch-argument-p (second p)))))
+                                             key-tail)
+                                      (gensym))))
+                   `(%define-method-function ',name ',qualifiers (list ,@(nreverse spec-exprs))
+                      (lambda (&rest ,meth-args)
+                        ,(wrap-cnm `(apply (lambda ,method-ll ,@decls (block ,bname ,@forms)) ,meth-args)))
+                      ,fixed-p ',sll ,doc ,factory
+                      ,(when factory
+                         `(%variable-method-entry ,method ,next ,params ,suffix
+                            ,(nthcdr (length params) method-ll) ,decls (block ,bname ,@forms)))
+                      nil nil
+                      ,(when (and factory (not optional)
+                                  (or (null rest-var) (not (%symbol-referenced-p rest-var forms))))
+                         `(%positional-keyword-entry ,params ,key-tail ,decls (block ,bname ,@forms) ,rest-var)))))
+                (fixed-p
+                 (let ((entry (gensym "METHOD-ENTRY")) (method (gensym "METHOD"))
+                       (args (mapcar (lambda (v) (declare (ignore v)) (gensym "ARG")) rev-ll)))
+                   `(%define-method-function ',name ',qualifiers (list ,@(nreverse spec-exprs))
+                      (lambda ,rev-ll
+                        (funcall (funcall ,entry *%clos-current-method* *%clos-next-methods*) ,@rev-ll))
+                      t ',sll ,doc ,entry
+                      (%fixed-method-entry ,method ,cnm-next ,rev-ll ,args ,decls (block ,bname ,@forms))
+                      ,(when (and (or (null qualifiers) (and (null decls) (member qualifiers '((:before) (:after)) :test #'equal)))
+                                  (null (cdr forms)) (%literal-dispatch-argument-p (car forms)))
+                         `(list ,(car forms)))
+                      ,(when (and (null decls) (null qualifiers) (null (cdr forms)))
+                         `',(%method-slot-access rev-ll (car forms))))))
+                (t
+                 `(%define-method-function ',name ',qualifiers (list ,@(nreverse spec-exprs))
+                    (lambda ,rev-ll ,@decls ,(wrap-cnm `(block ,bname ,@forms)))
+                    ,fixed-p ',sll ,doc
+                    ,@(when (and (equal qualifiers '(:around)) (eq (second rev-ll) '&rest) (= (length rev-ll) 3))
+                        `(,(gensym "METHOD-ENTRY")
+                          (%rest-around-entry ,rev-ll ,decls (block ,bname ,@forms))))))))))))))
 
 ;;; ============================================================================
 ;;; Standard CLOS Generic Functions
 ;;; ============================================================================
 
-(defgeneric method-qualifiers (method))
-(defgeneric function-keywords (method))
-(defmethod function-keywords ((method standard-method)) (%method-keywords method))
+(defmacro %define-1arg-gfs (&rest specs)
+  `(progn
+     ,@(mapcan (lambda (s)
+                 (destructuring-bind (name param cls body) s
+                   `((defgeneric ,name (,param))
+                     (defmethod ,name ((,param ,cls)) ,body))))
+               specs)))
 
-(defmethod method-qualifiers ((method standard-method)) (%inst-ref method 2))
-
-(defgeneric col-mop::method-specializers (method))
-(defmethod col-mop::method-specializers ((method standard-method)) (%inst-ref method 3))
-
-(defgeneric col-mop::method-function (method))
-(defmethod col-mop::method-function ((method standard-method)) (%inst-ref method 8))
-
-(defgeneric col-mop::method-lambda-list (method))
-(defmethod col-mop::method-lambda-list ((method standard-method)) (%inst-ref method 5))
-
-(defgeneric col-mop::method-generic-function (method))
-(defmethod col-mop::method-generic-function ((method standard-method)) (%inst-ref method 6))
-
-(defgeneric col-mop::accessor-method-slot-definition (method))
-(defmethod col-mop::accessor-method-slot-definition ((method col-mop::standard-accessor-method)) (%inst-ref method 7))
-
-(defgeneric class-name (class))
-(defmethod class-name ((class class)) (%cls-name class))
+(%define-1arg-gfs
+  (method-qualifiers method standard-method (%inst-ref method 2))
+  (function-keywords method standard-method (%method-keywords method))
+  (col-mop::method-specializers method standard-method (%inst-ref method 3))
+  (col-mop::method-function method standard-method (%inst-ref method 8))
+  (col-mop::method-lambda-list method standard-method (%inst-ref method 5))
+  (col-mop::method-generic-function method standard-method (%inst-ref method 6))
+  (col-mop::accessor-method-slot-definition method col-mop::standard-accessor-method (%inst-ref method 7))
+  (class-name class class (%cls-name class)))
 (defgeneric (setf class-name) (new-name class))
 (defmethod (setf class-name) (new-name (class class))
   (reinitialize-instance class :name new-name)
@@ -5483,21 +5047,17 @@
 (defmethod col-mop::compute-slots ((class class))
   (%default-compute-slots class))
 
-(defmethod make-instance ((class (eql *class-standard-effective-slot-definition*))
-                          &key name initargs initform initfunction
-                               (allocation :instance) (type t)
-                               readers writers location documentation
-                          &allow-other-keys)
-  (%make-slot-def :effective name initargs initform initfunction
-                  allocation type readers writers location documentation))
+(defmacro %define-slot-def-make-instance (class-var kind)
+  `(defmethod make-instance ((class (eql ,class-var))
+                             &key name initargs initform initfunction
+                                  (allocation :instance) (type t)
+                                  readers writers location documentation
+                             &allow-other-keys)
+     (%make-slot-def ,kind name initargs initform initfunction
+                     allocation type readers writers location documentation)))
 
-(defmethod make-instance ((class (eql *class-standard-direct-slot-definition*))
-                          &key name initargs initform initfunction
-                               (allocation :instance) (type t)
-                               readers writers location documentation
-                          &allow-other-keys)
-  (%make-slot-def :direct name initargs initform initfunction
-                  allocation type readers writers location documentation))
+(%define-slot-def-make-instance *class-standard-effective-slot-definition* :effective)
+(%define-slot-def-make-instance *class-standard-direct-slot-definition* :direct)
 
 (defgeneric col-mop::compute-effective-slot-definition (class name direct-slot-definitions))
 (defmethod col-mop::compute-effective-slot-definition ((class class) name direct-slot-definitions)
@@ -5542,49 +5102,35 @@
 (defmethod col-mop::compute-default-initargs ((class class))
   (%default-class-initargs class))
 
-(defgeneric col-mop::direct-slot-definition-class (class &rest initargs))
-(defmethod col-mop::direct-slot-definition-class ((class class) &rest initargs)
-  (declare (ignore class initargs))
-  *class-standard-direct-slot-definition*)
+(defmacro %define-mop-const-class-gf (name ll result)
+  `(progn
+     (defgeneric ,name ,(mapcar (lambda (x) (if (consp x) (car x) x)) ll))
+     (defmethod ,name ,ll
+       (declare (ignore ,@(remove '&rest (mapcar (lambda (x) (if (consp x) (car x) x)) ll))))
+       ,result)))
 
-(defgeneric col-mop::effective-slot-definition-class (class &rest initargs))
-(defmethod col-mop::effective-slot-definition-class ((class class) &rest initargs)
-  (declare (ignore class initargs))
-  *class-standard-effective-slot-definition*)
+(%define-mop-const-class-gf col-mop::direct-slot-definition-class ((class class) &rest initargs) *class-standard-direct-slot-definition*)
+(%define-mop-const-class-gf col-mop::effective-slot-definition-class ((class class) &rest initargs) *class-standard-effective-slot-definition*)
+(%define-mop-const-class-gf col-mop::reader-method-class ((class class) direct-slot &rest initargs) *class-standard-reader-method*)
+(%define-mop-const-class-gf col-mop::writer-method-class ((class class) direct-slot &rest initargs) *class-standard-writer-method*)
 
-(defgeneric col-mop::reader-method-class (class direct-slot &rest initargs))
-(defmethod col-mop::reader-method-class ((class class) direct-slot &rest initargs)
-  (declare (ignore class direct-slot initargs))
-  *class-standard-reader-method*)
+(defmacro %define-svuc-gf (name raw-fn &optional setf-p)
+  (let ((ll (if setf-p '(new-value class object slotd) '(class object slotd)))
+        (call (if setf-p `(,raw-fn new-value object (col-mop::slot-definition-name slotd))
+                  `(,raw-fn object (col-mop::slot-definition-name slotd)))))
+    `(progn
+       (defgeneric ,name ,ll)
+       (defmethod ,name ,(if setf-p
+                             '(new-value (class standard-class) object (slotd col-mop::standard-effective-slot-definition))
+                             '((class standard-class) object (slotd col-mop::standard-effective-slot-definition)))
+         ,call)
+       (defmethod ,name ,(if setf-p '(new-value (class class) object slotd) '((class class) object slotd))
+         ,call))))
 
-(defgeneric col-mop::writer-method-class (class direct-slot &rest initargs))
-(defmethod col-mop::writer-method-class ((class class) direct-slot &rest initargs)
-  (declare (ignore class direct-slot initargs))
-  *class-standard-writer-method*)
-
-(defgeneric col-mop::slot-value-using-class (class object slotd))
-(defmethod col-mop::slot-value-using-class ((class standard-class) object (slotd col-mop::standard-effective-slot-definition))
-  (%raw-slot-value object (col-mop::slot-definition-name slotd)))
-(defmethod col-mop::slot-value-using-class ((class class) object slotd)
-  (%raw-slot-value object (col-mop::slot-definition-name slotd)))
-
-(defgeneric (setf col-mop::slot-value-using-class) (new-value class object slotd))
-(defmethod (setf col-mop::slot-value-using-class) (new-value (class standard-class) object (slotd col-mop::standard-effective-slot-definition))
-  (%raw-set-slot-value new-value object (col-mop::slot-definition-name slotd)))
-(defmethod (setf col-mop::slot-value-using-class) (new-value (class class) object slotd)
-  (%raw-set-slot-value new-value object (col-mop::slot-definition-name slotd)))
-
-(defgeneric col-mop::slot-boundp-using-class (class object slotd))
-(defmethod col-mop::slot-boundp-using-class ((class standard-class) object (slotd col-mop::standard-effective-slot-definition))
-  (%raw-slot-boundp object (col-mop::slot-definition-name slotd)))
-(defmethod col-mop::slot-boundp-using-class ((class class) object slotd)
-  (%raw-slot-boundp object (col-mop::slot-definition-name slotd)))
-
-(defgeneric col-mop::slot-makunbound-using-class (class object slotd))
-(defmethod col-mop::slot-makunbound-using-class ((class standard-class) object (slotd col-mop::standard-effective-slot-definition))
-  (%raw-slot-makunbound object (col-mop::slot-definition-name slotd)))
-(defmethod col-mop::slot-makunbound-using-class ((class class) object slotd)
-  (%raw-slot-makunbound object (col-mop::slot-definition-name slotd)))
+(%define-svuc-gf col-mop::slot-value-using-class %raw-slot-value)
+(%define-svuc-gf (setf col-mop::slot-value-using-class) %raw-set-slot-value t)
+(%define-svuc-gf col-mop::slot-boundp-using-class %raw-slot-boundp)
+(%define-svuc-gf col-mop::slot-makunbound-using-class %raw-slot-makunbound)
 
 ;; Reset custom-svuc flag after installing the standard built-in methods above!
 (setq *%clos-custom-svuc-p* nil)
@@ -5879,86 +5425,63 @@
               (si-d (%gf-desc-of #'shared-initialize))
               (ri-std (cdr *standard-reinitializer*))
               (si-std (cdr (third *clos-standard-init-methods*))))
-          (unless (and ri-d si-d
-                       (not (%svref ri-d 7)) (%standard-discriminator-p ri-d)
-                       (null (%svref ri-d 6)) (equal (%svref ri-d 13) '(standard))
-                       (not (%svref si-d 7)) (%standard-discriminator-p si-d)
-                       (null (%svref si-d 6)) (equal (%svref si-d 13) '(standard)))
+          (unless (and ri-d si-d (%gf-standard-p ri-d t) (%gf-standard-p si-d t))
             (return-from %reinitialize-slot-plan (neg)))
-          (let ((ri-methods (%compute-applicable-methods-internal ri-d (list obj) (list cls)))
-                (si-methods (%compute-applicable-methods-internal si-d (list obj nil) (list cls (class-of nil))))
-                (ri-prim nil) (ri-afters nil)
-                (si-prim nil) (si-afters nil)
-                (allowed-keys nil) (aok-p nil))
-            (dolist (m ri-methods)
-              (let ((q (%inst-ref m 2)))
-                (cond ((and (null q) (member m ri-std :test #'eq)) (setq ri-prim t))
-                      ((equal q '(:after)) (push m ri-afters))
-                      (t (return-from %reinitialize-slot-plan (neg)))))
-              (multiple-value-bind (ks aok) (%method-keywords m)
-                (setq allowed-keys (union ks allowed-keys) aok-p (or aok-p aok))))
-            (dolist (m si-methods)
-              (let ((q (%inst-ref m 2)))
-                (cond ((and (null q) (member m si-std :test #'eq)) (setq si-prim t))
-                      ((equal q '(:after)) (push m si-afters))
-                      (t (return-from %reinitialize-slot-plan (neg)))))
-              (multiple-value-bind (ks aok) (%method-keywords m)
-                (setq allowed-keys (union ks allowed-keys) aok-p (or aok-p aok))))
-            (unless (and ri-prim si-prim)
-              (return-from %reinitialize-slot-plan (neg)))
-            (let ((layout (%cls-eslots cls))
-                  (writes nil)
-                  (seen-slots nil)
-                  (simple-p (and (null ri-afters) (null si-afters)))
-                  (pos 0))
-              (dolist (key keys)
-                (let ((matches (remove-if-not (lambda (p) (eq key (car p))) (%cls-initargs cls))))
-                  (unless (or matches aok-p (member key allowed-keys :test #'eq))
-                    (return-from %reinitialize-slot-plan (neg)))
-                  (unless (and matches (null (cdr matches)))
-                    (setq simple-p nil))
-                  (dolist (match matches)
-                    (let ((idx (gethash (cdr match) (%cls-slot-map cls))))
-                      (unless idx (return-from %reinitialize-slot-plan (neg)))
-                      (if (member idx seen-slots)
-                          (setq simple-p nil)
-                          (progn
-                            (push idx seen-slots)
-                            (push (cons pos idx) writes))))))
-                (incf pos))
-              (when simple-p
-                (return-from %reinitialize-slot-plan
-                  (when (eq generation *clos-dispatch-generation*)
-                    (vector generation cls layout
-                            (coerce (mapcar #'cdr (nreverse writes)) 'simple-vector)))))
-              (let* ((instance (gensym "OBJ"))
-                     (slots (gensym "SLOTS"))
-                     (arg-vars (loop for k in keys collect (gensym "V")))
-                     (plist-forms (loop for k in keys for v in arg-vars append (list k v)))
-                     (slot-writes (loop for (p . sidx) in (nreverse writes)
-                                        collect `(%svset ,slots ,sidx ,(nth p arg-vars))))
-                     (si-calls (loop for m in si-afters
-                                     collect
-                                     (if (functionp (%inst-ref m 11))
-                                         `(funcall ',(%inst-ref m 11) #'%no-next-init-method nil
-                                                   ,instance nil ,@(%emit-positional-key-bindings m keys arg-vars))
-                                         `(funcall ',(%inst-ref m 8) (list ,instance nil ,@plist-forms) nil))))
-                     (ri-calls (loop for m in ri-afters
-                                     collect
-                                     (if (functionp (%inst-ref m 11))
-                                         `(funcall ',(%inst-ref m 11) #'%no-next-init-method nil
-                                                   ,instance ,@(%emit-positional-key-bindings m keys arg-vars))
-                                         `(funcall ',(%inst-ref m 8) (list ,instance ,@plist-forms) nil))))
-                     (fn (eval `(lambda (,instance ,@arg-vars)
-                                  (declare (ignorable ,@arg-vars))
-                                  ,@(when slot-writes
-                                      `((let ((,slots (%inst-ref ,instance 0)))
-                                          ,@slot-writes)))
-                                  ,@si-calls
-                                  ,@ri-calls
-                                  ,instance))))
-                (when (eq generation *clos-dispatch-generation*)
-                  (vector generation cls layout fn))))))))))
+          (let ((allowed-keys nil) (aok-p nil))
+            (flet ((scan (methods std)
+                     (let ((prim nil) (afters nil))
+                       (dolist (m methods)
+                         (let ((q (%inst-ref m 2)))
+                           (cond ((and (null q) (member m std :test #'eq)) (setq prim t))
+                                 ((equal q '(:after)) (push m afters))
+                                 (t (return-from %reinitialize-slot-plan (neg)))))
+                         (multiple-value-bind (ks aok) (%method-keywords m)
+                           (setq allowed-keys (union ks allowed-keys) aok-p (or aok-p aok))))
+                       (unless prim (return-from %reinitialize-slot-plan (neg)))
+                       afters)))
+              (let* ((ri-afters (scan (%compute-applicable-methods-internal ri-d (list obj) (list cls)) ri-std))
+                     (si-afters (scan (%compute-applicable-methods-internal si-d (list obj nil) (list cls (class-of nil))) si-std))
+                     (layout (%cls-eslots cls))
+                     (writes nil) (seen-slots nil)
+                     (simple-p (and (null ri-afters) (null si-afters)))
+                     (pos 0))
+                (dolist (key keys)
+                  (let ((matches (remove-if-not (lambda (p) (eq key (car p))) (%cls-initargs cls))))
+                    (unless (or matches aok-p (member key allowed-keys :test #'eq))
+                      (return-from %reinitialize-slot-plan (neg)))
+                    (unless (and matches (null (cdr matches))) (setq simple-p nil))
+                    (dolist (match matches)
+                      (let ((idx (gethash (cdr match) (%cls-slot-map cls))))
+                        (unless idx (return-from %reinitialize-slot-plan (neg)))
+                        (if (member idx seen-slots)
+                            (setq simple-p nil)
+                            (progn (push idx seen-slots) (push (cons pos idx) writes))))))
+                  (incf pos))
+                (when simple-p
+                  (return-from %reinitialize-slot-plan
+                    (when (eq generation *clos-dispatch-generation*)
+                      (vector generation cls layout
+                              (coerce (mapcar #'cdr (nreverse writes)) 'simple-vector)))))
+                (let* ((instance (gensym "OBJ")) (slots (gensym "SLOTS"))
+                       (arg-vars (loop for k in keys collect (gensym "V")))
+                       (plist-forms (loop for k in keys for v in arg-vars append (list k v)))
+                       (slot-writes (loop for (p . sidx) in (nreverse writes)
+                                          collect `(%svset ,slots ,sidx ,(nth p arg-vars)))))
+                  (flet ((emit-afters (ms extra)
+                           (loop for m in ms collect
+                                 (if (functionp (%inst-ref m 11))
+                                     `(funcall ',(%inst-ref m 11) #'%no-next-init-method nil
+                                               ,instance ,@extra ,@(%emit-positional-key-bindings m keys arg-vars))
+                                     `(funcall ',(%inst-ref m 8) (list ,instance ,@extra ,@plist-forms) nil)))))
+                    (let ((fn (eval `(lambda (,instance ,@arg-vars)
+                                       (declare (ignorable ,@arg-vars))
+                                       ,@(when slot-writes
+                                           `((let ((,slots (%inst-ref ,instance 0))) ,@slot-writes)))
+                                       ,@(emit-afters si-afters '(nil))
+                                       ,@(emit-afters ri-afters nil)
+                                       ,instance))))
+                      (when (eq generation *clos-dispatch-generation*)
+                        (vector generation cls layout fn)))))))))))))
 
 (setf (compiler-macro-function 'reinitialize-instance)
       (lambda (form env)
