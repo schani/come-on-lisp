@@ -107,8 +107,10 @@
      (case (car typespec)
        (unsigned-byte
         (let ((bits (cadr typespec)))
-          (cond ((not (integerp bits)) 't)
-                ((<= bits 1) 'bit)
+          (cond ((or (null (cdr typespec)) (eq bits '*)) 't)
+                ((not (and (integerp bits) (> bits 0)))
+                 (error "Invalid UNSIGNED-BYTE size: ~S" bits))
+                ((= bits 1) 'bit)
                 (t (dolist (p '((2 unsigned-byte 2) (7 unsigned-byte 7) (8 unsigned-byte 8)
                                 (15 unsigned-byte 15) (16 unsigned-byte 16) (31 unsigned-byte 31)
                                 (32 unsigned-byte 32) (63 unsigned-byte 63) (64 unsigned-byte 64))
@@ -116,9 +118,11 @@
                      (when (<= bits (car p)) (return (cdr p))))))))
        (signed-byte
         (let ((bits (cadr typespec)))
-          (if (not (integerp bits)) 't
-              (dolist (p '((8 signed-byte 8) (16 signed-byte 16) (32 signed-byte 32) (64 signed-byte 64)) 't)
-                (when (<= bits (car p)) (return (cdr p)))))))
+          (cond ((or (null (cdr typespec)) (eq bits '*)) 't)
+                ((not (and (integerp bits) (> bits 0)))
+                 (error "Invalid SIGNED-BYTE size: ~S" bits))
+                (t (dolist (p '((8 signed-byte 8) (16 signed-byte 16) (32 signed-byte 32) (64 signed-byte 64)) 't)
+                     (when (<= bits (car p)) (return (cdr p))))))))
        (mod
         (let ((n (cadr typespec)))
           (cond ((and (integerp n) (> n 0)) (%upgrade-integer-range 0 (- n 1)))
@@ -1502,7 +1506,8 @@
   (unless (arrayp target) (%type-error target 'array))
   (unless (and (integerp offset) (>= offset 0)) (%type-error offset 'unsigned-byte))
   (let ((tet (array-element-type target)))
-    (unless (or (equal tet uet) (and (eq tet 'base-char) (eq uet 'character)))
+    (unless (or (equal tet uet)
+                (and (eq uet 'character) (eq tet 'base-char)))
       (error "Cannot displace an array of element type ~S to ~S of element type ~S."
              uet target tet)))
   (when (> (+ offset total) (array-total-size target))
@@ -1538,7 +1543,7 @@
        (declare (optimize (speed 3) (safety 0)) (fixnum flags wt))
        (when (and ,@(mapcar (lambda (d) `(%valid-dim-p ,d)) dims)
                   (%fixnump offset) (<= 0 (the fixnum offset))
-                  (or (%otherp-wt target wt) (and (eq wt 10) (%otherp-wt target 9))))
+                  (%otherp-wt target wt))
          (let* ,total-bind
            (declare (type fixnum ,@(mapcar #'car total-bind)))
            (when (and (< total array-total-size-limit)
@@ -1564,8 +1569,7 @@
                      (eq (%fixnum-ash (%obj-ref target 4) -3) (%fixnum-ash flags -3))
                      (or (>= flags 8) (%otherp-wt (%obj-ref target 0) wt))
                      (%obj-ref target 5))
-                (and (< flags 8) (or (%otherp-wt target wt)
-                                      (and (eq wt 10) (%otherp-wt target 9)))
+                (and (< flags 8) (%otherp-wt target wt)
                      (%hdr-data target))))))
     (unless (and capacity (%fixnump offset) (<= 0 (the fixnum offset))
                  (<= (the fixnum offset) (- (the fixnum capacity) total)))

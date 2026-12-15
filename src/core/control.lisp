@@ -950,18 +950,33 @@
 
 (defmacro ccase (keyplace &rest clauses &environment env)
   (let ((lp (gensym "CCLP-"))
-        (blk (gensym "CCBLK-"))
-        (nv (gensym "CNV-")))
-    `(block ,blk
-       (tagbody
-        ,lp
-          (return-from ,blk
-            ,(%expand-case keyplace clauses t
-                           (lambda (kv exp-type)
-                             `(let ((,nv (%ccase-type-error ,kv ',exp-type)))
-                                (setf ,keyplace ,nv)
-                                (go ,lp)))
-                           env))))))
+        (blk (gensym "CCBLK-")))
+    (if (and (consp keyplace) (not (eq (car keyplace) 'quote)))
+        (multiple-value-bind (vars vals store-vars writer reader)
+            (%col-get-setf-expansion keyplace env)
+          `(let* ,(mapcar #'list vars vals)
+             (block ,blk
+               (tagbody
+                ,lp
+                  (return-from ,blk
+                    ,(%expand-case reader clauses t
+                                   (lambda (kv exp-type)
+                                     `(let ((,(car store-vars) (%ccase-type-error ,kv ',exp-type))
+                                            ,@(mapcar (lambda (s) (list s nil)) (cdr store-vars)))
+                                        ,writer
+                                        (go ,lp)))
+                                   env))))))
+        (let ((nv (gensym "CNV-")))
+          `(block ,blk
+             (tagbody
+              ,lp
+                (return-from ,blk
+                  ,(%expand-case keyplace clauses t
+                                 (lambda (kv exp-type)
+                                   `(let ((,nv (%ccase-type-error ,kv ',exp-type)))
+                                      ,(if (symbolp keyplace) `(setq ,keyplace ,nv) `(error 'type-error :datum ,kv :expected-type ',exp-type))
+                                      (go ,lp)))
+                                 env))))))))
 
 (defun %typecase-merge-bucket (bkey pred buckets)
   (let ((cell (assoc bkey buckets :test #'equal)))
@@ -1536,34 +1551,42 @@
   (%expand-typecase keyform clauses t env))
 
 (defmacro ctypecase (keyplace &rest clauses &environment env)
-  (let* ((lp (gensym "CTLP-"))
-         (blk (gensym "CTBLK-"))
-         (nv (gensym "CTNV-"))
-         (fast (and (fboundp '%expand-typecase-fast)
-                    (%expand-typecase-fast
-                     keyplace clauses t env
-                     (lambda (kv exp-type)
-                       `(let ((,nv (%ccase-type-error ,kv ',exp-type)))
-                          (setf ,keyplace ,nv)
-                          (go ,lp)))
-                     lp))))
-    (or fast
-        (let ((kv (gensym "CTKEY-"))
-              (types (mapcar #'car clauses)))
-          `(block ,blk
-             (tagbody
-              ,lp
-                (let ((,kv ,keyplace))
-                  (cond
-                    ,@(mapcar
-                       (lambda (clause)
-                         (let ((tp (car clause))
-                               (body (or (cdr clause) '(nil))))
-                           `((typep ,kv ',tp) (return-from ,blk (progn ,@body)))))
-                       clauses)
-                    (t (let ((,nv (%ccase-type-error ,kv '(or ,@types))))
-                         (setf ,keyplace ,nv)))))
-                (go ,lp)))))))
+  (let ((lp (gensym "CTLP-"))
+        (blk (gensym "CTBLK-")))
+    (flet ((build (vars vals reader err-fn)
+             (let ((fast (and (fboundp '%expand-typecase-fast)
+                              (%expand-typecase-fast reader clauses t env err-fn lp))))
+               `(let* ,(mapcar #'list vars vals)
+                  ,(or fast
+                       (let ((kv (gensym "CTKEY-"))
+                             (types (mapcar #'car clauses)))
+                         `(block ,blk
+                            (tagbody
+                             ,lp
+                               (let ((,kv ,reader))
+                                 (cond
+                                   ,@(mapcar
+                                      (lambda (clause)
+                                        (let ((tp (car clause))
+                                              (body (or (cdr clause) '(nil))))
+                                          `((typep ,kv ',tp) (return-from ,blk (progn ,@body)))))
+                                      clauses)
+                                   (t ,(funcall err-fn kv `(or ,@types)))))))))))))
+      (if (and (consp keyplace) (not (eq (car keyplace) 'quote)))
+          (multiple-value-bind (vars vals store-vars writer reader)
+              (%col-get-setf-expansion keyplace env)
+            (build vars vals reader
+                   (lambda (kv exp-type)
+                     `(let ((,(car store-vars) (%ccase-type-error ,kv ',exp-type))
+                            ,@(mapcar (lambda (s) (list s nil)) (cdr store-vars)))
+                        ,writer
+                        (go ,lp)))))
+          (let ((nv (gensym "CTNV-")))
+            (build nil nil keyplace
+                   (lambda (kv exp-type)
+                     `(let ((,nv (%ccase-type-error ,kv ',exp-type)))
+                        ,(if (symbolp keyplace) `(setq ,keyplace ,nv) `(error 'type-error :datum ,kv :expected-type ',exp-type))
+                        (go ,lp)))))))))
 
 ;;; ============================================================================
 ;;; Iteration Macros: DO, DO*, DOTIMES, DOLIST, PROG, PROG*
@@ -1748,21 +1771,26 @@
           (multiple-value-bind (params bindings) (%defsetf-parameters clean-ll)
             (multiple-value-bind (decls doc forms) (%split-decls body)
               (declare (ignore doc))
-              (let ((body `(destructuring-bind ,store-vars svs
-                             ,@decls (block ,access-fn ,@forms))))
-                `(define-setf-expander ,access-fn (&rest args ,@(when user-env `(&environment ,user-env)))
-                   (let ((tmps (mapcar (lambda (a) (declare (ignore a)) (gensym "DS-")) args))
-                         (svs (mapcar (lambda (s) (declare (ignore s)) (gensym "VAL-")) ',store-vars)))
-                     (values tmps args svs
+              (let* ((args-g (gensym "ARGS-"))
+                     (tmps-g (gensym "TMPS-"))
+                     (svs-g (gensym "SVS-"))
+                     (body `(destructuring-bind ,store-vars ,svs-g
+                              ,@decls (block ,access-fn ,@forms))))
+                `(define-setf-expander ,access-fn (&rest ,args-g ,@(when user-env `(&environment ,user-env)))
+                   (let ((,tmps-g (mapcar (lambda (a) (declare (ignore a)) (gensym "DS-")) ,args-g))
+                         (,svs-g (mapcar (lambda (s) (declare (ignore s)) (gensym "VAL-")) ',store-vars)))
+                     (values ,tmps-g ,args-g ,svs-g
                              ,(if (member '&key clean-ll)
                                   ;; Key names are values of the place subforms.
                                   (let ((vars (mapcar (lambda (pair) `(,(first pair) ',(second pair)))
                                                       bindings)))
-                                    `(cons (list 'lambda ',params (let ,vars ,body)) tmps))
-                                  `(destructuring-bind ,clean-ll tmps ,body))
-                             (cons ',access-fn tmps)))))))))))
+                                    `(cons (list 'lambda ',params (let ,vars ,body)) ,tmps-g))
+                                  `(destructuring-bind ,clean-ll ,tmps-g ,body))
+                             (cons ',access-fn ,tmps-g)))))))))))
 
 (defmacro setf (&rest pairs &environment env)
+  (unless (evenp (length pairs))
+    (error 'program-error))
   (cond
     ((null pairs) nil)
     ((cdr (cdr pairs))
@@ -1798,6 +1826,8 @@
                      ,writer))))))))))
 
 (defmacro psetf (&rest pairs &environment env)
+  (unless (evenp (length pairs))
+    (error 'program-error))
   (labels ((expand (remaining writers)
              (if remaining
                  (multiple-value-bind (vars vals stores writer reader)
@@ -1994,7 +2024,8 @@
     (let ((ig (gensym "IND-"))
           (rm (gensym "REM-")))
       `(let* ,(append (mapcar #'list vars vals)
-                      (list (list ig indicator)))
+                      (list (list ig indicator))
+                      (mapcar (lambda (s) (list s nil)) (cdr store-vars)))
          (multiple-value-bind (,(car store-vars) ,rm)
              (%remf ,reader ,ig)
            (when ,rm ,writer)
@@ -2013,13 +2044,12 @@
       `(defmacro ,name (,place-v ,@ll &environment ,env-v)
          (multiple-value-bind (vars vals store-vars writer reader)
              (%col-get-setf-expansion ,place-v ,env-v)
-           (list 'let*
-                 (append (mapcar #'list vars vals)
-                         (list (list (car store-vars)
-                                     ,(if has-rest
-                                          `(list* ',fn reader ,@(butlast arg-names) ,(car (last arg-names)))
-                                          `(list ',fn reader ,@arg-names)))))
-                 writer))))))
+           (list 'let* (mapcar #'list vars vals)
+                 (list 'multiple-value-bind store-vars
+                       ,(if has-rest
+                            `(list* ',fn reader ,@(butlast arg-names) ,(car (last arg-names)))
+                            `(list ',fn reader ,@arg-names))
+                       writer)))))))
 
 (define-setf-expander getf (place indicator &optional default &environment env)
   (multiple-value-bind (vars vals store-vars writer reader)

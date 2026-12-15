@@ -455,7 +455,7 @@
          (when (eq r identifier)
            (return-from find-restart
              (if (%restart-applicable-p r condition) identifier nil))))))
-    ((symbolp identifier)
+    ((and identifier (symbolp identifier))
      (let* ((assocs *%condition-restart-assocs*)
             (top-assoc (and condition assocs (car assocs)))
             (top-cluster (and top-assoc (eq (car top-assoc) condition) (cdr top-assoc))))
@@ -468,7 +468,7 @@
                                    (eq cluster top-cluster)))
                           (%restart-applicable-p r condition)))
              (return-from find-restart r))))))
-    (t (%type-error identifier '(or symbol restart)))))
+    (t (%type-error identifier '(or (and symbol (not null)) restart)))))
 
 (defun %active-restart (designator)
   (if (restartp designator)

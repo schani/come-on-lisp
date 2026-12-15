@@ -720,7 +720,10 @@
                             (second representation) t)))
       (if (eq element-type t)
           `(,(if (eq representation 'list) 'list 'vector)
-            ,@(mapcar (lambda (entry) (if (integerp entry) (nth entry values) entry)) layout))
+            ,@(mapcar (lambda (entry)
+                        (let ((v (if (integerp entry) (nth entry values) entry)))
+                          (if (eq v :%uninitialized) nil v)))
+                      layout))
           (let ((array (gensym "ARRAY-"))
                 (exact (%exact-array-element-type-p element-type)))
             `(let ((,array ,(%typed-vec-alloc-form element-type (length layout))))
@@ -729,9 +732,10 @@
                    (let ((entry (car entries)))
                      (when entry
                        (let ((val-expr (if (integerp entry) (nth entry values) entry)))
-                         (push `(setf (aref ,array ,i)
-                                      ,(if exact val-expr (%struct-slot-value-form element-type val-expr)))
-                               sets)))))
+                         (unless (eq val-expr :%uninitialized)
+                           (push `(setf (aref ,array ,i)
+                                        ,(if exact val-expr (%struct-slot-value-form element-type val-expr)))
+                                 sets))))))
                ,array)))))
 
   (defun %expand-typed-kw-constructor (form args kw-map defaults types struct-type layout)
@@ -785,6 +789,7 @@
          (include-overrides nil)
          (print-fn nil)
          (print-style nil)
+         (print-specified nil)
          (struct-type nil)
          (named nil)
          (initial-offset 0))
@@ -814,10 +819,12 @@
                  include-overrides (cdr args)))
           (:print-function
            (setq print-fn (car args)
-                 print-style (when (car args) :function)))
+                 print-style (when (car args) :function)
+                 print-specified t))
           (:print-object
            (setq print-fn (car args)
-                 print-style (when (car args) :object)))
+                 print-style (when (car args) :object)
+                 print-specified t))
           (:type
            (setq struct-type (if (member (car args) '((vector) (vector t)) :test #'equal)
                                  'vector (car args))))
@@ -850,16 +857,27 @@
                           nil)))
       (when (and include (or (null parent-info) (not (equal struct-type (fifth parent-info)))))
         (error "Cannot include ~S in structure ~S" include name))
-      ;; Apply :include slot initform overrides
+      ;; Apply :include slot initform overrides (ANSI CLHS DEFSTRUCT: preserve :read-only & subtype :type)
       (dolist (ov include-overrides)
         (let* ((parsed (%parse-slot-spec ov))
-               (sn (car parsed)))
+               (sn (car parsed))
+               (has-type (and (consp ov) (not (eq (getf (cddr ov) :type :unspecified) :unspecified))))
+               (has-ro (and (consp ov) (not (eq (getf (cddr ov) :read-only :unspecified) :unspecified)))))
           (setq parent-slots
                 (mapcar (lambda (ps)
                           (if (string= (symbol-name (car ps)) (symbol-name sn))
-                              (if (and (consp ov) (not (eq (getf (cddr ov) :type :unspecified) :unspecified)))
-                                  parsed
-                                  (list* (first parsed) (second parsed) (third ps) (cdddr parsed)))
+                              (let* ((parent-type (third ps))
+                                     (parent-ro (fourth ps))
+                                     (new-type (if has-type (third parsed) parent-type))
+                                     (new-ro (if has-ro (fourth parsed) parent-ro)))
+                                (when (and parent-ro (not new-ro))
+                                  (error "Cannot override read-only slot ~S of ~S with :READ-ONLY NIL" sn include))
+                                (when (and has-type (not (equal new-type parent-type)))
+                                  (multiple-value-bind (sub sure) (subtypep new-type parent-type)
+                                    (when (and sure (not sub))
+                                      (error "Slot ~S type ~S is not a subtype of included type ~S"
+                                             sn new-type parent-type))))
+                                (list (first parsed) (second parsed) new-type new-ro (fifth parsed)))
                               ps))
                         parent-slots))))
       (let* ((own-slots (mapcar #'%parse-slot-spec raw-slots))
@@ -924,10 +942,16 @@
         ;; Register runtime layout for normal (instance) structs
         (unless struct-type
           (push `(%make-struct-layout ',name ',ancestors ',slot-names
-                                      ,(cond ((null print-fn) nil)
+                                      ,(cond ((and (not print-specified) include)
+                                              `(let ((play (%get-struct-layout ',include)))
+                                                 (when play (%svref play 3))))
+                                             ((null print-fn) nil)
                                              ((symbolp print-fn) `',print-fn)
                                              (t `#',print-fn))
-                                      ',print-style
+                                      ,(if (and (not print-specified) include)
+                                           `(let ((play (%get-struct-layout ',include)))
+                                              (when play (%svref play 4)))
+                                           `',print-style)
                                       ',kw-ctor
                                       (list ,@(mapcar (lambda (s default)
                                                         (unless (fifth s) `(lambda () ,default)))
@@ -1035,6 +1059,7 @@
                        (values (loop for slot in all-slots for var in vars collect (%struct-slot-value-form (third slot) var))))
                   (cond
                     ((null struct-type)
+                     (push `(setf (compiler-macro-function ',cname) nil) forms)
                      (let ((obj (gensym "ST-")))
                        (push `(defun ,cname (&key ,@kparams)
                                 (declare (col::structure-slot-origins ,@origins))
@@ -1057,13 +1082,14 @@
                      (push `(defun ,cname (&key ,@kparams)
                               ,(%typed-struct-constructor struct-type layout values))
                            forms)
-                     (when (every (lambda (d) (nth-value 0 (%struct-fold-pure-initform d))) defaults)
-                       (let ((kw-map (loop for s in all-slots for i from 0
-                                           collect (cons (intern (symbol-name (car s)) :keyword) i)))
-                             (stypes (mapcar #'third all-slots)))
-                         (push `(define-compiler-macro ,cname (&whole form &rest args)
-                                  (%expand-typed-kw-constructor form args ',kw-map ',defaults ',stypes ',struct-type ',layout))
-                               forms))))))
+                     (if (every (lambda (d) (nth-value 0 (%struct-fold-pure-initform d))) defaults)
+                         (let ((kw-map (loop for s in all-slots for i from 0
+                                             collect (cons (intern (symbol-name (car s)) :keyword) i)))
+                               (stypes (mapcar #'third all-slots)))
+                           (push `(define-compiler-macro ,cname (&whole form &rest args)
+                                    (%expand-typed-kw-constructor form args ',kw-map ',defaults ',stypes ',struct-type ',layout))
+                                 forms))
+                         (push `(setf (compiler-macro-function ',cname) nil) forms)))))
                 ;; BOA constructor: (cname boa-ll)
                 (let* ((mode nil)
                        (boa-ll
@@ -1083,9 +1109,11 @@
                                collect (if (consp param) (car param) param)))
                        (slot-exprs
                          (mapcar (lambda (s default)
-                                   (unless (member (car s) uninitialized)
-                                     (%struct-slot-value-form (third s) (if (member (car s) bound-vars) (car s) default))))
+                                   (if (member (car s) uninitialized)
+                                       :%uninitialized
+                                       (%struct-slot-value-form (third s) (if (member (car s) bound-vars) (car s) default))))
                                  all-slots defaults)))
+                  (push `(setf (compiler-macro-function ',cname) nil) forms)
                   (cond
                     ((null struct-type)
                      (let ((obj (gensym "ST-")))
@@ -1153,15 +1181,18 @@
                                  forms)))
                        (progn
                          (push `(defun ,acc (x) ,guard (the ,stype (,(%struct-slot-ref-op rk) x ,w))) forms)
-                         (when rk
-                           (push `(define-compiler-macro ,acc (object)
-                                    (%expand-struct-raw-ref object ',name ,w ',stype ',rk))
-                                 forms))
-                         (unless ro
-                           (push `(defun (setf ,acc) (v x)
-                                    ,guard (,(%struct-slot-set-op rk) x ,w ,(%struct-slot-value-form (third s) 'v))) forms)
-                           (push `(define-compiler-macro (setf ,acc) (value object)
-                                    (%expand-structure-store value object ',name ,w ',stype ',rk)) forms))))))
+                         (if rk
+                             (push `(define-compiler-macro ,acc (object)
+                                      (%expand-struct-raw-ref object ',name ,w ',stype ',rk))
+                                   forms)
+                             (push `(setf (compiler-macro-function ',acc) nil) forms))
+                         (if ro
+                             (push `(setf (compiler-macro-function '(setf ,acc)) nil) forms)
+                             (progn
+                               (push `(defun (setf ,acc) (v x)
+                                        ,guard (,(%struct-slot-set-op rk) x ,w ,(%struct-slot-value-form (third s) 'v))) forms)
+                               (push `(define-compiler-macro (setf ,acc) (value object)
+                                        (%expand-structure-store value object ',name ,w ',stype ',rk)) forms)))))))
                 ((eq struct-type 'list)
                  (push `(defun ,acc (x) ,(%list-slot-ref-form 'x pos)) forms)
                  (push `(define-compiler-macro ,acc (object) (%list-slot-ref-form object ,pos)) forms)

@@ -647,7 +647,7 @@
   (let ((decls nil)
         (doc nil)
         (rest forms))
-    (loop while rest do
+    (loop while (consp rest) do
       (let ((f (car rest)))
         (cond
           ((and (consp f) (eq (car f) 'declare))
@@ -1556,6 +1556,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                      (env-with-vars wenv (cons (make-var-binding :name var :kind :local)
                                                (and wenv (comp-env-vars wenv))))
                      wenv)))
+             (walk-list (lst bound depth udepth active-blocks active-nlx wenv &optional direct-protected)
+               (do ((p lst (cdr p)))
+                   ((not (consp p)))
+                 (walk (car p) bound depth udepth active-blocks active-nlx wenv direct-protected)))
              (walk (form bound depth udepth active-blocks active-nlx wenv &optional direct-protected)
                (declare (type fixnum depth udepth))
                ;; Fast-path self-evaluating literals (skip macroexpand!)
@@ -1591,14 +1595,13 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                      ((not (symbolp (car exp)))
                       ;; ((lambda ...) args...)
                       (walk (car exp) bound depth udepth active-blocks active-nlx wenv)
-                      (dolist (a (cdr exp)) (walk a bound depth udepth active-blocks active-nlx wenv)))
+                      (walk-list (cdr exp) bound depth udepth active-blocks active-nlx wenv))
                      (t
                       (let ((op (if (eq exp form) orig-op-kw (sym-kw (car exp)))))
                         (case op
                           (:quote nil)
                           ((:if :progn)
-                           (dolist (f (cdr exp))
-                             (walk f bound depth udepth active-blocks active-nlx wenv direct-protected)))
+                           (walk-list (cdr exp) bound depth udepth active-blocks active-nlx wenv direct-protected))
                           (:load-time-value (walk (second exp) nil 0 0 nil nil wenv))
                           (:setq
                            (loop for (v val) on (cdr exp) by #'cddr do
@@ -1650,9 +1653,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                                                (let ((v (if (consp b) (car b) b)))
                                                                  (and (symbolp v) (env-special-p body-wenv v))))
                                                              (second exp)))))
-                                 (dolist (f body)
-                                   (walk f new-bound depth udepth active-blocks active-nlx body-wenv
-                                         (and direct-protected (not has-special))))))))
+                                 (walk-list body new-bound depth udepth active-blocks active-nlx body-wenv
+                                            (and direct-protected (not has-special)))))))
                           (:symbol-macrolet
                            (let ((new-vars (if wenv (comp-env-vars wenv) nil)))
                              (dolist (b (second exp))
@@ -1695,7 +1697,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                           (:block
                            (let ((nb (cons (list (second exp) depth udepth) active-blocks))
                                  (nnlx (cons (cons :block (second exp)) active-nlx)))
-                             (dolist (f (cddr exp)) (walk f bound depth udepth nb nnlx wenv direct-protected))))
+                             (walk-list (cddr exp) bound depth udepth nb nnlx wenv direct-protected)))
                           (:return-from
                            (let* ((bname (second exp))
                                   (entry (dolist (e active-blocks nil)
@@ -1712,13 +1714,17 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                           (:tagbody
                            (let ((nb active-blocks)
                                  (tags nil))
-                             (dolist (item (cdr exp))
-                               (when (or (symbolp item) (integerp item))
-                                 (push (list (cons :tag item) depth udepth) nb)
-                                 (push item tags)))
+                             (do ((p (cdr exp) (cdr p)))
+                                 ((not (consp p)))
+                               (let ((item (car p)))
+                                 (when (or (symbolp item) (integerp item))
+                                   (push (list (cons :tag item) depth udepth) nb)
+                                   (push item tags))))
                              (let ((nnlx (if tags (cons (cons :tagbody tags) active-nlx) active-nlx)))
-                               (dolist (item (cdr exp))
-                                 (when (consp item) (walk item bound depth udepth nb nnlx wenv))))))
+                               (do ((p (cdr exp) (cdr p)))
+                                   ((not (consp p)))
+                                 (let ((item (car p)))
+                                   (when (consp item) (walk item bound depth udepth nb nnlx wenv)))))))
                           (:go
                            (let* ((tname (second exp))
                                   (entry (dolist (e active-blocks nil)
@@ -1743,20 +1749,19 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                              (if local-only
                                  (progn
                                    (walk (second exp) bound depth udepth active-blocks active-nlx wenv direct-protected)
-                                   (dolist (f (cddr exp))
-                                     (walk f bound depth udepth active-blocks active-nlx wenv direct-protected)))
+                                   (walk-list (cddr exp) bound depth udepth active-blocks active-nlx wenv direct-protected))
                                  (progn
                                    ;; Protected form executes at udepth+1; cleanup forms compile as a closure (depth+1)!
                                    (walk (second exp) bound depth (+ udepth 1) active-blocks active-nlx wenv t)
-                                   (dolist (f (cddr exp)) (walk f bound (+ depth 1) 0 active-blocks nil wenv))))))
+                                   (walk-list (cddr exp) bound (+ depth 1) 0 active-blocks nil wenv)))))
                           (:progv
                            (walk (second exp) bound depth udepth active-blocks active-nlx wenv)
                            (walk (third exp) bound depth udepth active-blocks active-nlx wenv)
-                           (dolist (f (cdddr exp)) (walk f bound depth (+ udepth 1) active-blocks active-nlx wenv)))
+                           (walk-list (cdddr exp) bound depth (+ udepth 1) active-blocks active-nlx wenv))
                           (:catch
                            (walk (second exp) bound depth udepth active-blocks active-nlx wenv)
                            (let ((nnlx (cons '(:catch) active-nlx)))
-                             (dolist (f (cddr exp)) (walk f bound depth udepth active-blocks nnlx wenv))))
+                             (walk-list (cddr exp) bound depth udepth active-blocks nnlx wenv)))
                           (:the
                            (walk (third exp) bound depth udepth active-blocks active-nlx wenv))
                           (:locally
@@ -1766,16 +1771,16 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                              (let ((nw (if decls
                                            (apply-declarations (or wenv (make-comp-env)) decls)
                                            wenv)))
-                               (dolist (f body) (walk f bound depth udepth active-blocks active-nlx nw)))))
+                               (walk-list body bound depth udepth active-blocks active-nlx nw))))
                           (:eval-when
-                           (dolist (f (cddr exp)) (walk f bound depth udepth active-blocks active-nlx wenv)))
+                           (walk-list (cddr exp) bound depth udepth active-blocks active-nlx wenv))
                           (t
                            (multiple-value-bind (cm-exp cm-p) (try-compiler-macroexpand exp wenv)
                              (if cm-p
                                  (let ((*compiler-macro-depth* (+ (the fixnum *compiler-macro-depth*) 1))
                                        (*active-compiler-macros* (cons (car exp) *active-compiler-macros*)))
                                    (walk cm-exp bound depth udepth active-blocks active-nlx wenv))
-                                 (dolist (a (cdr exp)) (walk a bound depth udepth active-blocks active-nlx wenv))))))))))))
+                                 (walk-list (cdr exp) bound depth udepth active-blocks active-nlx wenv)))))))))))
              (walk-lambda (ll body outer-bound depth active-blocks wenv &optional body-block)
                (declare (type fixnum depth))
                (let* ((pll (parse-ordinary-lambda-list ll))
@@ -1802,7 +1807,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                    (declare (ignore doc))
                    (let ((blocks (if body-block (cons body-block active-blocks) active-blocks))
                          (body-nw (if decls (apply-declarations (or nw (make-comp-env)) decls) nw)))
-                     (dolist (f b) (walk f inner depth 0 blocks nil body-nw)))))))
+                     (walk-list b inner depth 0 blocks nil body-nw))))))
       (walk-lambda ll forms nil 0 nil env)
       (when (and block-muts esc-blocks)
         (dolist (bm block-muts)
@@ -2106,12 +2111,16 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
   (declare (optimize (speed 3) (safety 0)))
   (let ((cur-bb (comp-env-cur-bb env))
         (vals nil))
-    (dolist (a args)
+    (do ((p args (cdr p)))
+        ((null p) (values (nreverse vals) cur-bb))
+      (unless (consp p)
+        (error 'cl-user::simple-program-error
+               :format-control "Improper argument list ~S"
+               :format-arguments (list args)))
       (multiple-value-bind (v next-bb)
-          (compile-form (primary-value-form a env) (env-with-bb env cur-bb) nil)
+          (compile-form (primary-value-form (car p) env) (env-with-bb env cur-bb) nil)
         (push v vals)
-        (setf cur-bb next-bb)))
-    (values (nreverse vals) cur-bb)))
+        (setf cur-bb next-bb)))))
 
 (defun eq-comparable-const-p (x)
   (or (symbolp x)
@@ -6362,6 +6371,11 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
          (let* ((op (car exp))
                 (args (cdr exp))
                 (op-kw (sym-kw op)))
+           (do ((p args (cdr p))) ((null p))
+             (unless (consp p)
+               (error 'cl-user::simple-program-error
+                      :format-control "Improper form ~S"
+                      :format-arguments (list exp))))
            (case op-kw
              (:quote (values (emit-const-literal fn bb (first args)) bb))
              (:progn (compile-progn args env tail-p))

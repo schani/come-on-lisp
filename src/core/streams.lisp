@@ -130,8 +130,6 @@
   (unless (symbolp symbol) (%type-error symbol 'symbol))
   (%alloc-stream :synonym :io 't nil nil 0 0 nil symbol))
 
-(defun synonym-stream-symbol (s) (%stream-extra s))
-
 (defmacro %component-stream-p (s direction predicate)
   `(or (and (%otherp ,s) (= (%widetag-of ,s) 23) (eq (%svref ,s 1) ,direction))
        (and (streamp ,s) (,predicate ,s))))
@@ -141,6 +139,8 @@
      (unless (and (%otherp-wt s 23) (eq (%stream-kind s) ,kind))
        (%type-error s ',expected-type))
      ,(if part `(,part (%stream-extra s)) `(%stream-extra s))))
+
+(%define-stream-accessor synonym-stream-symbol :synonym synonym-stream)
 
 (defun make-broadcast-stream (&rest streams)
   (dolist (s streams)
@@ -201,6 +201,7 @@
           ((null s) (setq s ,default-stream) (go lp))
           ((eq s t) (setq s *terminal-io*) (go lp))
           ((and (%otherp s) (= (%widetag-of s) 23))
+           (unless (%obj-ref s 3) (error 'stream-error :stream s))
            (let ((k (%obj-ref s 0)))
              (cond
                ((or ,@(mapcar (lambda (dk) `(eq k ,dk)) direct-kinds)) (return-from ,name s))
@@ -241,9 +242,13 @@
 (defun interactive-stream-p (stream)
   (unless (streamp stream) (%type-error stream 'stream))
   (if (%otherp-wt stream 23)
-      (and (eq (%stream-kind stream) :fd)
+      (let ((k (%stream-kind stream)))
+        (cond
+          ((eq k :synonym) (interactive-stream-p (symbol-value (%stream-extra stream))))
+          ((eq k :fd)
            (let ((fd (%stream-fd stream)))
              (and (fixnump fd) (>= fd 0) (not (null (%rt-call 73 fd))))))
+          (t nil)))
       (%gray-call :interactive-stream-p stream)))
 
 (defun stream-element-type (stream)
@@ -265,10 +270,15 @@
       (%gray-call :stream-element-type stream)))
 
 (defun stream-external-format (stream)
-  (if (and (%otherp-wt stream 23) (eq (%stream-kind stream) :broadcast))
-      (let ((last (last (%stream-extra stream))))
-        (if last (stream-external-format (car last)) :default))
-      :utf-8))
+  (when (%otherp-wt stream 23)
+    (case (%stream-kind stream)
+      (:synonym (return-from stream-external-format
+                  (stream-external-format (symbol-value (%stream-extra stream)))))
+      (:broadcast
+       (let ((last (last (%stream-extra stream))))
+         (return-from stream-external-format
+           (if last (stream-external-format (car last)) :default))))))
+  :utf-8)
 
 ;;; ============================================================================
 ;;; String Streams
@@ -443,7 +453,7 @@
                    `(multiple-value-prog1 (progn ,@forms)
                       (setf ,index (file-position ,stream)))
                    `(progn ,@forms))
-           (%set-stream-open-p ,stream nil))))))
+           (%close-builtin ,stream nil))))))
 
 (defmacro with-output-to-string ((var &optional string-form &key (element-type ''character)) &body body)
   (multiple-value-bind (decls doc forms) (%split-decls body)
@@ -468,7 +478,7 @@
              (unwind-protect
                   (progn ,@forms
                          (get-output-stream-string ,stream))
-               (%set-stream-open-p ,stream nil)))))))
+               (%close-builtin ,stream nil)))))))
 
 (defmacro %with-owned-string-output ((stream &optional (compact t)) &body body)
   `(let ((,stream (%alloc-stream :string-out :output 'character nil (%alloc-base-string-for-overwrite 32)
@@ -730,12 +740,23 @@
   (declare (optimize (speed 3) (safety 0)))
   (let ((was-open (%obj-ref stream 3)))
     (when was-open
-      (when (eq (%obj-ref stream 0) :fd)
-        (unless abort (%fd-flush stream))
-        (%obj-set stream 12 nil)
-        (let ((fd (%obj-ref stream 4)))
-          (when (and (fixnump fd) (> (the fixnum fd) 2))
-            (%rt-call 38 fd))))
+      (let ((kind (%obj-ref stream 0)))
+        (cond
+          ((eq kind :fd)
+           (unless abort (%fd-flush stream))
+           (%obj-set stream 6 0)
+           (%obj-set stream 7 0)
+           (%obj-set stream 8 nil)
+           (%obj-set stream 11 nil)
+           (%obj-set stream 12 nil)
+           (let ((fd (%obj-ref stream 4)))
+             (when (and (fixnump fd) (> (the fixnum fd) 2))
+               (%rt-call 38 fd))))
+          ((eq kind :string-in)
+           (%obj-set stream 7 0)
+           (%obj-set stream 8 nil))
+          ((eq kind :string-out)
+           (%obj-set stream 11 nil))))
       (%obj-set stream 3 nil))
     was-open))
 
@@ -899,7 +920,7 @@
 
 (defmacro %try-write-compound-char (stream code)
   (let ((k (gensym)) (extra (gensym)) (target (gensym)))
-    `(when (%otherp-wt ,stream 23)
+    `(when (and (%otherp-wt ,stream 23) (%svref ,stream 3))
        (let ((,k (%svref ,stream 0)))
          (cond
            ((eq ,k :synonym)
@@ -1508,7 +1529,7 @@
         (if (= (length form) 2)
             (let ((s (gensym)))
               `(let ((,s ,(second form)))
-                 (unless (and (%otherp-wt ,s 23) (eq (%svref ,s 0) :string-out))
+                 (unless (and (%otherp-wt ,s 23) (%svref ,s 3) (eq (%svref ,s 0) :string-out))
                    (locally (declare (notinline force-output)) (force-output ,s)))))
             form)))
 
@@ -1618,7 +1639,7 @@
 
 (defun %read-char-slow (input-stream eof-error-p eof-value)
   (declare (optimize (speed 3) (safety 0)))
-  (when (and input-stream (not (eq input-stream t)) (not eof-error-p))
+  (when (and (%otherp-wt input-stream 23) (%obj-ref input-stream 3) (not eof-error-p))
     (return-from %read-char-slow (or (%read-component-char input-stream) eof-value)))
   (let ((s (%resolve-in-stream input-stream)))
     (when (and (%otherp s) (= (%widetag-of s) 23) (eq (%svref s 0) :string-in))
@@ -1648,13 +1669,13 @@
   `(%read-char-fast ,s (%read-char-slow ,s ,err ,eof)))
 
 (%define-eof-stream-cm read-char-no-hang (s err eof)
-  `(if (and (%otherp-wt ,s 23) (eq (%svref ,s 0) :string-in))
+  `(if (and (%otherp-wt ,s 23) (%svref ,s 3) (eq (%svref ,s 0) :string-in))
        (%string-read-or-eof ,s ,err ,eof)
        (locally (declare (notinline read-char-no-hang)) (read-char-no-hang ,s ,err ,eof))))
 
 (defun read-char-no-hang (&optional input-stream (eof-error-p t) eof-value recursive-p)
   (declare (ignore recursive-p))
-  (when (and (%otherp-wt input-stream 23) (eq (%svref input-stream 0) :string-in))
+  (when (and (%otherp-wt input-stream 23) (%svref input-stream 3) (eq (%svref input-stream 0) :string-in))
     (return-from read-char-no-hang (%string-read-or-eof input-stream eof-error-p eof-value)))
   (let ((s (%resolve-in-stream input-stream)))
     (unless (%otherp-wt s 23)
@@ -1684,7 +1705,7 @@
 
 (defmacro %try-unread-fast (c s fallback)
   (let ((k (gensym)))
-    `(if (and (characterp ,c) (%otherp-wt ,s 23))
+    `(if (and (characterp ,c) (%otherp-wt ,s 23) (%svref ,s 3))
          (let ((,k (%svref ,s 0)))
            (cond
              ((eq ,k :string-in) (%unread-string-char ,c ,s) nil)
@@ -1709,9 +1730,9 @@
   (%try-unread-fast character input-stream
     (progn
       (when (and (characterp character) (%otherp-wt input-stream 23)
-                 (eq (%svref input-stream 0) :echo))
+                 (%svref input-stream 3) (eq (%svref input-stream 0) :echo))
         (let ((in (car (%svref input-stream 11))))
-          (when (and (%otherp-wt in 23) (eq (%svref in 0) :string-in))
+          (when (and (%otherp-wt in 23) (%svref in 3) (eq (%svref in 0) :string-in))
             (%unread-string-char character in)
             (%svset input-stream 8 character)
             (return-from unread-char nil))))
@@ -2301,7 +2322,7 @@
         (if (= (length form) 2)
             (let ((s (gensym)))
               `(let ((,s ,(second form)))
-                 (if (and (%otherp-wt ,s 23) (eq (%svref ,s 0) :string-in))
+                 (if (and (%otherp-wt ,s 23) (%svref ,s 3) (eq (%svref ,s 0) :string-in))
                      (or (not (null (%svref ,s 8))) (< (the fixnum (%svref ,s 6)) (the fixnum (%svref ,s 7))))
                      (locally (declare (notinline listen)) (listen ,s)))))
             form)))
@@ -2324,11 +2345,21 @@
     (unless (%otherp-wt s 23)
       (%gray-call :clear-input s)
       (return-from clear-input nil))
-    (%set-stream-unread s nil)
-    (when (eq (%stream-kind s) :fd)
-      (when (eq (%stream-dir s) :input) (%obj-set s 12 nil))
-      (%set-stream-pos s 0)
-      (%set-stream-end s 0))
+    (case (%stream-kind s)
+      (:echo
+       (let ((in (car (%stream-extra s))))
+         (clear-input in)
+         (let ((rin (%resolve-in-stream in)))
+           (when (and (%otherp-wt rin 23) (eq (%stream-kind rin) :fd))
+             (%set-stream-unread s nil)))))
+      (:concatenated
+       (when (%stream-extra s)
+         (clear-input (car (%stream-extra s)))))
+      (:fd
+       (%set-stream-unread s nil)
+       (when (eq (%stream-dir s) :input) (%obj-set s 12 nil))
+       (%set-stream-pos s 0)
+       (%set-stream-end s 0)))
     nil))
 
 ;;; ============================================================================
@@ -2828,8 +2859,10 @@
               (when (eq (%obj-ref s 1) :io) (%fd-flush s))
               (let ((got (%fd-read-string data s dstart dend (= tag 10))))
                 (return-from %read-sequence-range (+ start (- (the fixnum got) dstart))))))))
-      (let* ((et (stream-element-type s))
-             (is-char (or (eq et 'character) (eq et 'base-char) (subtypep et 'character)))
+      (let* ((et (if (eq (%stream-kind s) :echo)
+                     (stream-element-type (car (%stream-extra s)))
+                     (stream-element-type s)))
+             (is-char (or (eq et 'character) (eq et 'base-char) (and et (subtypep et 'character))))
              (octets (and (eq (%stream-kind s) :fd) (not (eq (%stream-dir s) :output))
                           (equal (%stream-elem-type s) '(unsigned-byte 8)))))
         (when (and is-char (eq (%stream-kind s) :concatenated) (%otherp data))
@@ -2945,9 +2978,9 @@
            (let ((is-char (subtypep (stream-element-type s) 'character)))
              (do () ((>= i e))
                (let ((el ,get-el))
-                 (if (and is-char (characterp el))
+                 (if is-char
                      (write-char el s)
-                     (write-byte (if (characterp el) (char-code el) el) s)))
+                     (write-byte el s)))
                ,step-el)))
          ,ret-val))))
 
@@ -2993,9 +3026,9 @@
            (do ((i start (+ i 1)))
                ((>= i e))
              (let ((el (elt sequence i)))
-               (if (and is-char (characterp el))
+               (if is-char
                    (write-char el s)
-                   (write-byte (if (characterp el) (char-code el) el) s))))))))
+                   (write-byte el s))))))))
     sequence))
 
 (defun write-sequence (sequence stream &key (start 0) end)

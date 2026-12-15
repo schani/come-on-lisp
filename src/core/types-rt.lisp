@@ -2522,16 +2522,20 @@ Returns NIL if SPEC contains non-value leaves (strings/vectors/instances/etc.) o
          (re (if z (%obj-ref obj 0) obj))
          (im (if z (%obj-ref obj 1) 0)))
     (unless (or z (realp obj)) (%type-error obj type))
-    (case part
-      (real (if z obj (complex re)))
-      (rational (if (rationalp re) obj (%type-error obj type)))
-      (otherwise
-       (cond ((null part) (%type-error obj type))
-             ((or (eq part 'double-float) (and (eq part 'float) (double-float-p re)))
-              (if (and z (double-float-p re)) obj
-                  (%alloc-complex (float re 1d0) (float im 1d0))))
-             ((and z (single-float-p re)) obj)
-             (t (%alloc-complex (float re 1f0) (float im 1f0))))))))
+    (let ((res
+            (case part
+              (real (if z obj (complex re)))
+              (rational (if (rationalp re) obj (%type-error obj type)))
+              (otherwise
+               (cond ((null part) (%type-error obj type))
+                     ((or (eq part 'double-float) (and (eq part 'float) (double-float-p re)))
+                      (if (and z (double-float-p re)) obj
+                          (%alloc-complex (float re 1d0) (float im 1d0))))
+                     ((and z (single-float-p re)) obj)
+                     (t (%alloc-complex (float re 1f0) (float im 1f0))))))))
+      (when (and (consp requested) (not (typep res type)))
+        (%type-error obj type))
+      res)))
 
 (defmacro %define-complex-coercer (name float-test-fn fixnum-conv target-one target-zero type-spec)
   (flet ((fpred (x) (if (eq float-test-fn :sf) `(%sfloatp ,x) `(%otherp-wt ,x 4))))
@@ -2847,8 +2851,6 @@ Returns NIL if SPEC contains non-value leaves (strings/vectors/instances/etc.) o
        (let* ((n (the fixnum (length obj))) (out (alloc-bstr n)))
          (declare (type fixnum n))
          (dotimes (i n out) (let ((c (aref obj i))) (store-char out i c)))))
-      ((or (and obj (symbolp obj)) (characterp obj))
-       (%coerce-to-base-string (string obj) simple-p))
       (t (%type-error obj (if simple-p 'simple-base-string 'base-string))))))
 
 (defun %coerce-to-list (obj)
@@ -3021,10 +3023,8 @@ Returns NIL if SPEC contains non-value leaves (strings/vectors/instances/etc.) o
       ((or (eq rt 'string) (eq rt 'simple-string) (eq rt 'base-string) (eq rt 'simple-base-string)
            (and (consp rt) (member (car rt) '(string simple-string base-string simple-base-string))))
        (let* ((req-len (when (and (consp rt) (cdr rt) (integerp (cadr rt))) (cadr rt)))
-              (et (if (member head '(base-string simple-base-string)) 'base-char 'character))
-              (obj (if (and (eq et 'base-char) (or (and obj (symbolp obj)) (characterp obj))) (string obj) obj)))
+              (et (if (member head '(base-string simple-base-string)) 'base-char 'character)))
          (let ((res (cond
-                      ((or (and obj (symbolp obj)) (characterp obj)) (string obj))
                       ((listp obj)
                        (let* ((n (length obj)) (s (make-string n :element-type et)) (i 0))
                          (dolist (c obj s) (setf (char s i) c) (setq i (+ i 1)))))

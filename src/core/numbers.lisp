@@ -123,7 +123,9 @@
 (defun %to-single (x)
   (cond ((single-float-p x) x)
         ((%fixnump x) (%sfloat-from-fixnum x))
-        ((%otherp-wt x 5) (%rt-call 472 x 0 0))
+        ((%otherp-wt x 5)
+         (or (%rt-call 472 x 0 1)
+             (error 'floating-point-overflow :operation 'float :operands (list x 1.0f0))))
         ((rationalp x) (%rational-to-float x nil))
         (t (%dfloat-to-sfloat (%to-double x)))))
 
@@ -244,7 +246,8 @@
      (%alloc-complex (%to-single realpart) (%to-single imagpart)))
     ((and (rationalp realpart) (rationalp imagpart))
      (if (eql imagpart 0) realpart (%alloc-complex realpart imagpart)))
-    (t (error "COMPLEX: invalid arguments ~S ~S" realpart imagpart))))
+    ((not (realp realpart)) (%type-error realpart 'real))
+    (t (%type-error imagpart 'real))))
 
 (defun %make-canonical-ratio (num den)
   (if (and (%fixnump num) (%fixnump den) (> (the fixnum den) 0))
@@ -2373,7 +2376,9 @@
        (if (< (%dfloat-abs ,q0) 16777216.0d0)
            (let ((,fq (,op (the (double-float * *) ,q0))))
              (values (%dfloat-to-sfloat ,fq)
-                     (%dfloat-to-sfloat (if (= ,dx 0.0d0) 0.0d0 (%dfloat-sub ,dx (%dfloat-mul ,fq ,dy))))))
+                     (%dfloat-to-sfloat (if (= ,dx 0.0d0)
+                                            (%dfloat-sub ,dx (%dfloat-mul 0.0d0 ,dy))
+                                            (%dfloat-sub ,dx (%dfloat-mul ,fq ,dy))))))
            ,(if typed-fallback
                 `(multiple-value-bind (,sq ,sr) ,fallback
                    (values (the single-float ,sq) (the single-float ,sr)))
@@ -2412,7 +2417,10 @@
                                   ,fix-zero))))))))
                (if (and ,@(unless (eq op 'ftruncate) `((<= (%dfloat-abs ,q) most-positive-double-float)))
                         (<= (%dfloat-abs ,r) most-positive-double-float))
-                   (values (the double-float ,q) (the double-float (if (= ,xv 0.0d0) 0.0d0 ,r)))
+                   (values (the double-float ,q)
+                           (the double-float (if (= ,xv 0.0d0)
+                                                 (%dfloat-sub ,xv (%dfloat-mul 0.0d0 ,yv))
+                                                 ,r)))
                    ,fb))
              ,fb)))))
 
@@ -2582,7 +2590,9 @@
 
 (defmacro %sfloat-rem-mod-step (fop dx-expr dy-expr &key return-blk fallback)
   (let ((dx (gensym)) (q0 (gensym)) (q (gensym)))
-    (let ((expr `(%dfloat-to-sfloat (%dfloat-sub ,dx (%dfloat-mul ,q ,dy-expr)))))
+    (let ((expr `(%dfloat-to-sfloat (if (= ,dx 0.0d0)
+                                        (%dfloat-sub ,dx (%dfloat-mul 0.0d0 ,dy-expr))
+                                        (%dfloat-sub ,dx (%dfloat-mul ,q ,dy-expr))))))
       `(let* ((,dx ,dx-expr) (,q0 (%raw-dfloat-div ,dx ,dy-expr)))
          ,(if return-blk
               `(when (< (%dfloat-abs ,q0) 16777216.0d0)
@@ -2859,8 +2869,8 @@
          ((not f2-p) (%raw-float-sign (the double-float f1) 1.0d0))
          ((%otherp-wt f2 4) (%raw-float-sign (the double-float f1) (the double-float f2)))
          ((%sfloatp f2)
-          (%dfloat-to-sfloat (%raw-float-sign (the double-float f1)
-                                              (the double-float (%sfloat-to-dfloat (the single-float f2))))))
+          (%raw-float-sign (the double-float f1)
+                           (the double-float (%sfloat-to-dfloat (the single-float f2)))))
          (t (%type-error f2 'float)))))
     ((%sfloatp f1)
      (locally (declare (optimize (speed 3) (safety 0)))
@@ -2897,11 +2907,10 @@
                                  ((%sfloatp ,x) (%raw-float-sign (the double-float (%sfloat-to-dfloat (the single-float ,x))) (the double-float ,y)))
                                  (t ,fb))))
                         ((%sfloatp ,y)
-                         (the single-float
-                           (cond ((%sfloatp ,x) (%raw-float-sign (the single-float ,x) (the single-float ,y)))
-                                 ((%otherp-wt ,x 4)
-                                  (%dfloat-to-sfloat (%raw-float-sign (the double-float ,x) (the double-float (%sfloat-to-dfloat (the single-float ,y))))))
-                                 (t ,fb))))
+                         (cond ((%sfloatp ,x) (%raw-float-sign (the single-float ,x) (the single-float ,y)))
+                               ((%otherp-wt ,x 4)
+                                (%raw-float-sign (the double-float ,x) (the double-float (%sfloat-to-dfloat (the single-float ,y)))))
+                               (t ,fb)))
                         (t ,fb)))))))
           (t form))))
 

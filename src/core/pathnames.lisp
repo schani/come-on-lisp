@@ -46,24 +46,39 @@
 
 (defvar *default-pathname-defaults* (%alloc-pathname nil nil nil nil nil nil))
 
+(defun %pathname-common-to-local (s)
+  (if (stringp s)
+      (let ((has-up nil) (has-lo nil))
+        (dotimes (i (length s))
+          (let ((c (char s i)))
+            (cond ((upper-case-p c) (setq has-up t))
+                  ((lower-case-p c) (setq has-lo t)))))
+        (cond ((and has-up (not has-lo)) (string-downcase s))
+              ((and has-lo (not has-up)) (string-upcase s))
+              (t s)))
+      s))
+
 (defun make-pathname (&key (host nil host-p) (device nil device-p)
                            (directory nil dir-p) (name nil name-p)
                            (type nil type-p) (version nil ver-p)
-                           defaults case)
-  (declare (ignore case))
-  (let ((def (when defaults (pathname defaults))))
+                           defaults (case :local))
+  (let* ((def (when defaults (pathname defaults)))
+         (common-p (eq case :common))
+         (conv (if common-p #'%pathname-common-to-local #'identity)))
     (let ((d (if dir-p
                  (cond
-                   ((stringp directory) (list :absolute directory))
+                   ((stringp directory) (list :absolute (funcall conv directory)))
                    ((eq directory :wild) (list :absolute :wild-inferiors))
+                   ((and common-p (consp directory))
+                    (cons (car directory) (mapcar conv (cdr directory))))
                    (t directory))
                  (when def (pathname-directory def)))))
       (%alloc-pathname
        (if host-p host (when def (pathname-host def)))
        (if device-p device (when def (pathname-device def)))
        d
-       (if name-p name (when def (pathname-name def)))
-       (if type-p type (when def (pathname-type def)))
+       (if name-p (funcall conv name) (when def (pathname-name def)))
+       (if type-p (funcall conv type) (when def (pathname-type def)))
        (if ver-p version (when def (pathname-version def)))))))
 
 (defun %make-pathname-compiler-macro (form env)
@@ -582,6 +597,17 @@
                 (namestring p))))
         (namestring p))))
 
+(defun %resolve-back-dir (dir)
+  (if (and (consp dir) (member :back (cdr dir) :test #'eq))
+      (let ((head (car dir))
+            (acc nil))
+        (dolist (el (cdr dir))
+          (if (and (eq el :back) acc (stringp (car acc)))
+              (pop acc)
+              (push el acc)))
+        (cons head (nreverse acc)))
+      dir))
+
 (defun merge-pathnames (pathspec &optional (default-pathname *default-pathname-defaults*)
                                            (default-version :newest))
   (let* ((p (pathname pathspec))
@@ -589,11 +615,12 @@
          (pdir (%obj-ref p 2))
          (ddir (%obj-ref d 2))
          (name (%obj-ref p 3))
-         (mdir (cond
-                 ((null pdir) ddir)
-                 ((and (eq (car pdir) :relative) ddir)
-                  (append ddir (cdr pdir)))
-                 (t pdir))))
+         (mdir (%resolve-back-dir
+                (cond
+                  ((null pdir) ddir)
+                  ((and (eq (car pdir) :relative) ddir)
+                   (append ddir (cdr pdir)))
+                  (t pdir)))))
     (%alloc-pathname
      (or (%obj-ref p 0) (%obj-ref d 0))
      (or (%obj-ref p 1) (%obj-ref d 1))

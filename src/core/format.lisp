@@ -289,7 +289,7 @@
               (return-from %fmt-exp-float
                 (%fmt-exp-base n d exponent sign (%fmt-exp-marker f nil))))))
         (let* ((width (length (with-output-to-string (s) (%write-integer (abs exponent) s 10 nil))))
-               (places (if d (if (plusp scale) (- (1+ d) scale) d)
+               (places (if d (if (plusp scale) (max 0 (- (1+ d) scale)) d)
                            (max 1 (- digits scale)))))
           (when (and w (null d))
             (setq places (min places (max 0 (- w (length sign) (max 1 scale) 3 (max width (or e 0)))))))
@@ -1468,7 +1468,7 @@
                                      (when at-p (emit-gap))))))))))
                     (setq i after)))
                  (t
-                  (write-char dc stream)))))
+                  (error "Unknown format directive ~~~C" dc)))))
          (go lp))))))
 
 (defun %format (destination control args cache)
