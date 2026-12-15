@@ -141,18 +141,70 @@
     ((and (>= lo -9223372036854775808) (<= hi 9223372036854775807)) :vec-i64)
     (t :simple-vector)))
 
+;;; Canonical descriptor table for the 17 specialized 1D vector / array element kinds.
+;;; Each entry is #(key vec-type arr1-type wt shift esz cl-spec elem-type lo hi).
+(defparameter *vec-elem-specs*
+  (list
+   #(:t     :simple-vector  :arr1-sv   8  3  8  t                     :top          nil nil)
+   #(:bchar :simple-bstring nil        9  0  1  base-char             :character    nil nil)
+   #(:char  :simple-string  nil       10  2  4  character             :character    nil nil)
+   #(:bit   :simple-bit-vec :arr1-bit 11  0  1  bit                   :fixnum       0 1)
+   #(:f64   :vec-f64        :arr1-f64 12  3  8  double-float          :double-float nil nil)
+   #(:f32   :vec-f32        :arr1-f32 13  2  4  single-float          :single-float nil nil)
+   #(:i64   :vec-i64        :arr1-i64 14  3  8  (signed-byte 64)      :s64          nil nil)
+   #(:u64   :vec-u64        :arr1-u64 15  3  8  (unsigned-byte 64)    :u64          nil nil)
+   #(:i32   :vec-i32        :arr1-i32 16  2  4  (signed-byte 32)      :fixnum       -2147483648 2147483647)
+   #(:u32   :vec-u32        :arr1-u32 17  2  4  (unsigned-byte 32)    :fixnum       0 4294967295)
+   #(:i8    :vec-i8         :arr1-i8  18  0  1  (signed-byte 8)       :fixnum       -128 127)
+   #(:u8    :vec-u8         :arr1-u8  19  0  1  (unsigned-byte 8)     :fixnum       0 255)
+   #(:i16   :vec-i16        :arr1-i16 30  1  2  (signed-byte 16)      :fixnum       -32768 32767)
+   #(:u16   :vec-u16        :arr1-u16 31  1  2  (unsigned-byte 16)    :fixnum       0 65535)
+   #(:u2    :vec-u2         :arr1-u2  32  0  1  (unsigned-byte 2)     :fixnum       0 3)
+   #(:c128  :vec-c128       :arr1-c128 33 4 16  (complex double-float) :complex-f64 nil nil)
+   #(:c64   :vec-c64        :arr1-c64 34  3  8  (complex single-float) :complex-f32 nil nil)))
+
+(defparameter *vec-spec-by-key* (make-hash-table :test 'eq))
+(defparameter *vec-spec-by-type* (make-hash-table :test 'eq))
+(defparameter *vec-spec-by-wt* (make-hash-table :test 'eql))
+
+(dolist (sp *vec-elem-specs*)
+  (setf (gethash (svref sp 0) *vec-spec-by-key*) sp
+        (gethash (svref sp 1) *vec-spec-by-type*) sp
+        (gethash (svref sp 3) *vec-spec-by-wt*) sp)
+  (when (svref sp 2)
+    (setf (gethash (svref sp 2) *vec-spec-by-type*) sp)))
+(setf (gethash :checked-i64-vector *vec-spec-by-type*) (gethash :i64 *vec-spec-by-key*)
+      (gethash :checked-u8-vector *vec-spec-by-type*) (gethash :u8 *vec-spec-by-key*))
+
+(defun vec-elem-spec (k) (gethash k *vec-spec-by-type*))
+(defun vec-elem-spec-by-key (k) (gethash k *vec-spec-by-key*))
+(defun vec-elem-spec-by-wt (wt) (gethash wt *vec-spec-by-wt*))
+
+(defun simple-1d-vec-type-p (ty)
+  (let ((sp (gethash ty *vec-spec-by-type*)))
+    (and sp (eq ty (svref sp 1)))))
+
+(defun arr1-vec-type-p (ty)
+  (let ((sp (gethash ty *vec-spec-by-type*)))
+    (and sp (svref sp 2) (eq ty (svref sp 2)))))
+
 (defun simple-vec-to-arr1-type (skind)
-  (case skind
-    (:simple-vector :arr1-sv)
-    (:vec-f64 :arr1-f64) (:vec-f32 :arr1-f32)
-    (:vec-u32 :arr1-u32) (:vec-i32 :arr1-i32)
-    (:vec-u16 :arr1-u16) (:vec-i16 :arr1-i16)
-    (:vec-u8  :arr1-u8)  (:vec-i8  :arr1-i8)
-    (:vec-u2  :arr1-u2)
-    (:vec-i64 :arr1-i64) (:vec-u64 :arr1-u64)
-    (:vec-c128 :arr1-c128) (:vec-c64 :arr1-c64)
-    (:simple-bit-vec :arr1-bit)
-    (t :vector)))
+  (let ((sp (gethash skind *vec-spec-by-type*)))
+    (or (and sp (eq skind (svref sp 1)) (svref sp 2)) :vector)))
+
+(defun vec-type-to-arr1-kind (kind)
+  (let ((sp (gethash kind *vec-spec-by-type*)))
+    (and sp (eq kind (svref sp 1)) (svref sp 2))))
+
+(defun cl-elem-type-to-vec-key (q)
+  "Map a quoted CL element-type specifier Q to its *vec-elem-specs* key, or NIL."
+  (cond
+    ((eq q t) :t)
+    ((eq q 'fixnum) :i64)
+    ((member q '(base-char standard-char)) :bchar)
+    (t (dolist (sp *vec-elem-specs*)
+         (when (equal q (svref sp 6))
+           (return (svref sp 0)))))))
 
 (defun array-elem-kind-valid-p (kind)
   (and kind (not (member kind '(:array :vector :vec-u7-header :vec-u15-header :vec-u31-header :vec-u63-header)))))
@@ -354,29 +406,13 @@
         (:symbol (eq a :null))
         (:any-simple-string (member a '(:simple-bstring :simple-string)))
         (:string (member a '(:simple-bstring :simple-string :any-simple-string)))
-        (:arr1-sv (eq a :simple-vector))
-        (:arr1-f64 (eq a :vec-f64))
-        (:arr1-f32 (eq a :vec-f32))
-        (:arr1-u32 (eq a :vec-u32))
-        (:arr1-i32 (eq a :vec-i32))
-        (:arr1-u16 (eq a :vec-u16))
-        (:arr1-i16 (eq a :vec-i16))
-        (:arr1-u8  (member a '(:vec-u8 :checked-u8-vector)))
-        (:arr1-i8  (eq a :vec-i8))
-        (:arr1-u2  (eq a :vec-u2))
-        (:arr1-i64 (member a '(:vec-i64 :checked-i64-vector)))
-        (:arr1-u64 (eq a :vec-u64))
-        (:arr1-c128 (eq a :vec-c128))
-        (:arr1-c64 (eq a :vec-c64))
-        (:arr1-bit (eq a :simple-bit-vec))
-        (:vector (member a '(:simple-vector :arr1-sv :vec-c64 :vec-f64 :vec-f32
-                             :arr1-f64 :arr1-f32 :arr1-u32 :arr1-i32 :arr1-u16 :arr1-i16
-                             :arr1-u8 :arr1-i8 :arr1-u2 :arr1-i64 :arr1-u64 :arr1-c128 :arr1-c64 :arr1-bit
-                             :vec-i64 :vec-u64 :vec-i32 :vec-u32 :vec-i8 :vec-u8
-                             :simple-bstring :simple-string :any-simple-string :string :simple-bit-vec :checked-i64-vector :checked-u8-vector
-                             :vec-i16 :vec-u16 :vec-u2 :vec-c128)))
+        (:vector (or (and (symbolp a) (gethash a *vec-spec-by-type*))
+                     (member a '(:any-simple-string :string))))
         (:array (or (type-subtypep a :vector) (and (consp a) (member (car a) '(:matrix :shaped :arr2 :arr3 :arr4))) (eq a :array)))
-        (t nil))))
+        (t (let ((sb (and (symbolp b) (gethash b *vec-spec-by-type*))))
+             (and sb (eq b (svref sb 2))
+                  (let ((sa (and (symbolp a) (gethash a *vec-spec-by-type*))))
+                    (and sa (eq sa sb) (not (eq a b))))))))))
 
 (defun type-join (a b)
   "Least upper bound of compiler types A and B."
@@ -412,29 +448,19 @@
     (t :tagged)))
 
 (defun specialized-vec-element-type (vec-ty)
-  (case vec-ty
-    (:simple-vector :top)
-    (:arr1-sv :top)
-    (:vec-f64 :double-float)
-    (:vec-f32 :single-float)
-    (:arr1-f64 :double-float)
-    (:arr1-f32 :single-float)
-    ((:arr1-u32 :arr1-i32 :arr1-u16 :arr1-i16 :arr1-u8 :arr1-i8 :arr1-u2 :arr1-bit) :fixnum)
-    (:arr1-i64 :s64)
-    (:arr1-u64 :u64)
-    (:arr1-c128 :complex-f64)
-    (:arr1-c64 :complex-f32)
-    ((:vec-i64 :checked-i64-vector) :s64)
-    ((:vec-u63-header :vec-u64) :u64)
-    ((:vec-i16 :vec-u16 :vec-u2) :fixnum)
-    (:vec-c128 :complex-f64)
-    (:vec-c64 :complex-f32)
-    (:vec-i32 :fixnum)
-    ((:vec-u7-header :vec-u15-header :vec-u31-header :vec-u32) :fixnum)
-    (:vec-i8 :fixnum)
-    ((:vec-u8 :checked-u8-vector) :fixnum)
-    (:simple-bstring :character)
-    (:simple-string :character)
-    (:any-simple-string :character)
-    (:simple-bit-vec :fixnum)
-    (t :top)))
+  (let ((sp (and (symbolp vec-ty) (gethash vec-ty *vec-spec-by-type*))))
+    (cond
+      (sp (svref sp 7))
+      ((member vec-ty '(:vec-u7-header :vec-u15-header :vec-u31-header)) :fixnum)
+      ((eq vec-ty :vec-u63-header) :u64)
+      ((member vec-ty '(:any-simple-string :arr1-char :arr1-bchar)) :character)
+      (t :top))))
+
+(defun specialized-vec-element-bounds (vty)
+  (let ((sp (and (symbolp vty) (gethash vty *vec-spec-by-type*))))
+    (cond
+      ((and sp (svref sp 8)) (values (svref sp 8) (svref sp 9)))
+      ((eq vty :vec-u7-header) (values 0 127))
+      ((eq vty :vec-u15-header) (values 0 32767))
+      ((eq vty :vec-u31-header) (values 0 #x7fffffff))
+      ((eq vty :vec-u63-header) (values 0 #x7fffffffffffffff)))))
