@@ -846,6 +846,16 @@
           (gset g-nursery nursery)
           (when (u> target (gref g-nursery-target))
             (gset g-nursery-target target)))))
+    ;; Expand nursery in-place when a large allocation fits in the remaining gap.
+    (when (u> request (- (gref g-from-end) nursery))
+      (let* ((need (logand (+ request (* 64 1024) 16383) (lognot 16383)))
+             (top-page (logand (+ (gref g-old-top) 16383) (lognot 16383)))
+             (new-nursery (- (gref g-from-end) need)))
+        (when (u>= new-nursery top-page)
+          (setq nursery new-nursery)
+          (gset g-nursery nursery)
+          (when (u> need (gref g-nursery-target))
+            (gset g-nursery-target need)))))
     ;; Reuse a smaller working set for bulk allocations with few survivors.
     ;; Shrink quickly back toward 16 MB if an earlier phase bloated the nursery,
     ;; and use hysteresis below 16 MB so alternating 5 MB and 32 KB allocations
@@ -854,9 +864,11 @@
       (cond
         ((and clean (u> size (* 16 1024 1024))
               (u< (shl (- (gref g-old-top) old) 5) size))
-         (let ((smaller (logand (lsr size 1) (lognot 16383))))
+         (let ((smaller (logand (lsr size 1) (lognot 16383)))
+               (min-req (logand (+ request (* 64 1024) 16383) (lognot 16383))))
            (when (u< smaller (* 16 1024 1024)) (setq smaller (* 16 1024 1024)))
-           (when (u>= smaller request)
+           (when (u< smaller min-req) (setq smaller min-req))
+           (when (u< smaller size)
              (setq nursery (- (gref g-from-end) smaller))
              (gset g-nursery nursery)
              (gset g-nursery-target smaller)))
@@ -1016,8 +1028,14 @@
   (let ((sz (logand (+ size 15) +untag-mask+)))
     (when (u> (+ (u64 th +th-alloc-ptr+) sz) (u64 th +th-alloc-end+))
       (let ((nursery (gref g-nursery)))
-        (if (and nursery (u<= sz (- (gref g-from-end) nursery))
-                 (u<= (- (u64 th +th-alloc-ptr+) nursery) (- nursery (gref g-old-top))))
+        (if (and nursery
+                 (u<= (- (u64 th +th-alloc-ptr+) nursery) (- nursery (gref g-old-top)))
+                 (or (u<= sz (- (gref g-from-end) nursery))
+                     (and (u<= sz (* 64 1024 1024))
+                          (let ((need (logand (+ sz (* 64 1024) 16383) (lognot 16383)))
+                                (used (- (u64 th +th-alloc-ptr+) nursery)))
+                            (u<= (+ (logand (+ (gref g-old-top) used 16383) (lognot 16383)) need)
+                                 (gref g-from-end))))))
             (call gc-minor th reg-save reg-mask sz)
             (call gc-full th reg-save reg-mask sz))))
     (let ((res (u64 th +th-alloc-ptr+)))

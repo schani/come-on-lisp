@@ -788,7 +788,7 @@
                    '(:arg :phi :copy :const-i64 :const-tagged :const-nil :const-t
                      :box-fixnum :unbox-fixnum :iadd :isub :imul :iand :ior :ixor :iboole :u64-minmax
                      :inot :ineg :iadd32 :isub32 :ror32 :ror64 :ishl-imm :ishr-imm :iushr-imm
-                     :word-logical-imm :extract-word-field :iadd-shifted :iinteger-length
+                     :word-logical-imm :extract-word-field :iadd-shifted :iinteger-length :isqrt-u64 :igcd :ilcm
                      :br :br-cmp :br-mask :ret))))))
 
 (defun allocate-gp-intervals (fn intervals &optional backedge-coalesce val-uses phi-hints)
