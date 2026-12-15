@@ -96,19 +96,20 @@
      (values (col::%gethash3 (string name) *packages-by-name* nil)))))
 
 (defun find-package (name)
-  (declare (optimize (speed 3) (safety 0)))
-  (cond
-    ((%otherp-wt name 22) name)
-    ((eq (%obj-ref *package-local-nicknames* 1) 0)
-     (%find-package-global name))
-    (t
-     (let ((s (string name)))
-       (when (and (boundp '*package*) (%otherp-wt *package* 22))
-         (let ((plns (gethash *package* *package-local-nicknames*)))
-           (when plns
-             (let ((entry (assoc s plns :test #'string=)))
-               (when entry (return-from find-package (cdr entry)))))))
-       (%find-package-global s)))))
+  (declare (optimize (speed 3) (safety 1)))
+  (locally (declare (optimize (safety 0)))
+    (cond
+      ((%otherp-wt name 22) name)
+      ((eq (%obj-ref *package-local-nicknames* 1) 0)
+       (%find-package-global name))
+      (t
+       (let ((s (string name)))
+         (when (and (boundp '*package*) (%otherp-wt *package* 22))
+           (let ((plns (gethash *package* *package-local-nicknames*)))
+             (when plns
+               (let ((entry (assoc s plns :test #'string=)))
+                 (when entry (return-from find-package (cdr entry)))))))
+         (%find-package-global s))))))
 
 (defun %find-package-site-miss (name site)
   (if (eq (%obj-ref *package-local-nicknames* 1) 0)
