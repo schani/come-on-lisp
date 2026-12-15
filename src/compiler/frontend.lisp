@@ -1126,6 +1126,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                  (eq op 'cl:logtest) (= (length form) 3))
         (return-from try-compiler-macroexpand (values form nil)))
       (when (and env
+                 (eq op 'cl:isqrt) (consp (cdr form)) (null (cddr form))
+                 (eq (form-known-num-type (second form) env) :u64))
+        (return-from try-compiler-macroexpand (values form nil)))
+      (when (and env
                  (member op '(cl:floor cl:ceiling cl:round cl:truncate
                               cl:ffloor cl:fceiling cl:fround cl:ftruncate
                               cl:mod cl:rem))
@@ -1133,7 +1137,9 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
         (let ((t1 (form-known-num-type (second form) env)))
           (when (or (and (member t1 '(:single-float :double-float))
                          (or (null (cddr form))
-                             (eq (form-known-num-type (third form) env) t1)))
+                             (eq (form-known-num-type (third form) env) t1)
+                             (and (not (member op '(cl:mod cl:rem)))
+                                  (eq (form-known-num-type (third form) env) :fixnum))))
                     (and (cddr form)
                          (member op '(cl:floor cl:ceiling cl:round cl:truncate cl:mod cl:rem))
                          (member t1 '(:u64 :s64))
