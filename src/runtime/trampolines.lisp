@@ -347,6 +347,9 @@
   (let ((l-loop       (asm-make-label buf))
         (l-chk-match  (asm-make-label buf))
         (l-uwp-fast   (asm-make-label buf))
+        (l-uwp-mv     (asm-make-label buf))
+        (l-uwp-mv-sv  (asm-make-label buf))
+        (l-uwp-mv-rs  (asm-make-label buf))
         (l-uwp-lp     (asm-make-label buf))
         (l-uwp-scan   (asm-make-label buf))
         (l-uwp-bind   (asm-make-label buf))
@@ -413,17 +416,20 @@
     (emit-ldr-imm buf 17 16 +ue-pc+)
     (emit-br buf 17)
 
-    ;; Direct Lisp-register unwind-protect fast path (0..4 values, avoids col-enter-lisp-asm!):
-    ;; Pushes an 80B GC-valid Lisp frame holding mv0..mv3 as 4 tagged GC roots and found/nvals untagged.
+    ;; Direct Lisp-register unwind-protect fast path (0..64 values, avoids col-enter-lisp-asm!):
+    ;; Pushes a GC-valid Lisp frame holding all thrown values as tagged GC roots and
+    ;; stores (nvals, found) untagged at [sp+0], [sp+8] strictly below the tagged area.
     (asm-bind-label buf l-uwp-fast)
-    (emit-cmp-imm buf 6 4)
+    (emit-cmp-imm buf 6 64)
     (emit-b-cond buf +cc-hi+ l-slow)
     (emit-ldr-imm buf 9 27 col-abi::+th-stack-limit+)
     (emit-add-imm buf 9 9 1 1)      ; + 4096 safety margin
     (emit-mov-sp buf 10 31)
     (emit-cmp-reg buf 10 9)
     (emit-b-cond buf +cc-lo+ l-slow)
-    ;; Sanitize unused mv slots to NIL before rooting them in the GC frame!
+    (emit-cmp-imm buf 6 4)
+    (emit-b-cond buf +cc-hi+ l-uwp-mv)
+    ;; 0..4 values: fixed 80B frame (n_tagged = 4 at [fp-16]..[fp-40], [sp+0]=nvals, [sp+8]=found)
     (emit-cmp-imm buf 6 1) (emit-csel buf 0 0 26 +cc-hs+)
     (emit-cmp-imm buf 6 2) (emit-csel buf 1 1 26 +cc-hs+)
     (emit-cmp-imm buf 6 3) (emit-csel buf 2 2 26 +cc-hs+)
@@ -436,11 +442,43 @@
     (emit-stur buf 10 29 -8)
     (emit-stp buf 1 0 29 -24)       ; [fp-16]=mv0, [fp-24]=mv1
     (emit-stp buf 3 2 29 -40)       ; [fp-32]=mv2, [fp-40]=mv3
-    (emit-stp buf 6 16 29 -56)      ; [fp-48]=found (untagged), [fp-56]=nvals (untagged)
+    (emit-stp buf 6 16 31 0)        ; [sp+0]=nvals, [sp+8]=found (below tagged slots!)
+    (emit-b buf l-uwp-lp)
+
+    ;; 5..64 values: variable-size GC-valid frame holding mv0..mv_{nvals-1} at [fp-16]..[fp-8*(nvals+1)]
+    (asm-bind-label buf l-uwp-mv)
+    (emit-lsl-imm buf 10 6 3)       ; x10 = nvals * 8
+    (emit-add-imm buf 10 10 39)     ; + 8 (desc) + 16 (nvals, found) + 15 (align16)
+    (emit-lsr-imm buf 10 10 4)
+    (emit-lsl-imm buf 10 10 4)      ; x10 = below_fp (16-byte aligned)
+    (emit-add-imm buf 11 10 16)     ; x11 = total frame bytes (below_fp + 16)
+    (emit-mov-sp buf 12 31)
+    (emit-sub-reg buf 12 12 11)
+    (emit-mov-sp buf 31 12)         ; sp = old_sp - frame_bytes
+    (emit-add-reg buf 12 12 10)     ; x12 = new_fp = sp + below_fp
+    (emit-stp buf 29 30 12 0)       ; [new_fp+0]=prev_fp, [new_fp+8]=lr
+    (emit-mov-reg buf 29 12)        ; fp = new_fp
+    (emit-mov-reg buf 10 6)         ; n_tagged = nvals
+    (emit-movk buf 10 #xC01F 48)    ; +frame-magic-lisp+
+    (emit-stur buf 10 29 -8)
+    (emit-stp buf 1 0 29 -24)       ; [fp-16]=mv0, [fp-24]=mv1
+    (emit-stp buf 3 2 29 -40)       ; [fp-32]=mv2, [fp-40]=mv3
+    (emit-ldr-imm buf 10 27 +th-mv-buf+)
+    (emit-sub-imm buf 11 29 48)     ; dst = fp - 48 (mv4)
+    (emit-sub-imm buf 12 6 4)       ; count = nvals - 4
+    (asm-bind-label buf l-uwp-mv-sv)
+    (emit-ldr-imm buf 13 10 0)
+    (emit-add-imm buf 10 10 8)
+    (emit-str-imm buf 13 11 0)
+    (emit-sub-imm buf 11 11 8)
+    (emit-subs-imm buf 12 12 1)
+    (emit-b-cond buf +cc-ne+ l-uwp-mv-sv)
+    (emit-str-imm buf 31 27 +th-mv-count+) ; clear mv-count (xzr=31 in str!)
+    (emit-stp buf 6 16 31 0)        ; [sp+0]=nvals, [sp+8]=found
 
     (asm-bind-label buf l-uwp-lp)
     (emit-ldr-imm buf 16 27 +th-unwind-ptr+)
-    (emit-ldur buf 9 29 -48)        ; x9 = found
+    (emit-ldr-imm buf 9 31 8)       ; x9 = found ([sp+8])
     (asm-bind-label buf l-uwp-scan)
     (emit-cmp-reg buf 16 9)
     (emit-b-cond buf +cc-ls+ l-uwp-done)
@@ -495,7 +533,20 @@
     (asm-bind-label buf l-uwp-done)
     (emit-ldp buf 1 0 29 -24)
     (emit-ldp buf 3 2 29 -40)
-    (emit-ldp buf 6 16 29 -56)
+    (emit-ldp buf 6 16 31 0)        ; x6 = nvals, x16 = found
+    (emit-cmp-imm buf 6 4)
+    (emit-b-cond buf +cc-ls+ l-restore)
+    (emit-ldr-imm buf 10 27 +th-mv-buf+)
+    (emit-sub-imm buf 11 29 48)     ; src = fp - 48 (mv4)
+    (emit-sub-imm buf 12 6 4)       ; count = nvals - 4
+    (asm-bind-label buf l-uwp-mv-rs)
+    (emit-ldr-imm buf 13 11 0)
+    (emit-sub-imm buf 11 11 8)
+    (emit-str-imm buf 13 10 0)
+    (emit-add-imm buf 10 10 8)
+    (emit-subs-imm buf 12 12 1)
+    (emit-b-cond buf +cc-ne+ l-uwp-mv-rs)
+    (emit-str-imm buf 6 27 +th-mv-count+)
     (emit-b buf l-restore)
 
     ;; Slow path: intervening unwind-protect or missing target

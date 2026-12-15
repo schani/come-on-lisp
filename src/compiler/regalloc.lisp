@@ -54,7 +54,7 @@
       :logand-generic :logior-generic :logxor-generic
       :aref-generic :aref2-generic :aset-generic :aset2-generic :checked-char :checked-unbox-char :checked-box-char :checked-svset :length-generic
       :vector-push-extend :vector-push :vector-pop :checked-sym-val :check-array-axis :generic-minmax :mod-generic :abs-generic
-      :div-generic :sqrt-generic :alloc-list-vector :alloc-bit-vec :vector-pop-f64 :vector-pop-u64 :vector-pop-c128-im :vector-push-raw :fill-raw-vec :check-slot-type :check-structure :structure-match-cell :select-struct-i64 :require-structure-match :checked-char-set :checked-i64-set :f64-round-integer :f32-round-integer :f32->f64-checked :f64->f32-checked :float-sf-generic :logtest-generic :s64-neg-checked :f64-rem-from-q :f64-int-from-q :f64-fround-div-q :f32-div-rem :integer-bit-test :require-fixnum-interval :require-specialized-vector :checked-bit-word :checked-char-code :fx-sdiv-checked :u64-udiv-checked :s64-sdiv-checked :u64-urem-checked :s64-srem-checked :s64-smod-checked :boole-generic :aref-arr1-f64-raw :aref-arr1-f32-raw :aref-arr1-resolved :aref-arr1-int-raw :aref-arr1-int-resolved :aref-arr1-c128-part :aref-arr1-c128-part-resolved :aref-arr1-c64-raw :aref-arr1-c64-resolved :aset-arr1-raw :aset-arr1-resolved)
+      :div-generic :sqrt-generic :alloc-list-vector :alloc-bit-vec :vector-pop-f64 :vector-pop-u64 :vector-pop-c128-im :vector-push-raw :fill-raw-vec :check-slot-type :check-structure :structure-match-cell :select-struct-i64 :require-structure-match :checked-char-set :checked-i64-set :f64-round-integer :f32-round-integer :f32->f64-checked :f64->f32-checked :float-sf-generic :logtest-generic :s64-neg-checked :f64-rem-from-q :f64-int-from-q :f64-fround-div-q :f32-div-rem :integer-bit-test :require-fixnum-interval :require-specialized-vector :checked-bit-word :checked-char-code :fx-sdiv-checked :u64-udiv-checked :s64-sdiv-checked :u64-urem-checked :s64-srem-checked :s64-smod-checked :boole-generic :boole-dyn-generic :iboole-dyn :aref-arr1-f64-raw :aref-arr1-f32-raw :aref-arr1-resolved :aref-arr1-int-raw :aref-arr1-int-resolved :aref-arr1-c128-part :aref-arr1-c128-part-resolved :aref-arr1-c64-raw :aref-arr1-c64-resolved :aset-arr1-raw :aset-arr1-resolved)
      t)
     (otherwise nil)))
 
@@ -754,10 +754,17 @@
                         (if (and tgt (ir-func-local-unboxed-p tgt))
                             (values (loop for a in args for r in (ir-func-param-reps tgt)
                                           unless (member r '(:f64 :f32)) collect a)
-                                    6)
+                                    10)
                             (values args (if (and tgt (local-extra-reg-args-p tgt)) 10 6)))))
-                     ((:values :ret-mv) (values args 4))
-                     (:ret (if (and (ir-func-local-unboxed-p fn) (eq (ir-func-ret-rep fn) :f64))
+                     (:values (values args 4))
+                     (:ret-mv
+                      (if (and (ir-func-local-unboxed-p fn) (ir-func-ret-reps fn))
+                          (values (loop for a in args for r in (ir-func-ret-reps fn)
+                                        unless (member r '(:f64 :f32)) collect a)
+                                  4)
+                          (values args 4)))
+                     (:ret (if (and (ir-func-local-unboxed-p fn)
+                                    (member (ir-func-ret-rep fn) '(:f64 :f32)))
                                (values nil 0)
                                (values args 1)))
                      (t (values nil 0)))
@@ -989,6 +996,12 @@
                                               (not (ir-func-needs-arg-save-p fn)))
                                      (let ((dop (ir-insn-op def)))
                                        (cond
+                                         ((and (eq dop :arg) (ir-func-local-unboxed-p fn))
+                                          (let ((gp 0))
+                                            (loop for r in (ir-func-param-reps fn) for i from 0 do
+                                              (when (= i (ir-insn-aux def))
+                                                (return (unless (member r '(:f64 :f32)) (local-arg-gp-reg gp))))
+                                              (unless (member r '(:f64 :f32)) (incf gp)))))
                                          ((and (eq dop :arg)
                                                (< (the fixnum (ir-insn-aux def))
                                                   (if (local-extra-reg-args-p fn) 10 6)))
@@ -1160,11 +1173,37 @@
                 (progn
                   (setf (ir-val-loc v) (list :fp (cdr co-entry)))
                   (pushnew co-dst pinned-active :test #'eq))
-                (let* ((hint-reg (when phi-hints
-                                   (let* ((pdst (gethash v phi-hints))
-                                          (ploc (and pdst (ir-val-loc pdst))))
-                                     (when (and ploc (eq (first ploc) :fp))
-                                       (second ploc)))))
+                (let* ((def (ir-val-def v))
+                       (hint-reg (or (when (and def (not crosses))
+                                       (let ((dop (ir-insn-op def)))
+                                         (cond
+                                           ((and (eq dop :arg) (ir-func-local-unboxed-p fn))
+                                            (let ((fp 0))
+                                              (loop for r in (ir-func-param-reps fn) for i from 0 do
+                                                (when (= i (ir-insn-aux def))
+                                                  (return (when (member r '(:f64 :f32)) fp)))
+                                                (when (member r '(:f64 :f32)) (incf fp)))))
+                                           ((and (member dop '(:call-self :call-local))
+                                                 (let ((tgt (if (eq dop :call-self) fn (ir-insn-aux def))))
+                                                   (and tgt (ir-func-local-unboxed-p tgt)
+                                                        (or (member (ir-func-ret-rep tgt) '(:f64 :f32))
+                                                            (and (ir-func-ret-reps tgt)
+                                                                 (member (first (ir-func-ret-reps tgt)) '(:f64 :f32)))))))
+                                            0)
+                                           ((eq dop :mv-ref-raw)
+                                            (let* ((cdef (ir-val-def (first (ir-insn-args def))))
+                                                   (tgt (and cdef (if (eq (ir-insn-op cdef) :call-self) fn (ir-insn-aux cdef)))))
+                                              (when (and tgt (ir-func-ret-reps tgt))
+                                                (let ((fp 0))
+                                                  (loop for r in (ir-func-ret-reps tgt) for i from 0 do
+                                                    (when (= i (ir-insn-aux def))
+                                                      (return (when (member r '(:f64 :f32)) fp)))
+                                                    (when (member r '(:f64 :f32)) (incf fp))))))))))
+                                     (when phi-hints
+                                       (let* ((pdst (gethash v phi-hints))
+                                              (ploc (and pdst (ir-val-loc pdst))))
+                                         (when (and ploc (eq (first ploc) :fp))
+                                           (second ploc))))))
                        (chosen nil))
                   (cond
                     (crosses

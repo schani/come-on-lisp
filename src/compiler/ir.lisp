@@ -33,6 +33,7 @@
   (const-val nil)
   (lo nil)               ; sound integer lower bound (inclusive) or nil
   (hi nil)               ; sound integer upper bound (inclusive) or nil
+  (nonneg-float-p nil)   ; T when provably >= 0 and non-NaN float
   (loc nil)              ; physical location assigned by regalloc
   (fixed-length nil)      ; declared simple-vector length at this definition
   (uses nil))            ; optional use list / count
@@ -85,7 +86,8 @@
   (is-local-p nil)
   (local-unboxed-p nil)       ; true if local func uses direct unboxed calling convention
   (param-reps nil)            ; list of :tagged/:i64/:f64/:f32 when local-unboxed-p
-  (ret-rep nil)               ; :tagged/:i64/:f64 when local-unboxed-p
+  (ret-rep nil)               ; :tagged/:i64/:f64/:f32 when local-unboxed-p (single return)
+  (ret-reps nil)              ; list of reps when local-unboxed-p returns 2+ unboxed values
   (speed 2 :type fixnum)
   (safety 1 :type fixnum)
   (debug 1 :type fixnum)
@@ -111,6 +113,10 @@
   (and (ir-func-is-local-p fn)
        (not (ir-func-has-varargs-p fn))
        (<= 7 (ir-func-min-args fn) 10)))
+
+(defun local-no-stack-args-p (fn)
+  "Return T if FN receives all arguments in registers (never on the stack)."
+  (or (local-extra-reg-args-p fn) (ir-func-local-unboxed-p fn)))
 
 (defun local-arg-gp-reg (idx)
   (declare (type fixnum idx))

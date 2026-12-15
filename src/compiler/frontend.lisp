@@ -233,7 +233,8 @@
                                  (cl-user::%inst-ref :inst-ref)
                                  (cl-user::%inst-ref-f64 :inst-ref-f64)
                                  (cl-user::%inst-ref-u64 :inst-ref-u64)
-                                 (cl-user::%inst-ref-s64 :inst-ref-s64)))))
+                                 (cl-user::%inst-ref-s64 :inst-ref-s64)
+                                 (cl-user::%inst-ref-c64 :inst-ref-c64)))))
                 (when ref-op
                   (setf (gethash fname *compile-struct-accessors*)
                         (list (third ref) (if typed (parse-cl-type (second f)) :top) checked ref-op)))))
@@ -272,7 +273,8 @@
                                       (cl-user::%inst-set :inst-set)
                                       (cl-user::%inst-set-f64 :inst-set-f64)
                                       (cl-user::%inst-set-u64 :inst-set-u64)
-                                      (cl-user::%inst-set-s64 :inst-set-s64)))))
+                                      (cl-user::%inst-set-s64 :inst-set-s64)
+                                      (cl-user::%inst-set-c64 :inst-set-c64)))))
                         (if sop
                             (progn (push (fourth sf) slot-exprs) (push sop slot-ops))
                             (setf ok nil)))
@@ -308,7 +310,7 @@
                                (loop for ex in slot-exprs for sop in slot-ops do
                                  (let* ((checked (and (consp ex) (eq (car ex) 'cl-user::%checked-struct-element)
                                                       (= (length ex) 3)
-                                                      (member (third ex) '('fixnum 'double-float '(unsigned-byte 64) '(signed-byte 64)) :test #'equal)))
+                                                      (member (third ex) '('fixnum 'double-float 'single-float '(unsigned-byte 64) '(signed-byte 64) '(complex double-float) '(complex single-float)) :test #'equal)))
                                         (pe (assoc (if checked (second ex) ex) pmap :test #'eq)))
                                    (if pe
                                        (push (list i (second pe) (third pe) (fourth pe)
@@ -373,7 +375,8 @@
                             (cl-user::%inst-set :inst-set)
                             (cl-user::%inst-set-f64 :inst-set-f64)
                             (cl-user::%inst-set-u64 :inst-set-u64)
-                            (cl-user::%inst-set-s64 :inst-set-s64)))))
+                            (cl-user::%inst-set-s64 :inst-set-s64)
+                            (cl-user::%inst-set-c64 :inst-set-c64)))))
                (when sop
                  (setf (gethash acc *compile-struct-setters*) (cons (third f) sop)))))))))))
 
@@ -2558,6 +2561,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                 '(:%inst-set-u64 nil :inst-set-u64 :top nil :set-2)
                 '(:%inst-ref-s64 nil :inst-ref-s64 :s64 nil :s64)
                 '(:%inst-set-s64 nil :inst-set-s64 :top nil :set-2)
+                '(:%inst-ref-c64 nil :inst-ref-c64 :complex-f32 nil nil)
+                '(:%inst-set-c64 nil :inst-set-c64 :top nil :set-2)
                 ;; Runtime / float / integer intrinsics
                 '(:%global-roots nil :global-roots :top nil :no-args)
                 '(:%set-global-roots nil :set-global-roots :top nil :set-0)
@@ -3560,10 +3565,15 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
            (values t (ir-emit fn bb :struct-layout :aux (second (first args)) :rep :tagged :type :top) bb))))
       (:%checked-struct-element
        (when (and (= n 2)
-                  (member (second args) '('fixnum 'double-float '(unsigned-byte 64) '(signed-byte 64)) :test #'equal))
+                  (member (second args) '('fixnum 'double-float 'single-float
+                                          '(unsigned-byte 64) '(signed-byte 64)
+                                          '(complex double-float) '(complex single-float))
+                          :test #'equal))
          (let* ((tspec (second (second args)))
                 (aux (cond ((equal tspec '(unsigned-byte 64)) :u64)
                            ((equal tspec '(signed-byte 64)) :s64)
+                           ((equal tspec '(complex double-float)) :c128)
+                           ((equal tspec '(complex single-float)) :c64)
                            (t tspec))))
            (multiple-value-bind (vs bb) (compile-args-list args env)
              (ir-emit fn bb :check-slot-type :args vs :aux aux :has-dst nil)
@@ -4796,7 +4806,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                          (:inst-set 'cl-user::%inst-set)
                                          (:inst-set-f64 'cl-user::%inst-set-f64)
                                          (:inst-set-u64 'cl-user::%inst-set-u64)
-                                         (:inst-set-s64 'cl-user::%inst-set-s64))
+                                         (:inst-set-s64 'cl-user::%inst-set-s64)
+                                         (:inst-set-c64 'cl-user::%inst-set-c64))
                              collect `(,sym ,obj ,i ,(or (cdr (assoc ex params)) ex)))
                      ,obj)
                   env nil)
@@ -5823,6 +5834,67 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
              :aux vid :has-dst nil))
   (ir-emit fn cur-bb :br :aux (fn-binding-entry-bb fb) :has-dst nil))
 
+(defun fdef-has-nonlocal-transfer-p (fd env)
+  "Return T if local function definition FD contains a non-local GO or RETURN-FROM."
+  (when (and (consp fd) (>= (length fd) 2))
+    (labels ((walk-list (forms blocks tags)
+               (some (lambda (f) (walk f blocks tags)) forms))
+             (walk (form blocks tags)
+               (let ((exp (if (and (consp form) (eq (car form) 'cl:multiple-value-bind))
+                              form
+                              (col-macroexpand form env))))
+                 (cond
+                   ((not (consp exp)) nil)
+                   ((consp (car exp))
+                    (when (eq (caar exp) 'lambda)
+                      (or (walk-list (cdr exp) blocks tags)
+                          (walk-list (nth-value 2 (split-declarations-and-body (cddr (car exp)) t))
+                                     blocks tags))))
+                   (t
+                    (let ((kw (sym-kw (car exp))) (args (cdr exp)))
+                      (case kw
+                        ((:quote :declare) nil)
+                        (:block (walk-list (cdr args) (cons (first args) blocks) tags))
+                        (:return-from
+                         (or (not (member (first args) blocks :test #'eq))
+                             (and (cdr args) (walk (second args) blocks tags))))
+                        (:tagbody
+                         (let ((nt tags))
+                           (dolist (it args)
+                             (when (or (symbolp it) (integerp it)) (push it nt)))
+                           (some (lambda (it)
+                                   (unless (or (symbolp it) (integerp it))
+                                     (walk it blocks nt)))
+                                 args)))
+                        (:go (not (member (first args) tags :test #'eql)))
+                        (:the (walk (second args) blocks tags))
+                        ((:let :let*)
+                         (or (some (lambda (b) (and (consp b) (walk (second b) blocks tags))) (first args))
+                             (walk-list (nth-value 2 (split-declarations-and-body (cdr args))) blocks tags)))
+                        (:multiple-value-bind
+                         (or (walk (second args) blocks tags)
+                             (walk-list (nth-value 2 (split-declarations-and-body (cddr args))) blocks tags)))
+                        (:function
+                         (let ((fspec (first args)))
+                           (and (consp fspec) (eq (car fspec) 'lambda)
+                                (walk-list (nth-value 2 (split-declarations-and-body (cddr fspec) t)) blocks tags))))
+                        (:lambda
+                         (walk-list (nth-value 2 (split-declarations-and-body (cdr args) t)) blocks tags))
+                        ((:flet :labels)
+                         (or (some (lambda (nfd)
+                                     (and (consp nfd) (>= (length nfd) 2)
+                                          (walk-list (nth-value 2 (split-declarations-and-body (cddr nfd) t))
+                                                     (cons (first nfd) blocks) tags)))
+                                   (first args))
+                             (walk-list (nth-value 2 (split-declarations-and-body (cdr args))) blocks tags)))
+                        (:setq (loop for (v val) on args by #'cddr thereis (walk val blocks tags)))
+                        (:locally (walk-list (nth-value 2 (split-declarations-and-body args)) blocks tags))
+                        (:eval-when
+                         (and (or (member :execute (first args)) (member 'eval (first args)))
+                              (walk-list (cdr args) blocks tags)))
+                        (otherwise (walk-list args blocks tags)))))))))
+      (walk-list (nth-value 2 (split-declarations-and-body (cddr fd) t)) (list (first fd)) nil))))
+
 (defun compile-flet-labels-form (op args env fn bb tail-p)
   "Compile FLET and LABELS with contification, lambda-lifting, or closure allocation."
   (let ((fdefs (first args))
@@ -5955,6 +6027,138 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                            caps)))
                  (compile-progn body lifted-env tail-p))))
             (t
+             ;; Check for partial lifting: when some siblings have non-local go/return-from
+             ;; (e.g. a cold bailout) while pure siblings can still be lifted/inlined!
+             (let* ((bad-fdefs nil) (good-fdefs nil))
+               (when (and (not (comp-env-specials body-env)) (> (length fdefs) 1))
+                 (dolist (fd fdefs)
+                   (if (fdef-has-nonlocal-transfer-p fd env)
+                       (push fd bad-fdefs)
+                       (push fd good-fdefs)))
+                 (setf bad-fdefs (nreverse bad-fdefs)
+                       good-fdefs (nreverse good-fdefs)))
+               (let* ((bad-gnames (when (and bad-fdefs good-fdefs)
+                                    (mapcar (lambda (bfd) (gensym (format nil "FN-~A-" (first bfd)))) bad-fdefs)))
+                      (partial-caps
+                        (when (and bad-fdefs good-fdefs)
+                          (let ((test-env inner-env))
+                            (loop for bfd in bad-fdefs for gname in bad-gnames do
+                              (let* ((vb (make-var-binding :name gname :kind :cell :val nil
+                                                           :type :function :owner-fn fn))
+                                     (fb (make-fn-binding :name (first bfd) :kind :closure :var-binding vb)))
+                                (setf test-env (copy-env test-env
+                                                         :vars (cons vb (comp-env-vars test-env))
+                                                         :fns (cons fb (comp-env-fns test-env))))))
+                            (analyze-local-fdefs
+                             good-fdefs is-labels
+                             (append (mapcar (lambda (bfd) `(lambda ,(second bfd) ,@(cddr bfd))) bad-fdefs)
+                                     body)
+                             test-env)))))
+                 (when partial-caps
+                   ;; Emit closures for bad-fdefs first, then lift good-fdefs in the resulting env!
+                   (let ((cur-env inner-env) (cell-bindings nil))
+                     (flet ((wrap-fd-body (fd)
+                              (let* ((fname (first fd))
+                                     (bname (if (consp fname) (second fname) fname)))
+                                (multiple-value-bind (fd-decls fd-doc fd-forms)
+                                    (split-declarations-and-body (cddr fd) t)
+                                  (declare (ignore fd-doc))
+                                  `(,@(when fd-decls `((declare ,@fd-decls))) (block ,bname ,@fd-forms))))))
+                       (if is-labels
+                           (progn
+                             (loop for bfd in bad-fdefs for gname in bad-gnames do
+                               (let* ((fname (first bfd))
+                                      (cell (ir-emit fn bb :cell-make :args (list (emit-const-literal fn bb nil))
+                                                     :rep :tagged :type :top))
+                                      (vb (make-var-binding :name gname :kind :cell :val cell
+                                                            :type :function :owner-fn fn))
+                                      (fb (make-fn-binding :name fname :kind :closure :var-binding vb)))
+                                 (unless *captured-vars* (setf *captured-vars* (make-hash-table :test 'eq)))
+                                 (setf (gethash gname *captured-vars*) t)
+                                 (push (cons bfd vb) cell-bindings)
+                                 (setf cur-env (copy-env cur-env
+                                                         :vars (cons vb (comp-env-vars cur-env))
+                                                         :fns (cons fb (comp-env-fns cur-env))))))
+                             (dolist (entry (nreverse cell-bindings))
+                               (multiple-value-bind (cf caps)
+                                   (compile-lambda (first (car entry)) (second (car entry))
+                                                   (wrap-fd-body (car entry)) cur-env)
+                                 (let ((clos (emit-closure-allocation cur-env cf caps)))
+                                   (ir-emit fn bb :cell-set :args (list (var-binding-val (cdr entry)) clos) :has-dst nil)))))
+                           (loop for bfd in bad-fdefs for gname in bad-gnames do
+                             (unless *captured-vars* (setf *captured-vars* (make-hash-table :test 'eq)))
+                             (setf (gethash gname *captured-vars*) t)
+                             (multiple-value-bind (cf caps)
+                                 (compile-lambda (list :flet (first bfd)) (second bfd) (wrap-fd-body bfd) env)
+                               (let* ((clos (emit-closure-allocation env cf caps))
+                                      (vb (make-var-binding :name gname :kind :val :val clos
+                                                            :type :function :owner-fn fn))
+                                      (fb (make-fn-binding :name (first bfd) :kind :closure :var-binding vb)))
+                                 (setf cur-env (copy-env cur-env
+                                                         :vars (cons vb (comp-env-vars cur-env))
+                                                         :fns (cons fb (comp-env-fns cur-env)))))))))
+                     (let ((new-fbs nil) (lf-entries nil)
+                           (good-names (mapcar #'first good-fdefs)))
+                       (loop for fd in good-fdefs for cap-entry in partial-caps do
+                         (let* ((fname (first fd))
+                                (raw-ll (second fd))
+                                (opt-key-p (or (member '&optional raw-ll) (member '&key raw-ll)))
+                                (pll (when opt-key-p (parse-ordinary-lambda-list raw-ll)))
+                                (ll (if pll (parsed-ll-flat-params pll) (remove '&rest raw-ll)))
+                                (restp (and (not pll) (member '&rest raw-ll)))
+                                (caps (cdr cap-entry))
+                                (arity (length ll))
+                                (total (+ arity (length caps)))
+                                (lf (make-ir-func (list :local fname)
+                                                  :speed (comp-env-speed body-env)
+                                                  :safety (comp-env-safety body-env)
+                                                  :debug (comp-env-debug body-env))))
+                           (setf (ir-func-lambda-list lf) ll
+                                 (ir-func-min-args lf) total
+                                 (ir-func-max-args lf) total
+                                 (ir-func-is-local-p lf) t
+                                 (ir-func-parent-func lf) fn
+                                 (ir-func-consts lf) (ir-func-consts fn)
+                                 (ir-func-const-map lf)
+                                 (or (ir-func-const-map fn) (setf (ir-func-const-map fn) (cons nil nil))))
+                           (push lf (ir-func-local-funcs fn))
+                           (let* ((nonrec (or (not is-labels)
+                                              (labels ((mentions-good-p (x)
+                                                         (cond ((symbolp x) (member x good-names :test #'eq))
+                                                               ((consp x) (or (mentions-good-p (car x))
+                                                                              (mentions-good-p (cdr x)))))))
+                                                (not (mentions-good-p (cddr fd))))))
+                                  (inlinable
+                                    (when (and nonrec (not restp) (not opt-key-p)
+                                               (null (comp-env-specials body-env))
+                                               (<= (inline-tree-size (cddr fd) 48) 40)
+                                               (not (inline-body-contains-closure-p (cddr fd))))
+                                      (multiple-value-bind (fd-decls fd-doc fd-forms)
+                                          (split-declarations-and-body (cddr fd) t)
+                                        (declare (ignore fd-doc))
+                                        (unless (some (lambda (d)
+                                                        (and (consp d) (eq (car d) 'declare)
+                                                             (some (lambda (s) (and (consp s) (eq (car s) 'special)))
+                                                                   (cdr d))))
+                                                      fd-decls)
+                                          (list ll fd-decls fd-forms cur-env fname)))))
+                                  (fb (make-fn-binding :name fname :kind :local :ir-fn lf
+                                                       :min-args (if restp (1- arity) arity)
+                                                       :max-args (unless restp arity)
+                                                       :parsed-ll pll
+                                                       :inline-info inlinable
+                                                       :cap-bindings (mapcar (lambda (c) (env-find-var cur-env c)) caps))))
+                             (push fb new-fbs)
+                             (push (list fd lf caps) lf-entries))))
+                       (let* ((lifted-env (copy-env (apply-declarations cur-env decls)
+                                                    :fns (append new-fbs (comp-env-fns cur-env)))))
+                         (dolist (entry (nreverse lf-entries))
+                           (destructuring-bind (fd lf caps) entry
+                             (compile-local-lambda lf (first fd) (ir-func-lambda-list lf)
+                                                   (if is-labels (counted-rest-body fd lifted-env) (cddr fd))
+                                                   (if is-labels (copy-env cur-env :fns (comp-env-fns lifted-env)) cur-env)
+                                                   caps)))
+                         (return-from compile-flet-labels-form (compile-progn body lifted-env tail-p))))))))
              ;; General path: heap-allocated closures
              (let ((cur-env inner-env) (new-fns nil) (cell-bindings nil))
                (when is-labels
@@ -6264,21 +6468,51 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                   :rep :tagged :type :integer)))
              (return-from compile-call-form (values acc cur-bb)))))
        (let ((boole-code
-               (when (and (symbolp op) (not (eq op (ir-func-name fn))) (not (env-notinline-p env op)))
+               (when (and (symbolp op) (not (eq op (ir-func-name fn))) (not (env-notinline-p env op))
+                          (not (member (ir-func-name fn)
+                                       '(cl:boole cl:logeqv cl:lognand cl:lognor
+                                         cl:logandc1 cl:logandc2 cl:logorc1 cl:logorc2)
+                                       :test #'eq)))
                  (cond
                    ((= (length args) 2)
                     (case op
                       (cl:logeqv 9) (cl:lognand 10) (cl:lognor 11)
                       (cl:logandc1 12) (cl:logandc2 13) (cl:logorc1 14) (cl:logorc2 15)))
-                   ((and (eq op 'cl:boole) (= (length args) 3)
-                         (integerp (first args)) (<= 9 (first args) 15))
-                    (first args))))))
+                   ((and (eq op 'cl:boole) (= (length args) 3))
+                    (let ((sel (first args)))
+                      (cond
+                        ((and (integerp sel) (<= 0 sel 15)) sel)
+                        ((and (consp sel) (eq (car sel) 'cl:quote) (null (cddr sel))
+                              (integerp (cadr sel)) (<= 0 (cadr sel) 15))
+                         (cadr sel))
+                        ((and (symbolp sel) (not (env-find-var env sel)))
+                         (case sel
+                           (cl:boole-clr 0) (cl:boole-set 1) (cl:boole-1 2) (cl:boole-2 3)
+                           (cl:boole-c1 4) (cl:boole-c2 5) (cl:boole-and 6) (cl:boole-ior 7)
+                           (cl:boole-xor 8) (cl:boole-eqv 9) (cl:boole-nand 10) (cl:boole-nor 11)
+                           (cl:boole-andc1 12) (cl:boole-andc2 13) (cl:boole-orc1 14) (cl:boole-orc2 15)))
+                        (t :dynamic))))))))
          (when boole-code
-           (multiple-value-bind (vs cur-bb)
-               (compile-args-list (if (eq op 'cl:boole) (cdr args) args) env)
-             (return-from compile-call-form
-               (values (ir-emit fn cur-bb :boole-generic :args vs :aux boole-code
-                                :rep :tagged :type :integer) cur-bb)))))
+           (cond
+             ((eq boole-code :dynamic)
+              (multiple-value-bind (vs cur-bb) (compile-args-list args env)
+                (return-from compile-call-form
+                  (values (ir-emit fn cur-bb :boole-dyn-generic :args vs
+                                   :rep :tagged :type :integer) cur-bb))))
+             ((member boole-code '(6 7 8))
+              (multiple-value-bind (vs cur-bb) (compile-args-list (cdr args) env)
+                (return-from compile-call-form
+                  (values (ir-emit fn cur-bb (ecase boole-code
+                                               (6 :logand-generic)
+                                               (7 :logior-generic)
+                                               (8 :logxor-generic))
+                                   :args vs :rep :tagged :type :integer) cur-bb))))
+             (t
+              (multiple-value-bind (vs cur-bb)
+                  (compile-args-list (if (eq op 'cl:boole) (cdr args) args) env)
+                (return-from compile-call-form
+                  (values (ir-emit fn cur-bb :boole-generic :args vs :aux boole-code
+                                   :rep :tagged :type :integer) cur-bb)))))))
        (multiple-value-bind (cm-exp cm-p) (try-compiler-macroexpand exp env)
          (if cm-p
              (let ((*compiler-macro-depth* (+ (the fixnum *compiler-macro-depth*) 1))
@@ -6870,6 +7104,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                       (when (and lo hi (not (ir-val-const-p res)))
                         (setf (ir-val-lo res) (if (ir-val-lo res) (max (ir-val-lo res) lo) lo)
                               (ir-val-hi res) (if (ir-val-hi res) (min (ir-val-hi res) hi) hi))))
+                    (when (cl-type-nonneg-float-p spec)
+                      (setf (ir-val-nonneg-float-p res) t))
                     (values res next-bb)))))
              (:locally
               (multiple-value-bind (decls doc body) (split-declarations-and-body args)
