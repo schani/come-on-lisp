@@ -3116,17 +3116,39 @@
         (when (eq class (second entry)) (third entry))
         (%cache-vector-ref cache id))))
 
-(declaim (inline %gf-binary-emf %gf-ternary-emf))
+(declaim (inline %gf-binary-emf %gf-ternary-emf %binary-row-ref))
+(defun %binary-row-ref (row j)
+  (declare (optimize (speed 3) (safety 0)) (fixnum j))
+  (let ((entries (cdr row)))
+    (if (simple-vector-p entries)
+        (when (eq (%fixnum-logand j -16) (car row)) (%svref entries (%fixnum-logand j 15)))
+        (col::%gethash3 j entries nil))))
+
 (defun %gf-binary-emf (gf a b)
   (let* ((cache (%svref gf 9))
          (i (%svref (%dispatch-class a) 9))
          (row (%cache-vector-ref cache i)))
     (when row
-      (let ((j (%svref (%dispatch-class b) 9)) (entries (cdr row)))
-        (declare (fixnum j))
-        (if (simple-vector-p entries)
-            (when (eq (logand j -16) (car row)) (%svref entries (logand j 15)))
-            (gethash j entries))))))
+      (%binary-row-ref row (the fixnum (%svref (%dispatch-class b) 9))))))
+
+(defun %gf-binary-eql-emf (gf tables a b)
+  (declare (optimize (speed 3) (safety 0)))
+  (let* ((t0 (%svref tables 0))
+         (t1 (%svref tables 1))
+         (e0 (when t0 (%eql-spec-table-hit-p t0 a)))
+         (e1 (when t1 (%eql-spec-table-hit-p t1 b))))
+    (cond
+      ((and (null e0) (null e1))
+       (%gf-binary-emf gf a b))
+      ((and e0 (null e1))
+       (let ((slot (cdr e0)))
+         (when (and slot (eq (car slot) (%dispatch-class a)))
+           (%binary-row-ref (cdr slot) (the fixnum (%svref (%dispatch-class b) 9))))))
+      ((and (null e0) e1)
+       (let ((slot (cdr e1)))
+         (when (and slot (eq (car slot) (%dispatch-class b)))
+           (%binary-row-ref (cdr slot) (the fixnum (%svref (%dispatch-class a) 9))))))
+      (t nil))))
 
 (defun %gf-ternary-emf (gf a b c)
   (declare (optimize (speed 3) (safety 0)))
@@ -3199,9 +3221,10 @@
   row)
 
 (defun %eql-spec-table-hit-p (table arg)
+  (declare (optimize (speed 3) (safety 0)))
   (and table
        (let ((ht (if (or (numberp arg) (characterp arg)) (cdr table) (car table))))
-         (and (> (hash-table-count ht) 0) (gethash arg ht)))))
+         (and (not (eq (%obj-ref ht 1) 0)) (col::%gethash3 arg ht nil)))))
 
 (defun %eql-table-has-instance-p (table)
   (and table
@@ -3236,16 +3259,20 @@
     (let* ((binary-eligible (or (consp positions) (and (= nreq 2) (null pos))))
            (b0 (when binary-eligible (if positions (car positions) 0)))
            (b1 (when binary-eligible (if positions (cdr positions) 1)))
-           (binary (and binary-eligible
-                        (or (null tables)
-                            (and (not (%eql-spec-table-hit-p (%svref tables b0) (nth b0 args)))
-                                 (not (%eql-spec-table-hit-p (%svref tables b1) (nth b1 args)))))))
-           (key (unless (or pos binary)
+           (e0 (when (and binary-eligible tables (%svref tables b0))
+                 (%eql-spec-table-hit-p (%svref tables b0) (nth b0 args))))
+           (e1 (when (and binary-eligible tables (%svref tables b1))
+                 (%eql-spec-table-hit-p (%svref tables b1) (nth b1 args))))
+           (binary (and binary-eligible (null e0) (null e1)))
+           (binary-eql0 (and binary-eligible (null positions) e0 (null e1)))
+           (binary-eql1 (and binary-eligible (null positions) (null e0) e1))
+           (key (unless (or pos binary binary-eql0 binary-eql1)
                   (loop for class in classes for arg in args for i from 0
                         for table = (and tables (svref tables i))
                         collect (%cls-id class)
                         when table collect (car (gethash arg (%specializer-table table arg))))))
-           (emf (or (and (not pos) (not binary) (gethash key (svref gf 5)))
+           (emf (or (and (not pos) (not binary) (not binary-eql0) (not binary-eql1)
+                         (gethash key (svref gf 5)))
                     (%standard-effective-method gf args classes))))
       (unless (eq cache (svref gf 9)) (return-from %gf-dispatch-slow (apply emf args)))
       (cond (pos
@@ -3261,6 +3288,20 @@
                     (j (%cls-id (nth b1 classes)))
                     (row (%binary-cache-row (%cache-vector-ref cache id) j emf)))
                (%svset gf 9 (%cache-vector-set cache id row))))
+            (binary-eql0
+             (let* ((c0 (first classes))
+                    (j (%cls-id (second classes)))
+                    (slot (cdr e0)))
+               (if (and slot (eq (car slot) c0))
+                   (setf (cdr slot) (%binary-cache-row (cdr slot) j emf))
+                   (setf (cdr e0) (cons c0 (%binary-cache-row nil j emf))))))
+            (binary-eql1
+             (let* ((c1 (second classes))
+                    (j (%cls-id (first classes)))
+                    (slot (cdr e1)))
+               (if (and slot (eq (car slot) c1))
+                   (setf (cdr slot) (%binary-cache-row (cdr slot) j emf))
+                   (setf (cdr e1) (cons c1 (%binary-cache-row nil j emf))))))
             (t
              (setf (gethash key (svref gf 5)) emf)
              (when (and (= nreq 3) (null positions) (null tables))
@@ -3750,9 +3791,10 @@
 
 (defun %expand-method-site (name forms modes keys captured)
   (let* ((args (loop for f in forms collect (gensym "ARG")))
-         (fn (gensym)) (table (gensym)) (entry (gensym)) (index (gensym))
+         (fn (gensym)) (table (gensym)) (entry (gensym)) (index (gensym)) (gen (gensym))
          (active-modes (remove :ignored modes))
          (dispatch-vars (loop for mode in modes unless (eq mode :ignored) collect (gensym "KEY")))
+         (id-layout-vars (loop for mode in modes when (eq mode :identity) collect (gensym "ILAY")))
          (bindings
            (loop for a in args for mode in modes unless (eq mode :ignored) collect
              (cond
@@ -3763,33 +3805,45 @@
                 `(cond ((%instancep ,a) (%inst-layout ,a))
                        ((%fixnump ,a) *class-fixnum*)
                        (t (class-of ,a)))))))
+         (id-layout-bindings
+           (let ((lvs id-layout-vars))
+             (loop for a in args for mode in modes when (eq mode :identity)
+                   collect `(,(pop lvs) (when (%instancep ,a) (%inst-layout ,a))))))
+         (all-keys (append dispatch-vars id-layout-vars))
          (identity-checks (loop for a in args for mode in modes
                                 when (eq mode :identity)
-                                collect `(or (symbolp ,a) (numberp ,a) (characterp ,a))
+                                collect `(or (%instancep ,a) (symbolp ,a) (numberp ,a) (characterp ,a))
                                 when (eq mode :eql-noninst)
-                                collect `(or (%instancep ,a) (symbolp ,a) (numberp ,a) (characterp ,a)))))
+                                collect `(or (%instancep ,a) (symbolp ,a) (numberp ,a) (characterp ,a))))
+         (match-cond
+           `(and ,entry (eq (%svref ,entry 0) ,gen)
+                 (eq (%svref ,entry 1) ,fn)
+                 ,@(loop for k in all-keys for i from 3 collect `(eq (%svref ,entry ,i) ,k)))))
     `(let* (,@(when captured `((,fn ,captured)))
             ,@(mapcar #'list args forms)
             ,@(unless captured `((,fn (function ,name))))
             ,@(mapcar #'list dispatch-vars bindings)
+            ,@id-layout-bindings
+            (,gen *clos-dispatch-generation*)
             (,index ,(let ((hash 0))
                        (loop for key in dispatch-vars for mode in active-modes do
                          (let ((part (if (or (eq mode :class) (eq mode :eql-noninst))
                                          `(%dispatch-key-hash ,key 127)
                                          `(%ht-eq-index ,key 127))))
                            (setq hash (if (eql hash 0) part `(+ (%fixnum-mul ,hash 17) (the fixnum ,part))))))
-                       `(%fixnum-logand ,hash 127)))
+                       `(%fixnum-logand ,hash 126)))
             (,table (load-time-value (make-array 128 :initial-element nil)))
             (,entry (%svref ,table ,index)))
-       (unless (and ,entry (eq (%svref ,entry 0) *clos-dispatch-generation*)
-                    (eq (%svref ,entry 1) ,fn)
-                    ,@(loop for k in dispatch-vars for i from 3 collect `(eq (%svref ,entry ,i) ,k)))
-         (cond ((and ,entry (eq (%svref ,entry 0) *clos-dispatch-generation*) (eq (%svref ,entry 1) ,fn))
-                (setq ,entry nil))
-               ((and ,@identity-checks)
-                (setq ,entry (%fill-method-site ,fn (list ,@args) ',modes ',keys (list ,@dispatch-vars)))
-                (%svset ,table ,index ,entry))
-               (t (setq ,entry nil))))
+       (unless ,match-cond
+         (setq ,entry (%svref ,table (%fixnum-logior ,index 1)))
+         (unless ,match-cond
+           (if (and ,@identity-checks)
+               (progn
+                 (setq ,entry (%fill-method-site ,fn (list ,@args) ',modes ',keys (list ,@all-keys)))
+                 (when ,entry
+                   (%svset ,table (%fixnum-logior ,index 1) (%svref ,table ,index))
+                   (%svset ,table ,index ,entry)))
+               (setq ,entry nil))))
        (funcall (if ,entry (%svref ,entry 2) ,fn) ,@args))))
 
 (defun %expand-gf-call (form env &optional captured-function)
@@ -3834,7 +3888,8 @@
                (or (null (svref gf 10)) (= (length forms) (svref gf 1)))
                (every (lambda (m) (functionp (%inst-ref m 9))) methods)
                (not (member (%method-slot-role (car methods)) '(:reader :writer)))
-               (or (> (svref gf 1) 2) (null (svref gf 10)) captured-function))
+               (or (> (svref gf 1) 2) (null (svref gf 10)) captured-function
+                   (and (= (svref gf 1) 2) (svref gf 6))))
       (let* ((tail (nthcdr (svref gf 1) forms))
              (keys (if (and (evenp (length tail))
                             (loop for p on tail by #'cddr always (keywordp (car p))))
@@ -3979,10 +4034,9 @@
                        `(cond ((%svref ,gf 3)
                                (%gf-unary-emf ,gf (if (zerop (%svref ,gf 3)) ,a ,b)))
                               (t (let ((tables (%svref ,gf 6)))
-                                   (when (or (null tables)
-                                             (and (not (%eql-spec-table-hit-p (%svref tables 0) ,a))
-                                                  (not (%eql-spec-table-hit-p (%svref tables 1) ,b))))
-                                     (%gf-binary-emf ,gf ,a ,b)))))
+                                   (if (null tables)
+                                       (%gf-binary-emf ,gf ,a ,b)
+                                       (%gf-binary-eql-emf ,gf tables ,a ,b)))))
                        `(%gf-unary-emf ,gf ,a)))))
        (if emf
            ,(if rest `(apply emf ,@required ,rest) `(funcall emf ,@required))
