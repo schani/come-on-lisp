@@ -2128,7 +2128,7 @@
                               (%obj-set ,hdr 0 ,dat) (%obj-set ,hdr 1 nil)
                               (%obj-set ,hdr 2 0) (%obj-set ,hdr 3 nil) (%obj-set ,hdr 4 0)
                               ,hdr)))))
-               (t
+               ((t)
                 `(let ((,v ,ie-form))
                    (the (simple-array t nil)
                         (locally (declare (optimize (speed 3) (safety 0)))

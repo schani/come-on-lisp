@@ -730,6 +730,8 @@
           (if tgt
               (setq off (+ off (the fixnum (%obj-ref base 2))) base tgt)
               (setq base (%obj-ref base 0)))))
+      (when (null base)
+        (return-from %sxhash-array-header (%fold-string-hash 2166136261)))
       (when (%otherp base)
         (let ((bwt (%widetag-of base)))
           (declare (fixnum bwt))

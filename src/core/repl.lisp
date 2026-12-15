@@ -467,6 +467,8 @@
 
 (defun %feval-apply-fast-fn-list (entry call-args)
   (declare (optimize (speed 3) (safety 0)))
+  (unless (and (%otherp-wt entry 8) (eq (%svref entry 0) *%feval-fn-tag*))
+    (return-from %feval-apply-fast-fn-list (apply entry call-args)))
   (let* ((params (%svref entry 2))
          (body (%svref entry 3))
          (cenv (%svref entry 4))
@@ -804,7 +806,7 @@
                 (bind-pat (pc v)
                   (cond
                     ((null pc) nil)
-                    ((symbolp (car pc)) (rplacd pc v))
+                    ((and (car pc) (symbolp (car pc))) (rplacd pc v))
                     (t
                      (bind-pat (car pc) (if (consp v) (car v) nil))
                      (bind-pat (cdr pc) (if (consp v) (cdr v) nil))))))
@@ -814,28 +816,28 @@
              (:sum
               (let ((acc 0))
                 (do ((p lst (if step-fn (funcall step-fn p) (cdr p))))
-                    ((atom p) acc)
+                    ((atom p) (when p (%type-error p 'list)) acc)
                   (bind-pat pat-cells (car p))
                   (setq acc (+ acc (%feval body-expr loop-vars fns loop-blocks tags))))))
              (:count
               (let ((acc 0))
                 (declare (fixnum acc))
                 (do ((p lst (if step-fn (funcall step-fn p) (cdr p))))
-                    ((atom p) acc)
+                    ((atom p) (when p (%type-error p 'list)) acc)
                   (bind-pat pat-cells (car p))
                   (when (%feval body-expr loop-vars fns loop-blocks tags)
                     (setq acc (+ acc 1))))))
              (:collect
               (let* ((head (cons nil nil)) (tail head))
                 (do ((p lst (if step-fn (funcall step-fn p) (cdr p))))
-                    ((atom p) (cdr head))
+                    ((atom p) (when p (%type-error p 'list)) (cdr head))
                   (bind-pat pat-cells (car p))
                   (let ((c (cons (%feval body-expr loop-vars fns loop-blocks tags) nil)))
                     (rplacd tail c)
                     (setq tail c)))))
              (otherwise
               (do ((p lst (if step-fn (funcall step-fn p) (cdr p))))
-                  ((atom p) nil)
+                  ((atom p) (when p (%type-error p 'list)) nil)
                 (bind-pat pat-cells (car p))
                 (%feval body-expr loop-vars fns loop-blocks tags))))))))
     ((or (eq limit-kind :hash-keys) (eq limit-kind :hash-values))
@@ -1607,8 +1609,8 @@
                              (or (null (cdr args)) (and (consp (cdr args)) (null (cddr args)))))
               (let* ((sym (car args))
                      (l (lex-cell sym))
-                     (cur (if l (cdr l) (symbol-value sym)))
                      (delta (if (cdr args) (ev (cadr args)) 1))
+                     (cur (if l (cdr l) (symbol-value sym)))
                      (nv (if (eq op 'incf) (+ cur delta) (- cur delta))))
                 (write-sym-place sym l nv)
                 nv)))
@@ -1711,16 +1713,25 @@
                                       (multiple-value-bind (plain arity) (%feval-plain-ll-p ne-ll)
                                         (cond
                                           ((and plain (null ne-sp) (= arity 0))
-                                           ,protected-expr
-                                           (%feval-progn ne-forms vars fns blocks tags))
+                                           (multiple-value-call
+                                               (lambda ()
+                                                 (declare (optimize (safety 1)))
+                                                 (%feval-progn ne-forms vars fns blocks tags))
+                                             ,protected-expr))
                                           ((and plain (null ne-sp) (= arity 1))
-                                           (let ((v1 ,protected-expr))
-                                             (%feval-progn ne-forms (cons (cons (car ne-ll) v1) vars) fns blocks tags)))
+                                           (multiple-value-call
+                                               (lambda (v1)
+                                                 (declare (optimize (safety 1)))
+                                                 (%feval-progn ne-forms (cons (cons (car ne-ll) v1) vars) fns blocks tags))
+                                             ,protected-expr))
                                           ((and plain (null ne-sp) (= arity 2))
-                                           (multiple-value-bind (v1 v2) ,protected-expr
-                                             (%feval-progn ne-forms
-                                                           (cons (cons (cadr ne-ll) v2) (cons (cons (car ne-ll) v1) vars))
-                                                           fns blocks tags)))
+                                           (multiple-value-call
+                                               (lambda (v1 v2)
+                                                 (declare (optimize (safety 1)))
+                                                 (%feval-progn ne-forms
+                                                               (cons (cons (cadr ne-ll) v2) (cons (cons (car ne-ll) v1) vars))
+                                                               fns blocks tags))
+                                             ,protected-expr))
                                           (t
                                            (let ((vals (multiple-value-list ,protected-expr)))
                                              (%feval-apply-fast-fn-list
