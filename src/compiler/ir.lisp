@@ -24,6 +24,12 @@
        (>= lo +col-fixnum-min+)
        (<= hi +col-fixnum-max+)))
 
+(defun ir-const-int (v)
+  (and v (ir-val-const-p v) (integerp (ir-val-const-val v)) (ir-val-const-val v)))
+
+(defun ir-val-in-range-p (v lo hi)
+  (and v (ir-val-lo v) (ir-val-hi v) (<= lo (ir-val-lo v) (ir-val-hi v) hi)))
+
 (defstruct (ir-val (:constructor %make-ir-val (id rep type)))
   (id 0 :type fixnum)
   (rep :tagged)          ; :tagged | :i64 | :f64 | :f32
@@ -225,6 +231,17 @@
            (and (eq (ir-insn-op term) :br)
                 (eq (ir-insn-aux term) target-bb))))))
 
+(defun ir-insert-at (bb pos insn)
+  "Insert INSN into BB at index POS."
+  (let* ((vec (ir-block-insns bb))
+         (n (length vec)))
+    (vector-push-extend nil vec)
+    (loop for i from n above pos do
+      (setf (aref vec i) (aref vec (1- i))))
+    (setf (aref vec pos) insn
+          (ir-insn-block insn) bb)
+    insn))
+
 (defun ir-insert-before-term (bb insn)
   "Insert INSN right before BB's terminator (or at end if unterminated)."
   (let* ((vec (ir-block-insns bb))
@@ -239,6 +256,63 @@
           (vector-push-extend insn vec)
           (setf (ir-insn-block insn) bb)
           insn))))
+
+(defun ir-emit-before-term (fn bb op args &key dst aux (rep :tagged) (type :top type-p) (has-dst t))
+  (let* ((d (or dst (when has-dst (ir-new-val fn :rep rep :type type))))
+         (insn (%make-ir-insn op d args aux bb)))
+    (when d
+      (setf (ir-val-def d) insn)
+      (when (and dst type-p) (setf (ir-val-type d) type)))
+    (ir-insert-before-term bb insn)
+    (or d insn)))
+
+(defun ir-emit-at-front (fn bb op args &key dst aux (rep :tagged) (type :top type-p) (has-dst t))
+  (let* ((d (or dst (when has-dst (ir-new-val fn :rep rep :type type))))
+         (insn (%make-ir-insn op d args aux bb)))
+    (when d
+      (setf (ir-val-def d) insn)
+      (when (and dst type-p) (setf (ir-val-type d) type)))
+    (ir-insert-at-front bb insn)
+    (or d insn)))
+
+(defun ir-emit-at (fn bb pos op args &key dst aux (rep :tagged) (type :top type-p) (has-dst t))
+  (let* ((d (or dst (when has-dst (ir-new-val fn :rep rep :type type))))
+         (insn (%make-ir-insn op d args aux bb)))
+    (when d
+      (setf (ir-val-def d) insn)
+      (when (and dst type-p) (setf (ir-val-type d) type)))
+    (ir-insert-at bb pos insn)
+    (or d insn)))
+
+(defun ir-dominates-p (a b)
+  "Return T if block A dominates block B (requires computed idom)."
+  (let ((cur b))
+    (loop
+      (when (eq cur a) (return t))
+      (when (or (null cur) (eq cur (ir-block-idom cur))) (return nil))
+      (setf cur (ir-block-idom cur)))))
+
+(defun ir-find-natural-loops (fn)
+  "Return an EQ hash table mapping each loop header block to an EQ hash table of its body blocks."
+  (let ((loops (make-hash-table :test 'eq)))
+    (loop for tail across (ir-func-blocks fn) do
+      (dolist (hdr (ir-block-succs tail))
+        (when (ir-dominates-p hdr tail)
+          (let ((body (or (gethash hdr loops)
+                          (let ((ht (make-hash-table :test 'eq)))
+                            (setf (gethash hdr ht) t
+                                  (gethash hdr loops) ht)
+                            ht))))
+            (unless (gethash tail body)
+              (setf (gethash tail body) t)
+              (let ((wl (list tail)))
+                (loop while wl do
+                  (let ((b (pop wl)))
+                    (dolist (p (ir-block-preds b))
+                      (unless (gethash p body)
+                        (setf (gethash p body) t)
+                        (push p wl)))))))))))
+    loops))
 
 (defun ir-rebuild-cfg (fn)
   "Recompute preds/succs lists for all blocks in FN from terminators."
@@ -427,6 +501,32 @@
                   (push p kept)))
               (setf (ir-block-preds bb) (nreverse kept)))))
         new-blocks))))
+
+(defun ir-rewrite-block-target (bb old-tgt new-tgt)
+  "Rewrite terminator target OLD-TGT -> NEW-TGT in BB."
+  (let* ((insns (ir-block-insns bb))
+         (n (length insns))
+         (term (and (> n 0) (aref insns (1- n)))))
+    (when term
+      (let ((op (ir-insn-op term))
+            (aux (ir-insn-aux term)))
+        (cond
+          ((eq op :br)
+           (when (eq aux old-tgt) (setf (ir-insn-aux term) new-tgt)))
+          ((eq op :jump-table)
+           (when (eq (car aux) old-tgt) (setf (car aux) new-tgt))
+           (let ((vec (cdr aux)))
+             (dotimes (i (length vec))
+               (when (eq (svref vec i) old-tgt)
+                 (setf (svref vec i) new-tgt)))))
+          ((member op '(:cond-br :br-cmp :br-cmp-generic :br-fcmp :br-tag :br-mask))
+           (cond
+             ((and (consp aux) (ir-block-p (car aux)))
+              (when (eq (car aux) old-tgt) (setf (car aux) new-tgt))
+              (when (eq (cdr aux) old-tgt) (setf (cdr aux) new-tgt)))
+             ((and (consp aux) (listp aux) (>= (length aux) 3))
+              (when (eq (second aux) old-tgt) (setf (second aux) new-tgt))
+              (when (eq (third aux) old-tgt) (setf (third aux) new-tgt))))))))))
 
 (defun ir-print-func (fn &optional (stream *standard-output*))
   "Pretty-print SSA IR for debugging."

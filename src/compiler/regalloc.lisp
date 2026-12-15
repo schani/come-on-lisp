@@ -123,21 +123,6 @@
 ;;; Step 1: Split Critical Edges (for clean SSA phi lowering!)
 ;;; ============================================================================
 
-(defun split-phi-edge (fn bb succ rewrite-fn)
-  "If BB -> SUCC is a critical edge into a phi-bearing block, insert a split block and call REWRITE-FN."
-  (when (ir-block-p succ)
-    (let ((sins (ir-block-insns succ)))
-      (when (and (> (length sins) 0)
-                 (eq (ir-insn-op (aref sins 0)) :phi)
-                 (cdr (ir-block-preds succ)))
-        (let ((split (ir-new-block fn :crit-split)))
-          (ir-emit fn split :br :aux succ :has-dst nil)
-          (funcall rewrite-fn split)
-          (loop for ins across sins while (eq (ir-insn-op ins) :phi) do
-            (dolist (pair (ir-insn-aux ins))
-              (when (eq (car pair) bb) (setf (car pair) split))))
-          t)))))
-
 (defun split-critical-edges (fn)
   (declare (optimize (speed 3) (safety 0)))
   (let* ((blocks (ir-func-blocks fn))
@@ -150,38 +135,32 @@
              (ni (length insns))
              (term (and (> ni 0) (aref insns (- ni 1)))))
         (declare (type fixnum ni))
-        (when (and term (eq (ir-insn-op term) :jump-table))
-          (let ((aux (ir-insn-aux term)) (seen nil))
-            (flet ((split-tgt (succ)
-                     (when (and (ir-block-p succ) (not (member succ seen)))
-                       (push succ seen)
-                       (when (split-phi-edge fn bb succ
-                               (lambda (split)
-                                 (when (eq (car aux) succ) (setf (car aux) split))
-                                 (let ((vec (cdr aux)))
-                                   (dotimes (j (length vec))
-                                     (when (eq (svref vec j) succ) (setf (svref vec j) split))))))
-                         (setf split-any t)))))
-              (split-tgt (car aux))
-              (loop for succ across (cdr aux) do (split-tgt succ)))))
         (when (and term
                    (case (ir-insn-op term)
-                     ((:cond-br :br-cmp :br-cmp-generic :br-fcmp :br-tag :br-mask) t)))
-          (let* ((aux (ir-insn-aux term))
-                 (pair-p (and (consp aux) (ir-block-p (car aux))))
-                 (t1 (if pair-p (car aux) (second aux)))
-                 (t2 (if pair-p (cdr aux) (third aux))))
+                     ((:jump-table :cond-br :br-cmp :br-cmp-generic :br-fcmp :br-tag :br-mask) t)))
+          (let ((aux (ir-insn-aux term))
+                (seen nil))
             (flet ((maybe-split (succ)
-                     (when (split-phi-edge fn bb succ
-                             (lambda (split)
-                               (if pair-p
-                                   (progn (when (eq (car aux) succ) (setf (car aux) split))
-                                          (when (eq (cdr aux) succ) (setf (cdr aux) split)))
-                                   (progn (when (eq (second aux) succ) (setf (second aux) split))
-                                          (when (eq (third aux) succ) (setf (third aux) split))))))
-                       (setf split-any t))))
-              (maybe-split t1)
-              (unless (eq t2 t1) (maybe-split t2)))))))
+                     (when (and (ir-block-p succ) (not (member succ seen :test #'eq)))
+                       (push succ seen)
+                       (let ((sins (ir-block-insns succ)))
+                         (when (and (> (length sins) 0)
+                                    (eq (ir-insn-op (aref sins 0)) :phi)
+                                    (cdr (ir-block-preds succ)))
+                           (let ((split (ir-new-block fn :crit-split)))
+                             (ir-emit fn split :br :aux succ :has-dst nil)
+                             (ir-rewrite-block-target bb succ split)
+                             (loop for ins across sins while (eq (ir-insn-op ins) :phi) do
+                               (dolist (pair (ir-insn-aux ins))
+                                 (when (eq (car pair) bb) (setf (car pair) split))))
+                             (setf split-any t)))))))
+              (if (eq (ir-insn-op term) :jump-table)
+                  (progn
+                    (maybe-split (car aux))
+                    (loop for succ across (cdr aux) do (maybe-split succ)))
+                  (if (and (consp aux) (ir-block-p (car aux)))
+                      (progn (maybe-split (car aux)) (maybe-split (cdr aux)))
+                      (progn (maybe-split (second aux)) (maybe-split (third aux))))))))))
     (when split-any (ir-compute-rpo fn))))
 
 ;;; ============================================================================
@@ -370,32 +349,16 @@
                             (when s
                               (let ((sid (ir-val-id s)))
                                 (declare (type fixnum sid))
-                                (setf (aref val-uses sid) (+ (aref val-uses sid) uweight))))))
-                        (when dst
-                          (let* ((vid (ir-val-id dst))
-                                 (prev1 (aref def-bb vid)))
-                            (declare (type fixnum vid prev1))
-                            (setf (svref val-vec vid) dst)
-                            (when (and (> prev1 0) (/= prev1 bidx1))
-                              (push (cons (- prev1 1) vid) extra-defs))
-                            (setf (aref def-bb vid) bidx1))))
-                      (let ((args (ir-insn-args insn)))
-                        (cond
-                          ((or (eq op :call-sym) (eq op :tail-call-sym))
-                           (dolist (a (cdr args)) (note-use a)))
-                          ((insn-skip-second-arg-p op args)
-                           (note-use (car args))
-                           (dolist (a (cddr args)) (note-use a)))
-                          (t
-                           (dolist (a args) (note-use a))))
-                        (when dst
-                          (let* ((vid (ir-val-id dst))
-                                 (prev1 (aref def-bb vid)))
-                            (declare (type fixnum vid prev1))
-                            (setf (svref val-vec vid) dst)
-                            (when (and (> prev1 0) (/= prev1 bidx1))
-                              (push (cons (- prev1 1) vid) extra-defs))
-                            (setf (aref def-bb vid) bidx1))))))
+                                (setf (aref val-uses sid) (+ (aref val-uses sid) uweight)))))))
+                      (dolist (a (insn-uses-vals insn)) (note-use a)))
+                  (when dst
+                    (let* ((vid (ir-val-id dst))
+                           (prev1 (aref def-bb vid)))
+                      (declare (type fixnum vid prev1))
+                      (setf (svref val-vec vid) dst)
+                      (when (and (> prev1 0) (/= prev1 bidx1))
+                        (push (cons (- prev1 1) vid) extra-defs))
+                      (setf (aref def-bb vid) bidx1))))
                 (incf pos 2)))
             (setf (aref bb-end bidx) (if (> pos (+ 2 (aref bb-start bidx))) pos (+ 2 (aref bb-start bidx))))
             (when phis (setf (svref block-phis bidx) (nreverse phis)))))
@@ -430,59 +393,40 @@
                 (li live-in)
                 (lo live-out))
             (declare (type (simple-array (unsigned-byte 32) (*)) use-set def-set li lo))
-            ;; Populate def-set for global values
-            (dotimes (g nglobal)
-              (let* ((vid (aref global-vids g))
-                     (db1 (aref def-bb vid)))
-                (declare (type fixnum vid db1))
-                (when (> db1 0)
-                  (let ((idx (+ (* (- db1 1) nw) (ash g -5))))
-                    (declare (type fixnum idx))
-                    (setf (aref def-set idx) (logior (aref def-set idx) (ash 1 (logand g 31))))))))
-            (dolist (ed extra-defs)
-              (let* ((db (car ed))
-                     (vid (cdr ed))
-                     (g1 (aref val-gid vid)))
-                (declare (type fixnum db vid g1))
-                (when (> g1 0)
-                  (let* ((g (- g1 1))
-                         (idx (+ (* db nw) (ash g -5))))
-                    (declare (type fixnum g idx))
-                    (setf (aref def-set idx) (logior (aref def-set idx) (ash 1 (logand g 31))))))))
-            ;; Populate use-set for upward-exposed uses
-            (dolist (u upward-uses)
-              (let* ((bidx (car u))
-                     (g (cdr u))
-                     (idx (+ (* bidx nw) (ash g -5))))
-                (declare (type fixnum bidx g idx))
-                (setf (aref use-set idx) (logior (aref use-set idx) (ash 1 (logand g 31))))))
-            ;; Populate block-phi-defs for global phi destinations
-            (dotimes (bidx nblocks)
-              (let ((phis (svref block-phis bidx)))
-                (when phis
-                  (let ((pdefs nil))
-                    (dolist (phi-insn phis)
-                      (let ((dst (ir-insn-dst phi-insn)))
-                        (when dst
-                          (let ((g1 (aref val-gid (ir-val-id dst))))
-                            (declare (type fixnum g1))
-                            (when (> g1 0)
-                              (unless pdefs
-                                (setf pdefs (make-array nw :element-type '(unsigned-byte 32) :initial-element 0)))
-                              (let* ((g (- g1 1))
-                                     (pd pdefs)
-                                     (w (ash g -5)))
-                                (declare (type (simple-array (unsigned-byte 32) (*)) pd)
-                                         (type fixnum g w))
-                                (setf (aref pd w) (logior (aref pd w) (ash 1 (logand g 31))))))))))
-                    (when pdefs (setf (svref block-phi-defs bidx) pdefs))))))
-            ;; Pre-seed live-out with phi-uses
-            (dolist (pu phi-out-uses)
-              (let* ((bidx (car pu))
-                     (g (cdr pu))
-                     (idx (+ (* bidx nw) (ash g -5))))
-                (declare (type fixnum bidx g idx))
-                (setf (aref lo idx) (logior (aref lo idx) (ash 1 (logand g 31))))))
+            (flet ((set-bit (arr b g)
+                     (declare (type (simple-array (unsigned-byte 32) (*)) arr)
+                              (type fixnum b g))
+                     (let ((idx (+ (* b nw) (ash g -5))))
+                       (declare (type fixnum idx))
+                       (setf (aref arr idx) (logior (aref arr idx) (ash 1 (logand g 31)))))))
+              ;; Populate def-set for global values
+              (dotimes (g nglobal)
+                (let ((db1 (aref def-bb (aref global-vids g))))
+                  (declare (type fixnum db1))
+                  (when (> db1 0) (set-bit def-set (- db1 1) g))))
+              (dolist (ed extra-defs)
+                (let ((g1 (aref val-gid (cdr ed))))
+                  (declare (type fixnum g1))
+                  (when (> g1 0) (set-bit def-set (car ed) (- g1 1)))))
+              ;; Populate use-set for upward-exposed uses
+              (dolist (u upward-uses) (set-bit use-set (car u) (cdr u)))
+              ;; Populate block-phi-defs for global phi destinations
+              (dotimes (bidx nblocks)
+                (let ((phis (svref block-phis bidx)))
+                  (when phis
+                    (let ((pdefs nil))
+                      (dolist (phi-insn phis)
+                        (let ((dst (ir-insn-dst phi-insn)))
+                          (when dst
+                            (let ((g1 (aref val-gid (ir-val-id dst))))
+                              (declare (type fixnum g1))
+                              (when (> g1 0)
+                                (unless pdefs
+                                  (setf pdefs (make-array nw :element-type '(unsigned-byte 32) :initial-element 0)))
+                                (set-bit pdefs 0 (- g1 1)))))))
+                      (when pdefs (setf (svref block-phi-defs bidx) pdefs))))))
+              ;; Pre-seed live-out with phi-uses
+              (dolist (pu phi-out-uses) (set-bit lo (car pu) (cdr pu))))
             ;; Propagate a changed live-in set only to its predecessors.
             (let ((pending (make-array nblocks :initial-element t))
                   (last (1- nblocks)))
@@ -612,15 +556,8 @@
                           (extend-id (ir-val-id dst) bs (+ p 1))
                           (extend-id (ir-val-id dst) p (+ p 1))))
                     (unless (eq op :phi)
-                      (let ((args (ir-insn-args insn)))
-                        (cond
-                          ((or (eq op :call-sym) (eq op :tail-call-sym))
-                           (dolist (a (cdr args)) (extend-id (ir-val-id a) p p)))
-                          ((insn-skip-second-arg-p op args)
-                           (extend-id (ir-val-id (car args)) p p)
-                           (dolist (a (cddr args)) (extend-id (ir-val-id a) p p)))
-                          (t
-                           (dolist (a args) (extend-id (ir-val-id a) p p))))))))))
+                      (dolist (a (insn-uses-vals insn))
+                        (extend-id (ir-val-id a) p p)))))))
 
             ;; 4. Collect intervals and safe back-edge phi coalescing pairs!
             (let ((intervals (order-live-intervals iv-vec val-uses pos call-positions))
@@ -791,10 +728,78 @@
                      :word-logical-imm :extract-word-field :iadd-shifted :iinteger-length :isqrt-u64 :igcd :ilcm
                      :br :br-cmp :br-mask :ret))))))
 
+(defun ra-insert-active (entry active)
+  (declare (optimize (speed 3) (safety 0)))
+  (let ((end (the fixnum (live-interval-end (car entry)))))
+    (declare (type fixnum end))
+    (if (or (null active) (< end (the fixnum (live-interval-end (caar active)))))
+        (cons entry active)
+        (let ((prev active))
+          (loop while (and (cdr prev)
+                           (<= (the fixnum (live-interval-end (caadr prev))) end)) do
+            (setf prev (cdr prev)))
+          (setf (cdr prev) (cons entry (cdr prev)))
+          active))))
+
+(defun ra-take-reg (r lst)
+  (declare (optimize (speed 3) (safety 0)) (type fixnum r))
+  (cond
+    ((null lst) (values nil nil))
+    ((= (the fixnum (car lst)) r) (values (cdr lst) t))
+    (t
+     (let ((prev lst) (cur (cdr lst)))
+       (loop while cur do
+         (when (= (the fixnum (car cur)) r)
+           (rplacd prev (cdr cur))
+           (return-from ra-take-reg (values lst t)))
+         (setf prev cur cur (cdr cur)))
+       (values lst nil)))))
+
+(defun ra-remove-eq (entry lst)
+  (declare (optimize (speed 3) (safety 0)))
+  (cond
+    ((null lst) nil)
+    ((eq (car lst) entry) (cdr lst))
+    (t
+     (let ((prev lst) (cur (cdr lst)))
+       (loop while cur do
+         (when (eq (car cur) entry)
+           (rplacd prev (cdr cur))
+           (return))
+         (setf prev cur cur (cdr cur)))
+       lst))))
+
+(defun ra-take-free-spill (lst iv-start)
+  (declare (optimize (speed 3) (safety 0)) (type fixnum iv-start))
+  (let ((prev nil) (cur lst))
+    (loop while cur do
+      (let ((e (car cur)))
+        (when (<= (the fixnum (cdr e)) iv-start)
+          (if prev
+              (progn (rplacd prev (cdr cur)) (return-from ra-take-free-spill (values (car e) lst)))
+              (return-from ra-take-free-spill (values (car e) (cdr cur))))))
+      (setf prev cur cur (cdr cur)))
+    (values nil lst)))
+
+(defun ra-find-active-val (active val)
+  (when val
+    (dolist (a active)
+      (when (eq (live-interval-val (car a)) val)
+        (return a)))))
+
+(defun ra-unboxed-slot-reg (reps idx fp-p)
+  (let ((n 0))
+    (loop for r in reps for i from 0 do
+      (let ((is-fp (or (eq r :f64) (eq r :f32))))
+        (when (= i idx)
+          (return (when (if fp-p is-fp (not is-fp))
+                    (if fp-p n (local-arg-gp-reg n)))))
+        (when (if fp-p is-fp (not is-fp)) (incf n))))))
+
 (defun allocate-gp-intervals (fn intervals &optional backedge-coalesce val-uses phi-hints)
   "Unified Linear Scan for BOTH :tagged and :i64 GP intervals.
-   Caller-saved x0..x15 are shared; callee-saved x19..x21 are strictly :tagged,
-   callee-saved x22..x23 are strictly :i64!
+   Caller-saved x0..x15 are shared; callee-saved x19..x22 are strictly :tagged,
+   callee-saved x23 is strictly :i64!
    Supports constant rematerialization (:remat) and spill-slot free-list reuse."
   (declare (optimize (speed 3) (safety 0)))
   (let* ((gp-ivs (let ((acc nil))
@@ -834,80 +839,27 @@
                                                      (second (ir-insn-args in))
                                                      (first (ir-insn-args in)))))))))
                            ht))
-         (active nil)         ; list of (iv . reg) sorted by end ascending
-         (active-spills nil)) ; list of (iv . spill-loc)
-    (labels ((insert-active (entry)
-               (let ((end (the fixnum (live-interval-end (car entry)))))
-                 (declare (type fixnum end))
-                 (if (or (null active) (< end (the fixnum (live-interval-end (caar active)))))
-                     (push entry active)
-                     (let ((prev active))
-                       (loop while (and (cdr prev)
-                                        (<= (the fixnum (live-interval-end (caadr prev))) end)) do
-                         (setf prev (cdr prev)))
-                       (setf (cdr prev) (cons entry (cdr prev)))))))
-             (take-reg (r lst)
-               (declare (type fixnum r))
-               (cond
-                 ((null lst) (values nil nil))
-                 ((= (the fixnum (car lst)) r) (values (cdr lst) t))
-                 (t
-                  (let ((prev lst)
-                        (cur (cdr lst)))
-                    (loop while cur do
-                      (when (= (the fixnum (car cur)) r)
-                        (rplacd prev (cdr cur))
-                        (return-from take-reg (values lst t)))
-                      (setf prev cur cur (cdr cur)))
-                    (values lst nil)))))
-             (remove-active-entry (entry)
-               (if (eq (car active) entry)
-                   (setf active (cdr active))
-                   (let ((prev active)
-                         (cur (cdr active)))
-                     (loop while cur do
-                       (when (eq (car cur) entry)
-                         (rplacd prev (cdr cur))
-                         (return))
-                       (setf prev cur cur (cdr cur))))))
-             (take-free-spill (kind iv-start)
-               (declare (type fixnum iv-start))
-               (let* ((tagged-p (eq kind :spill-tagged))
-                      (head (if tagged-p free-spill-tagged free-spill-unboxed))
-                      (prev nil)
-                      (cur head))
-                 (loop while cur do
-                   (let ((e (car cur)))
-                     (when (<= (the fixnum (cdr e)) iv-start)
-                       (if prev
-                           (rplacd prev (cdr cur))
-                           (if tagged-p
-                               (setf free-spill-tagged (cdr cur))
-                               (setf free-spill-unboxed (cdr cur))))
-                       (return-from take-free-spill (car e))))
-                   (setf prev cur cur (cdr cur)))
-                 nil))
-             (alloc-spill (iv)
+         (active nil)
+         (active-spills nil))
+    (labels ((alloc-spill (iv)
                (let* ((val (live-interval-val iv))
                       (def (ir-val-def val))
                       (rc (live-interval-reg-class iv))
                       (iv-start (live-interval-start iv)))
                  (if (rematerializable-def-p def)
                      (list :remat def)
-                     (let ((slot
-                             (if (eq rc :tagged)
-                                 (let ((reused (take-free-spill :spill-tagged iv-start)))
-                                   (if reused
-                                       (list :spill-tagged reused)
-                                       (let ((s (ir-func-n-tagged-spills fn)))
-                                         (incf (ir-func-n-tagged-spills fn))
-                                         (list :spill-tagged s))))
-                                 (let ((reused (take-free-spill :spill-unboxed iv-start)))
-                                   (if reused
-                                       (list :spill-unboxed reused)
-                                       (let ((s (ir-func-n-unboxed-spills fn)))
-                                         (incf (ir-func-n-unboxed-spills fn))
-                                         (list :spill-unboxed s)))))))
+                     (let* ((tagged-p (eq rc :tagged))
+                            (slot
+                              (multiple-value-bind (reused nl)
+                                  (ra-take-free-spill (if tagged-p free-spill-tagged free-spill-unboxed) iv-start)
+                                (if tagged-p (setf free-spill-tagged nl) (setf free-spill-unboxed nl))
+                                (if reused
+                                    (list (if tagged-p :spill-tagged :spill-unboxed) reused)
+                                    (if tagged-p
+                                        (prog1 (list :spill-tagged (ir-func-n-tagged-spills fn))
+                                          (incf (ir-func-n-tagged-spills fn)))
+                                        (prog1 (list :spill-unboxed (ir-func-n-unboxed-spills fn))
+                                          (incf (ir-func-n-unboxed-spills fn))))))))
                        (push (cons iv slot) active-spills)
                        slot))))
              (free-reg (r)
@@ -934,17 +886,26 @@
                    ((rematerializable-def-p def) 0)
                    (val-uses (aref (the (simple-array (signed-byte 64) (*)) val-uses) (ir-val-id val)))
                    (t 1))))
+             (try-take-callee (hint-reg rc)
+               (if (eq rc :tagged)
+                   (when free-ct
+                     (if hint-reg
+                         (multiple-value-bind (nl found) (ra-take-reg hint-reg free-ct)
+                           (when found (setf free-ct nl) hint-reg))
+                         (pop free-ct)))
+                   (when free-cu
+                     (if hint-reg
+                         (multiple-value-bind (nl found) (ra-take-reg hint-reg free-cu)
+                           (when found (setf free-cu nl) hint-reg))
+                         (pop free-cu)))))
              (pop-free-caller (mv-prot)
                (if (not mv-prot)
                    (pop free-caller)
-                   (let ((prev nil)
-                         (cur free-caller))
+                   (let ((prev nil) (cur free-caller))
                      (loop while cur do
                        (let ((x (the fixnum (car cur))))
                          (when (or (< x 1) (> x 3))
-                           (if prev
-                               (rplacd prev (cdr cur))
-                               (setf free-caller (cdr cur)))
+                           (if prev (rplacd prev (cdr cur)) (setf free-caller (cdr cur)))
                            (return-from pop-free-caller x)))
                        (setf prev cur cur (cdr cur)))
                      nil)))
@@ -970,12 +931,8 @@
                (rc (live-interval-reg-class iv))
                (crosses (live-interval-crosses-call-p iv))
                (mv-prot (and mv-protected (gethash v mv-protected)))
-               ;; Try direct back-edge coalescing with an active loop-header phi!
                (co-dst (and backedge-coalesce (gethash v backedge-coalesce)))
-               (co-entry (when co-dst
-                           (dolist (a active)
-                             (when (eq (live-interval-val (car a)) co-dst)
-                               (return a))))))
+               (co-entry (ra-find-active-val active co-dst)))
           (cond
             ((or (and def (eq (ir-insn-op def) :const-nil))
                  (and crosses
@@ -983,8 +940,6 @@
                           (and (rematerializable-def-p def)
                                val-uses
                                (<= (aref (the (simple-array (signed-byte 64) (*)) val-uses) (ir-val-id v)) 1)))))
-             ;; Never consume a GP register for NIL (always x26!), 1-insn constants across calls,
-             ;; or single non-loop-use const-pool loads across calls!
              (setf (ir-val-loc v) (list :remat def)))
             ((and co-entry
                   (>= (the fixnum (live-interval-end (car co-entry))) (the fixnum (live-interval-end iv)))
@@ -992,128 +947,91 @@
              (setf (ir-val-loc v) (list :gp (cdr co-entry)))
              (pushnew co-dst pinned-active :test #'eq))
             (t
-              (let* ((hint-reg (or (when (and def (not crosses) (not mv-prot)
-                                              (not (ir-func-needs-arg-save-p fn)))
-                                     (let ((dop (ir-insn-op def)))
-                                       (cond
-                                         ((and (eq dop :arg) (ir-func-local-unboxed-p fn))
-                                          (let ((gp 0))
-                                            (loop for r in (ir-func-param-reps fn) for i from 0 do
-                                              (when (= i (ir-insn-aux def))
-                                                (return (unless (member r '(:f64 :f32)) (local-arg-gp-reg gp))))
-                                              (unless (member r '(:f64 :f32)) (incf gp)))))
-                                         ((and (eq dop :arg)
-                                               (< (the fixnum (ir-insn-aux def))
-                                                  (if (local-extra-reg-args-p fn) 10 6)))
-                                          (local-arg-gp-reg (ir-insn-aux def)))
-                                         ((and (eq dop :opt-arg)
-                                               (< (the fixnum (ir-insn-aux def)) 6))
-                                          (ir-insn-aux def))
-                                         ((eq dop :nargs) +reg-nargs+)
-                                         ((member dop '(:call :call-sym :call-self :call-local :values :values-list)) 0))))
-                                   (when (and def (member (ir-insn-op def) '(:insert-word-field :copy)))
-                                     (let ((loc (ir-val-loc (first (ir-insn-args def)))))
-                                       (when (and loc (eq (car loc) :gp)
-                                                  (or (not mv-prot) (< (second loc) 1) (> (second loc) 3)))
-                                         (second loc))))
-                                   (when phi-hints
-                                     (let* ((pdst (gethash v phi-hints))
-                                            (ploc (and pdst (ir-val-loc pdst))))
-                                       (when (and ploc (eq (car ploc) :gp))
-                                         (let ((r (the fixnum (cadr ploc))))
-                                           (when (or (not mv-prot) (< r 1) (> r 3))
-                                             r)))))
-                                   ;; Forward join-block phi hint: prefer an incoming value's register if free.
-                                   (when (and def (eq (ir-insn-op def) :phi))
-                                     (dolist (pair (ir-insn-aux def))
-                                       (let* ((inv (cdr pair))
-                                              (iloc (and inv (ir-val-loc inv))))
-                                         (when (and iloc (eq (car iloc) :gp))
-                                           (let ((r (the fixnum (cadr iloc))))
-                                             (when (and (reg-compatible-p r rc crosses mv-prot)
-                                                        (member r (if crosses
-                                                                      (if (eq rc :tagged) free-ct free-cu)
-                                                                      free-caller)))
-                                               (return r)))))))
-                                   (let ((r (svref outgoing (ir-val-id v))))
-                                     (when (and r (not crosses) (or (not mv-prot) (zerop r) (> r 3)))
-                                       r))))
-                     (chosen nil))
-                (cond
-                  (crosses
-                   (if (eq rc :tagged)
-                       (progn
-                         (when (and hint-reg free-ct)
-                           (multiple-value-bind (nl found) (take-reg hint-reg free-ct)
-                             (when found (setf free-ct nl chosen hint-reg))))
-                         (when (and (null chosen) free-ct)
-                           (setf chosen (pop free-ct))))
-                       (progn
-                         (when (and hint-reg free-cu)
-                           (multiple-value-bind (nl found) (take-reg hint-reg free-cu)
-                             (when found (setf free-cu nl chosen hint-reg))))
-                         (when (and (null chosen) free-cu)
-                           (setf chosen (pop free-cu))))))
-                  (t
-                   (when hint-reg
-                     (multiple-value-bind (nl found) (take-reg hint-reg free-caller)
-                       (when found (setf free-caller nl chosen hint-reg)))
-                     (when (null chosen)
-                       (if (eq rc :tagged)
-                           (when free-ct
-                             (multiple-value-bind (nl found) (take-reg hint-reg free-ct)
-                               (when found (setf free-ct nl chosen hint-reg))))
-                           (when free-cu
-                             (multiple-value-bind (nl found) (take-reg hint-reg free-cu)
-                               (when found (setf free-cu nl chosen hint-reg)))))))
-                   (unless chosen
-                     (cond
-                       ((setf chosen (pop-free-caller mv-prot)))
-                       ((and (eq rc :tagged) free-ct)
-                        (setf chosen (pop free-ct)))
-                       ((and (eq rc :i64) free-cu)
-                        (setf chosen (pop free-cu)))))))
-                (if chosen
-                    (progn
-                      (record-callee-used (the fixnum chosen))
-                      (setf (ir-val-loc v) (list :gp chosen))
-                      (insert-active (cons iv chosen)))
-                    ;; Pick best spill victim: lowest spill-cost, breaking ties by furthest end!
-                    (let ((candidate nil)
-                          (best-cost most-positive-fixnum)
-                          (best-end -1))
-                      (declare (type fixnum best-cost best-end))
-                      (dolist (a active)
-                        (when (and (reg-compatible-p (the fixnum (cdr a)) rc crosses mv-prot)
-                                   (or (null pinned-active)
-                                       (not (member (live-interval-val (car a)) pinned-active :test #'eq))))
-                          (let ((c (the fixnum (spill-cost (car a))))
-                                (e (the fixnum (live-interval-end (car a)))))
-                            (declare (type fixnum c e))
-                            (when (or (< c best-cost)
-                                      (and (= c best-cost) (> e best-end)))
-                              (setf candidate a best-cost c best-end e)))))
-                      (let ((iv-cost (the fixnum (spill-cost iv))))
-                        (declare (type fixnum iv-cost))
-                        (if (and candidate
-                                 (or (> iv-cost best-cost)
-                                     (and (= iv-cost best-cost)
-                                          (> best-end (the fixnum (live-interval-end iv))))))
-                            (let ((reg (cdr candidate))
-                                  (victim-iv (car candidate)))
-                              (setf (ir-val-loc (live-interval-val victim-iv))
-                                    (alloc-spill victim-iv)
-                                    (ir-val-loc v) (list :gp reg))
-                              (remove-active-entry candidate)
-                              (insert-active (cons iv reg)))
-                            (setf (ir-val-loc v) (alloc-spill iv))))))))))))))
+             (let* ((hint-reg (or (when (and def (not crosses) (not mv-prot)
+                                             (not (ir-func-needs-arg-save-p fn)))
+                                    (let ((dop (ir-insn-op def)))
+                                      (cond
+                                        ((and (eq dop :arg) (ir-func-local-unboxed-p fn))
+                                         (ra-unboxed-slot-reg (ir-func-param-reps fn) (ir-insn-aux def) nil))
+                                        ((and (eq dop :arg)
+                                              (< (the fixnum (ir-insn-aux def))
+                                                 (if (local-extra-reg-args-p fn) 10 6)))
+                                         (local-arg-gp-reg (ir-insn-aux def)))
+                                        ((and (eq dop :opt-arg) (< (the fixnum (ir-insn-aux def)) 6))
+                                         (ir-insn-aux def))
+                                        ((eq dop :nargs) +reg-nargs+)
+                                        ((member dop '(:call :call-sym :call-self :call-local :values :values-list)) 0))))
+                                  (when (and def (member (ir-insn-op def) '(:insert-word-field :copy)))
+                                    (let ((loc (ir-val-loc (first (ir-insn-args def)))))
+                                      (when (and loc (eq (car loc) :gp)
+                                                 (or (not mv-prot) (< (second loc) 1) (> (second loc) 3)))
+                                        (second loc))))
+                                  (when phi-hints
+                                    (let* ((pdst (gethash v phi-hints))
+                                           (ploc (and pdst (ir-val-loc pdst))))
+                                      (when (and ploc (eq (car ploc) :gp))
+                                        (let ((r (the fixnum (cadr ploc))))
+                                          (when (or (not mv-prot) (< r 1) (> r 3)) r)))))
+                                  (when (and def (eq (ir-insn-op def) :phi))
+                                    (dolist (pair (ir-insn-aux def))
+                                      (let* ((inv (cdr pair))
+                                             (iloc (and inv (ir-val-loc inv))))
+                                        (when (and iloc (eq (car iloc) :gp))
+                                          (let ((r (the fixnum (cadr iloc))))
+                                            (when (and (reg-compatible-p r rc crosses mv-prot)
+                                                       (member r (if crosses
+                                                                     (if (eq rc :tagged) free-ct free-cu)
+                                                                     free-caller)))
+                                              (return r)))))))
+                                  (let ((r (svref outgoing (ir-val-id v))))
+                                    (when (and r (not crosses) (or (not mv-prot) (zerop r) (> r 3))) r))))
+                    (chosen
+                      (if crosses
+                          (or (and hint-reg (try-take-callee hint-reg rc))
+                              (try-take-callee nil rc))
+                          (or (when hint-reg
+                                (multiple-value-bind (nl found) (ra-take-reg hint-reg free-caller)
+                                  (if found
+                                      (progn (setf free-caller nl) hint-reg)
+                                      (try-take-callee hint-reg rc))))
+                              (pop-free-caller mv-prot)
+                              (try-take-callee nil rc)))))
+               (if chosen
+                   (progn
+                     (record-callee-used (the fixnum chosen))
+                     (setf (ir-val-loc v) (list :gp chosen)
+                           active (ra-insert-active (cons iv chosen) active)))
+                   (let ((candidate nil)
+                         (best-cost most-positive-fixnum)
+                         (best-end -1))
+                     (declare (type fixnum best-cost best-end))
+                     (dolist (a active)
+                       (when (and (reg-compatible-p (the fixnum (cdr a)) rc crosses mv-prot)
+                                  (or (null pinned-active)
+                                      (not (member (live-interval-val (car a)) pinned-active :test #'eq))))
+                         (let ((c (the fixnum (spill-cost (car a))))
+                               (e (the fixnum (live-interval-end (car a)))))
+                           (declare (type fixnum c e))
+                           (when (or (< c best-cost) (and (= c best-cost) (> e best-end)))
+                             (setf candidate a best-cost c best-end e)))))
+                     (let ((iv-cost (the fixnum (spill-cost iv))))
+                       (declare (type fixnum iv-cost))
+                       (if (and candidate
+                                (or (> iv-cost best-cost)
+                                    (and (= iv-cost best-cost)
+                                         (> best-end (the fixnum (live-interval-end iv))))))
+                           (let ((reg (cdr candidate))
+                                 (victim-iv (car candidate)))
+                             (setf (ir-val-loc (live-interval-val victim-iv)) (alloc-spill victim-iv)
+                                   (ir-val-loc v) (list :gp reg)
+                                   active (ra-insert-active (cons iv reg) (ra-remove-eq candidate active))))
+                           (setf (ir-val-loc v) (alloc-spill iv))))))))))))))
 
 (defun allocate-fp-intervals (fn intervals &optional backedge-coalesce phi-hints)
   "Linear Scan for :fp intervals (d0..d7, d16..d29 caller-saved; d8..d15 callee-saved)."
   (let ((fp-ivs (let ((acc nil))
                   (dolist (iv intervals (nreverse acc))
-                    (when (eq (live-interval-reg-class iv) :fp)
-                      (push iv acc))))))
+                    (when (eq (live-interval-reg-class iv) :fp) (push iv acc))))))
     (unless fp-ivs (return-from allocate-fp-intervals nil))
     (let* ((pinned-active nil)
            (callee-fp '(8 9 10 11 12 13 14 15))
@@ -1122,34 +1040,25 @@
            (free-spill-fp nil)
            (active nil)
            (active-spills nil))
-      (labels ((insert-active (entry)
-                 (let ((end (live-interval-end (car entry))))
-                   (if (or (null active) (< end (live-interval-end (caar active))))
-                       (push entry active)
-                       (let ((prev active))
-                         (loop while (and (cdr prev) (<= (live-interval-end (caadr prev)) end)) do
-                           (setf prev (cdr prev)))
-                         (setf (cdr prev) (cons entry (cdr prev)))))))
-               (alloc-spill (iv)
-                 (let* ((iv-start (live-interval-start iv))
-                        (entry (dolist (e free-spill-fp)
-                                 (when (<= (cdr e) iv-start)
-                                   (return e))))
-                        (slot
-                          (if entry
-                              (progn
-                                (setf free-spill-fp (delete entry free-spill-fp :count 1))
-                                (list :spill-unboxed (car entry)))
-                              (let ((s (ir-func-n-unboxed-spills fn)))
-                                (incf (ir-func-n-unboxed-spills fn))
-                                (list :spill-unboxed s)))))
-                   (push (cons iv slot) active-spills)
-                   slot))
-               (free-reg (r)
-                 (if (member r callee-fp) (push r free-callee) (push r free-caller)))
+      (labels ((alloc-spill (iv)
+                 (multiple-value-bind (reused nl) (ra-take-free-spill free-spill-fp (live-interval-start iv))
+                   (setf free-spill-fp nl)
+                   (let ((slot (if reused
+                                   (list :spill-unboxed reused)
+                                   (prog1 (list :spill-unboxed (ir-func-n-unboxed-spills fn))
+                                     (incf (ir-func-n-unboxed-spills fn))))))
+                     (push (cons iv slot) active-spills)
+                     slot)))
+               (take-from-callee (r)
+                 (multiple-value-bind (nl found) (ra-take-reg r free-callee)
+                   (when found (setf free-callee nl) r)))
+               (take-from-caller (r)
+                 (multiple-value-bind (nl found) (ra-take-reg r free-caller)
+                   (when found (setf free-caller nl) r)))
                (expire-old (cur-start)
                  (loop while (and active (<= (live-interval-end (caar active)) cur-start)) do
-                   (free-reg (cdr (pop active))))
+                   (let ((r (cdr (pop active))))
+                     (if (member r callee-fp) (push r free-callee) (push r free-caller))))
                  (when active-spills
                    (let ((rem-sp nil))
                      (dolist (s active-spills)
@@ -1163,10 +1072,7 @@
           (let* ((v (live-interval-val iv))
                  (crosses (live-interval-crosses-call-p iv))
                  (co-dst (and backedge-coalesce (gethash v backedge-coalesce)))
-                 (co-entry (when co-dst
-                             (dolist (a active)
-                               (when (eq (live-interval-val (car a)) co-dst)
-                                 (return a))))))
+                 (co-entry (ra-find-active-val active co-dst)))
             (if (and co-entry
                      (>= (live-interval-end (car co-entry)) (live-interval-end iv))
                      (or (not crosses) (member (cdr co-entry) callee-fp)))
@@ -1178,11 +1084,7 @@
                                        (let ((dop (ir-insn-op def)))
                                          (cond
                                            ((and (eq dop :arg) (ir-func-local-unboxed-p fn))
-                                            (let ((fp 0))
-                                              (loop for r in (ir-func-param-reps fn) for i from 0 do
-                                                (when (= i (ir-insn-aux def))
-                                                  (return (when (member r '(:f64 :f32)) fp)))
-                                                (when (member r '(:f64 :f32)) (incf fp)))))
+                                            (ra-unboxed-slot-reg (ir-func-param-reps fn) (ir-insn-aux def) t))
                                            ((and (member dop '(:call-self :call-local))
                                                  (let ((tgt (if (eq dop :call-self) fn (ir-insn-aux def))))
                                                    (and tgt (ir-func-local-unboxed-p tgt)
@@ -1194,45 +1096,30 @@
                                             (let* ((cdef (ir-val-def (first (ir-insn-args def))))
                                                    (tgt (and cdef (if (eq (ir-insn-op cdef) :call-self) fn (ir-insn-aux cdef)))))
                                               (when (and tgt (ir-func-ret-reps tgt))
-                                                (let ((fp 0))
-                                                  (loop for r in (ir-func-ret-reps tgt) for i from 0 do
-                                                    (when (= i (ir-insn-aux def))
-                                                      (return (when (member r '(:f64 :f32)) fp)))
-                                                    (when (member r '(:f64 :f32)) (incf fp))))))))))
+                                                (ra-unboxed-slot-reg (ir-func-ret-reps tgt) (ir-insn-aux def) t)))))))
                                      (when phi-hints
                                        (let* ((pdst (gethash v phi-hints))
                                               (ploc (and pdst (ir-val-loc pdst))))
-                                         (when (and ploc (eq (first ploc) :fp))
-                                           (second ploc))))))
-                       (chosen nil))
-                  (cond
-                    (crosses
-                     (cond
-                       ((and hint-reg (member hint-reg free-callee))
-                        (setf free-callee (delete hint-reg free-callee :count 1) chosen hint-reg))
-                       (free-callee (setf chosen (pop free-callee)))))
-                    (t
-                     (let ((need-low-fp (and (eq (ir-val-type v) :complex-f32)
-                                             (ir-val-def v)
-                                             (eq (ir-insn-op (ir-val-def v)) :phi))))
-                       (cond
-                         ((and hint-reg (member hint-reg free-caller))
-                          (setf free-caller (delete hint-reg free-caller :count 1) chosen hint-reg))
-                         ((and hint-reg (member hint-reg free-callee))
-                          (setf free-callee (delete hint-reg free-callee :count 1) chosen hint-reg))
-                         ((and need-low-fp (find-if (lambda (r) (< r 16)) free-caller))
-                          (let ((r (find-if (lambda (r) (< r 16)) free-caller)))
-                            (setf free-caller (delete r free-caller :count 1) chosen r)))
-                         ((and need-low-fp free-callee)
-                          (setf chosen (pop free-callee)))
-                         (free-caller (setf chosen (pop free-caller)))
-                         (free-callee (setf chosen (pop free-callee)))))))
+                                         (when (and ploc (eq (first ploc) :fp)) (second ploc))))))
+                       (chosen
+                         (if crosses
+                             (or (and hint-reg (take-from-callee hint-reg)) (pop free-callee))
+                             (let ((need-low-fp (and (eq (ir-val-type v) :complex-f32)
+                                                     def (eq (ir-insn-op def) :phi))))
+                               (or (and hint-reg (take-from-caller hint-reg))
+                                   (and hint-reg (take-from-callee hint-reg))
+                                   (when need-low-fp
+                                     (let ((r (find-if (lambda (r) (< r 16)) free-caller)))
+                                       (when r (take-from-caller r))))
+                                   (and need-low-fp (pop free-callee))
+                                   (pop free-caller)
+                                   (pop free-callee))))))
                   (if chosen
                       (progn
                         (when (member chosen callee-fp)
                           (pushnew chosen (ir-func-used-callee-fp fn)))
-                        (setf (ir-val-loc v) (list :fp chosen))
-                        (insert-active (cons iv chosen)))
+                        (setf (ir-val-loc v) (list :fp chosen)
+                              active (ra-insert-active (cons iv chosen) active)))
                       (let ((candidate nil))
                         (dolist (a active)
                           (when (and (or (not crosses) (member (cdr a) callee-fp))
@@ -1245,8 +1132,7 @@
                                   (victim-iv (car candidate)))
                               (setf (ir-val-loc (live-interval-val victim-iv)) (alloc-spill victim-iv)
                                     (ir-val-loc v) (list :fp reg)
-                                    active (delete candidate active :count 1))
-                              (insert-active (cons iv reg)))
+                                    active (ra-insert-active (cons iv reg) (ra-remove-eq candidate active))))
                             (setf (ir-val-loc v) (alloc-spill iv)))))))))))))
 
 ;;; ============================================================================
@@ -1408,31 +1294,7 @@
               (return)))))
       (when (< last-call-rpo 0) (return-from ir-split-call-free-loops))
       (let ((entry (ir-func-entry-block fn))
-            (loops (make-hash-table :test 'eq))) ; hdr -> body-ht
-        (labels ((dom-p (a b)
-                   (let ((cur b))
-                     (loop
-                       (when (eq cur a) (return t))
-                       (when (or (null cur) (eq cur (ir-block-idom cur))) (return nil))
-                       (setf cur (ir-block-idom cur))))))
-          ;; Discover natural loops from back-edges
-          (loop for tail across blocks do
-            (dolist (hdr (ir-block-succs tail))
-              (when (dom-p hdr tail)
-                (let ((body (or (gethash hdr loops)
-                                (let ((ht (make-hash-table :test 'eq)))
-                                  (setf (gethash hdr ht) t
-                                        (gethash hdr loops) ht)
-                                  ht))))
-                  (unless (gethash tail body)
-                    (setf (gethash tail body) t)
-                    (let ((wl (list tail)))
-                      (loop while wl do
-                        (let ((b (pop wl)))
-                          (dolist (p (ir-block-preds b))
-                            (unless (gethash p body)
-                              (setf (gethash p body) t)
-                              (push p wl))))))))))))
+            (loops (ir-find-natural-loops fn)))
         ;; Filter to call-free loops (including entire RPO span) with clean outside predecessors
         (let ((cf-loops nil))
           (maphash
@@ -1548,11 +1410,8 @@
                                          (cons (cons pre (cdar opairs)) (nreverse ipairs))))
                                   ((> (length opairs) 1)
                                    (let* ((dst (ir-insn-dst insn))
-                                          (mv (ir-new-val fn :rep (ir-val-rep dst)
-                                                          :type (ir-val-type dst)))
-                                          (mphi (%make-ir-insn :phi mv nil (nreverse opairs) pre)))
-                                     (setf (ir-val-def mv) mphi)
-                                     (ir-insert-at-front pre mphi)
+                                          (mv (ir-emit-at-front fn pre :phi nil :aux (nreverse opairs)
+                                                                :rep (ir-val-rep dst) :type (ir-val-type dst))))
                                      (setf (ir-insn-aux insn)
                                            (cons (cons pre mv) (nreverse ipairs))))))))
                       ;; Emit :copy in pre for each promoted invariant value
