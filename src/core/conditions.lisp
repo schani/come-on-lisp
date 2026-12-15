@@ -287,26 +287,89 @@
 ;;; HANDLER-BIND, HANDLER-CASE, IGNORE-ERRORS
 ;;; ============================================================================
 
-(defmacro handler-bind (bindings &body forms)
-  (let ((entries
-          (mapcar (lambda (b)
-                    (let ((test `(function (lambda (condition) (typep condition ',(first b)))))
-                          (handler (second b)))
-                      (if (and (consp handler) (eq (car handler) 'function)
-                               (symbolp (second handler)))
-                          (let ((entry (gensym)) (fn (gensym)) (name (second handler)))
-                            `(let ((,entry (load-time-value
-                                            (cons ,test (when (fboundp ',name) (fdefinition ',name)))))
-                                   (,fn ,handler))
-                               (if (eq ,fn (cdr ,entry)) ,entry (cons (car ,entry) ,fn))))
-                          `(cons (load-time-value ,test) ,handler))))
-                  bindings)))
-    `(let ((*%handler-clusters* (cons ,(if (and entries (null (cdr entries))) (car entries)
-                                 `(list ,@entries))
-                                       *%handler-clusters*)))
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %handler-expr-closed-p (form param env)
+    (cond
+      ((or (null form) (eq form t) (keywordp form) (numberp form)
+           (stringp form) (characterp form) (eq form param))
+       t)
+      ((symbolp form) nil)
+      ((consp form)
+       (let ((op (car form)))
+         (cond
+           ((eq op 'quote) t)
+           ((member op '(progn values if when unless cond and or not) :test #'eq)
+            (if (eq op 'cond)
+                (every (lambda (cl)
+                         (and (consp cl)
+                              (every (lambda (x) (%handler-expr-closed-p x param env)) cl)))
+                       (cdr form))
+                (every (lambda (x) (%handler-expr-closed-p x param env)) (cdr form))))
+           ((and (symbolp op)
+                 (member op '(continue muffle-warning abort use-value store-value
+                              invoke-restart find-restart signal error warn
+                              null eq eql equal typep list cons car cdr)
+                         :test #'eq)
+                 (not (and (consp env) (eq (car env) :%col-env)
+                           (or (member op (second env) :test #'eq)
+                               (assoc op (caddr env) :test #'eq)))))
+            (every (lambda (x) (%handler-expr-closed-p x param env)) (cdr form)))
+           (t nil))))
+      (t nil)))
+
+  (defun %closed-handler-lambda-p (form env)
+    (let ((lam (if (and (consp form) (eq (car form) 'function)
+                        (consp (cdr form)) (null (cddr form)))
+                   (cadr form)
+                   form)))
+      (when (and (consp lam) (eq (car lam) 'lambda) (consp (cdr lam))
+                 (consp (cadr lam)) (null (cdadr lam)))
+        (let ((param (caadr lam)))
+          (when (and (symbolp param) (not (keywordp param))
+                     (not (member param lambda-list-keywords :test #'eq)))
+            (let ((body (cddr lam)))
+              (loop while (and (consp body) (consp (car body)) (eq (caar body) 'declare))
+                    do (setq body (cdr body)))
+              (every (lambda (f) (%handler-expr-closed-p f param env)) body)))))))
+
+  (defun %simple-required-ll-p (ll)
+    (and (listp ll)
+         (let ((seen nil))
+           (every (lambda (v)
+                    (and (symbolp v) (not (null v)) (not (eq v t)) (not (keywordp v))
+                         (not (member v lambda-list-keywords :test #'eq))
+                         (not (member v seen :test #'eq))
+                         (progn (push v seen) t)))
+                  ll)))))
+
+(defmacro handler-bind (bindings &body forms &environment env)
+  (let* ((all-closed (and bindings
+                          (every (lambda (b) (%closed-handler-lambda-p (second b) env)) bindings)))
+         (cluster-form
+           (if all-closed
+               (let ((pairs (mapcar (lambda (b)
+                                      `(cons (function (lambda (condition) (typep condition ',(first b))))
+                                             ,(second b)))
+                                    bindings)))
+                 `(load-time-value ,(if (null (cdr pairs)) (car pairs) `(list ,@pairs))))
+               (let ((entries
+                       (mapcar (lambda (b)
+                                 (let ((test `(function (lambda (condition) (typep condition ',(first b)))))
+                                       (handler (second b)))
+                                   (if (and (consp handler) (eq (car handler) 'function)
+                                            (symbolp (second handler)))
+                                       (let ((entry (gensym)) (fn (gensym)) (name (second handler)))
+                                         `(let ((,entry (load-time-value
+                                                         (cons ,test (when (fboundp ',name) (fdefinition ',name)))))
+                                                (,fn ,handler))
+                                            (if (eq ,fn (cdr ,entry)) ,entry (cons (car ,entry) ,fn))))
+                                       `(cons (load-time-value ,test) ,handler))))
+                               bindings)))
+                 (if (and entries (null (cdr entries))) (car entries) `(list ,@entries))))))
+    `(let ((*%handler-clusters* (cons ,cluster-form *%handler-clusters*)))
        ,@forms)))
 
-(defmacro handler-case (form &rest cases)
+(defmacro handler-case (form &rest cases &environment env)
   (let* ((no-err (find :no-error cases :key #'car))
          (clauses (remove :no-error cases :key #'car))
          (single (null (cdr clauses)))
@@ -322,9 +385,19 @@
                 `(locally ,@body))
             dispatch))
     (let* ((protected (if clauses `(let ((*%handler-clusters* ,cluster)) ,form) form))
-           (normal (if no-err
-                       `(multiple-value-call (lambda ,(second no-err) ,@(cddr no-err)) ,protected)
-                       protected)))
+           (exact-mv-p (and no-err
+                            (%simple-required-ll-p (second no-err))
+                            (consp form) (eq (car form) 'values)
+                            (= (length (cdr form)) (length (second no-err)))
+                            (not (and (consp env) (eq (car env) :%col-env)
+                                      (or (member 'values (second env) :test #'eq)
+                                          (assoc 'values (caddr env) :test #'eq))))))
+           (normal (cond
+                     (exact-mv-p
+                      `(multiple-value-bind ,(second no-err) ,protected ,@(cddr no-err)))
+                     (no-err
+                      `(multiple-value-call (lambda ,(second no-err) ,@(cddr no-err)) ,protected))
+                     (t protected))))
       (if clauses
           `(block ,done
              (let* ((,cluster (cons (load-time-value (list ,@(nreverse entries)))
@@ -377,7 +450,11 @@
   (declare (optimize (speed 3) (safety 1)))
   (cond
     ((restartp identifier)
-     (if (member identifier (compute-restarts condition) :test #'eq) identifier nil))
+     (dolist (cluster *%restart-clusters* nil)
+       (dolist (r cluster)
+         (when (eq r identifier)
+           (return-from find-restart
+             (if (%restart-applicable-p r condition) identifier nil))))))
     ((symbolp identifier)
      (let* ((assocs *%condition-restart-assocs*)
             (top-assoc (and condition assocs (car assocs)))
@@ -538,12 +615,21 @@
       new-value)))
 
 (defmacro with-simple-restart ((name format-control &rest format-args) &body forms)
-  (let ((exit (gensym "RESTART")) (stream (gensym "STREAM")))
-    `(block ,exit
-       (restart-bind ((,name (lambda () (return-from ,exit (values nil t)))
-                             :report-function (lambda (,stream)
-                                                (format ,stream ,format-control ,@format-args))))
-         ,@forms))))
+  (let ((exit (gensym "RESTART"))
+        (tag (gensym "RTAG"))
+        (stream (gensym "STREAM")))
+    (let ((rep (if (and (null format-args) (stringp format-control)
+                        (not (position #\~ format-control)))
+                   `(load-time-value (lambda (,stream) (write-string ,format-control ,stream)))
+                   `(lambda (,stream) (format ,stream ,format-control ,@format-args)))))
+      `(block ,exit
+         (let ((,tag (cons nil nil)))
+           (catch ,tag
+             (return-from ,exit
+               (restart-bind ((,name (lambda () (throw ,tag nil))
+                                     :report-function ,rep))
+                 ,@forms)))
+           (values nil t))))))
 
 (defmacro with-condition-restarts (condition-form restarts-form &body body)
   `(let ((*%condition-restart-assocs*
