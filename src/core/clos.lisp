@@ -1434,7 +1434,12 @@
                        (not (null (slot-missing lay inst slot-name 'slot-boundp)))))))))
            ((simple-vector-p lay)
             (let ((pos (position slot-name (svref lay 2) :test #'eq)))
-              (and pos (not (eq (%inst-ref real pos) *%clos-unbound-slot*)))))
+              (when pos
+                (or (and (>= (the fixnum (%hdr-data lay)) 10)
+                         (%fixnump (%svref lay 7))
+                         (< (the fixnum pos) 60)
+                         (/= (the fixnum (%fixnum-logand (%fixnum-ash (the fixnum (%svref lay 7)) (- (the fixnum pos))) 1)) 0))
+                    (not (eq (%inst-ref real pos) *%clos-unbound-slot*))))))
            (t nil)))))))
 
 (defun %raw-slot-makunbound (inst slot-name)
@@ -1497,8 +1502,14 @@
                      (eq (%svref existing 1) (%svref cls 5)))
             (return-from %refresh-slot-site existing))
           (let* ((index (position name (%svref cls 2) :test #'eq))
-                 (entry (cond (index
+                 (raw-p (and index (>= (the fixnum (%hdr-data cls)) 10)
+                             (%fixnump (%svref cls 7))
+                             (< (the fixnum index) 60)
+                             (/= (the fixnum (%fixnum-logand (%fixnum-ash (the fixnum (%svref cls 7)) (- (the fixnum index))) 1)) 0)))
+                 (entry (cond ((and index (not raw-p))
                                ;; Negative locations refer to inline structure storage.
+                               (vector cls (%svref cls 5) (lognot index)))
+                              ((and index raw-p (eq operation :exists))
                                (vector cls (%svref cls 5) (lognot index)))
                               ((eq operation :exists)
                                (vector cls (%svref cls 5) :absent)))))

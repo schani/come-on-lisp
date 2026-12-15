@@ -81,6 +81,53 @@
     (t (or (%loop-form-mentions-sym-p (car form) sym)
            (%loop-form-mentions-sym-p (cdr form) sym)))))
 
+(defun %loop-form-mentions-sym-skip-minmax-p (form sym)
+  (cond
+    ((eq form sym) t)
+    ((atom form) nil)
+    ((eq (car form) 'quote) nil)
+    ((and (eq (car form) :%named-minmax) (eq (third form) sym))
+     (%loop-form-mentions-sym-skip-minmax-p (sixth form) sym))
+    (t (or (%loop-form-mentions-sym-skip-minmax-p (car form) sym)
+           (%loop-form-mentions-sym-skip-minmax-p (cdr form) sym)))))
+
+(defun %loop-rewrite-named-minmax (form split-set)
+  (cond
+    ((atom form) form)
+    ((eq (car form) 'quote) form)
+    ((eq (car form) :%named-minmax)
+     (let* ((is-max (second form))
+            (v (third form))
+            (seen (fourth form))
+            (df-v (fifth form))
+            (expr (sixth form))
+            (op (if is-max '> '<))
+            (g (gensym (if is-max "LMX-" "LMN-"))))
+       (if (member v split-set :test #'eq)
+           `(let ((,g ,expr))
+              (cond
+                ((= ,seen 1)
+                 (if (%otherp-wt ,g 4)
+                     (when (,op (the double-float ,g) ,df-v)
+                       (setq ,df-v (the double-float ,g)))
+                     (progn
+                       (setq ,v ,df-v ,seen 2)
+                       (when (,op ,g ,v) (setq ,v ,g)))))
+                ((= ,seen 0)
+                 (if (%otherp-wt ,g 4)
+                     (setq ,df-v (the double-float ,g) ,seen 1)
+                     (setq ,v ,g ,seen 2)))
+                (t
+                 (when (,op ,g ,v) (setq ,v ,g)))))
+           `(let ((,g ,expr))
+              (when (or (null ,seen) (,op ,g ,v))
+                (setq ,v ,g ,seen t))))))
+    (t (let ((a (%loop-rewrite-named-minmax (car form) split-set))
+             (d (%loop-rewrite-named-minmax (cdr form) split-set)))
+         (if (and (eq a (car form)) (eq d (cdr form)))
+             form
+             (cons a d))))))
+
 (defun %loop-small-simple-form-p (form limit)
   (labels ((walk (f rem)
              (cond
@@ -225,7 +272,8 @@
         (across-body-lets nil)
         (finally nil)       ; list of forms
         (default-acc nil)   ; (kind var tail-var-or-nil)
-        (named-accs nil)    ; alist of (var . (kind var tail-var-or-nil))
+        (named-accs nil)    ; alist of (var . (kind var tail-var-or-nil [df-var]))
+        (named-minmax-candidates nil) ; list of (var seen-var df-var)
         (cur forms))
 
     (labels ((peek () (car cur))
@@ -261,20 +309,26 @@
                                   :format-control "Incompatible LOOP accumulation clauses into ~S: ~S and ~S"
                                   :format-arguments (list into-var (first (cdr found)) kind)))
                          (cdr found))
-                       (let* ((tail (when (member kind '(:collect :append :nconc :maximize :minimize))
+                       (let* ((minmax-split (and (member kind '(:maximize :minimize))
+                                                 (null type)
+                                                 (consp env) (eq (car env) :%col-env)))
+                              (tail (when (member kind '(:collect :append :nconc :maximize :minimize))
                                       (make-symbol "LTAIL")))
+                              (df-v (when minmax-split (make-symbol "LDFACC")))
                               (init (cond ((member kind '(:sum :count :maximize :minimize))
                                            (cond ((and type (member type '(double-float long-float))) 0.0d0)
                                                  ((and type (member type '(single-float short-float float))) 0.0f0)
                                                  ((and type (subtypep type 'float)) (coerce 0 type))
                                                  (t 0)))
                                           (t nil)))
-                              (entry (list kind into-var tail)))
+                              (entry (if df-v (list kind into-var tail df-v) (list kind into-var tail))))
                          (register-user-var into-var)
                          (push (list into-var init) bindings)
                          (when (and type (member type '(fixnum double-float single-float)))
                            (push `(type ,type ,into-var) loop-decls))
-                         (when tail (push (list tail nil) bindings))
+                         (if df-v
+                             (push (list into-var tail df-v) named-minmax-candidates)
+                             (when tail (push (list tail nil) bindings)))
                          (push (cons into-var entry) named-accs)
                          entry)))
                  (if default-acc
@@ -411,10 +465,20 @@
                                              (go ,lp)))
                                          (when ,src (rplacd ,tail ,src))))))))
                           (t
-                           `(let ((,chunk ,expr))
-                              (when ,chunk
-                                ,(link-chunk into head tail chunk)
-                                (setq ,tail (last ,chunk))))))))
+                           (let ((nlp (gensym "NLP")) (nc (gensym "NC")))
+                             `(let ((,chunk ,expr))
+                                (when ,chunk
+                                  ,(link-chunk into head tail chunk)
+                                  (if (consp ,chunk)
+                                      (let ((,end ,chunk))
+                                        (tagbody
+                                         ,nlp
+                                           (let ((,nc (cdr ,end)))
+                                             (when (consp ,nc)
+                                               (setq ,end ,nc)
+                                               (go ,nlp))))
+                                        (setq ,tail ,end))
+                                      (setq ,tail ,chunk)))))))))
 
                      ;; COUNT / COUNTING
                      (:count
@@ -444,25 +508,29 @@
                              (df-v (fourth acc))
                              (g (gensym "LMX-")))
                         (setq cur (%loop-maybe-skip-type cur))
-                        (if df-v
-                            `(let ((,g ,expr))
-                               (cond
-                                 ((= ,seen 1)
-                                  (if (%otherp-wt ,g 4)
-                                      (when (> (the double-float ,g) ,df-v)
-                                        (setq ,df-v (the double-float ,g)))
-                                      (progn
-                                        (setq ,v ,df-v ,seen 2)
-                                        (when (> ,g ,v) (setq ,v ,g)))))
-                                 ((= ,seen 0)
-                                  (if (%otherp-wt ,g 4)
-                                      (setq ,df-v (the double-float ,g) ,seen 1)
-                                      (setq ,v ,g ,seen 2)))
-                                 (t
-                                  (when (> ,g ,v) (setq ,v ,g)))))
-                            `(let ((,g ,expr))
-                               (when (or (null ,seen) (> ,g ,v))
-                                 (setq ,v ,g ,seen t))))))
+                        (cond
+                          ((and into df-v)
+                           (list :%named-minmax t v seen df-v expr))
+                          (df-v
+                           `(let ((,g ,expr))
+                              (cond
+                                ((= ,seen 1)
+                                 (if (%otherp-wt ,g 4)
+                                     (when (> (the double-float ,g) ,df-v)
+                                       (setq ,df-v (the double-float ,g)))
+                                     (progn
+                                       (setq ,v ,df-v ,seen 2)
+                                       (when (> ,g ,v) (setq ,v ,g)))))
+                                ((= ,seen 0)
+                                 (if (%otherp-wt ,g 4)
+                                     (setq ,df-v (the double-float ,g) ,seen 1)
+                                     (setq ,v ,g ,seen 2)))
+                                (t
+                                 (when (> ,g ,v) (setq ,v ,g))))))
+                          (t
+                           `(let ((,g ,expr))
+                              (when (or (null ,seen) (> ,g ,v))
+                                (setq ,v ,g ,seen t)))))))
 
                      ;; MINIMIZE / MINIMIZING
                      (:minimize
@@ -474,25 +542,29 @@
                              (df-v (fourth acc))
                              (g (gensym "LMN-")))
                         (setq cur (%loop-maybe-skip-type cur))
-                        (if df-v
-                            `(let ((,g ,expr))
-                               (cond
-                                 ((= ,seen 1)
-                                  (if (%otherp-wt ,g 4)
-                                      (when (< (the double-float ,g) ,df-v)
-                                        (setq ,df-v (the double-float ,g)))
-                                      (progn
-                                        (setq ,v ,df-v ,seen 2)
-                                        (when (< ,g ,v) (setq ,v ,g)))))
-                                 ((= ,seen 0)
-                                  (if (%otherp-wt ,g 4)
-                                      (setq ,df-v (the double-float ,g) ,seen 1)
-                                      (setq ,v ,g ,seen 2)))
-                                 (t
-                                  (when (< ,g ,v) (setq ,v ,g)))))
-                            `(let ((,g ,expr))
-                               (when (or (null ,seen) (< ,g ,v))
-                                 (setq ,v ,g ,seen t))))))
+                        (cond
+                          ((and into df-v)
+                           (list :%named-minmax nil v seen df-v expr))
+                          (df-v
+                           `(let ((,g ,expr))
+                              (cond
+                                ((= ,seen 1)
+                                 (if (%otherp-wt ,g 4)
+                                     (when (< (the double-float ,g) ,df-v)
+                                       (setq ,df-v (the double-float ,g)))
+                                     (progn
+                                       (setq ,v ,df-v ,seen 2)
+                                       (when (< ,g ,v) (setq ,v ,g)))))
+                                ((= ,seen 0)
+                                 (if (%otherp-wt ,g 4)
+                                     (setq ,df-v (the double-float ,g) ,seen 1)
+                                     (setq ,v ,g ,seen 2)))
+                                (t
+                                 (when (< ,g ,v) (setq ,v ,g))))))
+                          (t
+                           `(let ((,g ,expr))
+                              (when (or (null ,seen) (< ,g ,v))
+                                (setq ,v ,g ,seen t)))))))
 
                      ;; ALWAYS / NEVER / THEREIS
                      (:always
@@ -827,52 +899,51 @@
                                                    "EXTERNAL-SYMBOL" "EXTERNAL-SYMBOLS"))
                                (let ((ext-only (%loop-kw-in what '("EXTERNAL-SYMBOL" "EXTERNAL-SYMBOLS")))
                                      (pres-only (%loop-kw-in what '("PRESENT-SYMBOL" "PRESENT-SYMBOLS")))
+                                     (pkg-raw (gensym "LPR-"))
                                      (pkg-v (gensym "LPKG-"))
                                      (ext-ht (gensym "LEXT-"))
                                      (int-ht (gensym "LINT-"))
                                      (has-ext (gensym "LHE-"))
                                      (has-int (gensym "LHI-"))
+                                     (no-sf (gensym "LNSF-"))
+                                     (ext-keys (gensym "LEK-"))
+                                     (ext-mask (gensym "LEM-"))
+                                     (int-keys (gensym "LIK-"))
+                                     (int-mask (gensym "LIM-"))
                                      (keys-v (gensym "LPKEYS-"))
                                      (vals-v (gensym "LPVALS-"))
                                      (end-v (gensym "LPEND-"))
                                      (idx-v (gensym "LPIDX-"))
                                      (phase-v (gensym "LPPH-"))
                                      (uses-v (gensym "LPUSES-"))
-                                     (prev-exts (gensym "LPPREV-"))
-                                     (prev-foreign (gensym "LPFOR-"))
-                                     (cur-ht-v (gensym "LPCURHT-"))
-                                     (cur-pkg-v (gensym "LPCURP-"))
-                                     (seen-v (gensym "LPSEEN-"))
-                                     (unused-v (gensym "LPUN-"))
-                                     (deleted-v (gensym "LPDEL-"))
                                      (scan-lbl (gensym "LPSCAN-"))
                                      (hit-lbl (gensym "LPHIT-"))
                                      (k-v (gensym "LPK-"))
-                                     (sym-v (gensym "LPSYM-"))
-                                     (p-v (gensym "LPP-"))
-                                     (ps-v (gensym "LPPS-"))
-                                     (pf-v (gensym "LPPF-")))
-                                 (add-binding pkg-v `(%pkg-designator ,target))
+                                     (sym-v (gensym "LPSYM-")))
+                                 (add-binding pkg-v `(let ((,pkg-raw ,target))
+                                                       (if (%otherp-wt ,pkg-raw 22) ,pkg-raw (%pkg-designator ,pkg-raw))))
                                  (add-binding ext-ht `(%obj-ref ,pkg-v 3))
                                  (add-binding has-ext `(not (eq (%obj-ref ,ext-ht 1) 0)))
+                                 (add-binding ext-keys `(%obj-ref ,ext-ht 3))
                                  (unless ext-only
                                    (add-binding int-ht `(%obj-ref ,pkg-v 2))
                                    (add-binding has-int `(not (eq (%obj-ref ,int-ht 1) 0)))
+                                   (add-binding int-keys `(%obj-ref ,int-ht 3))
                                    (add-binding phase-v 0)
                                    (push `(type fixnum ,phase-v) loop-decls))
                                  (unless (or ext-only pres-only)
+                                   (add-binding ext-mask `(the fixnum (%obj-ref ,ext-ht 8)))
+                                   (add-binding int-mask `(the fixnum (%obj-ref ,int-ht 8)))
+                                   (push `(type fixnum ,ext-mask ,int-mask) loop-decls)
                                    (add-binding uses-v `(%obj-ref ,pkg-v 4))
-                                   (add-binding prev-exts nil)
-                                   (add-binding prev-foreign nil)
-                                   (add-binding cur-ht-v nil)
-                                   (add-binding cur-pkg-v nil)
-                                   (add-binding seen-v `(when (cddddr ,uses-v) (make-hash-table :test 'eq))))
-                                 (add-binding keys-v `(%obj-ref ,ext-ht 3))
+                                   (add-binding no-sf `(and ,uses-v
+                                                            (null (%obj-ref ,pkg-v 6))
+                                                            (not (member ,pkg-v *%pkgs-with-imports* :test #'eq))
+                                                            (not (member ,pkg-v *%pkgs-with-foreign-exports* :test #'eq)))))
+                                 (add-binding keys-v ext-keys)
                                  (add-binding vals-v `(%obj-ref ,ext-ht 4))
                                  (add-binding end-v `(if ,has-ext (the fixnum (%hdr-data ,keys-v)) 0))
                                  (add-binding idx-v 0)
-                                 (add-binding unused-v '(%make-unused))
-                                 (add-binding deleted-v '(%make-deleted))
                                  (push `(type fixnum ,end-v ,idx-v) loop-decls)
                                  (dolist (v (%loop-dvar-vars var))
                                    (register-user-var v)
@@ -888,7 +959,7 @@
                                               `(if (= ,phase-v 0)
                                                    (progn
                                                      (setq ,phase-v 1
-                                                           ,keys-v (%obj-ref ,int-ht 3)
+                                                           ,keys-v ,int-keys
                                                            ,vals-v (%obj-ref ,int-ht 4)
                                                            ,end-v (if ,has-int (the fixnum (%hdr-data ,keys-v)) 0)
                                                            ,idx-v 0)
@@ -898,58 +969,40 @@
                                               `(cond
                                                  ((= ,phase-v 0)
                                                   (setq ,phase-v 1
-                                                        ,keys-v (%obj-ref ,int-ht 3)
+                                                        ,keys-v ,int-keys
                                                         ,vals-v (%obj-ref ,int-ht 4)
                                                         ,end-v (if ,has-int (the fixnum (%hdr-data ,keys-v)) 0)
                                                         ,idx-v 0)
                                                   (go ,scan-lbl))
                                                  (,uses-v
-                                                  (when (and ,cur-ht-v (null ,seen-v))
-                                                    (push ,cur-ht-v ,prev-exts)
-                                                    (when (and (not ,prev-foreign)
-                                                               (member ,cur-pkg-v *%pkgs-with-foreign-exports* :test #'eq))
-                                                      (setq ,prev-foreign t)))
                                                   (let* ((up (car ,uses-v))
                                                          (ht (%obj-ref up 3)))
                                                     (setq ,uses-v (cdr ,uses-v)
-                                                          ,phase-v 2
-                                                          ,cur-pkg-v up
-                                                          ,cur-ht-v (unless (eq (%obj-ref ht 1) 0) ht)
-                                                          ,keys-v (%obj-ref ht 3)
-                                                          ,vals-v (%obj-ref ht 4)
-                                                          ,end-v (if ,cur-ht-v (the fixnum (%hdr-data ,keys-v)) 0)
-                                                          ,idx-v 0))
+                                                          ,phase-v 2)
+                                                    (unless (eq (%obj-ref ht 1) 0)
+                                                      (setq ,keys-v (%obj-ref ht 3)
+                                                            ,vals-v (%obj-ref ht 4)
+                                                            ,end-v (the fixnum (%hdr-data ,keys-v))
+                                                            ,idx-v 0)))
                                                   (go ,scan-lbl))
                                                  (t (go %loop-end))))))
                                         (let ((,k-v (%svref ,keys-v ,idx-v)))
                                           (setq ,idx-v (+ ,idx-v 1))
-                                          (when (and (not (eq ,k-v ,unused-v))
-                                                     (not (eq ,k-v ,deleted-v))
+                                          (when (and (%otherp ,k-v)
                                                      ,@(unless (or ext-only pres-only)
                                                          `((or (< ,phase-v 2)
+                                                               (and ,no-sf
+                                                                    (let ((,sym-v (%svref ,vals-v (- ,idx-v 1))))
+                                                                      (and (not (null ,sym-v))
+                                                                           (not (eq (%sym-pkg ,sym-v) ,pkg-v)))))
                                                                (and (or (not ,has-ext)
-                                                                        (not (nth-value 1 (col::%gethash3 ,k-v ,ext-ht nil))))
+                                                                        (if (and (%otherp-wt ,k-v 9) (< (the fixnum (%hdr-data ,k-v)) 128))
+                                                                            (< (the fixnum (%ht-probe-equal-bstring ,k-v ,ext-keys ,ext-mask)) 0)
+                                                                            (not (nth-value 1 (col::%gethash3 ,k-v ,ext-ht nil)))))
                                                                     (or (not ,has-int)
-                                                                        (not (nth-value 1 (col::%gethash3 ,k-v ,int-ht nil))))
-                                                                    (cond
-                                                                      (,seen-v
-                                                                       (let ((,sym-v (%svref ,vals-v (- ,idx-v 1))))
-                                                                         (unless (gethash ,sym-v ,seen-v)
-                                                                           (setf (gethash ,sym-v ,seen-v) t)
-                                                                           t)))
-                                                                      (,prev-exts
-                                                                       (let ((,sym-v (%svref ,vals-v (- ,idx-v 1))))
-                                                                         (if (and (not ,prev-foreign)
-                                                                                  (not (null ,sym-v))
-                                                                                  (eq (%sym-pkg ,sym-v) ,cur-pkg-v))
-                                                                             t
-                                                                             (do ((,p-v ,prev-exts (cdr ,p-v)))
-                                                                                 ((null ,p-v) t)
-                                                                               (multiple-value-bind (,ps-v ,pf-v)
-                                                                                   (col::%gethash3 ,k-v (car ,p-v) nil)
-                                                                                 (when (and ,pf-v (eq ,ps-v ,sym-v))
-                                                                                   (return nil)))))))
-                                                                      (t t)))))))
+                                                                        (if (and (%otherp-wt ,k-v 9) (< (the fixnum (%hdr-data ,k-v)) 128))
+                                                                            (< (the fixnum (%ht-probe-equal-bstring ,k-v ,int-keys ,int-mask)) 0)
+                                                                            (not (nth-value 1 (col::%gethash3 ,k-v ,int-ht nil))))))))))
                                             (go ,hit-lbl)))
                                         (go ,scan-lbl)
                                       ,hit-lbl))
@@ -1200,123 +1253,145 @@
 
         (parse-top-clauses))))
 
-    ;; Emit final expanded code
-    (let* ((raw-tests (nreverse pre-tests))
-           (raw-main-tests (member first-body-test raw-tests :test #'eq))
-           (pre-body-tests (ldiff raw-tests raw-main-tests))
-           (hoisted-lets nil)
-           (non-hoisted nil)
-           (default-result
-             (cond
-               ((null default-acc) nil)
-               ((member (first default-acc) '(:collect :append :nconc)) `(cdr ,(second default-acc)))
-               ((member (first default-acc) '(:maximize :minimize))
-                (if (fourth default-acc)
-                    `(cond ((= ,(third default-acc) 1) ,(fourth default-acc))
-                           ((= ,(third default-acc) 2) ,(second default-acc))
-                           (t nil))
-                    `(if ,(third default-acc) ,(second default-acc) nil)))
-               ((eq (first default-acc) :bool) t)
-               (t (second default-acc)))))
-      (dolist (m (nreverse across-body-lets))
-        (let ((v (second m)))
-          (if (and (null initially) (null finally)
-                   (not (some (lambda (b) (%loop-form-mentions-sym-p (second b) v)) bindings))
-                   (not (some (lambda (f) (%loop-form-mentions-sym-p f v)) step-forms))
-                   (not (some (lambda (f)
-                                (and (not (and (consp f) (or (eq (car f) :%across-assign)
-                                                             (eq (car f) :%across-commit))))
-                                     (%loop-form-mentions-sym-p f v)))
-                              pre-body-tests)))
-              (push m hoisted-lets)
-              (progn
-                (push m non-hoisted)
-                (push (list v (%loop-default-init-for-type (fourth m))) bindings)
-                (when (fifth m)
-                  (push (list (eighth m) nil) bindings))
-                (when (and (fourth m) (member (fourth m) '(fixnum double-float single-float) :test #'eq))
-                  (push `(type ,(fourth m) ,v) loop-decls))))))
-      (setq hoisted-lets (nreverse hoisted-lets))
-      (let* ((tests (if (or hoisted-lets non-hoisted)
-                        (let ((out nil))
-                          (dolist (f raw-tests (nreverse out))
-                            (cond
-                              ((member f hoisted-lets :test #'eq) nil)
-                              ((and (consp f) (eq (car f) :%across-commit))
-                               (unless (member (second f) hoisted-lets :test #'eq)
-                                 (push `(setq ,(second (second f)) ,(eighth (second f))) out)))
-                              ((member f non-hoisted :test #'eq)
-                               (if (fifth f)
-                                   (push `(setq ,(eighth f) ,(third f)) out)
-                                   (push `(setq ,(second f) ,(third f)) out)))
-                              (t (push f out)))))
-                        raw-tests))
-             (main-tests (member first-body-test tests :test #'eq))
-             (top-tests (ldiff tests main-tests))
-             (init-state (when initially (gensym "LINITIAL-")))
-             (exhausted (when initially (gensym "LEXHAUSTED-")))
-             (iter-body `(,@main-tests ,@(nreverse body-forms)))
-             (rev-steps (nreverse step-forms))
-             (hoist-decls (let ((ds nil))
-                            (dolist (m hoisted-lets (nreverse ds))
-                              (when (and (fourth m) (member (fourth m) '(fixnum double-float single-float) :test #'eq))
-                                (push `(type ,(fourth m) ,(second m)) ds)))))
-             (spec-f64-p (and hoisted-lets (<= (length hoisted-lets) 3)
-                              (null initially) (null finally)
-                              (consp env) (eq (car env) :%col-env)
-                              (every (lambda (m)
-                                       (member (fourth m) '(nil double-float long-float float real number t)
-                                               :test #'eq))
-                                     hoisted-lets)
-                              (%loop-small-simple-form-p top-tests 32)
-                              (%loop-small-simple-form-p iter-body 128)
-                              (%loop-small-simple-form-p rev-steps 24))))
-        `(block ,block-name
-         (let* (,@(nreverse bindings) ,@(when initially `((,init-state :start))))
-           ,@(when loop-decls `((declare ,@(nreverse loop-decls))))
-           ,(if spec-f64-p
-                `(if (and ,@(mapcar (lambda (m) `(%otherp-wt ,(sixth m) 12)) hoisted-lets))
-                     (tagbody
-                      %loop-next
-                        ,@top-tests
-                        (let ,(mapcar (lambda (m) `(,(second m) (%raw-f64-ref ,(sixth m) ,(seventh m)))) hoisted-lets)
-                          (declare (type double-float ,@(mapcar #'second hoisted-lets)))
-                          ,@iter-body)
-                        ,@rev-steps
-                        (go %loop-next)
-                      %loop-end)
-                     (tagbody
-                      %loop-next
-                        ,@top-tests
-                        (let ,(mapcar (lambda (m) (list (second m) (third m))) hoisted-lets)
-                          ,@(when hoist-decls `((declare ,@hoist-decls)))
-                          ,@iter-body)
-                        ,@rev-steps
-                        (go %loop-next)
-                      %loop-end))
-                `(tagbody
-                  %loop-next
-                    ,@top-tests
-                    ,@(when initially `((when ,init-state (go %loop-initially)) %loop-body))
-                    ,@(if hoisted-lets
-                          `((let ,(mapcar (lambda (m) (list (second m) (third m))) hoisted-lets)
-                              ,@(when hoist-decls `((declare ,@hoist-decls)))
-                              ,@iter-body))
-                          iter-body)
-                    ,@rev-steps
-                    (go %loop-next)
-                  %loop-end
-                    ,@(when initially
-                        `((unless ,init-state (go %loop-done))
-                          (setq ,init-state :exhausted)
-                          %loop-initially
-                          (let ((,exhausted (eq ,init-state :exhausted)))
-                            (setq ,init-state nil)
-                            ,@(nreverse initially)
-                            (unless ,exhausted (go %loop-body)))
-                          %loop-done))))
-           ,@(nreverse finally)
-           ,default-result))))))
+    ;; Resolve named minmax-split candidates before emission
+    (let ((minmax-commits nil))
+      (when named-minmax-candidates
+        (let ((split-set nil))
+          (dolist (cand named-minmax-candidates)
+            (let ((v (first cand)) (seen (second cand)) (df-v (third cand)))
+              (if (and (not (some (lambda (f) (%loop-form-mentions-sym-p f v)) initially))
+                       (not (some (lambda (b) (%loop-form-mentions-sym-p (second b) v)) bindings))
+                       (not (some (lambda (f) (%loop-form-mentions-sym-p f v)) pre-tests))
+                       (not (some (lambda (f) (%loop-form-mentions-sym-p f v)) step-forms))
+                       (not (some (lambda (f) (%loop-form-mentions-sym-skip-minmax-p f v)) body-forms)))
+                  (progn
+                    (push v split-set)
+                    (push (list df-v 0.0d0) bindings)
+                    (push `(type double-float ,df-v) loop-decls)
+                    (push (list seen 0) bindings)
+                    (push `(type fixnum ,seen) loop-decls)
+                    (push `(when (= ,seen 1) (setq ,v ,df-v)) minmax-commits))
+                  (push (list seen nil) bindings))))
+          (setq body-forms (mapcar (lambda (f) (%loop-rewrite-named-minmax f split-set)) body-forms))))
+      ;; Emit final expanded code
+      (let* ((raw-tests (nreverse pre-tests))
+             (raw-main-tests (member first-body-test raw-tests :test #'eq))
+             (pre-body-tests (ldiff raw-tests raw-main-tests))
+             (hoisted-lets nil)
+             (non-hoisted nil)
+             (default-result
+               (cond
+                 ((null default-acc) nil)
+                 ((member (first default-acc) '(:collect :append :nconc)) `(cdr ,(second default-acc)))
+                 ((member (first default-acc) '(:maximize :minimize))
+                  (if (fourth default-acc)
+                      `(cond ((= ,(third default-acc) 1) ,(fourth default-acc))
+                             ((= ,(third default-acc) 2) ,(second default-acc))
+                             (t nil))
+                      `(if ,(third default-acc) ,(second default-acc) nil)))
+                 ((eq (first default-acc) :bool) t)
+                 (t (second default-acc)))))
+        (dolist (m (nreverse across-body-lets))
+          (let ((v (second m)))
+            (if (and (null initially)
+                     (not (some (lambda (f) (%loop-form-mentions-sym-p f v)) finally))
+                     (not (some (lambda (b) (%loop-form-mentions-sym-p (second b) v)) bindings))
+                     (not (some (lambda (f) (%loop-form-mentions-sym-p f v)) step-forms))
+                     (not (some (lambda (f)
+                                  (and (not (and (consp f) (or (eq (car f) :%across-assign)
+                                                               (eq (car f) :%across-commit))))
+                                       (%loop-form-mentions-sym-p f v)))
+                                pre-body-tests)))
+                (push m hoisted-lets)
+                (progn
+                  (push m non-hoisted)
+                  (push (list v (%loop-default-init-for-type (fourth m))) bindings)
+                  (when (fifth m)
+                    (push (list (eighth m) nil) bindings))
+                  (when (and (fourth m) (member (fourth m) '(fixnum double-float single-float) :test #'eq))
+                    (push `(type ,(fourth m) ,v) loop-decls))))))
+        (setq hoisted-lets (nreverse hoisted-lets))
+        (let* ((tests (if (or hoisted-lets non-hoisted)
+                          (let ((out nil))
+                            (dolist (f raw-tests (nreverse out))
+                              (cond
+                                ((member f hoisted-lets :test #'eq) nil)
+                                ((and (consp f) (eq (car f) :%across-commit))
+                                 (unless (member (second f) hoisted-lets :test #'eq)
+                                   (push `(setq ,(second (second f)) ,(eighth (second f))) out)))
+                                ((member f non-hoisted :test #'eq)
+                                 (if (fifth f)
+                                     (push `(setq ,(eighth f) ,(third f)) out)
+                                     (push `(setq ,(second f) ,(third f)) out)))
+                                (t (push f out)))))
+                          raw-tests))
+               (main-tests (member first-body-test tests :test #'eq))
+               (top-tests (ldiff tests main-tests))
+               (init-state (when initially (gensym "LINITIAL-")))
+               (exhausted (when initially (gensym "LEXHAUSTED-")))
+               (iter-body `(,@main-tests ,@(nreverse body-forms)))
+               (rev-steps (nreverse step-forms))
+               (hoist-decls (let ((ds nil))
+                              (dolist (m hoisted-lets (nreverse ds))
+                                (when (and (fourth m) (member (fourth m) '(fixnum double-float single-float) :test #'eq))
+                                  (push `(type ,(fourth m) ,(second m)) ds)))))
+               (spec-f64-p (and hoisted-lets (<= (length hoisted-lets) 3)
+                                (null initially)
+                                (consp env) (eq (car env) :%col-env)
+                                (every (lambda (m)
+                                         (member (fourth m) '(nil double-float long-float float real number t)
+                                                 :test #'eq))
+                                       hoisted-lets)
+                                (%loop-small-simple-form-p top-tests 32)
+                                (%loop-small-simple-form-p iter-body 256)
+                                (%loop-small-simple-form-p rev-steps 24))))
+          `(block ,block-name
+           (let* (,@(nreverse bindings) ,@(when initially `((,init-state :start))))
+             ,@(when loop-decls `((declare ,@(nreverse loop-decls))))
+             ,(if spec-f64-p
+                  `(if (and ,@(mapcar (lambda (m) `(%otherp-wt ,(sixth m) 12)) hoisted-lets))
+                       (tagbody
+                        %loop-next
+                          ,@top-tests
+                          (let ,(mapcar (lambda (m) `(,(second m) (%raw-f64-ref ,(sixth m) ,(seventh m)))) hoisted-lets)
+                            (declare (type double-float ,@(mapcar #'second hoisted-lets)))
+                            ,@iter-body)
+                          ,@rev-steps
+                          (go %loop-next)
+                        %loop-end)
+                       (tagbody
+                        %loop-next
+                          ,@top-tests
+                          (let ,(mapcar (lambda (m) (list (second m) (third m))) hoisted-lets)
+                            ,@(when hoist-decls `((declare ,@hoist-decls)))
+                            ,@iter-body)
+                          ,@rev-steps
+                          (go %loop-next)
+                        %loop-end))
+                  `(tagbody
+                    %loop-next
+                      ,@top-tests
+                      ,@(when initially `((when ,init-state (go %loop-initially)) %loop-body))
+                      ,@(if hoisted-lets
+                            `((let ,(mapcar (lambda (m) (list (second m) (third m))) hoisted-lets)
+                                ,@(when hoist-decls `((declare ,@hoist-decls)))
+                                ,@iter-body))
+                            iter-body)
+                      ,@rev-steps
+                      (go %loop-next)
+                    %loop-end
+                      ,@(when initially
+                          `((unless ,init-state (go %loop-done))
+                            (setq ,init-state :exhausted)
+                            %loop-initially
+                            (let ((,exhausted (eq ,init-state :exhausted)))
+                              (setq ,init-state nil)
+                              ,@(nreverse initially)
+                              (unless ,exhausted (go %loop-body)))
+                            %loop-done))))
+             ,@(nreverse minmax-commits)
+             ,@(nreverse finally)
+             ,default-result)))))))
 
 ) ; end eval-when
 
