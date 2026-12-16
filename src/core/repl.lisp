@@ -160,7 +160,7 @@
            (finish-output *trace-output*))))))
 
 (defun lisp-implementation-type () "Come On Lisp")
-(defun lisp-implementation-version () "0.1.3")
+(defun lisp-implementation-version () "0.1.4")
 (defun machine-type () "ARM64")
 (defun machine-version () "Apple Silicon")
 (defun machine-instance () "localhost")
@@ -2025,7 +2025,7 @@
           (setf (fdefinition name) fn)))
     (values (or name fn) nil nil)))
 
-(defconstant +fasl-pathname-type+ "cfasl4")
+(defconstant +fasl-pathname-type+ "cfasl5")
 
 (defun compile-file-pathname (input-file &key output-file &allow-other-keys)
   (let ((in (merge-pathnames input-file)))
@@ -2052,8 +2052,8 @@
   nil)
 
 (defun %fasl-file-p (path)
-  "Check if PATH starts with the 8-byte COLFASL4 magic header."
-  (let ((magic #(67 79 76 70 65 83 76 52))) ; "COLFASL4"
+  "Check if PATH starts with the 8-byte COLFASL5 magic header."
+  (let ((magic #(67 79 76 70 65 83 76 53))) ; "COLFASL5"
     (handler-case
         (with-open-file (s path :direction :input :element-type '(unsigned-byte 8))
           (dotimes (i 8 t)
@@ -2099,7 +2099,7 @@
       (cond
         ((and *jit-load-fasl-hook* (%fasl-file-p found))
          (funcall *jit-load-fasl-hook* found :verbose verbose :print print))
-        ((member (pathname-type found) (list +fasl-pathname-type+ "cfasl" "cfasl2" "cfasl3") :test #'equal) (error 'file-error :pathname found))
+        ((member (pathname-type found) (list +fasl-pathname-type+ "cfasl" "cfasl2" "cfasl3" "cfasl4") :test #'equal) (error 'file-error :pathname found))
         (t (with-open-file (in found :direction :input)
             (let ((eof (gensym "EOF-")))
               (tagbody

@@ -486,7 +486,7 @@
   "Repeat a failed LOOKUP without preemption: another thread may have moved the symbol meanwhile."
   (let ((sym (gensym)) (status (gensym)))
     `(multiple-value-bind (,sym ,status) ,lookup
-       (if (or ,status (not (%rt-call 456 0)))
+       (if (or ,status (not (%other-threads-p)))
            (values ,sym ,status)
            (%without-preemption () ,lookup)))))
 

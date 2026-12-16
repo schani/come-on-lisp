@@ -10,10 +10,11 @@
 ;;;   3: name       (string, :wild, :unspecific, or nil)
 ;;;   4: type       (string, :wild, :unspecific, or nil)
 ;;;   5: version    (:newest, :wild, :unspecific, integer, or nil)
+;;;   6: hash       (fixnum, or nil until %HASH-PATHNAME computes it)
 ;;; ============================================================================
 
 (defun %alloc-pathname (host device directory name type version)
-  (let ((p (%alloc-vec 25 6 8)))
+  (let ((p (%alloc-vec 25 7 8)))
     (%obj-set p 0 host)
     (%obj-set p 1 device)
     (%obj-set p 2 directory)

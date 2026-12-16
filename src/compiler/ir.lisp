@@ -560,7 +560,7 @@
                        (format nil "B~D/B~D"
                                (ir-block-id (car aux))
                                (ir-block-id (cdr aux))))
-                      ((and (consp aux) (listp aux) (= (length aux) 3)
+                      ((and (consp aux) (consp (cdr aux)) (consp (cddr aux)) (null (cdddr aux))
                             (ir-block-p (second aux)) (ir-block-p (third aux)))
                        (format nil "~A B~D/B~D" (first aux)
                                (ir-block-id (second aux))

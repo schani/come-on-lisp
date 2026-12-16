@@ -295,7 +295,8 @@
     `(let ((,x ,h))
        (declare (fixnum ,x))
        (%fixnum-logand
-        (%fixnum-mul (%fixnum-logxor ,x (%fixnum-ash ,x -16)) 2654435761)
+        (%fixnum-mul (%fixnum-logxor ,x (%fixnum-logxor (%fixnum-ash ,x -16) (%fixnum-ash ,x -32)))
+                     2654435761)
         #x1FFFFFFFFFFFFFFF))))
 
 (defmacro %hash-sampled-bit-words (n word-at-fn)
@@ -556,7 +557,7 @@
        (%hash-string v nil)))
     (t (%sxhash-depth v 3))))
 
-(defun %hash-pathname (obj)
+(defun %compute-pathname-hash (obj)
   (declare (optimize (speed 3) (safety 0)))
   (let ((h 2166136261))
     (declare (fixnum h))
@@ -594,8 +595,12 @@
       (mix-atom (%obj-ref obj 5)))
     (%mix-hash h)))
 
-(%define-identity-cached-hash %cached-pathname-hash %fast-pathname-hash
-  (%hash-pathname object))
+(defun %hash-pathname (obj)
+  (declare (optimize (speed 3) (safety 0)))
+  (or (%obj-ref obj 6)
+      (let ((h (%compute-pathname-hash obj)))
+        (%obj-set obj 6 h)
+        h)))
 
 (defmacro %instance-hash-dispatch (obj layout-var tag0-var struct-expr)
   `(let ((,layout-var (%inst-layout ,obj)))
@@ -713,7 +718,7 @@
          (11 (%simple-bit-hash obj (the fixnum (%hdr-data obj))))
          (20 (%sxhash-array-header obj))
          (22 (%fast-identity-hash obj))
-         (25 (%fast-pathname-hash obj))
+         (25 (%hash-pathname obj))
          (otherwise (%mix-hash (+ (%fixnum-mul wt 997) (the fixnum (%hdr-data obj))))))))
     ((consp obj) (%sxhash-cons obj depth))
     ((null obj) 17)
@@ -762,7 +767,7 @@
                                        (return-from ,done (%mix-hash (+ (%fixnum-mul ,wt 997) (the fixnum (%hdr-data ,obj))))))
                                       (20 (return-from ,done (%sxhash-array-header ,obj)))
                                       (22 (return-from ,done (%fast-identity-hash ,obj)))
-                                      (25 (return-from ,done (%fast-pathname-hash ,obj)))
+                                      (25 (return-from ,done (%hash-pathname ,obj)))
                                       (otherwise (return-from ,done (%sxhash-depth ,obj 4))))))
                                  ((consp ,obj) (return-from ,done (%sxhash-cons ,obj 4)))
                                  ((characterp ,obj)
@@ -1744,11 +1749,13 @@
   `(unwind-protect (progn (%rt-call 456 1) ,@body)
      (%rt-call 456 -1)))
 
+(defmacro %other-threads-p () '(not (eq (%thread-links) 0)))
+
 (defmacro %without-preemption ((&optional (threads-p (gensym))) &body body)
   "Run BODY, which must not create threads, without switching threads.
 THREADS-P is bound to true if there are other threads."
   ;; Alone, a thread needs no protection.
-  `(if (%rt-call 456 0)
+  `(if (%other-threads-p)
        (let ((,threads-p t)) (declare (ignorable ,threads-p)) (%deferring-preemption ,@body))
        (let ((,threads-p nil)) (declare (ignorable ,threads-p)) ,@body)))
 

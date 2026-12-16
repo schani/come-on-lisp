@@ -225,7 +225,13 @@
                       `(let ((next (cdr cur)))
                          (when (atom next) (return-from last cur))
                          (setq cur next))))
-           (tagbody lp (step-tail) (step-tail) (step-tail) (step-tail) (go lp))))))
+           (tagbody
+            lp
+              (let ((tail (%strided-list-tail cur)))
+                (when tail (setq cur tail) (go lp)))
+              (step-tail) (step-tail) (step-tail) (step-tail)
+              (step-tail) (step-tail) (step-tail) (step-tail)
+              (go lp))))))
     ((= n 0)
      (locally (declare (optimize (speed 3) (safety 0)))
        (let ((cur list))

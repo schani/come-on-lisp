@@ -1098,6 +1098,16 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
      (cond ((typep (third arg) 'double-float) :double-float)
            ((typep (third arg) 'single-float) :single-float)))))
 
+(defun local-literal-list (sym env)
+  "The literal list that the never-assigned local variable SYM holds, or NIL."
+  (declare (special *analysis-active* *mutated-vars*))
+  (when (and *analysis-active* (not (and *mutated-vars* (gethash sym *mutated-vars*))))
+    (let* ((vb (env-find-var env sym)) (fn (comp-env-cur-fn env))
+           (val (and vb (eq (var-binding-kind vb) :local) (eq (var-binding-owner-fn vb) fn) (var-binding-val vb)))
+           (def (and val (ir-val-def val))))
+      (when (and def (eq (ir-insn-op def) :const-pool))
+        (let ((x (aref (ir-func-consts fn) (ir-insn-aux def)))) (and (consp x) x))))))
+
 (defun try-compiler-macroexpand (form env)
   "Expand a global compiler macro for FORM if applicable and not NOTINLINE."
   (declare (optimize (speed 3) (safety 0)))
@@ -1111,6 +1121,11 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                         (consp (cdr (second target))) (symbolp (second (second target)))
                         (null (cddr (second target))))
                    (second target) (car form))))
+      (when (and env (eq op 'cl:make-array) (consp (cdr form)) (second form) (symbolp (second form)))
+        (let ((dims (local-literal-list (second form) env)))
+          (when dims
+            (return-from try-compiler-macroexpand
+              (values `(cl:make-array ',dims ,@(cddr form)) t)))))
       (when (and env (eq op 'cl:make-array) (>= (length (cdr form)) 3) (oddp (length (cdr form))))
         ;; Skip %specialize-array-constructor for small constant 2D upgraded matrices so
         ;; compile-builtin-make-array emits inline nursery allocation + STP fill.
@@ -1155,7 +1170,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
           (when (or (and (member t1 '(:single-float :double-float))
                          (or (null (cddr form))
                              (eq (form-known-num-type (third form) env) t1)
-                             (and (not (member op '(cl:mod cl:rem)))
+                             (and (not (member op '(cl:mod cl:rem cl:floor cl:ceiling cl:round cl:truncate)))
                                   (eq (form-known-num-type (third form) env) :fixnum))))
                     (and (cddr form)
                          (member op '(cl:floor cl:ceiling cl:round cl:truncate cl:mod cl:rem))
@@ -2651,6 +2666,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                 '(:%integer-bit-test nil :integer-bit-test :symbol nil nil)
                 '(:%fixnum-field nil :fixnum-field :fixnum nil nil)
                 '(:%gc-count nil :gc-count :fixnum nil :no-args)
+                '(:%thread-links nil :thread-links :fixnum nil :no-args)
                 '(:%obj-bits nil :obj-bits :fixnum nil nil)
                 '(:%eq-hash-index nil :eq-hash-index :fixnum nil nil)
                 '(:%values-list 1 :values-list :top nil nil)
@@ -4089,8 +4105,11 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
       (:%aset
        (when (= n 3)
          (multiple-value-bind (vs bb) (compile-args-list args env)
-           (ir-emit fn bb :aset-generic :args vs :has-dst nil
-                    :aux (when (zerop (comp-env-safety env)) :unchecked))
+           (if (eq (ir-val-type (first vs)) :any-simple-string)
+               (ir-emit fn bb :checked-char-set :args (list (third vs) (first vs) (second vs))
+                        :aux 'cl:schar :type :character)
+               (ir-emit fn bb :aset-generic :args vs :has-dst nil
+                        :aux (when (zerop (comp-env-safety env)) :unchecked)))
            (values t (third vs) bb))))
       ((:vector-push :vector-pop)
        (when (and (member op-sym '(cl:vector-push cl:vector-pop))
@@ -6236,6 +6255,14 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
 (defun compile-call-form (exp op op-kw args env fn tail-p)
   "Compile a regular function call (local fn, compiler macro, builtin, inline, self-recursion, global)."
   (declare (optimize (speed 3) (safety 0)))
+  (when (eq op 'cl-user::%late-call)
+    (let ((name (second (first args))))
+      (multiple-value-bind (arg-vals cur-bb) (compile-args-list (rest args) env)
+        (return-from compile-call-form
+          (values (ir-emit fn cur-bb (if tail-p :tail-call-sym :call-sym)
+                           :args (cons (emit-const-literal fn cur-bb name) arg-vals) :aux name
+                           :rep :tagged :type (ftype-return-compiler-type name))
+                  cur-bb)))))
   (let* ((direct (env-find-fn env op))
          (name (and (not direct) (not (env-notinline-p env op)) (spread-local-name op args)))
          (spread (and name (env-find-fn env name)))

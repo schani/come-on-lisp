@@ -38,6 +38,8 @@
   sub-unit-map          ; hash-table: sub ir-func -> const-pool index of its compiled-unit
   epilogue-label
   next-bb
+  ;; Label bound at the end of the current block.
+  fall-label
   mv-phis
   mv-edge-mat
   use-counts
@@ -1308,6 +1310,23 @@ must materialize (x0=val, x6=1) before branching."
           (when (and sp fp (or (eq (ir-val-type fp) :fixnum)
                                (and (ir-val-def fp) (eq (ir-insn-op (ir-val-def fp)) :const-t))))
             (return-from fill-vector-kind (values (key->kind (svref sp 0)) t)))))
+      (when (and def (eq (ir-insn-op def) :alloc-vec)
+                 (eql (ir-val-const-val (first (ir-insn-args def))) +wt-array-header+)
+                 (eql (ir-val-const-val (second (ir-insn-args def))) 1))
+        ;; Its initial slots are stored right after the allocation.
+        (let ((slots (make-array 6 :initial-element nil)) (header (ir-insn-dst def)) (after nil))
+          (loop for i across (ir-block-insns (ir-insn-block def))
+                while (or (not after) (member (ir-insn-op i) '(:obj-set :const-tagged :const-nil :const-t)))
+                do (cond ((eq i def) (setf after t))
+                         ((and after (eq (ir-insn-op i) :obj-set) (eq (first (ir-insn-args i)) header))
+                          (let ((slot (ir-val-const-val (second (ir-insn-args i)))))
+                            (when (typep slot '(integer 0 5)) (setf (svref slots slot) (third (ir-insn-args i))))))))
+          (let ((sp (and (svref slots 0) (vec-elem-spec (ir-val-type (svref slots 0)))))
+                (flags (and (svref slots 4) (ir-val-const-val (svref slots 4)))))
+            (when (and sp (svref slots 1) (eq (ir-val-type (svref slots 1)) :fixnum)
+                       (svref slots 3) (ir-val-def (svref slots 3)) (eq (ir-insn-op (ir-val-def (svref slots 3))) :const-nil)
+                       (typep flags '(integer 0 7)))
+              (return-from fill-vector-kind (values (key->kind (svref sp 0)) (oddp flags)))))))
       (when (and def (eq (ir-insn-op def) :call-sym) (eq (ir-insn-aux def) 'make-array))
         (loop for (key val) on (cddr (ir-insn-args def)) by #'cddr
               for name = (pooled-value fn key)
@@ -1355,11 +1374,17 @@ must materialize (x0=val, x6=1) before branching."
     (emit-b-cond buf +cc-ne+ slow)
     (flet ((access (bytep)
              (when x
-               (emit-ldur buf base v 29)
-               (emit-tst-imm buf base -16)
-               (emit-b-cond buf +cc-ne+ slow)
                (emit-tst-imm buf x (if bytep #xfffffffffffffe01 #xfffffffffffe0001))
-               (emit-b-cond buf +cc-ne+ slow))
+               (emit-b-cond buf +cc-ne+ slow)
+               (let ((wide (asm-make-label buf)))
+                 ;; A narrower element width is in the flags above bit 3.
+                 (emit-ldur buf base v 29)
+                 (emit-lsr-imm buf base base 4)
+                 (emit-cbz buf base wide)
+                 (emit-lsr-reg buf base x base)
+                 (emit-cmp-imm buf base 1)
+                 (emit-b-cond buf +cc-hi+ slow)
+                 (asm-bind-label buf wide)))
              (emit-ldur buf base v 13)
              (emit-ldur buf index v 5)
              (emit-add-reg buf index index base)
@@ -2351,6 +2376,27 @@ must materialize (x0=val, x6=1) before branching."
     (emit-cmp-imm buf hdr-reg (make-hdr (cdr entry) 0))
     (emit-b-cond buf +cc-eq+ (funcall lbl-fn (car entry)))))
 
+(defun emit-wt-table-dispatch (ctx buf hdr-reg entries lbl-fn default-lbl)
+  "Test the first four ENTRIES, then jump through a table of branches.  Clobbers x14."
+  (if (<= (length entries) 4)
+      (progn (emit-wt-dispatch buf hdr-reg entries lbl-fn)
+             (emit-b buf default-lbl))
+      (let ((base (asm-make-label buf))
+            (n (1+ (reduce #'max entries :key #'cdr))))
+        (emit-wt-dispatch buf hdr-reg (subseq entries 0 4) lbl-fn)
+        (emit-cmp-imm buf hdr-reg (ash n 4))
+        (emit-b-cond buf +cc-hs+ default-lbl)
+        (emit-adr buf 14 base)
+        (emit-add-shifted buf 14 14 hdr-reg 1 2)
+        (emit-br buf 14)
+        (push (lambda ()
+                ;; HDR-REG >> 2 is four times the widetag, plus 3.
+                (setf (col-asm::asm-label-pos base) (- (col-asm::asm-pos buf) 3))
+                (dotimes (wt n)
+                  (let ((entry (rassoc wt entries)))
+                    (emit-b buf (if entry (funcall lbl-fn (car entry)) default-lbl)))))
+              (cg-ctx-cold-stubs ctx)))))
+
 (defun emit-frint-d (buf mode rd src)
   (case mode
     (:ceiling  (emit-frintp-d buf rd src))
@@ -2654,6 +2700,24 @@ must materialize (x0=val, x6=1) before branching."
         (emit-sub-imm buf tmp tmp (- +wt-vec-i16+ 8))
         (emit-cmp-imm buf tmp (- col-abi::+wt-vec-c64+ +wt-vec-i16+))
         (emit-b-cond buf +cc-hi+ fail-lbl))))
+
+(defun emit-array-total-size (buf ra)
+  "Set x15 to the product of the dimensions of the array header RA. Clobbers +reg-tmp0+."
+  (let ((next (asm-make-label buf)) (done (asm-make-label buf)))
+    (emit-fmov-x-to-d buf +fp-tmp0+ +reg-tmp1+)
+    (emit-ldur buf +reg-tmp0+ ra -11)
+    (emit-lsr-imm buf +reg-tmp0+ +reg-tmp0+ 12)
+    (emit-mov-imm buf 15 1)
+    (emit-cbz buf +reg-tmp0+ done)
+    (asm-bind-label buf next)
+    (emit-add-shifted buf +reg-tmp1+ ra +reg-tmp0+ 0 3)
+    (emit-ldur buf +reg-tmp1+ +reg-tmp1+ 29)
+    (emit-asr-imm buf +reg-tmp1+ +reg-tmp1+ 1)
+    (emit-mul buf 15 15 +reg-tmp1+)
+    (emit-subs-imm buf +reg-tmp0+ +reg-tmp0+ 1)
+    (emit-b-cond buf +cc-ne+ next)
+    (asm-bind-label buf done)
+    (emit-fmov-d-to-x buf +reg-tmp1+ +fp-tmp0+)))
 
 (defun emit-arr1-dim-product (buf ra rank dst tmp)
   (emit-ldur buf dst ra 37)
@@ -3024,8 +3088,8 @@ must materialize (x0=val, x6=1) before branching."
          (dst (ir-insn-dst insn))
          (args (ir-insn-args insn))
          (aux (ir-insn-aux insn))
-         (rank (if (and (consp aux) (integerp (cdr aux))) (cdr aux) 1))
-         (rank2p (> rank 1))
+         (rank (if (consp aux) (cdr aux) 1))
+         (rank2p (and (integerp rank) (> rank 1)))
          (elem-wt (if (consp aux) (car aux) aux))
          (ra (val-gp-reg ctx (first args) 14))
          (rd (dst-gp-reg dst +reg-tmp0+))
@@ -3043,7 +3107,9 @@ must materialize (x0=val, x6=1) before branching."
           (emit-mov-reg buf rd ra))
       (emit-b buf done-lbl))
     (asm-bind-label buf hdr-lbl)
-    (emit-sub-imm buf +reg-tmp0+ +reg-tmp0+ rank 1)
+    (if (eq rank :any)
+        (emit-and-imm buf +reg-tmp0+ +reg-tmp0+ #xfff)
+        (emit-sub-imm buf +reg-tmp0+ +reg-tmp0+ rank 1))
     (emit-cmp-imm buf +reg-tmp0+ #x14d)
     (emit-b-cond buf +cc-ne+ fail-lbl)
     (emit-ldur buf +reg-tmp0+ ra 29)
@@ -3095,7 +3161,9 @@ must materialize (x0=val, x6=1) before branching."
                 (nondisp-ok (asm-make-label buf)))
             (emit-cmp-reg buf +reg-tmp1+ +reg-nil+)
             (emit-b-cond buf +cc-eq+ nondisp-lbl)
-            (emit-arr1-dim-product buf ra rank 15 +reg-tmp0+)
+            (if (eq rank :any)
+                (emit-array-total-size buf ra)
+                (emit-arr1-dim-product buf ra rank 15 +reg-tmp0+))
             (emit-cmp-imm buf 15 0)
             (emit-b-cond buf +cc-le+ fail-lbl)
             (emit-ldur buf 14 ra 13)
@@ -3163,7 +3231,9 @@ must materialize (x0=val, x6=1) before branching."
             (emit-b buf disp-ok)
             (asm-bind-label buf nondisp-lbl)
             (emit-ldur buf +reg-tmp1+ ra -3)
-            (emit-arr1-dim-product buf ra rank 15 +reg-tmp0+)
+            (if (eq rank :any)
+                (emit-array-total-size buf ra)
+                (emit-arr1-dim-product buf ra rank 15 +reg-tmp0+))
             (emit-cmp-imm buf 15 0)
             (emit-b-cond buf +cc-le+ fail-lbl)
             (emit-check-tag-other buf +reg-tmp1+ +reg-tmp0+ fail-lbl)
@@ -3200,10 +3270,7 @@ must materialize (x0=val, x6=1) before branching."
              (emit-add-imm buf rd +reg-alloc+ +tag-other+)
              (emit-mov-reg buf +reg-alloc+ +reg-tmp1+)
              (emit-b buf done-lbl)))
-      (dolist (entry order)
-        (emit-cmp-imm buf +reg-tmp1+ (make-hdr (cdr entry) 0))
-        (emit-b-cond buf +cc-eq+ (lbl (car entry))))
-      (emit-b buf halfword)
+      (emit-wt-table-dispatch ctx buf +reg-tmp1+ order #'lbl halfword)
       ;; Scalar element reads (inline)
       (dolist (spec '((:bchar 2 1 :u8 :char) (:wide 0 1 :u32 :char) (:f32 0 1 :u32 :f32)
                       (:i8 2 1 :i8 :fx) (:u8 2 1 :u8 :fx) (:u32 0 1 :u32 :fx) (:i32 0 1 :i32 :fx)))
@@ -3291,10 +3358,16 @@ must materialize (x0=val, x6=1) before branching."
              (if sh-type
                  (emit-add-shifted buf +reg-tmp0+ +reg-tmp0+ 15 sh-type sh-amt)
                  (emit-add-reg buf +reg-tmp0+ +reg-tmp0+ 15))))
-      (dolist (entry order)
-        (emit-cmp-imm buf +reg-tmp1+ (make-hdr (cdr entry) 0))
-        (emit-b-cond buf +cc-eq+ (lbl (car entry))))
-      (emit-b buf slow-lbl)
+      (emit-wt-table-dispatch ctx buf +reg-tmp1+
+                             (let ((kinds (case (ir-val-type val-ir)
+                                            (:character '(:sv :wide :bchar))
+                                            (:double-float '(:sv :f64))
+                                            (:single-float '(:sv :f32))
+                                            (:fixnum '(:sv :u8 :bit :u16 :i16 :i64 :u64 :i8 :u32 :i32 :u2)))))
+                               (if kinds
+                                   (remove-if-not (lambda (entry) (member (car entry) kinds)) order)
+                                   order))
+                             #'lbl slow-lbl)
       ;; Signed & unsigned narrow integer stores (u8, i8, u16, i16, u32, i32)
       (dolist (spec '((:u8  2 1 :u #xfffffffffffffe01 :b)
                       (:i8  2 1 :s 55 :b)
@@ -3449,6 +3522,7 @@ must materialize (x0=val, x6=1) before branching."
          (aux (ir-insn-aux insn))
          (a (first args)) (b (second args)) (c (when write-p (third args)))
          (resolved (= (length args) (if write-p 6 5)))
+         (row-major (eq aux 'cl:row-major-aref))
          (ra (unless resolved (val-gp-reg ctx a 14)))
          (rb (val-gp-reg ctx b 15))
          (rd (unless write-p (dst-gp-reg dst +reg-tmp0+)))
@@ -3482,9 +3556,10 @@ must materialize (x0=val, x6=1) before branching."
           (emit-cmp-imm buf +reg-tmp0+ #x14d)
           (emit-mov-reg buf +reg-tmp0+ ra)
           (emit-b-cond buf +cc-ne+ dispatch-lbl)
-          (emit-sub-imm buf +reg-tmp1+ +reg-tmp1+ 1 1)
-          (emit-cmp-imm buf +reg-tmp1+ #x14d)
-          (emit-b-cond buf +cc-ne+ slow-lbl)
+          (unless row-major
+            (emit-sub-imm buf +reg-tmp1+ +reg-tmp1+ 1 1)
+            (emit-cmp-imm buf +reg-tmp1+ #x14d)
+            (emit-b-cond buf +cc-ne+ slow-lbl))
           (when write-p (emit-array-width-guard ctx +reg-tmp0+ c slow-lbl))
           (emit-ldur buf +reg-tmp1+ +reg-tmp0+ 21)
           (emit-cmp-reg buf +reg-tmp1+ +reg-nil+)
@@ -3502,25 +3577,31 @@ must materialize (x0=val, x6=1) before branching."
     (if write-p
         (emit-generic-vec-write-body
          ctx c slow-lbl done-lbl
-         `((:sv . ,+wt-simple-vector+) (:u16 . ,+wt-vec-u16+) (:i16 . ,+wt-vec-i16+)
-           (:bit . ,+wt-simple-bit-vector+) (:f64 . ,+wt-vec-f64+) (:f32 . ,+wt-vec-f32+)
-           (:i64 . ,+wt-vec-i64+) (:u64 . ,+wt-vec-u64+) (:u8 . ,+wt-vec-u8+)
+         `((:sv . ,+wt-simple-vector+) (:u8 . ,+wt-vec-u8+) (:f64 . ,+wt-vec-f64+)
+           (:bit . ,+wt-simple-bit-vector+) (:u16 . ,+wt-vec-u16+) (:i16 . ,+wt-vec-i16+)
+           (:f32 . ,+wt-vec-f32+) (:i64 . ,+wt-vec-i64+) (:u64 . ,+wt-vec-u64+)
            (:i8 . ,+wt-vec-i8+) (:u32 . ,+wt-vec-u32+) (:i32 . ,+wt-vec-i32+)
            (:u2 . ,+wt-vec-u2+) (:c128 . ,+wt-vec-c128+) (:c64 . ,col-abi::+wt-vec-c64+)
            (:wide . ,+wt-simple-string+) (:bchar . ,+wt-simple-base-string+)))
         (emit-generic-vec-read-body
          ctx rd slow-lbl done-lbl
-         `((:sv . ,+wt-simple-vector+) (:bit . ,+wt-simple-bit-vector+) (:i8 . ,+wt-vec-i8+)
+         `((:sv . ,+wt-simple-vector+) (:wide . ,+wt-simple-string+)
+           (:bchar . ,+wt-simple-base-string+) (:u8 . ,+wt-vec-u8+)
+           (:bit . ,+wt-simple-bit-vector+) (:i8 . ,+wt-vec-i8+)
            (:u16 . ,+wt-vec-u16+) (:f64 . ,+wt-vec-f64+) (:f32 . ,+wt-vec-f32+)
-           (:u8 . ,+wt-vec-u8+) (:u32 . ,+wt-vec-u32+) (:i32 . ,+wt-vec-i32+)
+           (:u32 . ,+wt-vec-u32+) (:i32 . ,+wt-vec-i32+)
            (:u2 . ,+wt-vec-u2+) (:c128 . ,+wt-vec-c128+) (:c64 . ,col-abi::+wt-vec-c64+)
-           (:i64 . ,+wt-vec-i64+) (:u64 . ,+wt-vec-u64+)
-           (:wide . ,+wt-simple-string+) (:bchar . ,+wt-simple-base-string+))))
+           (:i64 . ,+wt-vec-i64+) (:u64 . ,+wt-vec-u64+))))
     (asm-bind-label buf done-lbl)
     (unless write-p (store-gp-dst ctx dst rd))
     (when displaced-lbl
       (push (lambda ()
               (asm-bind-label buf displaced-lbl)
+              (when row-major
+                (emit-ldur buf +reg-tmp0+ ra -11)
+                (emit-sub-imm buf +reg-tmp0+ +reg-tmp0+ 1 1)
+                (emit-cmp-imm buf +reg-tmp0+ #x14d)
+                (emit-b-cond buf +cc-ne+ slow-lbl))
               (emit-ldur buf +reg-tmp0+ ra 37)
               (emit-cmp-reg buf rb +reg-tmp0+)
               (emit-b-cond buf +cc-hs+ slow-lbl)
@@ -3536,8 +3617,8 @@ must materialize (x0=val, x6=1) before branching."
                                  (lambda () (emit-setup-call-args ctx (if write-p (list a b c) (list a b))))
                                  (if write-p 3 2)
                                  (if write-p
-                                     (if (eq aux 'cl:row-major-aref) 'col::%row-major-aset-slow 'col::%aset-slow)
-                                     (if (eq aux 'cl:row-major-aref) 'cl:row-major-aref 'cl:aref))
+                                     (if row-major 'col::%row-major-aset-slow 'col::%aset-slow)
+                                     (if row-major 'cl:row-major-aref 'cl:aref))
                                  (unless write-p rd))
             (emit-b buf done-lbl))
           (cg-ctx-cold-stubs ctx))))
@@ -3780,16 +3861,18 @@ must materialize (x0=val, x6=1) before branching."
          (emit-cmp-imm buf +reg-tmp0+ tag)
          (emit-b-cond buf eq-cc target-lbl))))))
 
+(defun falls-through-p (ctx target)
+  (eq (ir-block-asm-label target) (cg-ctx-fall-label ctx)))
+
 (defun emit-branch-with-phis (ctx bb fn buf cc then-bb else-bb &key invert-phi)
   "Emit conditional branch on CC to THEN-BB / ELSE-BB with fallthrough and phi-edge moves."
-  (let ((nxt (cg-ctx-next-bb ctx))
-        (has-then-phi (fn-phi-moves fn bb then-bb))
+  (let ((has-then-phi (fn-phi-moves fn bb then-bb))
         (has-else-phi (fn-phi-moves fn bb else-bb)))
     (cond
       ((and (null has-then-phi) (null has-else-phi))
        (cond
-         ((eq then-bb nxt) (emit-b-cond buf (logxor cc 1) (ir-block-asm-label else-bb)))
-         ((eq else-bb nxt) (emit-b-cond buf cc (ir-block-asm-label then-bb)))
+         ((falls-through-p ctx then-bb) (emit-b-cond buf (logxor cc 1) (ir-block-asm-label else-bb)))
+         ((falls-through-p ctx else-bb) (emit-b-cond buf cc (ir-block-asm-label then-bb)))
          (t (emit-b-cond buf cc (ir-block-asm-label then-bb))
             (emit-b buf (ir-block-asm-label else-bb)))))
       (invert-phi
@@ -3799,7 +3882,7 @@ must materialize (x0=val, x6=1) before branching."
          (emit-b buf (ir-block-asm-label else-bb))
          (asm-bind-label buf then-edge)
          (emit-phi-moves-for-edge ctx bb then-bb)
-         (unless (eq then-bb nxt) (emit-b buf (ir-block-asm-label then-bb)))))
+         (unless (falls-through-p ctx then-bb) (emit-b buf (ir-block-asm-label then-bb)))))
       (t
        (let ((else-edge (asm-make-label buf)))
          (emit-b-cond buf (logxor cc 1) else-edge)
@@ -3807,7 +3890,7 @@ must materialize (x0=val, x6=1) before branching."
          (emit-b buf (ir-block-asm-label then-bb))
          (asm-bind-label buf else-edge)
          (emit-phi-moves-for-edge ctx bb else-bb)
-         (unless (eq else-bb nxt) (emit-b buf (ir-block-asm-label else-bb))))))))
+         (unless (falls-through-p ctx else-bb) (emit-b buf (ir-block-asm-label else-bb))))))))
 
 (defun emit-const-and-bit-insn (ctx bb insn fn buf op dst args aux)
   (declare (optimize (speed 3) (safety 0))
@@ -6086,6 +6169,14 @@ must materialize (x0=val, x6=1) before branching."
           (emit-lsl-imm buf rd rd 1)
           (store-gp-dst ctx dst rd)))
 
+       (:thread-links
+        ;; Both links are aligned, so their union is a fixnum.
+        (let ((rd (dst-gp-reg dst +reg-tmp0+)))
+          (emit-ldr-imm buf +reg-tmp0+ +reg-thread+ +th-next+)
+          (emit-ldr-imm buf +reg-tmp1+ +reg-thread+ +th-prev+)
+          (emit-orr-reg buf rd +reg-tmp0+ +reg-tmp1+)
+          (store-gp-dst ctx dst rd)))
+
        ((:obj-bits :obj-bits-i64)
         (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
               (rd (dst-gp-reg dst +reg-tmp0+)))
@@ -6415,7 +6506,7 @@ must materialize (x0=val, x6=1) before branching."
       (:arr1-resolve-base
        (emit-arr1-resolve-base-or-limit ctx insn nil))
       (:arr1-resolve-offset
-       (let ((rank (if (integerp aux) aux 1))
+       (let ((rank (or aux 1))
              (ra (val-gp-reg ctx (first args) 14))
              (rd (dst-gp-reg dst +reg-tmp0+))
              (loop-lbl (asm-make-label buf))
@@ -6423,7 +6514,9 @@ must materialize (x0=val, x6=1) before branching."
          (emit-mov-imm buf 15 0)
          (emit-check-tag-other buf ra +reg-tmp0+ done-lbl)
          (emit-ldur buf +reg-tmp0+ ra -11)
-         (emit-sub-imm buf +reg-tmp0+ +reg-tmp0+ rank 1)
+         (if (eq rank :any)
+             (emit-and-imm buf +reg-tmp0+ +reg-tmp0+ #xfff)
+             (emit-sub-imm buf +reg-tmp0+ +reg-tmp0+ rank 1))
          (emit-cmp-imm buf +reg-tmp0+ #x14d)
          (emit-b-cond buf +cc-ne+ done-lbl)
          (emit-mov-reg buf 14 ra)
@@ -6555,31 +6648,39 @@ must materialize (x0=val, x6=1) before branching."
                (cg-ctx-cold-stubs ctx))))
 
       (:checked-char-set
-       (destructuring-bind (value str idx) args
+       (destructuring-bind (value str idx &optional hdr) args
          (let* ((string (val-gp-reg ctx str 14)) (index (val-gp-reg ctx idx 15))
+                (header (when hdr (val-gp-reg ctx hdr +reg-tmp1+)))
                 (rd (dst-gp-reg dst +reg-tmp0+))
-                (dispatch (asm-make-label buf))
+                (dispatch (asm-make-label buf)) (wide (asm-make-label buf)) (packed (asm-make-label buf))
                 (array (and (eq aux 'cl:char) (asm-make-label buf)))
                 (displaced (and array (asm-make-label buf)))
                 (base (asm-make-label buf)) (stored (asm-make-label buf))
+                (select-array (and array header (asm-make-label buf)))
                 (slow (asm-make-label buf)) (done (asm-make-label buf)))
-           (emit-and-imm buf +reg-tmp0+ string +tag-mask+)
-           (emit-cmp-imm buf +reg-tmp0+ +tag-other+)
-           (emit-b-cond buf +cc-ne+ slow)
+           (unless header
+             (emit-and-imm buf +reg-tmp0+ string +tag-mask+)
+             (emit-cmp-imm buf +reg-tmp0+ +tag-other+)
+             (emit-b-cond buf +cc-ne+ slow))
            (unless (eq (ir-val-type idx) :fixnum) (emit-tbnz buf index 0 slow))
-           (emit-ldur buf +reg-tmp1+ string (- +tag-other+))
-           (when array
-             (emit-sub-imm buf +reg-tmp0+ +reg-tmp1+ 1 1)
-             (emit-cmp-imm buf +reg-tmp0+ (make-hdr +wt-array-header+ 0))
-             (emit-b-cond buf +cc-eq+ array))
-           (col-asm::emit-cmp-lsr buf index +reg-tmp1+ 11)
-           (emit-b-cond buf +cc-hs+ slow)
+           (unless header
+             (emit-ldur buf +reg-tmp1+ string (- +tag-other+))
+             (when array
+               (emit-sub-imm buf +reg-tmp0+ +reg-tmp1+ 1 1)
+               (emit-cmp-imm buf +reg-tmp0+ (make-hdr +wt-array-header+ 0))
+               (emit-b-cond buf +cc-eq+ array)))
+           (col-asm::emit-cmp-lsr buf index (or header +reg-tmp1+) 11)
+           (emit-b-cond buf +cc-hs+ (or select-array slow))
            (emit-mov-reg buf +reg-tmp0+ string)
            (unless (= index 15) (emit-mov-reg buf 15 index))
-           (emit-and-imm buf +reg-tmp1+ +reg-tmp1+ #xfff)
+           (if header
+               (progn (emit-tbnz buf header 4 packed)
+                      (emit-b buf wide))
+               (emit-and-imm buf +reg-tmp1+ +reg-tmp1+ #xfff))
            (asm-bind-label buf dispatch)
            (emit-cmp-imm buf +reg-tmp1+ (make-hdr +wt-simple-string+ 0))
            (emit-b-cond buf +cc-ne+ base)
+           (asm-bind-label buf wide)
            (emit-add-shifted buf +reg-tmp0+ +reg-tmp0+ 15 0 1)
            (let ((val (val-gp-reg ctx value 14)))
              (unless (eq (ir-val-type value) :character)
@@ -6592,6 +6693,7 @@ must materialize (x0=val, x6=1) before branching."
            (asm-bind-label buf base)
            (emit-cmp-imm buf +reg-tmp1+ (make-hdr +wt-simple-base-string+ 0))
            (emit-b-cond buf +cc-ne+ slow)
+           (asm-bind-label buf packed)
            (emit-add-shifted buf +reg-tmp0+ +reg-tmp0+ 15 2 1)
            (let ((val (val-gp-reg ctx value 14)))
              (emit-base-char-guard buf value val +reg-tmp1+ slow)
@@ -6603,13 +6705,17 @@ must materialize (x0=val, x6=1) before branching."
            (store-gp-dst ctx dst rd)
            (when array
              (push (lambda ()
+                     (when select-array
+                       (asm-bind-label buf select-array)
+                       (emit-cmp-imm buf header 1)
+                       (emit-b-cond buf +cc-ne+ slow))
                      (asm-bind-label buf array)
                      (emit-unwrap-string-array-header buf string index +reg-tmp0+ +reg-tmp1+ 14 dispatch slow
                                                       :check-backing-bounds-p t :mask-hdr-p t))
                    (cg-ctx-cold-stubs ctx)))
            (push (lambda ()
                    (asm-bind-label buf slow)
-                   (emit-cold-stub-call ctx insn (lambda () (emit-setup-call-args ctx args))
+                   (emit-cold-stub-call ctx insn (lambda () (emit-setup-call-args ctx (list value str idx)))
                                         3 (if (eq aux 'cl:char) 'cl-user::%set-char 'cl-user::%set-schar) rd)
                    (emit-b buf done))
                  (cg-ctx-cold-stubs ctx)))))
@@ -6636,6 +6742,17 @@ must materialize (x0=val, x6=1) before branching."
          (asm-bind-label buf bad)
          (emit-mov-imm buf rd 0)
          (asm-bind-label buf done)
+         (store-gp-dst ctx dst rd)))
+      (:reload-string-header
+       ;; Widening changes the header of a flat string, but not what kind of object it is.
+       (let ((str (val-gp-reg ctx (first args) 14)) (header (val-gp-reg ctx (second args) 17))
+             (rd (dst-gp-reg dst 16)) (done (asm-make-label buf)))
+         (emit-mov-reg buf 17 header)
+         (emit-cmp-imm buf 17 1)
+         (emit-b-cond buf +cc-ls+ done)
+         (emit-ldur buf 17 str (- +tag-other+))
+         (asm-bind-label buf done)
+         (emit-mov-reg buf rd 17)
          (store-gp-dst ctx dst rd)))
       ((:checked-char :checked-char-code)
        (let* ((string (val-gp-reg ctx (first args) 14))
@@ -6751,6 +6868,7 @@ must materialize (x0=val, x6=1) before branching."
               (list-lbl (asm-make-label buf))
               (hdr-done-lbl (asm-make-label buf))
               (slow-lbl (asm-make-label buf))
+              (long-lbl (asm-make-label buf))
               (done-lbl (asm-make-label buf)))
          (when (fill-vector-kind fn a)
            (emit-ldur buf rd ra 5)
@@ -6779,7 +6897,7 @@ must materialize (x0=val, x6=1) before branching."
          (emit-mov-reg buf rd +reg-tmp1+)
          (emit-b buf done-lbl)
          (asm-bind-label buf list-lbl)
-         ;; Proper lists up to 256 conses run inline (2x unrolled); longer/circular/improper fall back to CL:LENGTH.
+         ;; Up to 256 conses run inline (2x unrolled); CL:LENGTH counts any further ones.
          (let ((list-lp (asm-make-label buf))
                (list-odd (asm-make-label buf))
                (list-done (asm-make-label buf)))
@@ -6801,7 +6919,7 @@ must materialize (x0=val, x6=1) before branching."
            (emit-add-imm buf 15 15 4)
            (emit-cmp-imm buf 15 512)
            (emit-b-cond buf +cc-lo+ list-lp)
-           (emit-b buf slow-lbl)
+           (emit-b buf long-lbl)
            (asm-bind-label buf list-odd)
            (emit-add-imm buf 15 15 2)
            (asm-bind-label buf list-done)
@@ -6817,16 +6935,23 @@ must materialize (x0=val, x6=1) before branching."
                  (emit-cold-stub-call ctx insn
                                       (lambda () (emit-setup-call-args ctx (list a)))
                                       1 'cl:length rd)
+                 (emit-b buf done-lbl)
+                 (asm-bind-label buf long-lbl)
+                 (emit-cold-stub-call ctx insn (lambda () (emit-mov-reg buf 0 +reg-tmp0+))
+                                      1 'cl:length rd)
+                 (emit-add-imm buf rd rd 512)
                  (emit-b buf done-lbl))
                (cg-ctx-cold-stubs ctx))))
       (:last1
-       ;; Inline 1-arg (LAST list) up to 256 conses; longer/circular/non-list falls back to CL:LAST.
+       ;; Inline 1-arg (LAST list) for 256 conses; CL:LAST walks the rest, and handles non-lists.
        (let* ((a (first args))
               (ra (val-gp-reg ctx a 14))
               (rd (dst-gp-reg dst +reg-tmp0+))
               (lp (asm-make-label buf))
               (nil-lbl (asm-make-label buf))
               (ret-cur (asm-make-label buf))
+              (ret-next (asm-make-label buf))
+              (long-lbl (asm-make-label buf))
               (slow-lbl (asm-make-label buf))
               (done-lbl (asm-make-label buf)))
          (emit-cmp-reg buf ra +reg-nil+)
@@ -6837,28 +6962,22 @@ must materialize (x0=val, x6=1) before branching."
          (emit-mov-reg buf +reg-tmp0+ ra)
          (emit-mov-imm buf 15 256)
          (asm-bind-label buf lp)
-         ;; x16 is a non-nil cons; check its cdr. (x14 is scratch; slow-lbl reloads from a's loc.)
-         (emit-ldur buf +reg-tmp1+ +reg-tmp0+ (- 8 +tag-cons+))
-         (emit-cmp-reg buf +reg-tmp1+ +reg-nil+)
-         (emit-b-cond buf +cc-eq+ ret-cur)
-         (emit-and-imm buf 14 +reg-tmp1+ +tag-mask+)
-         (emit-cmp-imm buf 14 +tag-cons+)
-         (emit-b-cond buf +cc-ne+ ret-cur)
-         ;; Advance cur = x17, step 2:
-         (emit-mov-reg buf +reg-tmp0+ +reg-tmp1+)
-         (emit-ldur buf +reg-tmp1+ +reg-tmp0+ (- 8 +tag-cons+))
-         (emit-cmp-reg buf +reg-tmp1+ +reg-nil+)
-         (emit-b-cond buf +cc-eq+ ret-cur)
-         (emit-and-imm buf 14 +reg-tmp1+ +tag-mask+)
-         (emit-cmp-imm buf 14 +tag-cons+)
-         (emit-b-cond buf +cc-ne+ ret-cur)
-         (emit-mov-reg buf +reg-tmp0+ +reg-tmp1+)
+         ;; The current cons alternates between x16 and x17.
+         (loop for (cur next ret) in `((,+reg-tmp0+ ,+reg-tmp1+ ,ret-cur) (,+reg-tmp1+ ,+reg-tmp0+ ,ret-next)) do
+           (emit-ldur buf next cur (- 8 +tag-cons+))
+           (emit-cmp-reg buf next +reg-nil+)
+           (emit-b-cond buf +cc-eq+ ret)
+           (emit-and-imm buf 14 next +tag-mask+)
+           (emit-cmp-imm buf 14 +tag-cons+)
+           (emit-b-cond buf +cc-ne+ ret))
          (emit-subs-imm buf 15 15 2)
          (emit-b-cond buf +cc-gt+ lp)
-         (emit-b buf slow-lbl)
+         (emit-b buf long-lbl)
          (asm-bind-label buf nil-lbl)
          (emit-mov-reg buf rd +reg-nil+)
          (emit-b buf done-lbl)
+         (asm-bind-label buf ret-next)
+         (emit-mov-reg buf +reg-tmp0+ +reg-tmp1+)
          (asm-bind-label buf ret-cur)
          (emit-mov-reg buf rd +reg-tmp0+)
          (asm-bind-label buf done-lbl)
@@ -6867,6 +6986,10 @@ must materialize (x0=val, x6=1) before branching."
                  (asm-bind-label buf slow-lbl)
                  (emit-cold-stub-call ctx insn
                                       (lambda () (emit-setup-call-args ctx (list a)))
+                                      1 'cl:last rd)
+                 (emit-b buf done-lbl)
+                 (asm-bind-label buf long-lbl)
+                 (emit-cold-stub-call ctx insn (lambda () (emit-mov-reg buf 0 +reg-tmp0+))
                                       1 'cl:last rd)
                  (emit-b buf done-lbl))
                (cg-ctx-cold-stubs ctx))))
@@ -7221,7 +7344,7 @@ must materialize (x0=val, x6=1) before branching."
                    (emit-fp-header-check buf rb +reg-tmp1+ +reg-tmp0+ slow-lbl :displaced-lbl displaced)
                    (emit-ldur buf +reg-tmp1+ rb 29)
                    (emit-cmp-imm buf +reg-tmp1+ 16)
-                   (emit-b-cond buf +cc-hs+ slow-lbl)
+                   (emit-b-cond buf +cc-hs+ displaced)
                    (emit-ldur buf +reg-tmp0+ rb -3)
                    (emit-cmp-reg buf +reg-tmp0+ +reg-nil+)
                    (emit-b-cond buf +cc-eq+ slow-lbl)
@@ -8003,6 +8126,9 @@ must materialize (x0=val, x6=1) before branching."
          (emit-cmp-imm buf +reg-tmp1+ +tag-cons+)
          (emit-b-cond buf +cc-ne+ slow)
          (asm-bind-label buf empty-chk)
+         ;; A NIL key has the same tag.
+         (emit-cmp-reg buf 14 +reg-nil+)
+         (emit-b-cond buf +cc-eq+ slow)
          ;; Empty slot holds *%case-miss* in x14; if gc-count matches, guaranteed miss!
          ;; Note: if rtbl was spilled into x14, reload rtbl from its spill slot or avoid clobbering rtbl!
          (let ((rtbl-live (if (= rtbl 14) (val-gp-reg ctx (first args) +reg-tmp1+) rtbl)))
@@ -9616,14 +9742,14 @@ must materialize (x0=val, x6=1) before branching."
              (emit-mov-imm buf +reg-nargs+ 1))))
        (let ((test (cdr (assoc bb (cg-ctx-loop-tests ctx)))))
          (cond (test
-                (let ((next (cg-ctx-next-bb ctx)) (exit (second test)) (blocks (third test)))
+                (let ((fall (cg-ctx-fall-label ctx)) (exit (second test)) (blocks (third test)))
                   (when blocks
                     (emit-unrolled-lanes ctx blocks bb aux (car test)))
-                  (setf (cg-ctx-next-bb ctx) exit)
+                  (setf (cg-ctx-fall-label ctx) (ir-block-asm-label exit))
                   (emit-insn ctx aux (car test))
-                  (setf (cg-ctx-next-bb ctx) next)
-                  (unless (eq exit next) (emit-b buf (ir-block-asm-label exit)))))
-               ((not (eq aux (cg-ctx-next-bb ctx)))
+                  (setf (cg-ctx-fall-label ctx) fall)
+                  (unless (falls-through-p ctx exit) (emit-b buf (ir-block-asm-label exit)))))
+               ((not (falls-through-p ctx aux))
                 (emit-b buf (ir-block-asm-label aux))))))
 
       (:cond-br
@@ -9634,7 +9760,6 @@ must materialize (x0=val, x6=1) before branching."
        (let* ((cc-op (first aux))
               (then-bb (second aux))
               (else-bb (third aux))
-              (nxt (cg-ctx-next-bb ctx))
               (a (first args)) (b (second args))
               (ra (val-gp-reg ctx a +reg-tmp0+))
               (b-imm (and (ir-val-const-p b) (integerp (ir-val-const-val b))
@@ -9645,12 +9770,12 @@ must materialize (x0=val, x6=1) before branching."
               (cc (cmp-op-to-arm64-cc cc-op)))
          (when (and (eq op :br-cmp) (eql b-imm 0) (or (= cc +cc-eq+) (= cc +cc-ne+))
                     (not (fn-phi-moves fn bb then-bb)) (not (fn-phi-moves fn bb else-bb)))
-           (let* ((fall-then (eq then-bb nxt))
+           (let* ((fall-then (falls-through-p ctx then-bb))
                   (target (ir-block-asm-label (if fall-then else-bb then-bb))))
              (if (eq fall-then (= cc +cc-ne+))
                  (emit-cbz buf ra target)
                  (emit-cbnz buf ra target))
-             (unless (or fall-then (eq else-bb nxt))
+             (unless (or fall-then (falls-through-p ctx else-bb))
                (emit-b buf (ir-block-asm-label else-bb))))
            (return-from emit-unwind-and-control-insn t))
          (cond ((eq op :br-mask)
@@ -9717,32 +9842,30 @@ must materialize (x0=val, x6=1) before branching."
        (let* ((kind (first aux))
               (then-bb (second aux))
               (else-bb (third aux))
-              (nxt (cg-ctx-next-bb ctx))
               (ra (val-gp-reg ctx (first args) 14))
               (big-fn (> (length (ir-func-blocks fn)) 64))
               (no-phi (and (null (fn-phi-moves fn bb then-bb)) (null (fn-phi-moves fn bb else-bb))))
               (then-lbl (if no-phi (ir-block-asm-label then-bb) (asm-make-label buf)))
               (else-lbl (if no-phi (ir-block-asm-label else-bb) (asm-make-label buf))))
-         (if (and no-phi (eq else-bb nxt))
+         (if (and no-phi (falls-through-p ctx else-bb))
              (emit-tag-test-branch buf kind ra aux big-fn then-lbl nil)
              (progn
                (emit-tag-test-branch buf kind ra aux big-fn else-lbl t)
                (if no-phi
-                   (unless (eq then-bb nxt) (emit-b buf then-lbl))
+                   (unless (falls-through-p ctx then-bb) (emit-b buf then-lbl))
                    (progn
                      (asm-bind-label buf then-lbl)
                      (emit-phi-moves-for-edge ctx bb then-bb)
                      (emit-b buf (ir-block-asm-label then-bb))
                      (asm-bind-label buf else-lbl)
                      (emit-phi-moves-for-edge ctx bb else-bb)
-                     (unless (eq else-bb nxt) (emit-b buf (ir-block-asm-label else-bb)))))))))
+                     (unless (falls-through-p ctx else-bb) (emit-b buf (ir-block-asm-label else-bb)))))))))
 
       (:br-cmp-generic
        ;; Ultra-fast fused compare+branch for untyped fixnum comparisons (fib, tak, ack)!
        (let* ((cc-op (first aux))
               (then-bb (second aux))
               (else-bb (third aux))
-              (nxt (cg-ctx-next-bb ctx))
               (a (first args)) (b (second args))
               (ra (val-gp-reg ctx a 14))
               (b-const (and (ir-val-const-p b) (integerp (ir-val-const-val b))
@@ -9766,14 +9889,14 @@ must materialize (x0=val, x6=1) before branching."
              (progn
                (asm-bind-label buf else-edge)
                (emit-phi-moves-for-edge ctx bb else-bb)
-               (unless (and (not has-then-phi) (eq else-bb nxt))
+               (unless (and (not has-then-phi) (falls-through-p ctx else-bb))
                  (emit-b buf (ir-block-asm-label else-bb))))
-             (unless (and (not has-then-phi) (eq else-bb nxt))
+             (unless (and (not has-then-phi) (falls-through-p ctx else-bb))
                (emit-b buf else-edge)))
          (when has-then-phi
            (asm-bind-label buf then-edge)
            (emit-phi-moves-for-edge ctx bb then-bb)
-           (unless (eq then-bb nxt)
+           (unless (falls-through-p ctx then-bb)
              (emit-b buf (ir-block-asm-label then-bb))))
          (push (lambda ()
                  (asm-bind-label buf slow-lbl)
@@ -10027,11 +10150,11 @@ must materialize (x0=val, x6=1) before branching."
              (when has-yes-phi
                (asm-bind-label buf yes-lbl)
                (emit-phi-moves-for-edge ctx bb yes))
-             (unless (eq yes (cg-ctx-next-bb ctx)) (emit-b buf (ir-block-asm-label yes)))
+             (unless (falls-through-p ctx yes) (emit-b buf (ir-block-asm-label yes)))
              (when has-no-phi
                (asm-bind-label buf no-lbl)
                (emit-phi-moves-for-edge ctx bb no)
-               (unless (eq no (cg-ctx-next-bb ctx)) (emit-b buf (ir-block-asm-label no)))))
+               (unless (falls-through-p ctx no) (emit-b buf (ir-block-asm-label no)))))
            (incf ii 2))
           ((and (member (ir-insn-op insn) '(:f32-fround-div-q :f32-rem-from-q :f32-int-from-q))
                 (let* ((q0 (third (ir-insn-args insn)))
@@ -10213,7 +10336,7 @@ must materialize (x0=val, x6=1) before branching."
           ((eq insn (car (cg-ctx-guarded-entry-edge ctx)))
            (let ((slow (cdr (cg-ctx-guarded-entry-edge ctx))))
              (emit-phi-moves-for-edge ctx bb slow)
-             (unless (eq slow (cg-ctx-next-bb ctx)) (emit-b buf (ir-block-asm-label slow))))
+             (unless (falls-through-p ctx slow) (emit-b buf (ir-block-asm-label slow))))
            (incf ii))
           ((libm-op-p (ir-insn-op insn))
            (let ((end ii))
@@ -10762,6 +10885,41 @@ must materialize (x0=val, x6=1) before branching."
             (emit-b buf (ir-block-asm-label header))
             (asm-bind-label buf scalar)))))))
 
+(defun error-call-p (insn)
+  (and (member (ir-insn-op insn) '(:call-sym :tail-call-sym))
+       (symbolp (ir-insn-aux insn))
+       (let* ((name (symbol-name (ir-insn-aux insn))) (n (length name)))
+         (or (and (>= n 5) (string= name "ERROR" :start1 (- n 5)))
+             (eq (ir-insn-aux insn) 'cl-user::%too-many-arguments)))))
+
+(defun move-cold-blocks (blocks)
+  "Put blocks that signal errors, and those that only leave a loop, after all others."
+  (let ((cold (make-hash-table :test 'eq)) (leaving (make-hash-table :test 'eq)) (changed t))
+    (flet ((fixed-p (bb)
+             ;; A loop header and the block that enters it stay adjacent.
+             (or (eq bb (aref blocks 0)) (ir-block-safepoint-p bb)
+                 (some #'ir-block-safepoint-p (ir-block-succs bb)))))
+      (loop for bb across blocks do
+        (when (and (not (fixed-p bb)) (some #'error-call-p (ir-block-insns bb)))
+          (setf (gethash bb cold) t)))
+      (when (zerop (hash-table-count cold)) (return-from move-cold-blocks blocks))
+      (loop while changed do
+        (setf changed nil)
+        (loop for bb across blocks
+              unless (or (gethash bb cold) (gethash bb leaving) (fixed-p bb)) do
+                (cond ((every (lambda (p) (gethash p cold)) (ir-block-preds bb))
+                       (setf (gethash bb cold) t changed t))
+                      ((and (plusp (ir-block-loop-depth bb)) (ir-block-succs bb)
+                            (every (lambda (succ)
+                                     (or (gethash succ cold) (gethash succ leaving)
+                                         (< (ir-block-loop-depth succ) (ir-block-loop-depth bb))))
+                                   (ir-block-succs bb)))
+                       (setf (gethash bb leaving) t changed t)))))
+      (concatenate 'vector
+                   (remove-if (lambda (bb) (or (gethash bb cold) (gethash bb leaving))) blocks)
+                   (remove-if-not (lambda (bb) (gethash bb leaving)) blocks)
+                   (remove-if-not (lambda (bb) (gethash bb cold)) blocks)))))
+
 (defun reorder-cold-loop-diamonds (blocks)
   "Move cold call-containing or rare-mask diamond arms inside loops out of the
    hot fallthrough path so the fast path falls straight through to the latch."
@@ -10844,13 +11002,44 @@ must materialize (x0=val, x6=1) before branching."
             (incf pos))
           out))))
 
+(defun thread-empty-blocks (ctx)
+  "Give each block that would only jump its destination's label; return the others' table."
+  (let ((fn (cg-ctx-fn ctx)) (threaded (make-hash-table :test 'eq)))
+    (labels ((destination (bb)
+               (let ((insns (ir-block-insns bb)))
+                 (when (and (= (length insns) 1) (eq (ir-insn-op (aref insns 0)) :br))
+                   (ir-insn-aux (aref insns 0)))))
+             (loop-mask-test-p (pred)
+               ;; A periodic safepoint may land on either arm.
+               (and (eq (ir-insn-op (ir-block-last pred)) :br-mask)
+                    (some #'ir-block-safepoint-p (ir-block-preds pred))))
+             (threadable-p (bb to)
+               (not (or (eq bb (ir-func-entry-block fn)) (eq bb to)
+                        (ir-block-safepoint-p bb) (ir-block-safepoint-p to)
+                        (some #'loop-mask-test-p (ir-block-preds bb))
+                        (and (cg-ctx-mv-edge-mat ctx) (gethash bb (cg-ctx-mv-edge-mat ctx)))
+                        (and (cg-ctx-mv-phis ctx) (eq (ir-insn-op (aref (ir-block-insns to) 0)) :phi))
+                        (loop for (dst . src) in (fn-phi-moves fn bb to)
+                              for dl = (ir-val-loc dst) for sl = (ir-val-loc src)
+                              thereis (and dl sl (not (loc-equal-p dl sl))))))))
+      (loop for bb across (ir-func-blocks fn) for to = (destination bb) do
+        (when (and to (threadable-p bb to)) (setf (gethash bb threaded) to)))
+      (maphash (lambda (bb to)
+                 (loop repeat 64 for next = (gethash to threaded) while next do (setf to next))
+                 (if (gethash to threaded)
+                     (remhash bb threaded)
+                     (setf (ir-block-asm-label bb) (ir-block-asm-label to))))
+               threaded))
+    threaded))
+
 (defun emit-func-into-buf (fn buf sub-units &optional deferred-ctxs)
   "Emit FN and all its lifted local functions contiguously into shared asm-buf BUF,
    deferring out-of-line cold stubs to the end of the code object for I-cache locality."
   (declare (optimize (speed 3) (safety 0)))
   (let* ((top-p (null deferred-ctxs))
          (ctxs-box (or deferred-ctxs (cons nil nil)))
-         (ctx (compute-frame-layout fn buf)))
+         (ctx (compute-frame-layout fn buf))
+         (threaded nil))
     (setf (cg-ctx-sub-unit-map ctx) sub-units)
     (dolist (sf (ir-func-sub-funcs fn))
       (unless (gethash sf sub-units)
@@ -10861,6 +11050,7 @@ must materialize (x0=val, x6=1) before branching."
       (loop for bb across blocks do
         (setf (ir-block-asm-label bb) (asm-make-label buf)))
       (compute-mv-phis ctx)
+      (setf threaded (thread-empty-blocks ctx))
       ;; Emit prologue
       (emit-prologue ctx)
       ;; For unboxed local ABI, move incoming GP & FP arguments in parallel before entry-bb.
@@ -10882,7 +11072,7 @@ must materialize (x0=val, x6=1) before branching."
                                         (and (not (eq bb (cdr edge)))
                                              (equal (ir-block-preds bb) (list entry-bb))))
                                       (ir-block-succs entry-bb))))
-             (blocks (reorder-cold-loop-diamonds (if fast (remove fast blocks) blocks)))
+             (blocks (reorder-cold-loop-diamonds (move-cold-blocks (if fast (remove fast blocks) blocks))))
              (nblocks (length blocks))
              (cold-safepoints nil))
         (declare (type fixnum nblocks))
@@ -10891,8 +11081,12 @@ must materialize (x0=val, x6=1) before branching."
               for previous = (and (plusp bi) (aref blocks (1- bi)))
               for next-bb = (if (< (1+ bi) nblocks) (aref blocks (1+ bi)) nil)
               for latch = nil
-              for entry-edge = nil do
-          (setf (cg-ctx-next-bb ctx) next-bb)
+              for entry-edge = nil
+              unless (gethash bb threaded) do
+          (setf (cg-ctx-next-bb ctx) next-bb
+                (cg-ctx-fall-label ctx)
+                (loop for k fixnum from (1+ bi) below nblocks for b = (aref blocks k)
+                      unless (gethash b threaded) return (ir-block-asm-label b)))
           (when (and previous (ir-block-safepoint-p bb))
             (setf latch (short-loop-latch (ir-func-blocks fn) bb previous))
             (when (and (null latch) (null (cg-ctx-mv-phis ctx)) (null (cg-ctx-mv-edge-mat ctx)))
@@ -10966,7 +11160,7 @@ must materialize (x0=val, x6=1) before branching."
                     (emit-countdown-loop-chunk ctx bb (ir-block-last bb)))))
             (cond (entry-edge
                    (emit-phi-moves-for-edge ctx bb entry-edge)
-                   (unless (eq entry-edge (cg-ctx-next-bb ctx))
+                   (unless (falls-through-p ctx entry-edge)
                      (emit-b buf (ir-block-asm-label entry-edge))))
                   (t (emit-block-insns ctx bb handled-entry-args))))))
       (push ctx (car ctxs-box)))

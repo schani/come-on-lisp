@@ -1465,6 +1465,9 @@
            (%undefined-function-error fn-designator))))
     (t (%type-error fn-designator '(or function symbol)))))
 
+(defun %too-many-arguments ()
+  (error 'program-error))
+
 (defun %apply-list-length (tail leading)
   (do ((n leading (1+ n))
        (p tail (cdr p)))
@@ -1472,11 +1475,11 @@
        (when p (%type-error p 'list))
        n)
     (declare (fixnum n))
-    (when (>= n (1- call-arguments-limit)) (error 'program-error))))
+    (when (>= n (1- call-arguments-limit)) (%too-many-arguments))))
 
 (defun %extend-rest-count (count extra required)
   (let ((new (+ count extra)))
-    (when (>= (+ new required) call-arguments-limit) (error 'program-error))
+    (when (>= (+ new required) call-arguments-limit) (%too-many-arguments))
     new))
 
 (defmacro %spread-short-list (block fn args &rest prefix)
@@ -1578,26 +1581,6 @@
 (defun %apply-six (fn a1 a2 a3 a4 a5 a6 args)
   (%apply-six-fn (if (%funcp fn) fn (%coerce-fn fn)) a1 a2 a3 a4 a5 a6 args))
 
-(defun %apply-plus-list (list)
-  (declare (optimize (speed 3) (safety 0)))
-  (when (null list) (return-from %apply-plus-list 0))
-  (unless (consp list) (%type-error list 'list))
-  (let ((acc (%car list))
-        (p (%cdr list))
-        (n 1))
-    (declare (fixnum n))
-    (when (null p)
-      (return-from %apply-plus-list (if (numberp acc) acc (%type-error acc 'number))))
-    (tagbody
-     lp
-       (when (null p) (return-from %apply-plus-list acc))
-       (unless (consp p) (%type-error p 'list))
-       (when (>= n (1- call-arguments-limit)) (error 'program-error))
-       (setq acc (+ acc (%car p))
-             p (%cdr p)
-             n (+ n 1))
-       (go lp))))
-
 (defun %apply-plus-tail (init list leading)
   (declare (optimize (speed 3) (safety 0)) (fixnum leading))
   (let ((acc init)
@@ -1606,15 +1589,24 @@
     (declare (fixnum n))
     (when (and (= leading 1) (null p))
       (return-from %apply-plus-tail (if (numberp acc) acc (%type-error acc 'number))))
-    (tagbody
-     lp
-       (when (null p) (return-from %apply-plus-tail acc))
-       (unless (consp p) (%type-error p 'list))
-       (when (>= n (1- call-arguments-limit)) (error 'program-error))
-       (setq acc (+ acc (%car p))
-             p (%cdr p)
-             n (+ n 1))
-       (go lp))))
+    (macrolet ((next ()
+                 `(progn (unless (consp p) (go done))
+                         (setq acc (+ acc (%car p)) p (%cdr p)))))
+      (tagbody
+       lp
+         (when (>= n (- call-arguments-limit 8)) (%apply-list-length p n))
+         (next) (next) (next) (next)
+         (setq n (+ n 4))
+         (go lp)
+       done))
+    (when p (%type-error p 'list))
+    acc))
+
+(defun %apply-plus-list (list)
+  (declare (optimize (speed 3) (safety 0)))
+  (cond ((null list) 0)
+        ((consp list) (%apply-plus-tail (%car list) (%cdr list) 1))
+        (t (%type-error list 'list))))
 
 (defun %apply-list-copy (list &optional (leading 0))
   (declare (optimize (speed 3) (safety 0)) (fixnum leading))
@@ -1629,7 +1621,7 @@
      lp
        (when (null p) (return-from %apply-list-copy head))
        (unless (consp p) (%type-error p 'list))
-       (when (>= n (1- call-arguments-limit)) (error 'program-error))
+       (when (>= n (1- call-arguments-limit)) (%too-many-arguments))
        (let ((cell (cons (%car p) nil)))
          (rplacd tail cell)
          (setq tail cell p (%cdr p) n (+ n 1)))

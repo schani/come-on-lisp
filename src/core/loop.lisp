@@ -220,6 +220,13 @@
              (%loop-dvar-typed-bindings (cdr pat) (if (consp tspec) (cdr tspec) tspec))))
     (t nil)))
 
+(defun %loop-declarable-type-p (type)
+  "True if the default initial value of a loop variable of TYPE belongs to TYPE."
+  (or (member type '(fixnum double-float single-float bit))
+      (and (consp type) (consp (cdr type)) (null (cddr type))
+           (or (and (member (car type) '(unsigned-byte signed-byte)) (typep (second type) '(integer 1 62)))
+               (and (eq (car type) 'mod) (typep (second type) '(integer 1 #.(ash 1 62))))))))
+
 (defun %loop-parse-type (rest)
   "Return (values type-spec remaining-tokens)."
   (cond
@@ -654,7 +661,7 @@
                                   (null pre-tests) (null driver-limits) (null driver-assignments))
                              (register-user-var var)
                              (push (list var init-expr) driver-bindings)
-                             (when (and var-type (member var-type '(fixnum double-float single-float)))
+                             (when (%loop-declarable-type-p var-type)
                                (push `(type ,var-type ,var) loop-decls))
                              (push `(setq ,var ,step-expr) step-forms))
                             (t
@@ -663,7 +670,7 @@
                                  (register-user-var v)
                                  (push (list v (%loop-default-init-for-type var-type)) driver-bindings))
                                (when (and (symbolp var) (not (null var))
-                                          var-type (member var-type '(fixnum double-float single-float) :test #'eq))
+                                          (%loop-declarable-type-p var-type))
                                  (push `(type ,var-type ,var) loop-decls))
                                (when has-then
                                  (add-binding first-flag t))
@@ -995,7 +1002,8 @@
                                          (add-binding (car pair) (cadr pair))))
                                       ((symbolp wvar)
                                        (when (or wvar need-anon-p)
-                                         (add-binding (or wvar (gensym "LWITH-")) val-expr)))
+                                         (add-binding (or wvar (gensym "LWITH-")) val-expr)
+                                         (when (and ts wvar) (push `(type ,ts ,wvar) loop-decls))))
                                       (t
                                        (dolist (pair (%loop-dvar-bindings wvar val-expr))
                                          (add-binding (car pair) (cadr pair)))))))
@@ -1125,7 +1133,7 @@
                   (push (list v (%loop-default-init-for-type (fourth m))) bindings)
                   (when (fifth m)
                     (push (list (eighth m) nil) bindings))
-                  (when (and (fourth m) (member (fourth m) '(fixnum double-float single-float) :test #'eq))
+                  (when (%loop-declarable-type-p (fourth m))
                     (push `(type ,(fourth m) ,v) loop-decls))))))
         (setq hoisted-lets (nreverse hoisted-lets))
         (let* ((tests (if (or hoisted-lets non-hoisted)
@@ -1150,7 +1158,7 @@
                (rev-steps (nreverse step-forms))
                (hoist-decls (let ((ds nil))
                               (dolist (m hoisted-lets (nreverse ds))
-                                (when (and (fourth m) (member (fourth m) '(fixnum double-float single-float) :test #'eq))
+                                (when (%loop-declarable-type-p (fourth m))
                                   (push `(type ,(fourth m) ,(second m)) ds)))))
                (spec-f64-p (and hoisted-lets (<= (length hoisted-lets) 3)
                                 (null initially)
