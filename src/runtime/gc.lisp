@@ -44,6 +44,10 @@
 (defsysvar g-dirty-list 8)   ; indices of writable old pages, under the GIL
 (defsysvar g-dirty-size 8)   ; mapped size of g-dirty-list
 (defsysvar g-dirty-count 8)
+;; COL_GC_STRESS=N collects after every N allocated bytes and again at the next
+;; poll, and shortens thread slices.
+(defsysvar g-gc-stress 8)
+(defsysvar g-gc-stress-poll 8)
 (defsysvar g-prev-ill 16)
 (defsysvar g-prev-fpe 16)
 (defsysvar g-fp-error-symbol 8)
@@ -67,6 +71,7 @@
 (defsysvar g-ffi-cb-handler 8)  ; Lisp callback dispatcher fn (GC-traced)
 (defsysvar g-main-thread    8)
 (defsysvar g-gil-owner      8)
+(defsysvar g-gil-tenures    8)  ; acquisitions so far
 (defsysvar g-gc-count       8)
 (defsysvar g-stack-error-symbol 8)
 
@@ -143,6 +148,9 @@
   (gset g-gil-owner th)
   (gset g-heap-alloc-ptr (u64 th +th-alloc-ptr+))
   (gset g-heap-alloc-end (u64 th +th-alloc-end+))
+  (let ((stress (got-call "_getenv" (cstr "COL_GC_STRESS"))))
+    (when stress
+      (gset g-gc-stress (got-call "_strtol" stress 0 10))))
   0)
 
 (defsysfun col-gil-release (th)
@@ -179,19 +187,22 @@
         (gset g-gil-waiters (+ (gref g-gil-waiters) 1))
         (stack-buf slice 16
           (set-u64 slice 0 0)
-          (set-u64 slice 8 1000000)
+          (set-u64 slice 8 (if (gref g-gc-stress) 20000 1000000))
           (while (or (/= ticket (gref g-gil-serving))
                      (/= (got-call "_pthread_mutex_trylock" (addr g-lisp-lock)) 0))
             ;; A compute-bound owner gets a millisecond before preemption.
-            (let ((wake (got-call "_pthread_cond_timedwait_relative_np"
-                                  (addr g-gil-cond) (addr g-gil-gate) slice)))
-              (when (and (= wake +etimedout+) (/= (gref g-gil-owner) 0))
+            (let* ((tenure (gref g-gil-tenures))
+                   (wake (got-call "_pthread_cond_timedwait_relative_np"
+                                   (addr g-gil-cond) (addr g-gil-gate) slice)))
+              (when (and (= wake +etimedout+) (= tenure (gref g-gil-tenures))
+                         (/= (gref g-gil-owner) 0))
                 (set-u64 (gref g-gil-owner) col-abi::+th-safepoint+ 1)))))
         (gset g-gil-serving (+ ticket 1))
         (gset g-gil-waiters (- (gref g-gil-waiters) 1)))
       (got-call "_pthread_mutex_unlock" (addr g-gil-gate))))
   (set-u64 th col-abi::+th-safepoint+ (/= (u64 th +th-pending-intr+) (u64 th +th-nil+)))
   (gset g-gil-owner th)
+  (gset g-gil-tenures (+ (gref g-gil-tenures) 1))
   (set-u64 th +th-alloc-ptr+ (gref g-heap-alloc-ptr))
   (set-u64 th +th-alloc-end+ (gref g-heap-alloc-end))
   (set-u64 th +th-gc-count+ (gref g-gc-count))
@@ -218,6 +229,11 @@
     (when waiting
       (call col-gil-release th)
       (call col-gil-acquire th)))
+  (when (gref g-gc-stress-poll)
+    (set-u64 th +th-alloc-end+ (u64 th +th-alloc-ptr+))
+    (call col-gc-alloc-slow th 16 0 0)
+    (set-u64 th col-abi::+th-safepoint+ 0)
+    (gset g-gc-stress-poll 0))
   (call rt-thr-check-intr th))
 
 ;;; ============================================================================
@@ -750,6 +766,11 @@
       (set-u64 reg-save (* 24 8) (call gc-evac (u64 reg-save (* 24 8)))))))
 
 (defsysfun gc-set-allocation (th start end)
+  (when (gref g-gc-stress)
+    (gset g-gc-stress-poll 1)
+    (set-u64 th col-abi::+th-safepoint+ 1)
+    (when (u> (- end start) (gref g-gc-stress))
+      (setq end (+ start (gref g-gc-stress)))))
   (gset g-allocation-start start)
   (set-u64 th +th-alloc-ptr+ start)
   (set-u64 th +th-alloc-end+ end)

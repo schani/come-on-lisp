@@ -2940,6 +2940,7 @@
        (unwind-protect (progn ,@body) (%rt-call 505 ,old)))))
 
 (defun %libm-underflow () (error 'floating-point-underflow :operation nil :operands nil))
+(defun %libm-overflow () (error 'floating-point-overflow :operation nil :operands nil))
 
 (defun %floating-point-trap (cause instruction alo ahi blo bhi)
   ;; Darwin's saved SIMD registers contain the operands before writeback.
@@ -3539,6 +3540,8 @@
   (if (complexp z)
       (let* ((re (%obj-ref z 0)) (x (the double-float (%to-double re)))
              (y (the double-float (%to-double (%obj-ref z 1)))) (er (%rt-call-f64 28 x)))
+        (when (and (> er most-positive-double-float) (<= x most-positive-double-float))
+          (error 'floating-point-overflow :operation 'exp :operands (list z)))
         (%complex-like (* er (%rt-call-f64 16 y)) (* er (%rt-call-f64 15 y)) re))
       (let ((dz (%to-double z)))
         (when (> dz (if (double-float-p z) 709.782712893384d0 88.72283905206835d0))
@@ -3963,7 +3966,7 @@
                             (%alloc-complex (%dfloat-to-sfloat ,re) (%dfloat-to-sfloat ,im))))
                      (ret-polar (rad-expr arg-expr)
                        `(let ((rad ,rad-expr) (arg ,arg-expr))
-                          (when (or re-df (and (>= rad 0.0d0) (<= rad limit)))
+                          (when (and (>= rad 0.0d0) (<= rad limit))
                             (return-from expt
                               (mk-c (%dfloat-mul rad (%rt-call-f64 16 arg))
                                     (%dfloat-mul rad (%rt-call-f64 15 arg))))))))

@@ -10423,12 +10423,13 @@ ab!" out :start 1 :end 6)
 (deftest hash-tables-during-concurrent-collection
   ;; A collection moves keys while other threads probe, insert and delete.
   (let* ((stop nil)
+         (n (if (col::getenv "COL_GC_STRESS") 200 40000)) ; every collection rehashes the tables
          (collector (col:make-thread (lambda () (loop until stop do (col:gc)))))
          (workers
            (loop repeat 3 collect
              (col:make-thread
               (lambda ()
-                (let* ((n 40000) (wrong 0) (table (make-hash-table :test 'eq)) (keys (make-array n)))
+                (let* ((wrong 0) (table (make-hash-table :test 'eq)) (keys (make-array n)))
                   (dotimes (i n)
                     (let ((k (list i))) (setf (svref keys i) k (gethash k table) i)))
                   (dotimes (round 100)
@@ -10438,7 +10439,7 @@ ab!" out :start 1 :end 6)
                         (setf (gethash k table) i)
                         (unless (remhash k table) (incf wrong)))))
                   (list wrong (hash-table-count table))))))))
-    (check= (mapcar #'col:join-thread workers) '((0 40000) (0 40000) (0 40000)))
+    (check= (mapcar #'col:join-thread workers) (list (list 0 n) (list 0 n) (list 0 n)))
     (setq stop t)
     (col:join-thread collector)))
 
@@ -10485,6 +10486,39 @@ ab!" out :start 1 :end 6)
     (loop until (or ran (> (get-internal-real-time) deadline)))
     (check ran)
     (col:join-thread thread)))
+
+#+col
+(deftest list-saved-values-ignores-dead-registers
+  ;; A register past the last value may point inside an object.
+  (check= (funcall (compile nil '(lambda (n)
+                                   (declare (fixnum n) (optimize (speed 3) (safety 0)))
+                                   (let ((wrong 0))
+                                     (declare (fixnum wrong))
+                                     (dotimes (i n wrong)
+                                       (let* ((object (make-array 3 :initial-element i))
+                                              (inside (the fixnum (+ (the fixnum object) 8))))
+                                         (unless (equal (%rt-call 425 i i inside inside 1) (list i i))
+                                           (incf wrong)))))))
+                   3000000)
+          0))
+
+(deftest eq-table-with-consecutive-integers
+  (let ((table (make-hash-table :test 'eq)) (start (get-internal-run-time)))
+    (dotimes (i 200000) (setf (gethash i table) i))
+    (check (dotimes (i 200000 t) (unless (eql (gethash i table) i) (return nil))))
+    ;; Colliding keys take tens of seconds.
+    (check (< (- (get-internal-run-time) start) (* 2 internal-time-units-per-second)))))
+
+(deftest transcendental-overflow
+  (dolist (form '((cosh x) (sinh x) (exp x) (exp (complex x 1)) (cosh (complex x 1)) (sinh (complex x 1))
+                  (sin (complex 1 x)) (cos (complex 1 x)) (expt 10 (complex x 1))))
+    (dolist (x '(1000 1000.0 1000d0))
+      (check-signals floating-point-overflow (funcall (compile nil `(lambda (x) ,form)) x)))
+    (check-signals floating-point-overflow
+      (funcall (compile nil `(lambda (x) (declare (double-float x)) ,form)) 1000d0)))
+  (check-signals floating-point-overflow (expt (expt 10 400) #c(1 2)))
+  (let ((f (compile nil '(lambda (x) (declare (double-float x)) (list (cosh x) (sinh x))))))
+    (check (every (lambda (y) (< 1d308 y most-positive-double-float)) (funcall f 710d0)))))
 
 (deftest hegel-pbt-regressions
   ;; 1. Improper list forms in eval/compile signal program-error instead of crashing

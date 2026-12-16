@@ -78,7 +78,7 @@
       :sym-name :inst-layout :struct-layout :vlen :global-roots
       :fixnum->dfloat :sfloat->dfloat :dfloat->sfloat
       :df-abs :df-neg
-      :fx-mul :fx-and :fx-ior :fx-xor :fx-not :fx-ash :obj-bits :obj-bits-i64 :fixnum-field :integer-range-p :matrix-rows :alloc-small-array :other-widetag-p
+      :fx-mul :fx-and :fx-ior :fx-xor :fx-not :fx-ash :obj-bits :obj-bits-i64 :eq-hash-index :fixnum-field :integer-range-p :matrix-rows :alloc-small-array :other-widetag-p
       :fsinf :fcosf :alloc-sized-f64 :fsinh :flog1p :mv-save-all :mv-restore-all :structure-match :structure-match-cell :select-struct-i64 :stringp :sym-case-probe :imadd :iadd-shifted :fmul-masked :fdiv-masked :tagged-add :tagged-sub :matrix-axis :box-known-high :simple-string-header :shift-word-left :shift-word-right :reduce-once :extract-word-field :word-logical-imm :insert-word-field :iabs :fixed-to-float :aref-i8-raw :iinteger-length :isqrt-u64 :igcd :ilcm :ror32 :ror64 :iadd32 :isub32 :fx-round-adj :f32-neg :f32-abs :fhypot-f32 :f32->f64 :f64->f32 :f64-signum :f32-signum :ilogcount :bounded-complex-f32-components :complex-part-f32 :arr1-resolve-base :arr1-resolve-offset :arr1-resolve-limit :conditional-compare :select-i64 :select-f64 :inc-if-i64 :cset-i64 :f64-bits :f32-bits :f64-round-rem :f32-round-rem :f64-checked-div :f64-rem-from-q :f64-int-from-q :f64-fround-div-q :f32-checked-div :f32-rem-from-q :f32-int-from-q :f32-fround-div-q :f32-div-rem :alloc-bit-vec :u64-avg
       :f32-normal-p :f32-scale-normal-p :f32-scale-normal :f32-decode-mantissa :f32-decode-exp :f32-decode-sign
       :aref-complex-f32-part
@@ -2040,7 +2040,7 @@
                       :ishl :ishl-imm :ishr :ishr-imm
                       :unbox-fixnum :box-fixnum :f64->i64 :aref-i64 :aref-u8 :aref-i32 :aref-u32
                       :aref-bit :fx-mul :fx-div :fx-rem :fx-and :fx-ior :fx-xor :fx-not :fx-ash
-                      :gc-count :obj-bits :obj-bits-i64)
+                      :gc-count :obj-bits :obj-bits-i64 :eq-hash-index)
                      (setf new-ty :fixnum))
                     (:sbit-ref
                      (setf new-ty :fixnum new-lo 0 new-hi 1))
@@ -3468,7 +3468,7 @@
                           (mul (a b) (emit :df-mul (list a b))))
                      (multiple-value-bind (re im)
                          (case (ir-insn-aux i)
-                           (cl:exp (let ((e (math :fexp x)))
+                           (cl:exp (let ((e (math :fexp-checked x)))
                                      (values (mul e (math :fcos y)) (mul e (math :fsin y)))))
                            (cl:sin (values (mul (math :fsin x) (math :fcosh y))
                                            (mul (math :fcos x) (math :fsinh y))))
@@ -3898,6 +3898,7 @@
     (#.+rt-math-sin+ :fsin) (#.+rt-math-cos+ :fcos) (#.+rt-math-atan2+ :fatan2)
     (#.col-abi::+rt-math-atan+ :fatan) (#.col-abi::+rt-math-asinh+ :fasinh)
     (#.+rt-math-exp+ :fexp) (#.+rt-math-log+ :flog) (#.+rt-math-pow+ :fpow) (#.+rt-math-sinh+ :fsinh)
+    (#.col-abi::+rt-math-cosh+ :fcosh)
     (#.col-abi::+rt-math-log1p+ :flog1p)))
 
 (defun prefer-bignum-arithmetic-p (args)

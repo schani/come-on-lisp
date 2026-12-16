@@ -451,7 +451,7 @@
                     res)
                (setf (col::thread-alive-p th-obj) nil)))))
     ;; Register the thread before it can run.
-    (%without-preemption ()
+    (%deferring-preemption
       (let ((sap (%rt-call 95 wrapper)))
         (setf (col::thread-sap th-obj) sap)
         (setf (gethash (%rt-call 88 sap) col::*thread-sap-map*) th-obj)
@@ -465,7 +465,7 @@
             (addr (%rt-call 88 sap)))
         (setf (col::thread-alive-p thread) nil)
         (setf (col::thread-sap thread) nil)
-        (%without-preemption ()
+        (%deferring-preemption
           (remhash addr col::*thread-sap-map*)
           (setq col::*all-threads* (delete thread col::*all-threads* :test #'eq)))
         res))))

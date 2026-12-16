@@ -1737,19 +1737,20 @@
     (t (equalp a b))))
 
 (defmacro %ht-eq-index (key mask)
-  (let ((bits (gensym)))
-    `(let ((,bits (%obj-bits ,key)))
-       (declare (fixnum ,bits))
-       (%fixnum-logand
-        (%fixnum-logxor (%fixnum-ash ,bits -2) (%fixnum-ash ,bits -16)) ,mask))))
+  `(the fixnum (%eq-hash-index ,key ,mask)))
 
-(defmacro %without-preemption ((&optional threads-p) &body body)
-  "Run BODY without switching threads. THREADS-P is bound to true if there are other threads."
-  (let ((multi (or threads-p (gensym))))
-    `(let ((,multi nil))
-       ,@(unless threads-p `((declare (ignorable ,multi))))
-       (unwind-protect (progn (setq ,multi (%rt-call 456 1)) ,@body)
-         (%rt-call 456 -1)))))
+(defmacro %deferring-preemption (&body body)
+  "Run BODY without switching threads, even to threads that it creates."
+  `(unwind-protect (progn (%rt-call 456 1) ,@body)
+     (%rt-call 456 -1)))
+
+(defmacro %without-preemption ((&optional (threads-p (gensym))) &body body)
+  "Run BODY, which must not create threads, without switching threads.
+THREADS-P is bound to true if there are other threads."
+  ;; Alone, a thread needs no protection.
+  `(if (%rt-call 456 0)
+       (let ((,threads-p t)) (declare (ignorable ,threads-p)) (%deferring-preemption ,@body))
+       (let ((,threads-p nil)) (declare (ignorable ,threads-p)) ,@body)))
 
 (defmacro %ht-address-epoch (test)
   ;; Keep the unmodified epoch exclusive to EQ tables for inlined GETHASH.

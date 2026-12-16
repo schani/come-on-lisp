@@ -2652,6 +2652,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                 '(:%fixnum-field nil :fixnum-field :fixnum nil nil)
                 '(:%gc-count nil :gc-count :fixnum nil :no-args)
                 '(:%obj-bits nil :obj-bits :fixnum nil nil)
+                '(:%eq-hash-index nil :eq-hash-index :fixnum nil nil)
                 '(:%values-list 1 :values-list :top nil nil)
                 '(:%hash-base-codes nil :hash-string-codes :fixnum nil nil)
                 '(:%hash-wide-codes nil :hash-string-codes :fixnum t nil)

@@ -1936,6 +1936,20 @@ must materialize (x0=val, x6=1) before branching."
     (emit-call-global-sym ctx 'cl-user::%libm-underflow)
     (asm-bind-label buf done)))
 
+(defun emit-hyperbolic-overflow-check (ctx x)
+  (let* ((buf (cg-ctx-buf ctx)) (ok (asm-make-label buf)))
+    (emit-fabs-d buf +fp-tmp1+ x)
+    (emit-fmov-d-to-x buf +reg-tmp0+ +fp-tmp1+)
+    (emit-mov-imm buf +reg-tmp1+ #x408633ce8fb9f87d) ; the largest argument with a finite result
+    (emit-cmp-reg buf +reg-tmp0+ +reg-tmp1+)
+    (emit-b-cond buf +cc-ls+ ok)
+    (emit-mov-imm buf +reg-tmp1+ #x7ff0000000000000)
+    (emit-cmp-reg buf +reg-tmp0+ +reg-tmp1+)
+    (emit-b-cond buf +cc-hs+ ok)
+    (emit-mov-imm buf +reg-nargs+ 0)
+    (emit-call-global-sym ctx 'cl-user::%libm-overflow)
+    (asm-bind-label buf ok)))
+
 (defun emit-libm-call (ctx insn)
   (let* ((buf (cg-ctx-buf ctx)) (op (ir-insn-op insn))
          (args (ir-insn-args insn)) (dst (ir-insn-dst insn))
@@ -5443,6 +5457,8 @@ must materialize (x0=val, x6=1) before branching."
                  (emit-b-cond buf +cc-hi+ outside)
                  (asm-bind-label buf ok-v)))))))
       ((:fsin :fcos :ftan :fatan2 :fexp :flog :fpow :fsinf :fcosf :fsinh :ftanh :flog1p :fatan :fasinh :fcosh)
+       (when (member op '(:fsinh :fcosh))
+         (emit-hyperbolic-overflow-check ctx (val-fp-reg ctx (first args) +fp-tmp0+)))
        (emit-libm-region ctx (lambda () (emit-libm-call ctx insn))))
       (:fexp-checked
        (let* ((da (val-fp-reg ctx (first args) +fp-tmp0+))
@@ -6078,6 +6094,19 @@ must materialize (x0=val, x6=1) before branching."
           (if (eq op :obj-bits)
               (emit-and-imm buf rd rd (lognot 1))
               (emit-asr-imm buf rd rd (or aux 1)))
+          (store-gp-dst ctx dst rd)))
+
+       (:eq-hash-index
+        ;; Evenly spaced keys wrap around the table. Adding the number of wraps
+        ;; moves each pass to buckets that the earlier ones left free.
+        (let ((key (val-gp-reg ctx (first args) 14))
+              (mask (val-gp-reg ctx (second args) 15))
+              (rd (dst-gp-reg dst +reg-tmp0+)))
+          (emit-clz buf +reg-tmp1+ mask)
+          (emit-mvn buf +reg-tmp1+ +reg-tmp1+)
+          (emit-lsr-reg buf +reg-tmp1+ key +reg-tmp1+)
+          (emit-add-reg buf +reg-tmp1+ key +reg-tmp1+)
+          (emit-and-reg buf rd +reg-tmp1+ mask)
           (store-gp-dst ctx dst rd)))
 
        (:cmp-generic
@@ -8826,6 +8855,8 @@ must materialize (x0=val, x6=1) before branching."
        (when (second args)
          (let ((rb (val-gp-reg ctx (second args) +reg-tmp0+)))
            (emit-ldur-d buf 1 rb -3)))
+       (when (member aux '(#.+rt-math-sinh+ #.col-abi::+rt-math-cosh+))
+         (emit-hyperbolic-overflow-check ctx 0))
        (emit-ldr-imm buf +reg-tmp0+ +reg-thread+ +th-rt-table+)
        (emit-ldr-imm buf +reg-tmp0+ +reg-tmp0+ (* 8 aux))
        (emit-libm-region ctx (lambda () (emit-blr buf +reg-tmp0+)))
@@ -9924,7 +9955,8 @@ must materialize (x0=val, x6=1) before branching."
     (when (eq x insn) (return t))))
 
 (defun libm-op-p (op)
-  (member op '(:fsin :fcos :ftan :fatan2 :fexp :flog :fpow :fsinf :fcosf :fsinh :ftanh :flog1p :fatan :fasinh :fcosh)))
+  ;; A region cannot contain the overflow checks of :FSINH and :FCOSH.
+  (member op '(:fsin :fcos :ftan :fatan2 :fexp :flog :fpow :fsinf :fcosf :ftanh :flog1p :fatan :fasinh)))
 
 (defun quiet-fp-preparation-p (insn)
   ;; Converting a machine integer is finite in both formats. Multiplying
