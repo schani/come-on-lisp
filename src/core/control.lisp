@@ -20,6 +20,7 @@
          (i 0))
     (declare (type fixnum len cap2 mask2 n i))
     (tagbody
+     :%no-poll ; addresses must not change before the epoch is stored
      clr
        (if (>= i cap2) (go ins-init))
        (%svset tbl i miss)
@@ -72,6 +73,7 @@
                  (slot (%fixnum-logand (%fixnum-ash (%fixnum-logxor bits (%fixnum-ash bits -12)) -4) mask2)))
             (declare (type fixnum bits slot))
             (tagbody
+             :%no-poll
              lp
                (let ((k (%svref tbl slot)))
                  (if (eq k kv) (return-from %sym-case-slow (%svref tbl (+ slot 1))))

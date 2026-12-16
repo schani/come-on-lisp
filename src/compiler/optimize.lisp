@@ -8557,7 +8557,7 @@
             (let* ((outcome
                      (cond
                        ((eq a b)
-                        (if (member cmp '(:= :<= :>=)) :yes :no))
+                        (if (member cmp '(:= :<= :>= :unsigned<= :unsigned>=)) :yes :no))
                        (t
                         (let ((alo (or (ir-val-lo a) (and (ir-val-const-p a) (integerp (ir-val-const-val a)) (ir-val-const-val a))))
                               (ahi (or (ir-val-hi a) (and (ir-val-const-p a) (integerp (ir-val-const-val a)) (ir-val-const-val a))))

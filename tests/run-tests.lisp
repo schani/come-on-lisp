@@ -10336,6 +10336,156 @@ ab!" out :start 1 :end 6)
       (maphash (lambda (k v) (incf sum (+ k v))) ht)
       (check= sum 220))))
 
+(deftest hegel-compiler-regressions
+  (flet ((run (form &rest args) (apply (compile nil form) args)))
+    ;; unwind-protect: unboxed locals, shadowed variables, empty progv
+    (check= (run '(lambda () (let* ((l 0)) (declare (type fixnum l)) (unwind-protect 0 (logand l 0))))) 0)
+    (check= (run '(lambda ()
+                    (let ((y 0) (x 1))
+                      (declare (fixnum x))
+                      (handler-case (unwind-protect (let ((x 'a)) (setq y (+ x 1))) (setq y 7))
+                        (error () nil))
+                      y)))
+            7)
+    (check= (run '(lambda (p) (block top (progv nil nil (unwind-protect (when p (return-from top 3)) (list p))))) t) 3)
+    ;; 64-bit boundaries
+    (check= (run '(lambda (p) (declare (type (signed-byte 64) p)) (let* ((l (- p))) l)) most-positive-fixnum)
+            (- most-positive-fixnum))
+    (check= (run '(lambda (p) (declare (type (signed-byte 64) p)) (let* ((l (- p))) l)) 9223372036854775807)
+            -9223372036854775807)
+    (check= (run '(lambda (p) (declare (type (signed-byte 64) p)) (let* ((l (- p))) l)) -9223372036854775808)
+            9223372036854775808)
+    (check= (run '(lambda (p) (declare (type (unsigned-byte 64) p)) (list (if (<= p p) 1 0) (if (>= p p) 1 0)))
+                 18446744073709551615)
+            '(1 1))
+    (check= (run '(lambda (p)
+                    (flet ((f (x) x)) (declare (notinline f)) (- (ceiling p (1+ 0)))))
+                 -18446744073709551613)
+            18446744073709551613)
+    (check= (run '(lambda (p0 p2)
+                    (declare (type (unsigned-byte 16) p0))
+                    (setq p2 (logand 1699 255))
+                    (mod (if p2 (let ((z (logtest p0 p2))) (if z 1 0))) 9))
+                 1692 0)
+            1)
+    ;; closures over assigned parameters
+    (check= (run '(lambda (p) (flet ((f (x &optional (y p)) (setq p 5) (list x y))) (list (f p) p))) 1) '((1 1) 5))
+    ;; vector-push slow path
+    (check= (length (run '(lambda (p)
+                            (declare (fixnum p))
+                            (let ((v (make-array 4 :initial-element 0 :fill-pointer 1)))
+                              (vector-push (let ((x p)) (+ x 2)) v)
+                              v))
+                         5))
+            2)
+    ;; dead code
+    (check= (run '(lambda () (block top (return-from top 1) (remove-if-not 0 (multiple-value-list 0))))) 1))
+  (loop for form in '((dotimes (i 4) i i) (dotimes (i 4) nil nil) (tagbody nil (list 1) nil))
+        do (check-signals program-error (eval form))
+           (check-signals program-error (funcall (compile nil `(lambda () ,form))))))
+
+(deftest hegel-library-regressions
+  (check (equalp (substitute 1 0 (make-array 4 :element-type 'fixnum :initial-contents '(3 2 0 4)) :test-not #'eql)
+                 #(1 1 0 1)))
+  (loop for (control arg expected) in '(("~$" 4503599627370498d0 "4503599627370498.00")
+                                        ("~$" 95000000000000.03125d0 "95000000000000.03")
+                                        ("~$" 2.675d0 "2.67")
+                                        ("~2,3,12$" 1d22 "10000000000000000000000.00")
+                                        ("~4F" 0.001 ".001")
+                                        ("~5F" 0.3333333 ".3333")
+                                        ("~3F" -0.55 "-.6")
+                                        ("~3F" 0.001 "0.0")
+                                        ("~4F" 0.0999 " 0.1")
+                                        ("~5F" 1.9999 "  2.0")
+                                        ("~3F" 9.96 "10."))
+        do (check= (format nil control arg) expected))
+  (check-signals floating-point-overflow (+ (expt 10 400) 1d0))
+  (check-signals floating-point-overflow (reduce #'- (list (expt 10 41) 7/3 2.5)))
+  (check-signals floating-point-overflow (ceiling 1.7976931348623157d308 -22/7))
+  (check= (nth-value 1 (truncate 1d22 0.3333333f0)) 0d0))
+
+(deftest hegel-io-stream-regressions
+  ;; Reading or clearing input must not discard unwritten output.
+  (let ((path (format nil "/tmp/col-io-~D.txt" (get-universal-time))))
+    (flet ((after (fn)
+             (with-open-file (s path :direction :io :if-exists :supersede :if-does-not-exist :create)
+               (write-string "ab" s)
+               (funcall fn s))
+             (with-open-file (s path) (read-line s nil))))
+      (unwind-protect
+           (progn
+             (check= (after #'clear-input) "ab")
+             (check= (after (lambda (s) (peek-char t s nil))) "ab")
+             (check= (after (lambda (s) (peek-char #\x s nil))) "ab"))
+        (when (probe-file path) (delete-file path))))))
+
+#+col
+(deftest hash-tables-during-concurrent-collection
+  ;; A collection moves keys while other threads probe, insert and delete.
+  (let* ((stop nil)
+         (collector (col:make-thread (lambda () (loop until stop do (col:gc)))))
+         (workers
+           (loop repeat 3 collect
+             (col:make-thread
+              (lambda ()
+                (let* ((n 40000) (wrong 0) (table (make-hash-table :test 'eq)) (keys (make-array n)))
+                  (dotimes (i n)
+                    (let ((k (list i))) (setf (svref keys i) k (gethash k table) i)))
+                  (dotimes (round 100)
+                    (dotimes (i n) (unless (eql (gethash (svref keys i) table) i) (incf wrong)))
+                    (dotimes (i 100)
+                      (let ((k (list i)))
+                        (setf (gethash k table) i)
+                        (unless (remhash k table) (incf wrong)))))
+                  (list wrong (hash-table-count table))))))))
+    (check= (mapcar #'col:join-thread workers) '((0 40000) (0 40000) (0 40000)))
+    (setq stop t)
+    (col:join-thread collector)))
+
+#+col
+(deftest concurrent-intern
+  (dotimes (round 10)
+    (let ((lists (mapcar #'col:join-thread
+                         (loop repeat 4 collect
+                           (col:make-thread
+                            (lambda ()
+                              (loop for i below 2000
+                                    collect (intern (format nil "CONCURRENT-~D-~D" round i) :cl-user))))))))
+      (dolist (l (rest lists)) (check (every #'eq l (first lists)))))))
+
+#+col
+(deftest find-symbol-during-concurrent-export
+  (let ((package (make-package "CONCURRENT-EXPORT" :use nil)))
+    (unwind-protect
+         (let* ((symbols (loop for char in (list #\A (code-char 955))
+                               collect (intern (make-string 300 :initial-element char) package)))
+                (stop nil)
+                (exporter (col:make-thread
+                           (lambda ()
+                             (loop until stop
+                                   do (export symbols package)
+                                      (unexport symbols package)
+                                      (mapc (lambda (s) (export s package) (unexport s package)) symbols)))))
+                (names (mapcar #'symbol-name symbols)))
+           (check= (loop repeat 200000 count (notevery #'eq symbols (mapcar (lambda (n) (find-symbol n package)) names)))
+                   0)
+           (setq stop t)
+           (col:join-thread exporter))
+      (delete-package package))))
+
+#+col
+(deftest threads-switch-after-unwind-stack-overflow
+  (labels ((deep (n)
+             (intern (format nil "OVERFLOW-~D" n) :cl-user)
+             (unwind-protect (1+ (deep (1+ n))) (list n))))
+    (check (handler-case (deep 0) (storage-condition () t))))
+  (let* ((ran nil)
+         (deadline (+ (get-internal-real-time) (* 5 internal-time-units-per-second)))
+         (thread (col:make-thread (lambda () (setq ran t)))))
+    (loop until (or ran (> (get-internal-real-time) deadline)))
+    (check ran)
+    (col:join-thread thread)))
+
 (deftest hegel-pbt-regressions
   ;; 1. Improper list forms in eval/compile signal program-error instead of crashing
   (check-signals program-error (eval '(0 . 0)))

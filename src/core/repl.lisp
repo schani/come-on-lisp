@@ -617,6 +617,9 @@
        (when (null p) (go sdn))
        (when (atom (car p))
          (let ((lbl (car p)) (tail (cdr p)))
+           (when (assoc lbl local-segs :test #'eql)
+             (error 'simple-program-error :format-control "The tag ~S appears more than once in a TAGBODY."
+                                          :format-arguments (list lbl)))
            (push (cons lbl tail) local-segs)
            (push (cons lbl (cons tb-tag tail)) new-tags)))
        (setq p (cdr p))

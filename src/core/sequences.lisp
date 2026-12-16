@@ -6406,13 +6406,13 @@ Returns result vector if handled, or :fallback if caller should fall back."
         ((14 15)
          (cond
            ((or (eq mode :eq) (eq mode :char=) (eq mode :char-equal)) :fallback)
-           ((not (integerp old)) (if (or (eq mode :=) (eq mode :not-=)) :fallback (if destructive seq (copy-seq seq))))
+           ((not (integerp old)) (if (or (eq mode :=) (eq mode :not-=) (eq mode :not-eql)) :fallback (if destructive seq (copy-seq seq))))
            ((if (= wt 15) (or (< old 0) (> old #xffffffffffffffff))
                 (or (< old -9223372036854775808) (> old 9223372036854775807)))
-            (if (eq mode :not-=) :fallback (if destructive seq (copy-seq seq))))
+            (if (or (eq mode :not-=) (eq mode :not-eql)) :fallback (if destructive seq (copy-seq seq))))
            (t
             (let ((tlo (ldb (byte 32 0) old)) (thi (ldb (byte 32 32) old))
-                  (checked nil) (nlo 0) (nhi 0) (dst (alloc-dst)) (neg (eq mode :not-=)))
+                  (checked nil) (nlo 0) (nhi 0) (dst (alloc-dst)) (neg (or (eq mode :not-=) (eq mode :not-eql))))
               (declare (fixnum tlo thi nlo nhi))
               (macrolet ((run-i64 (w)
                            `(fused-loop dst (%fixnum-ash i 1)

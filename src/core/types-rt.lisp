@@ -942,10 +942,9 @@
     ((double-float-p x) x)
     ((single-float-p x) (%sfloat-to-dfloat x))
     ((rationalp x)
-     (let ((f (%to-double x)))
-       (cond ((> f most-positive-double-float) :+inf)
-             ((< f most-negative-double-float) :-inf)
-             (t f))))
+     (cond ((> x #.(rational most-positive-double-float)) :+inf)
+           ((< x #.(rational most-negative-double-float)) :-inf)
+           (t (%to-double x))))
     (t x)))
 
 (defun %make-float-type (tag lo lo-inc hi hi-inc)

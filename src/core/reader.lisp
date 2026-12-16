@@ -942,7 +942,7 @@
                  (unless pkg
                    (let ((pn (%copy-buf-range buf 0 c1)))
                      (error "Package ~S not found" pn)))
-                 (multiple-value-bind (sym status) (%find-symbol-range buf (+ c1 1) len pkg)
+                 (multiple-value-bind (sym status) (%confirming-miss (%find-symbol-range buf (+ c1 1) len pkg))
                    (if (eq status :external)
                        sym
                        (let ((sn (%copy-buf-range buf (+ c1 1) len)))

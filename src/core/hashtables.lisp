@@ -1743,6 +1743,14 @@
        (%fixnum-logand
         (%fixnum-logxor (%fixnum-ash ,bits -2) (%fixnum-ash ,bits -16)) ,mask))))
 
+(defmacro %without-preemption ((&optional threads-p) &body body)
+  "Run BODY without switching threads. THREADS-P is bound to true if there are other threads."
+  (let ((multi (or threads-p (gensym))))
+    `(let ((,multi nil))
+       ,@(unless threads-p `((declare (ignorable ,multi))))
+       (unwind-protect (progn (setq ,multi (%rt-call 456 1)) ,@body)
+         (%rt-call 456 -1)))))
+
 (defmacro %ht-address-epoch (test)
   ;; Keep the unmodified epoch exclusive to EQ tables for inlined GETHASH.
   (let ((epoch (gensym)))
@@ -1789,6 +1797,7 @@
          (hole -1))
     (declare (fixnum mask index hole))
     (tagbody
+     :%no-poll
      next
        (let ((cell (%svref keys index)))
          (cond
@@ -1835,15 +1844,17 @@
                 (when (%weak-entry-p cell)
                   (place-cell (%fixnum-logand hash mask))))))))
       (setq count used)
-      (unless (eq epoch (%gc-count))
-        (setq count 0)
-        (dotimes (i capacity)
-          (when (%weak-entry-p (%svref keys i)) (incf count))))
-      (dotimes (i old-cap)
-        (let ((cell (%svref old i)))
-          (when (and (%weak-entry-p cell) (%ht-identity-key-p test (%inst-ref cell 0)))
-            (place-cell (%ht-eq-index (%inst-ref cell 0) mask))
-            (incf count)))))
+      (tagbody
+       :%no-poll
+         (unless (eq epoch (%gc-count))
+           (setq count 0)
+           (dotimes (i capacity)
+             (when (%weak-entry-p (%svref keys i)) (incf count))))
+         (dotimes (i old-cap)
+           (let ((cell (%svref old i)))
+             (when (and (%weak-entry-p cell) (%ht-identity-key-p test (%inst-ref cell 0)))
+               (place-cell (%ht-eq-index (%inst-ref cell 0) mask))
+               (incf count))))))
     (%obj-set ht 2 used)
     (%obj-set ht 1 count)
     (%obj-set ht 3 keys)
@@ -1861,13 +1872,15 @@
   (declare (optimize (speed 3) (safety 0)))
   (let* ((keys (if (eq (%obj-ref ht 11) (%gc-count)) (%obj-ref ht 3) (%weak-ht-keys ht)))
          (mask (1- (the fixnum (%hdr-data keys)))))
-    (do ((i (%ht-eq-index key mask) (%ht-next-fixnum-index i mask))) (nil)
-      (declare (fixnum i))
-      (let ((cell (%svref keys i)))
-        (cond ((eq cell (%make-unused)) (return (values default nil)))
-              ((and (not (eq cell (%make-deleted))) (eq key (%inst-ref cell 0))
-                    (not (eq (%inst-ref cell 2) 0)))
-               (return (values (%inst-ref cell 1) t))))))))
+    (tagbody
+     :%no-poll
+       (do ((i (%ht-eq-index key mask) (%ht-next-fixnum-index i mask))) (nil)
+         (declare (fixnum i))
+         (let ((cell (%svref keys i)))
+           (cond ((eq cell (%make-unused)) (return-from %weak-eq-gethash (values default nil)))
+                 ((and (not (eq cell (%make-deleted))) (eq key (%inst-ref cell 0))
+                       (not (eq (%inst-ref cell 2) 0)))
+                  (return-from %weak-eq-gethash (values (%inst-ref cell 1) t)))))))))
 
 (defun %weak-gethash (key ht default)
   (when (eq (%obj-ref ht 0) 'eq) (return-from %weak-gethash (%weak-eq-gethash key ht default)))
@@ -2062,13 +2075,15 @@
              ((%sfloatp k) (place-entry (%fixnum-logand (%mix-hash (%fixnum-logand (%sfloat-bits k) #x7FFFFFFF)) mask)))
              ((not (and address-hashed (%ht-identity-key-p 'eql k)))
               (place-entry (%fixnum-logand (%ht-hash 'eql k) mask)))))))
-      ;; No allocation from the first address hash through publishing the epoch.
+      ;; No allocation or safepoint from the first address hash through publishing the epoch.
       (when address-hashed
-        (if is-eq
-            (scan-live (place-entry (%ht-eq-index k mask)))
-            (scan-live
-              (when (%ht-identity-key-p test k)
-                (place-entry (%ht-eq-index k mask)))))))
+        (tagbody
+         :%no-poll
+           (if is-eq
+               (scan-live (place-entry (%ht-eq-index k mask)))
+               (scan-live
+                 (when (%ht-identity-key-p test k)
+                   (place-entry (%ht-eq-index k mask))))))))
     (%obj-set ht 2 (%obj-ref ht 1))
     (%obj-set ht 3 new-keys)
     (%obj-set ht 4 new-vals)
@@ -2108,6 +2123,7 @@
                mask)))
     (declare (fixnum len mask idx))
     (tagbody
+     :%no-poll
      lp
        (let ((k (%svref keys idx)))
          (when (eq k unused)
@@ -2753,6 +2769,7 @@
     `(let ((idx ,start))
        (declare (type fixnum idx))
        (tagbody
+        :%no-poll
         ,lp
           (let ((k (%svref ,keys idx)))
             ,@(if match
@@ -2904,6 +2921,7 @@
                           (,i (%ht-eq-index ,k ,mask)))
                      (declare (fixnum ,mask ,i))
                      (tagbody
+                      :%no-poll
                       ,probe
                         (let ((,entry (%svref ,keys ,i)))
                           (when (eq ,entry ,k)
@@ -2963,6 +2981,7 @@
             (first-del -1))
        (declare (fixnum mask idx first-del))
        (tagbody
+        :%no-poll
         ,probe
           (let ((k (%svref keys idx)))
             (cond
@@ -3022,6 +3041,7 @@
            (first-del -1))
        (declare (type fixnum idx first-del))
        (tagbody
+        :%no-poll
         ,lp
           (let ((k (%svref ,keys idx)))
             (cond
@@ -3165,6 +3185,7 @@
             (unused (%make-unused)))
        (declare (fixnum mask idx))
        (tagbody
+        :%no-poll
         ,probe
           (let ((k (%svref keys idx)))
             (when (eq k unused) (return-from remhash nil))
@@ -3232,6 +3253,7 @@
                      (t (%fixnum-logand (%ht-hash test key) mask)))))
       (declare (fixnum idx))
       (tagbody
+       :%no-poll
        probe
          (let ((k (%svref keys idx)))
            (when (eq k unused) (return-from %ht-remhash-general nil))

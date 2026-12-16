@@ -116,8 +116,11 @@
     ((double-float-p x) x)
     ((single-float-p x) (%sfloat-to-dfloat x))
     ((fixnump x) (%dfloat-from-fixnum x))
-    ((bignump x) (the double-float (%rt-call 12 x)))
-    ((rationalp x) (%rational-to-float x t))
+    ((rationalp x)
+     (let ((d (the double-float (if (bignump x) (%rt-call 12 x) (%rational-to-float x t)))))
+       (when (> (%dfloat-abs d) most-positive-double-float)
+         (error 'floating-point-overflow :operation 'float :operands (list x 1.0d0)))
+       d))
     (t (%type-error x 'real))))
 
 (defun %to-single (x)
@@ -126,7 +129,11 @@
         ((%otherp-wt x 5)
          (or (%rt-call 472 x 0 1)
              (error 'floating-point-overflow :operation 'float :operands (list x 1.0f0))))
-        ((rationalp x) (%rational-to-float x nil))
+        ((rationalp x)
+         (let ((f (the single-float (%rational-to-float x nil))))
+           (when (> (abs f) most-positive-single-float)
+             (error 'floating-point-overflow :operation 'float :operands (list x 1.0f0)))
+           f))
         (t (%dfloat-to-sfloat (%to-double x)))))
 
 (defun float (number &optional (prototype nil prototype-p))
@@ -1927,6 +1934,8 @@
                                     most-positive-double-float most-positive-single-float))
           (error 'floating-point-overflow :operation 'truncate :operands (list number divisor)))
         (let ((q (%float-to-int (%to-double quotient))))
+          (when (and (double-float-p quotient) (%sfloatp divisor))
+            (setq divisor (%sfloat-to-dfloat divisor)))
           (values q (- number (* q divisor)))))))))
 
 (%define-int-rounder floor

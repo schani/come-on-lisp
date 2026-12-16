@@ -598,6 +598,11 @@
     (call col-gil-acquire th))
   (u64 th +th-nil+))
 
+(defsysfun rt-thr-defer (th delta-fix)
+  ;; Enter (1) or leave (-1) a region without thread switches. True if other threads exist.
+  (set-u64 th col-abi::+th-defer+ (+ (u64 th col-abi::+th-defer+) (asr delta-fix 1)))
+  (if (u> (gref g-num-threads) 1) (u64 th +th-t+) (u64 th +th-nil+)))
+
 (defsysfun wake-condition-waiter (waiter)
   ;; Exactly one permit per linked waiter. Queue state is protected by the GIL.
   (when (= (u64 waiter 16) 0)

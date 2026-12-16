@@ -147,6 +147,7 @@
                        (unused (%make-unused)))
                   (declare (fixnum mask idx))
                   (tagbody
+                   :%no-poll
                    lp
                      (let ((k (%svref keys idx)))
                        (when (eq k name)

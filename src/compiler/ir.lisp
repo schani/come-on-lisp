@@ -14,7 +14,8 @@
 (defconstant col-abi::+th-wake-semaphore+ 320)
 (defconstant col-abi::+th-underflow-trap+ 328) ; desired FPCR UFE bit
 (defconstant col-abi::+th-libm-fpsr+ 336)
-(defconstant col-abi::+th-size+ 344)
+(defconstant col-abi::+th-defer+ 344) ; nonzero while safepoints must not switch threads
+(defconstant col-abi::+th-size+ 352)
 
 (defconstant +col-fixnum-min+ (- (ash 1 62)))
 (defconstant +col-fixnum-max+ (1- (ash 1 62)))

@@ -209,6 +209,8 @@
   0)
 
 (defsysfun col-safepoint-slow (th)
+  ;; The request stays pending until the region ends.
+  (when (u64 th col-abi::+th-defer+) (return (u64 th +th-nil+)))
   (got-call "_pthread_mutex_lock" (addr g-gil-gate))
   (let ((waiting (gref g-gil-waiters)))
     (set-u64 th col-abi::+th-safepoint+ 0)

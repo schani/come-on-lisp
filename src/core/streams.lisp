@@ -1866,7 +1866,7 @@
                           (unread-char ch ,s)
                           (return-from ,fn-name ch)))
                       (go ,refill)))))
-            (%obj-set ,s 6 end)
+            (when (plusp end) (%obj-set ,s 6 end)) ; END is 0 while output is pending
             (if (%fd-refill ,s)
                 (go ,refill)
                 (return-from ,fn-name
@@ -2356,6 +2356,7 @@
        (when (%stream-extra s)
          (clear-input (car (%stream-extra s)))))
       (:fd
+       (%fd-flush s)
        (%set-stream-unread s nil)
        (when (eq (%stream-dir s) :input) (%obj-set s 12 nil))
        (%set-stream-pos s 0)

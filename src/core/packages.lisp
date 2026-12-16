@@ -179,7 +179,11 @@
       (incf *package-name-version*))
     p))
 
-(defun make-package (name &key nicknames (use '("CL")))
+(defmacro %def-package-op (name args &body body)
+  "Define a function that no other thread can interrupt to see a half-changed package."
+  `(defun ,name ,args (%without-preemption () ,@body)))
+
+(%def-package-op make-package (name &key nicknames (use '("CL")))
   (let ((s (string name)))
     (when (%find-package-global s)
       (cerror "Continue" 'package-error :package s))
@@ -193,7 +197,7 @@
       (incf *package-name-version*)
       p)))
 
-(defun rename-package (pkg new-name &optional new-nicknames)
+(%def-package-op rename-package (pkg new-name &optional new-nicknames)
   (let ((p (%pkg-designator pkg))
         (name (if (packagep new-name) (package-name new-name) (string new-name)))
         (nicknames (mapcar #'string new-nicknames)))
@@ -216,7 +220,7 @@
             (incf *package-name-version*))))
     p))
 
-(defun delete-package (pkg)
+(%def-package-op delete-package (pkg)
   (let ((p (if (packagep pkg) pkg (find-package pkg))))
     (cond
       ((null p)
@@ -246,7 +250,7 @@
                (not (member other (%obj-ref package 6) :test #'eq)))
       (error 'package-error :package package))))
 
-(defun use-package (packages-to-use &optional (package *package*))
+(%def-package-op use-package (packages-to-use &optional (package *package*))
   (let ((p (if (%otherp-wt package 22) package (%pkg-designator package))))
     ;; Fast path for using a single package (common case: make-package :use '("CL"), use-package '("CL") p)
     (when (or (not (listp packages-to-use))
@@ -308,7 +312,7 @@
         (%obj-set p 4 (cons up (%obj-ref p 4)))
         (%obj-set up 5 (cons p (%obj-ref up 5)))))))
 
-(defun unuse-package (packages-to-unuse &optional (package *package*))
+(%def-package-op unuse-package (packages-to-unuse &optional (package *package*))
   (let ((p (%pkg-designator package))
         (uses (if (listp packages-to-unuse) packages-to-unuse (list packages-to-unuse))))
     (dolist (u uses t)
@@ -338,6 +342,7 @@
                              (idx (%fixnum-logand h mask)))
                         (declare (fixnum mask h idx))
                         (tagbody
+                         :%no-poll
                          lp
                            (let ((k (%svref keys idx)))
                              (when (eq k unused) (go miss))
@@ -367,10 +372,12 @@
                            (setq idx (%fixnum-logand (+ idx 1) mask))
                            (go lp)
                          miss))))))
-      (probe (%obj-ref pkg 3) :external)
-      (probe (%obj-ref pkg 2) :internal)
-      (dolist (up (%obj-ref pkg 4))
-        (probe (%obj-ref up 3) :inherited))))
+      (tagbody
+       :%no-poll
+         (probe (%obj-ref pkg 3) :external)
+         (probe (%obj-ref pkg 2) :internal)
+         (dolist (up (%obj-ref pkg 4))
+           (probe (%obj-ref up 3) :inherited)))))
   (values nil nil))
 
 (defun %gethash-wstring-range-pkg (buf start len ht hash)
@@ -382,6 +389,7 @@
          (idx (%fixnum-logand hash mask)))
     (declare (fixnum mask idx))
     (tagbody
+     :%no-poll
      lp
        (let ((k (%svref keys idx)))
          (when (eq k unused)
@@ -420,10 +428,12 @@
                     (unless (%strong-hash-table-empty-p ht)
                       (multiple-value-bind (sym found) (%gethash-wstring-range-pkg buf start len ht hash)
                         (when found (return-from %find-symbol-wide-range (values sym ,status))))))))
-      (probe (%obj-ref pkg 3) :external)
-      (probe (%obj-ref pkg 2) :internal)
-      (dolist (up (%obj-ref pkg 4))
-        (probe (%obj-ref up 3) :inherited))))
+      (tagbody
+       :%no-poll
+         (probe (%obj-ref pkg 3) :external)
+         (probe (%obj-ref pkg 2) :internal)
+         (dolist (up (%obj-ref pkg 4))
+           (probe (%obj-ref up 3) :inherited)))))
   (values nil nil))
 
 (defun %find-accessible-symbol-slow (s p)
@@ -472,15 +482,22 @@
         (otherwise (%find-accessible-symbol-slow s p)))
       (%find-accessible-symbol-slow s p)))
 
+(defmacro %confirming-miss (lookup)
+  "Repeat a failed LOOKUP without preemption: another thread may have moved the symbol meanwhile."
+  (let ((sym (gensym)) (status (gensym)))
+    `(multiple-value-bind (,sym ,status) ,lookup
+       (if (or ,status (not (%rt-call 456 0)))
+           (values ,sym ,status)
+           (%without-preemption () ,lookup)))))
+
 (defun %find-symbol-2 (string package)
   (declare (optimize (speed 3) (safety 0)))
   (let ((p (if (%otherp-wt package 22) package (%pkg-designator package))))
-    (when (%otherp string)
-      (case (%widetag-of string)
-        (9 (return-from %find-symbol-2 (%find-symbol-range string 0 (%hdr-data string) p t)))
-        (10 (return-from %find-symbol-2 (%find-symbol-wide string p)))
-        (20 (when (stringp string) (return-from %find-symbol-2 (%find-accessible-symbol-hdr string p))))))
-    (%find-accessible-symbol (if (stringp string) string (string string)) p)))
+    ;; The lookup of a short simple base string has no safepoint.
+    (when (and (%otherp-wt string 9) (< (the fixnum (%hdr-data string)) 128))
+      (return-from %find-symbol-2 (%find-symbol-range string 0 (%hdr-data string) p t)))
+    (let ((s (if (stringp string) string (string string))))
+      (%confirming-miss (%find-accessible-symbol s p)))))
 
 (defun %pkg-ht-insert-new-with-hash (ht key val hash)
   "Insert a brand-new string KEY -> VAL into package EQUAL hash table HT using precomputed HASH."
@@ -513,6 +530,27 @@
        (setq idx (%fixnum-logand (+ idx 1) mask))
        (go lp))))
 
+(defun %intern-new (string pkg hash)
+  "Intern STRING, which the caller did not find in PKG. HASH is the hash of a short simple base string, or NIL."
+  (declare (optimize (speed 3) (safety 0)))
+  (%without-preemption (threads-p)
+    (when threads-p
+      ;; Another thread may have interned it since the caller's lookup.
+      (multiple-value-bind (sym status) (%find-accessible-symbol string pkg)
+        (when status (return-from %intern-new (values sym status)))))
+    (let* ((sym (if hash (%alloc-symbol string) (make-symbol string)))
+           (key (%sym-name sym))
+           (keyword-p (eq pkg *keyword-package*))
+           (table (%obj-ref pkg (if keyword-p 3 2))))
+      (%sym-set-pkg sym pkg)
+      (when keyword-p
+        (%sym-set-val sym sym)
+        (%sym-set-flags sym 3))
+      (if hash
+          (%pkg-ht-insert-new-with-hash table key sym hash)
+          (col::%ht-set sym key table))
+      (values sym nil))))
+
 (defun %intern-2 (string package)
   (declare (optimize (speed 3) (safety 0)))
   (let ((p (if (%otherp-wt package 22) package (%pkg-designator package))))
@@ -535,15 +573,7 @@
                      (probe (%obj-ref p 2) :internal)
                      (dolist (up (%obj-ref p 4))
                        (probe (%obj-ref up 3) :inherited)))
-                   (let ((sym (%alloc-symbol string)))
-                     (%sym-set-pkg sym p)
-                     (if (eq p *keyword-package*)
-                         (progn
-                           (%sym-set-val sym sym)
-                           (%sym-set-flags sym 3)
-                           (%pkg-ht-insert-new-with-hash (%obj-ref p 3) string sym hash))
-                         (%pkg-ht-insert-new-with-hash (%obj-ref p 2) string sym hash))
-                     (return-from %intern-2 (values sym nil))))
+                   (return-from %intern-2 (%intern-new string p hash)))
                  (multiple-value-bind (sym status) (%find-symbol-range string 0 len p t)
                    (when status (return-from %intern-2 (values sym status)))))))
           ((= wt 10)
@@ -580,16 +610,7 @@
       (unless (stringp string)
         (multiple-value-bind (sym status) (%find-accessible-symbol s p)
           (when status (return-from %intern-2 (values sym status)))))
-      (let* ((sym (make-symbol s))
-             (key (%sym-name sym)))
-        (%sym-set-pkg sym p)
-        (if (eq p *keyword-package*)
-            (progn
-              (%sym-set-val sym sym)
-              (%sym-set-flags sym 3)
-              (col::%ht-set sym key (%obj-ref p 3)))
-            (col::%ht-set sym key (%obj-ref p 2)))
-        (values sym nil)))))
+      (%intern-new s p nil))))
 
 (defun find-symbol (string &optional (package *package*))
   (%find-symbol-2 string package))
@@ -635,10 +656,12 @@
                     (unless (%strong-hash-table-empty-p ht)
                       (multiple-value-bind (sym found) (%gethash-bstring-range buf start end ht hash whole)
                         (when found (return-from %find-symbol-range (values sym ,status))))))))
-      (probe (%obj-ref pkg 3) :external)
-      (probe (%obj-ref pkg 2) :internal)
-      (dolist (up (%obj-ref pkg 4))
-        (probe (%obj-ref up 3) :inherited))))
+      (tagbody
+       :%no-poll
+         (probe (%obj-ref pkg 3) :external)
+         (probe (%obj-ref pkg 2) :internal)
+         (dolist (up (%obj-ref pkg 4))
+           (probe (%obj-ref up 3) :inherited)))))
   (values nil nil))
 
 (defun %package-symbol-site-miss (name package site intern-p missing-package)
@@ -710,19 +733,7 @@
          (setq i (+ i 1))
          (go lp)
        dn)
-      (let ((sym (%alloc-symbol s)))
-        (%sym-set-pkg sym pkg)
-        (if (eq pkg *keyword-package*)
-            (progn
-              (%sym-set-val sym sym)
-              (%sym-set-flags sym 3)
-              (if (< len 128)
-                  (%pkg-ht-insert-new-with-hash (%obj-ref pkg 3) s sym hash)
-                  (col::%ht-set sym s (%obj-ref pkg 3))))
-            (if (< len 128)
-                (%pkg-ht-insert-new-with-hash (%obj-ref pkg 2) s sym hash)
-                (col::%ht-set sym s (%obj-ref pkg 2))))
-        (values sym nil)))))
+      (%intern-new s pkg (when (< len 128) hash)))))
 
 (defun find-all-symbols (name)
   (let ((s (string name))
@@ -733,7 +744,7 @@
       (multiple-value-bind (sym found) (gethash s (%obj-ref p 2))
         (when found (pushnew sym res :test #'eq))))))
 
-(defun export (symbols &optional (package *package*))
+(%def-package-op export (symbols &optional (package *package*))
   (let ((p (if (%otherp-wt package 22) package (%pkg-designator package))))
     (when (and (symbolp symbols) (not (null symbols)))
       (let* ((sym symbols)
@@ -780,7 +791,7 @@
             (col::%ht-set sym name ext)
             (%note-pkg-export p sym)))))))
 
-(defun unexport (symbols &optional (package *package*))
+(%def-package-op unexport (symbols &optional (package *package*))
   (let ((p (if (%otherp-wt package 22) package (%pkg-designator package))))
     (when (and (symbolp symbols) (not (null symbols)))
       (let* ((sym symbols)
@@ -807,7 +818,7 @@
             (when (remhash name ext)
               (col::%ht-set sym name int))))))))
 
-(defun import (symbols &optional (package *package*))
+(%def-package-op import (symbols &optional (package *package*))
   (let ((p (if (%otherp-wt package 22) package (%pkg-designator package))))
     (when (or (and (symbolp symbols) (not (null symbols)))
               (and (consp symbols) (null (cdr symbols))))
@@ -849,7 +860,7 @@
             (when (null (symbol-package sym))
               (%sym-set-pkg sym p))))))))
 
-(defun shadow (symbol-names &optional (package *package*))
+(%def-package-op shadow (symbol-names &optional (package *package*))
   (let ((p (%pkg-designator package))
         (names (if (listp symbol-names) symbol-names (list symbol-names))))
     (dolist (nm names t)
@@ -869,7 +880,7 @@
   (when (eq (symbol-package sym) p)
     (%sym-set-pkg sym nil)))
 
-(defun shadowing-import (symbols &optional (package *package*))
+(%def-package-op shadowing-import (symbols &optional (package *package*))
   (let ((p (%pkg-designator package))
         (syms (if (listp symbols) symbols (list symbols))))
     (dolist (sym syms t)
@@ -882,7 +893,7 @@
             (%note-pkg-import p sym))
           (%obj-set p 6 (adjoin sym (%obj-ref p 6) :test #'eq)))))))
 
-(defun unintern (sym &optional (package *package*))
+(%def-package-op unintern (sym &optional (package *package*))
   (let* ((p (if (%otherp-wt package 22) package (%pkg-designator package)))
          (name (symbol-name sym))
          (ext (%obj-ref p 3))

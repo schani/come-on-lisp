@@ -505,9 +505,10 @@
                      (landing-p (member bb landing-blocks :test #'eq)))
                 (declare (type fixnum bs be boff))
                 ;; Poll at the destination of a backward edge, after incoming phi moves
-                ;; (bounded compiler-generated :key-scan-hdr loops never allocate or diverge).
+                ;; (bounded compiler-generated :key-scan-hdr loops never allocate or diverge;
+                ;; :no-poll loops depend on object addresses, which a collection changes).
                 (setf (ir-block-safepoint-p bb)
-                      (and (not (eq (ir-block-name bb) :key-scan-hdr))
+                      (and (not (member (ir-block-name bb) '(:key-scan-hdr :no-poll)))
                            (some (lambda (pred) (>= (ir-block-rpo-num pred) bidx))
                                  (ir-block-preds bb)))
                       (ir-block-safepoint-roots bb) nil)
