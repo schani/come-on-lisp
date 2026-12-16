@@ -48,6 +48,7 @@
 ;; poll, and shortens thread slices.
 (defsysvar g-gc-stress 8)
 (defsysvar g-gc-stress-poll 8)
+(defsysvar g-widening 8)     ; base string that this collection replaces with a wide one
 (defsysvar g-prev-ill 16)
 (defsysvar g-prev-fpe 16)
 (defsysvar g-fp-error-symbol 8)
@@ -808,6 +809,18 @@
       (setq cur (u64 cur +th-next+))))
   (set-u64 th +th-gc-time+ (+ (u64 th +th-gc-time+) (- (call monotonic-ns) t0))))
 
+(defsysfun gc-widen ()
+  (let* ((from (gref g-widening)) (to (gref g-free-ptr))
+         (n (lsr (u64 from 0) 12)) (size (logand (+ 23 (shl n 2)) +untag-mask+)) (i 0))
+    (set-u64 to (- size 8) 0)
+    (set-u64 to 0 (logior (shl n 12) (shl +wt-simple-string+ 4) +tag-header+))
+    (while (u< i n)
+      (set-u32 to (+ 8 (shl i 2)) (u8 from (+ 8 i)))
+      (incf i 1))
+    (set-u64 from 0 (logior to +tag-forward+))
+    (gset g-free-ptr (+ to size))
+    (gset g-widening 0)))
+
 (defsysfun gc-minor (th reg-save reg-mask request)
   (let* ((t0 (call monotonic-ns)) (old (gref g-old-top))
          (base (gref g-from-base)) (nursery (gref g-nursery))
@@ -819,6 +832,7 @@
     ;; The first promoted object may share the last protected page.
     (when (/= (logand old 16383) 0)
       (call gc-open-page (logand old (lognot 16383)) 0))
+    (when (gref g-widening) (call gc-widen))
     (call gc-evac-all-roots th reg-save reg-mask)
     (while (u< i (gref g-dirty-count))
       (let* ((idx (u64 pages (shl i 3))) (page (+ base (shl idx 14)))
@@ -949,7 +963,7 @@
                 (- (u64 th +th-alloc-ptr+) (gref g-allocation-start))))
     (gset g-nursery 0)
     ;; Fast path: reuse cached matching-size semispace to avoid mmap/munmap and zero-fill faults.
-    (when (and (/= (gref g-to-base) 0) (= (gref g-to-size) old-size)
+    (when (and (/= (gref g-to-base) 0) (= (gref g-to-size) old-size) (= (gref g-widening) 0)
                (u<= (shl request 2) old-size))
       (let ((dest (gref g-to-base)))
         (gset g-to-base 0)
@@ -1004,6 +1018,7 @@
            (dest (call mmap-space reserve)))
       (gset g-evac-base base)
       (gset g-free-ptr dest)
+      (when (gref g-widening) (call gc-widen))
       (call gc-evac-all-roots th reg-save reg-mask)
       (call gc-scan-to-space th dest)
       (let* ((live (- (gref g-free-ptr) dest))
@@ -1064,6 +1079,21 @@
     (let ((res (u64 th +th-alloc-ptr+)))
       (set-u64 th +th-alloc-ptr+ (+ res sz))
       res)))
+
+;; Replace the simple base string STRING with a wide string in every reference.
+(defsysfun rt-widen-string (th string)
+  (let* ((from (logand string +untag-mask+)) (root (u64 th +th-c-root-ptr+))
+         (nursery (gref g-nursery)) (old (gref g-old-top))
+         (size (+ 23 (shl (lsr (u64 from 0) 12) 2))))
+    (set-u64 root 0 string)
+    (set-u64 th +th-c-root-ptr+ (+ root 8))
+    (gset g-widening from)
+    (if (and nursery (u>= from nursery)
+             (u<= (+ (- (u64 th +th-alloc-ptr+) nursery) size) (- nursery old)))
+        (call gc-minor th 0 0 size)
+        (call gc-full th 0 0 size))
+    (set-u64 th +th-c-root-ptr+ root)
+    (u64 root 0)))
 
 (defsysfun col-alloc-raw (th size)
   (let ((sz (logand (+ size 15) +untag-mask+)))

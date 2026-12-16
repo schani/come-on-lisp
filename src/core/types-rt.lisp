@@ -2814,7 +2814,7 @@ Returns NIL if SPEC contains non-value leaves (strings/vectors/instances/etc.) o
 (defun %coerce-to-base-string (obj simple-p)
   (declare (optimize (speed 3) (safety 0)))
   (macrolet ((alloc-bstr (n)
-               `(if (<= ,n 4096) (%alloc-base-string-for-overwrite ,n) (%alloc-vec 9 ,n 1)))
+               `(%mark-base-string (%alloc-vec 9 ,n 1)))
              (store-char (out i c)
                `(progn
                   (unless (characterp ,c) (%type-error ,c 'base-char))

@@ -36,6 +36,7 @@ cold: build/cold.core
 
 # Stage 1: Self-compile entire compiler + Mach-O + runtime builder natively inside COL (ZERO SBCL!)
 build/col.core: build/col build/cold.core $(COMP_SRCS) $(RT_SRCS) src/load-compiler.lisp src/build-col.lisp
+	rm -rf build/cache
 	./build/col --core build/cold.core --non-interactive \
 		--load src/build-col.lisp \
 		--eval '(build-col-core "build/col.core")'
@@ -75,6 +76,9 @@ test-sacla: build/col build/col.core
 
 test-clisp: build/col build/col.core
 	./build/col --core build/col.core --non-interactive --load tests/run-clisp.lisp
+
+# Cached FASLs of an older build can hide or cause failures.
+test-mop test-quicklisp: export XDG_CACHE_HOME = $(CURDIR)/build/cache
 
 test-mop: build/col build/col.core
 	./build/col --core build/col.core --non-interactive --load tests/run-mop-features.lisp
@@ -134,5 +138,5 @@ climacs: build/col build/climacs.core
 		--eval '$(if $(FILE),(climacs::climacs-common (list (quote esa-io::com-find-file) "$(FILE)") :width 1000 :height 700),(climacs:climacs :width 1000 :height 700))'
 
 clean:
-	rm -f build/col build/col2 build/*.core
+	rm -rf build/col build/col2 build/*.core build/cache
 

@@ -2577,7 +2577,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                 '(:%upcase-base-blocks nil :case-base-blocks :symbol nil nil)
                 '(:%downcase-base-blocks nil :case-base-blocks :symbol t nil)
                 '(:%alloc-wide-string-for-overwrite nil :alloc-wide-string-for-overwrite :simple-string nil nil)
-                '(:%alloc-base-string-for-overwrite nil :alloc-wide-string-for-overwrite :simple-bstring t nil)
+                '(:%alloc-base-string-for-overwrite nil :alloc-wide-string-for-overwrite :any-simple-string t nil)
                 '(:%short-list-vector nil :short-list-vector :simple-vector nil nil)
                 '(:%short-list-string nil :short-list-vector :top t nil)
                 '(:%raw-u8-ref nil :raw-u8-ref :fixnum nil nil)

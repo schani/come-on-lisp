@@ -2140,7 +2140,7 @@
          (gaps (1- (length pieces)))
          (width (+ mincol (* colinc (max 0 (ceiling (- (+ size (* gaps minpad)) mincol) colinc)))))
          (pos (if (and prefix (> (+ width spare) line-width)) (length prefix) 0))
-         (result (make-string (+ pos width) :element-type 'base-char :initial-element pad)))
+         (result (%make-base-string-fast (+ pos width) pad)))
     (when (plusp pos) (%rt-call 63 result 0 prefix 0 pos))
     (multiple-value-bind (gap extra) (floor (- width size) gaps)
       (dolist (piece pieces result)

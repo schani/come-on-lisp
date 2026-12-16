@@ -3152,7 +3152,7 @@
    (394 rt-pack-bit-list) (395 rt-displaced-header) (396 rt-make-integer-array)
    (450 rt-fill-packed-bits) (451 rt-reverse-packed-bits) (452 rt-search-octets)
    (453 rt-mixed-case-prefix) (454 rt-hash-wide-words) (455 rt-base-case-prefix)
-   (456 rt-thr-defer)
+   (456 rt-thr-defer) (457 rt-widen-string)
    (374 rt-displaced-vector) (275 rt-scan-ascii-line)
    (col-abi::+rt-parse-stream-integer+ rt-parse-small-integer) (276 rt-copy-wide-ascii)
    (277 rt-newline-tail) (278 rt-simple-symbol-string) (279 rt-ascii-tail-fast)

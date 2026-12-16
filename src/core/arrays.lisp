@@ -338,6 +338,41 @@
                        (%raw-u32-set ,vec ,i (%fixnum-logand (- #x100000000 ,lo) #xFFFFFFFF))
                        (%raw-u32-set ,vec (+ ,i 1) (%fixnum-logand (- #xFFFFFFFF ,hi) #xFFFFFFFF))))))))))
 
+(defmacro %mark-base-string (form)
+  "Make the simple base string FORM reject characters that are not base characters."
+  (let ((s (gensym)))
+    `(let ((,s ,form)) (%raw-u8-set ,s (%hdr-data ,s) 1) ,s)))
+
+(defmacro %copy-base-mark (new old)
+  `(%raw-u8-set ,new (%hdr-data ,new) (%raw-u8-ref ,old (%hdr-data ,old))))
+
+(defun %array-data-vector (array)
+  (do () ((not (%otherp-wt array 20)) array)
+    (setq array (or (%obj-ref array 3) (%obj-ref array 0)))))
+
+(defun %mark-base-array (array)
+  (unless (and (%otherp-wt array 20) (%obj-ref array 3))
+    (let ((data (%array-data-vector array)))
+      (cond ((%otherp-wt data 9) (%mark-base-string data))
+            ;; Initialization widened it.
+            ((%otherp-wt data 10)
+             (%type-error (find-if-not (lambda (c) (typep c 'base-char)) data) 'base-char)))))
+  array)
+
+(defun %widen-string (string char)
+  "Make room for CHAR in STRING unless its creator asked for BASE-CHAR elements."
+  (declare (optimize (speed 3) (safety 0)))
+  (when (%otherp-wt string 9)
+    (unless (and (characterp char) (eq (%raw-u8-ref string (%hdr-data string)) 0))
+      (%type-error char 'base-char))
+    (%rt-call 457 string))
+  string)
+
+(defun %store-wide-char (string index char)
+  (declare (optimize (speed 3) (safety 0)))
+  (%widen-string string char)
+  (%raw-u32-set string index (%unbox-char char)))
+
 (defun %array-char-code (val basep)
   (declare (optimize (speed 3) (safety 0)))
   (unless (characterp val) (%type-error val (if basep 'base-char 'character)))
@@ -537,6 +572,7 @@
       (cond
         ((or (null check) (eq check t)) (if on-fail (list store val) (list store)))
         (on-fail (list `(if ,check (progn ,store ,val) ,on-fail)))
+        ((eql wt 9) (list `(if ,check ,store (%store-wide-char ,vec ,idx ,val))))
         (t (list `(unless ,check (%type-error ,val ',(%wt-elem-type-spec wt)))
                  store))))))
 
@@ -841,7 +877,7 @@
          ((or (= ,wt 18) (= ,wt 19))
           (%rt-call 64 ,dst ,start (%fixnum-logand (the fixnum ,val) #xFF) ,tail))
          ((= ,wt 9)
-          (%rt-call 64 ,dst ,start (%array-char-code ,val t) ,tail))
+          (%fill-simple-range ,dst 9 ,val ,start ,end))
          ((or (= ,wt 12) (= ,wt 13) (= ,wt 14) (= ,wt 15) (= ,wt 16) (= ,wt 17)
               (= ,wt 30) (= ,wt 31) (= ,wt 33) (= ,wt 34))
           (%rt-call 346 ,dst ,start ,end ,val))
@@ -1421,7 +1457,7 @@
 
 (defmacro %alloc-vec-for-fill (wt total esz)
   `(%alloc-vec ,wt ,total
-               (if (or (= ,wt 8) (= ,wt 11) (= ,wt 32)) ,esz (%fixnum-logior ,esz 64))))
+               (if (or (= ,wt 8) (= ,wt 9) (= ,wt 11) (= ,wt 32)) ,esz (%fixnum-logior ,esz 64))))
 
 (defun col::%make-typed-contents-1d (n wt esz contents)
   (declare (optimize (speed 3) (safety 0)) (type fixnum wt esz))
@@ -1857,7 +1893,13 @@
                                 (make-array ,n :element-type ',et :initial-element ,v))))))))))))
     form))
 
-(setf (compiler-macro-function 'make-array) #'%specialize-array-constructor)
+(setf (compiler-macro-function 'make-array)
+      (lambda (form env)
+        (let ((new (%specialize-array-constructor form env)))
+          (if (and (evenp (length form))
+                   (member (getf (cddr form) :element-type) '('base-char 'standard-char) :test #'equal))
+              `(%mark-base-array ,(if (eq new form) `(locally (declare (notinline make-array)) ,form) new))
+              new))))
 
 (defun %checked-array-total (dims rank)
   (unless (< rank array-rank-limit) (%type-error rank `(integer 0 (,array-rank-limit))))
@@ -2304,6 +2346,7 @@
            (let* ((skip-zero (and ie-p (not (= dwt 8)) (not (= dwt 9)) (<= 10 dwt 34)))
                   (new-data (%alloc-vec dwt new-len
                                         (if skip-zero (%fixnum-logior (the fixnum width) 64) (the fixnum width)))))
+             (when (= dwt 9) (%copy-base-mark new-data data))
              (when (> copy-n 0)
                (%rt-call 63 new-data 0 data 0 (* copy-n (the fixnum width))))
              (when (and ie-p (> new-len copy-n))
@@ -2502,7 +2545,8 @@
                 (%obj-set array 2 displaced-index-offset)
                 (%obj-set array 3 displaced-to))
               (multiple-value-bind (wt esz) (%element-type-to-wt element-type)
-                (let ((new-data (%alloc-vec wt total esz)))
+                (let ((new-data (%alloc-vec wt total esz)) (old-data (%array-data-vector array)))
+                  (when (and (= wt 9) (%otherp-wt old-data 9)) (%copy-base-mark new-data old-data))
                   (cond
                     (ic-p
                      (%obj-set array 0 new-data)
@@ -2546,7 +2590,10 @@
             (multiple-value-bind (nd off) (%resolve-array-data new-arr 0)
               (declare (ignore off))
               (%copy-nd-array-data array nd old-dims dims)))
-          new-arr))))
+          (let ((data (%array-data-vector array)))
+            (if (and (%otherp-wt data 9) (eq (%raw-u8-ref data (%hdr-data data)) 1))
+                (%mark-base-array new-arr)
+                new-arr))))))
 
 ;;; ============================================================================
 ;;; Array Metadata & Indexing
@@ -3240,7 +3287,8 @@
 (defun %checked-vector-set (array idx val)
   (%check-array-index idx (array-dimension array 0))
   (let ((type (array-element-type array)))
-    (unless (typep val type) (%type-error val type)))
+    (unless (or (typep val type) (and (eq type 'base-char) (characterp val)))
+      (%type-error val type)))
   (col::%aset-slow array idx val))
 
 (defun col::%aset-slow (array idx val)
@@ -3445,6 +3493,7 @@
           (%check-array-dimension new-cap)
           (if width
               (let ((new (%alloc-vec (%widetag-of data) new-cap width)))
+                (when (%otherp-wt data 9) (%copy-base-mark new data))
                 (when (plusp cap) (%rt-call 63 new 0 data 0 (* cap (the fixnum width))))
                 (%obj-set vector 0 new)
                 (%obj-set vector 5 new-cap)
@@ -3487,6 +3536,7 @@
             (declare (fixnum ext grow new-cap width))
             (when (< new-cap array-dimension-limit)
               (let ((new (%alloc-vec dwt new-cap width)))
+                (when (= dwt 9) (%copy-base-mark new data))
                 (when (> cap 0)
                   (cond
                     ((= dwt 11) (%copy-packed-bits-prefix new data cap))
@@ -4236,7 +4286,9 @@
                     (return-from make-string-cm
                       `(let ,(nreverse bindings)
                          (the ,(if base-p 'simple-base-string 'simple-string)
-                              (,(if base-p '%make-base-string-fast '%make-wide-string-fast) ,sv ,ie-expr))))))
+                              ,(if base-p
+                                   `(%mark-base-string (%make-base-string-fast ,sv ,ie-expr))
+                                   `(%make-wide-string-fast ,sv ,ie-expr)))))))
                 (when et-seen
                   (push (list sv size-form) bindings)
                   (do ((p keys (cddr p))) ((null p))
@@ -5303,7 +5355,7 @@
     `(progn
        (defun ,worker (s start end)
          (declare (optimize (speed 3) (safety 0)))
-         (let* ((original s) (wt (if (%otherp s) (%widetag-of s) 0))
+         (let* ((original s) (from start) (wt (if (%otherp s) (%widetag-of s) 0))
                 (e (if (or (= (the fixnum wt) 9) (= (the fixnum wt) 10))
                        (%checked-sequence-end start end (%hdr-data s))
                        (%string-bound-end s start end)))
@@ -5320,7 +5372,8 @@
                 (%map-string-case %raw-u8-ref %raw-u8-set
                                   (let ((mapped ,form))
                                     (when (>= (the fixnum mapped) 256)
-                                      (%type-error (%box-char mapped) 'base-char))
+                                      (%widen-string s (%box-char mapped))
+                                      (return-from ,worker (,worker original from end)))
                                     mapped))))
              ((= wt 10)
               ,@(if ascii-start

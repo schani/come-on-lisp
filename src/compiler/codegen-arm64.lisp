@@ -8386,8 +8386,9 @@ must materialize (x0=val, x6=1) before branching."
                     (loop for off from 8 below (- size 8) by 16 do
                       (emit-stp buf +reg-tmp0+ +reg-tmp0+ ptr off))
                     (emit-str-imm buf +reg-tmp0+ ptr (- size 8)))))
-               (when base-p
-                 (emit-strb-imm buf 31 ptr (+ 8 n)))
+               (when base-p ; See %WIDEN-STRING.
+                 (emit-mov-imm buf +reg-tmp0+ 1)
+                 (emit-strb-imm buf +reg-tmp0+ ptr (+ 8 n)))
                (emit-add-imm buf rd ptr +tag-other+)))
            (store-gp-dst ctx dst rd))))
       (:fill-raw-vec

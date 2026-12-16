@@ -1519,7 +1519,9 @@
                 (setf new-ty (if (eq (second spec) 'double-float) :vec-f64 :vec-f32))))))
          (cl:copy-seq
           (when (and (= n 1) (simple-1d-vec-type-p (ir-val-type (first cargs))))
-            (setf new-ty (ir-val-type (first cargs)))))
+            (setf new-ty (if (eq (ir-val-type (first cargs)) :simple-bstring)
+                             :any-simple-string
+                             (ir-val-type (first cargs))))))
          ((cl:- cl-user::%negate)
           (when (= n 1)
             (let ((a (first cargs)) (at (ir-val-type (first cargs))))
@@ -7325,7 +7327,7 @@
       ((member op '(:simple-vector-limit :const-f64 :const-f32 :const-c64 :unbox-fixnum :i64->f64 :i64->f32 :u64->f64 :u64->f32 :f32->f64
                     :fneg :fabs :ineg :inot :env-ref
                     :iadd :isub :imul :iand :ior :ixor :iboole :u64-minmax :ishl-imm :ishr-imm
-                    :matrix-rows :matrix-columns :structure-match :matrix-axis :simple-string-header :shift-word-left))
+                    :matrix-rows :matrix-columns :structure-match :matrix-axis :shift-word-left))
        t)
       ((eq op :const-i64)
        (not (and (integerp aux) (<= 0 aux 4095))))
@@ -7440,7 +7442,15 @@
                                                                      :apply-vec :mv-call :call-c :call-c-divmod
                                                                      :vector-push-extend :vector-push :vector-push-raw :vector-pop :vector-pop-f64 :vector-pop-u64
                                                                      :obj-set :fill-raw-vec))))))
-                                   body-blocks)))
+                                   body-blocks))
+                          ;; These can widen a base string.
+                          (string-stores-p
+                            (some (lambda (bb)
+                                    (loop for in across (ir-block-insns bb)
+                                          thereis (and (not (ir-insn-dead-p in))
+                                                       (member (ir-insn-op in)
+                                                               '(:checked-char-set :aset-generic :aset2-generic)))))
+                                  body-blocks)))
                       (flet ((hoist-insn (insn)
                                (let* ((target-pre (ensure-preheader))
                                       (dst (ir-insn-dst insn))
@@ -7558,7 +7568,9 @@
                                             modified t)))))
                               (when (and (not (ir-insn-dead-p insn))
                                          (ir-insn-dst insn)
-                                         (ir-licm-hoistable-p insn bb hdr)
+                                         (or (ir-licm-hoistable-p insn bb hdr)
+                                             (and (eq (ir-insn-op insn) :simple-string-header)
+                                                  no-hdr-mut-p (not string-stores-p)))
                                          (every (lambda (a)
                                                   (let ((d (ir-val-def a)))
                                                     (or (null d)
@@ -7945,12 +7957,12 @@
                      (args (ir-insn-args insn)))
                  (case op
                    ((:unbox-f64 :i64->f64 :vlen :ineg :inot :fneg :fabs :fsqrt :integer-low-word
-                     :simple-string-header :unbox-f32 :f32->f64 :f64->f32 :f32-neg :f32-abs
+                     :unbox-f32 :f32->f64 :f64->f32 :f32-neg :f32-abs
                      :f64-bits :f32-bits :u64->f64 :u64->f32)
                     (pack1 (ecase op
                              (:unbox-f64 2) (:i64->f64 3) (:vlen 5) (:ineg 6) (:inot 7)
                              (:fneg 8) (:fabs 9) (:fsqrt 10) (:integer-low-word 26)
-                             (:simple-string-header 32) (:unbox-f32 35) (:f32->f64 36)
+                             (:unbox-f32 35) (:f32->f64 36)
                              (:f64->f32 37) (:f32-neg 38) (:f32-abs 39) (:f64-bits 45)
                              (:f32-bits 46) (:u64->f64 61) (:u64->f32 62))
                            (canon-id (car args))))
@@ -8040,7 +8052,7 @@
                            :cons :box-f64 :cell-make :make-closure :alloc-vector-elements)
                           (setf local-cp nil))
                          (:obj-set (setf inst-alist nil))
-                         ((:rplaca :rplacd :checked-svset :aset-generic :vector-push-extend :vector-push
+                         ((:rplaca :rplacd :checked-svset :aset-generic :aset2-generic :vector-push-extend :vector-push
                            :vector-push-raw :vector-pop :vector-pop-f64 :vector-pop-u64 :fill-raw-vec
                            :checked-char-set :checked-i64-set)
                           (setf mem-alist nil))
@@ -8095,9 +8107,9 @@
                              ((eq op :const-pool)
                               (let* ((idx (ir-insn-aux insn)) (prev (cdr (assoc idx local-cp))))
                                 (if prev (replace-dst prev) (push (cons idx dst) local-cp))))
-                             ((or (eq op :car) (eq op :cdr))
+                             ((member op '(:car :cdr :simple-string-header))
                               (let* ((cid (canon-id (ir-copy-source (car (ir-insn-args insn)))))
-                                     (mkey (if (eq op :cdr) (logior (ash cid 1) 1) (ash cid 1)))
+                                     (mkey (case op (:car (ash cid 1)) (:cdr (logior (ash cid 1) 1)) (t (lognot cid))))
                                      (prev (cdr (assoc mkey mem-alist))))
                                 (if prev (replace-dst prev) (push (cons mkey dst) mem-alist))))
                              ((eq op :inst-ref)

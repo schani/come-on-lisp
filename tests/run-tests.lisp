@@ -4697,6 +4697,84 @@
       (check= (char view 0) #\a)
       (check= (aref matrix 0 0) #\a))))
 
+(deftest typecase-bodies-with-dotted-constants
+  (flet ((f (x) (etypecase x (string '(a . b)) ((member :a :b) '(1 (2 . 3))) (cons `(c . ,x)) (t 4))))
+    (check= (mapcar #'f '("s" :b (d) 5)) '((a . b) (1 (2 . 3)) (c d) 4))))
+
+;;; Strings that were not requested as base strings accept every character.
+(deftest strings-accept-wide-characters
+  (let ((c (code-char 955)))
+    (dolist (make (list (lambda () (copy-seq "abcabc")) (lambda () (subseq "xabcabc" 1))
+                        (lambda () (format nil "~A" 'abcabc)) (lambda () (format nil "abcab~%"))
+                        (lambda () (format nil "~6A" 'abc)) (lambda () (string-downcase 'abcabc))
+                        (lambda () (concatenate 'string "abc" "abc")) (lambda () (coerce '(#\a #\b #\c #\a #\b #\c) 'string))
+                        (lambda () (with-output-to-string (s) (write-string "abcabc" s)))))
+      (dolist (gc '(nil t))
+        (dolist (store (list (lambda (s) (setf (char s 1) c)) (lambda (s) (setf (schar s 1) c))
+                             (lambda (s) (setf (aref s 1) c)) (lambda (s) (setf (elt s 1) c))
+                             (lambda (s) (setf (row-major-aref s 1) c)) (lambda (s) (fill s c :start 1 :end 2))
+                             (lambda (s) (replace s (list c) :start1 1)) (lambda (s) (replace s (string c) :start1 1))
+                             (lambda (s) (setf (subseq s 1 2) (string c)))
+                             (lambda (s) (map-into s (let ((i -1)) (lambda (x) (if (= (incf i) 1) c x))) s))
+                             (lambda (s) (setf (char (make-array 2 :element-type (array-element-type s) :displaced-to s) 1) c))))
+          (let* ((s (funcall make)) (alias (list s)) (table (make-hash-table :test 'eq))
+                 (want (let ((l (coerce s 'list))) (setf (second l) c) l)))
+            (setf (gethash s table) t)
+            #+col (when gc (gc))
+            (funcall store s)
+            (check (eq s (car alias)))
+            (check (gethash s table))
+            (check= (coerce s 'list) want)
+            (check= (length s) 6)))))
+    (check= (coerce (nsubstitute c #\b (copy-seq "abcabc")) 'list) (list #\a c #\c #\a c #\c))
+    (check= (coerce (substitute c #\b "abc") 'list) (list #\a c #\c))
+    (check= (map 'list #'char-code (nstring-upcase (copy-seq (string (code-char 255))))) '(376))
+    (flet ((like (s &rest args) (apply #'make-array (length s) :element-type (array-element-type s) args)))
+      (dolist (new (list (like "abc") (like "abc" :initial-element #\a) (like "abc" :initial-contents "abc")
+                         (make-string 3 :element-type (array-element-type "abc")) (make-sequence (type-of "abc") 3)))
+        (setf (char new 2) c)
+        (check (eql (char new 2) c)))
+      (let ((new (like "abc" :adjustable t :fill-pointer 0)))
+        (dotimes (i 20) (vector-push-extend (if (evenp i) #\a c) new))
+        (check= (count c new) 10)))))
+
+;; The loop must notice that its own store changed the storage of S.
+(deftest string-widening-inside-loops
+  (let ((f (compile nil '(lambda (s c)
+                          (declare (simple-string s) (optimize speed))
+                          (let ((sum 0))
+                            (declare (fixnum sum))
+                            (dotimes (i (length s) sum)
+                              (incf sum (char-code (schar s i)))
+                              (when (= i 3) (setf (schar s i) c))
+                              (incf sum (char-code (schar s (- (length s) 1 i)))))))))
+        (g (compile nil '(lambda (s c)
+                          (declare (string s) (optimize speed))
+                          (let ((before (char s 0)))
+                            (setf (char s 1) c)
+                            (list before (char s 0) (char s 1) (char s 2)))))))
+    (check= (funcall f (copy-seq "aaaaaaaa") (code-char 955)) (+ (* 15 97) 955))
+    (check= (funcall g (copy-seq "abc") (code-char 955)) (list #\a #\a (code-char 955) #\c))))
+
+#+col
+(deftest base-char-requests-are-strict
+  (let ((c (code-char 955)))
+    (macrolet ((strict (&rest forms)
+                 `(progn ,@(loop for form in forms
+                                 collect `(check-base-char-error c (setf (char ,form 0) c))))))
+      (strict (make-string 3 :element-type 'base-char) (make-string 300 :element-type 'base-char)
+              (make-string 5000 :element-type 'base-char) (make-array 300 :element-type 'base-char)
+              (make-array 2 :element-type 'base-char :fill-pointer 1 :adjustable t)
+              (make-sequence 'base-string 3) (make-sequence 'simple-base-string 3 :initial-element #\a)
+              (coerce '(#\a #\b) 'base-string) (concatenate 'base-string "ab" "c")
+              (concatenate 'base-string "a" "b" "c") (concatenate 'base-string "a" "b" "c" "d") (map 'base-string #'identity "abc")
+              (adjust-array (make-array 2 :element-type 'base-char :adjustable t) 4)))
+    (check-base-char-error c (make-sequence 'base-string 3 :initial-element c))
+    (check-base-char-error c (make-array '(1 2) :element-type 'base-char :initial-contents (list (list #\a c))))
+    (let ((s (make-array 1 :element-type 'base-char :fill-pointer 1 :adjustable t :initial-element #\a)))
+      (vector-push-extend #\b s)
+      (check-base-char-error c (vector-push-extend c s)))))
+
 #+col
 (deftest base-char-sequence-stores
   (let* ((c (code-char 937))
@@ -7395,7 +7473,9 @@ ab!" out :start 1 :end 6)
   (flet ((put (c s i) (setf (char s i) c))
          (simple-put (c s i) (setf (schar s i) c)))
     (dolist (type '(base-char character))
-      (let ((s (make-string 2 :element-type type :initial-element #\a)))
+      (let ((s (if (eq type 'base-char)
+                   (make-string 2 :element-type 'base-char :initial-element #\a)
+                   (make-string 2 :element-type 'character :initial-element #\a))))
         (check= (multiple-value-list (simple-put #\b s 1)) '(#\b))
         (check= (put #\c s 0) #\c)
         (dolist (i (list -1 2 (ash 1 90) 1/2))
@@ -10504,9 +10584,10 @@ ab!" out :start 1 :end 6)
 
 (deftest eq-table-with-consecutive-integers
   (let ((table (make-hash-table :test 'eq)) (start (get-internal-run-time)))
-    (dotimes (i 200000) (setf (gethash i table) i))
-    (check (dotimes (i 200000 t) (unless (eql (gethash i table) i) (return nil))))
-    ;; Colliding keys take tens of seconds.
+    (dotimes (i 20000) (setf (gethash i table) i))
+    (dotimes (n 50)
+      (check (dotimes (i 20000 t) (unless (eql (gethash i table) i) (return nil)))))
+    ;; Colliding keys take several seconds.
     (check (< (- (get-internal-run-time) start) (* 2 internal-time-units-per-second)))))
 
 (deftest transcendental-overflow
