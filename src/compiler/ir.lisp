@@ -294,15 +294,15 @@
       (setf cur (ir-block-idom cur)))))
 
 (defun ir-find-natural-loops (fn)
-  "Return an EQ hash table mapping each loop header block to an EQ hash table of its body blocks."
-  (let ((loops (make-hash-table :test 'eq)))
+  "Return a list of (header . EQ hash table of body blocks), in block order."
+  (let ((loops nil))
     (loop for tail across (ir-func-blocks fn) do
       (dolist (hdr (ir-block-succs tail))
         (when (ir-dominates-p hdr tail)
-          (let ((body (or (gethash hdr loops)
+          (let ((body (or (cdr (assoc hdr loops :test #'eq))
                           (let ((ht (make-hash-table :test 'eq)))
-                            (setf (gethash hdr ht) t
-                                  (gethash hdr loops) ht)
+                            (setf (gethash hdr ht) t)
+                            (push (cons hdr ht) loops)
                             ht))))
             (unless (gethash tail body)
               (setf (gethash tail body) t)
@@ -313,7 +313,7 @@
                       (unless (gethash p body)
                         (setf (gethash p body) t)
                         (push p wl)))))))))))
-    loops))
+    (nreverse loops)))
 
 (defun ir-rebuild-cfg (fn)
   "Recompute preds/succs lists for all blocks in FN from terminators."

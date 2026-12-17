@@ -11150,6 +11150,29 @@ ab!" out :start 1 :end 6)
     (check-signals error (funcall f #(1 2 3 4) 3 9))
     (check-signals error (funcall f '(1 2 3 4) 3 2))))
 
+;; Loop values with equal use counts must not be ordered by address.
+(deftest compile-file-reproducible
+  (let* ((source "/tmp/col-reproducible-test.lisp") (fasl (compile-file-pathname source)))
+    (with-open-file (out source :direction :output :if-exists :supersede)
+      (format out "(defun f (a b c d e g x y)
+                     (declare (simple-vector a b c d e g))
+                     (print (list x y))
+                     (dotimes (i 9)
+                       (setf (svref a i) (svref b i) (svref c i) (svref d i) (svref e i) (svref g i)))
+                     (dotimes (i 9)
+                       (dotimes (j 9) (setf (svref g j) (svref a i)))
+                       (dotimes (j 9) (setf (svref b j) (svref c i)))))"))
+    (unwind-protect
+        (flet ((bytes ()
+                 (compile-file source :output-file fasl)
+                 (with-open-file (in fasl :element-type '(unsigned-byte 8))
+                   (let ((v (make-array (file-length in) :element-type '(unsigned-byte 8))))
+                     (read-sequence v in)
+                     v))))
+          (let ((first (bytes)))
+            (dotimes (i 20) (make-list (* i 37)) (check-equalp (bytes) first))))
+      (mapc (lambda (f) (when (probe-file f) (delete-file f))) (list source fasl)))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

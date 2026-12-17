@@ -1399,8 +1399,8 @@
             (loops (ir-find-natural-loops fn)))
         ;; Filter to call-free loops (including entire RPO span) with clean outside predecessors
         (let ((cf-loops nil))
-          (maphash
-           (lambda (hdr body)
+          (mapc
+           (lambda (lp &aux (hdr (car lp)) (body (cdr lp)))
              (unless (eq hdr entry)
                (let ((min-rpo most-positive-fixnum)
                      (max-rpo -1)
@@ -1486,8 +1486,11 @@
                              (push (cons v cnt) fp-cands)
                              (push (cons v cnt) gp-cands)))))
                    use-counts)
-                  (setf gp-cands (sort gp-cands #'> :key #'cdr)
-                        fp-cands (sort fp-cands #'> :key #'cdr))
+                  (flet ((more-used-p (a b)
+                           (or (> (cdr a) (cdr b))
+                               (and (= (cdr a) (cdr b)) (< (ir-val-id (car a)) (ir-val-id (car b)))))))
+                    (setf gp-cands (sort gp-cands #'more-used-p)
+                          fp-cands (sort fp-cands #'more-used-p)))
                   (when (> (length gp-cands) 6) (setf gp-cands (subseq gp-cands 0 6)))
                   (when (> (length fp-cands) 6) (setf fp-cands (subseq fp-cands 0 6)))
                   (let ((cands (nconc (mapcar #'car gp-cands) (mapcar #'car fp-cands))))

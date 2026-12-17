@@ -143,22 +143,24 @@
         (let* ((b (aref blocks i))
                (idom (ir-block-idom b)))
           (when idom
-            (push b (ir-block-dom-children idom)))))
-      ;; Compute dominance frontiers
-      (loop for b across blocks do
-        (let ((preds (ir-block-preds b)))
-          (when (cdr preds)
-            (let ((b-idom (ir-block-idom b)))
-              (dolist (p preds)
-                (let ((runner p))
-                  (loop while (and runner (not (eq runner b-idom))) do
-                    (let ((df (ir-block-df runner))
-                          (found nil))
-                      (dolist (x df)
-                        (when (eq x b) (setf found t) (return)))
-                      (unless found
-                        (setf (ir-block-df runner) (cons b df))))
-                    (setf runner (ir-block-idom runner))))))))))))
+            (push b (ir-block-dom-children idom))))))))
+
+(defun ir-compute-dominance-frontiers (fn)
+  (declare (optimize (speed 3) (safety 0)))
+  (loop for b across (ir-func-blocks fn) do
+    (let ((preds (ir-block-preds b)))
+      (when (cdr preds)
+        (let ((b-idom (ir-block-idom b)))
+          (dolist (p preds)
+            (let ((runner p))
+              (loop while (and runner (not (eq runner b-idom))) do
+                (let ((df (ir-block-df runner))
+                      (found nil))
+                  (dolist (x df)
+                    (when (eq x b) (setf found t) (return)))
+                  (unless found
+                    (setf (ir-block-df runner) (cons b df))))
+                (setf runner (ir-block-idom runner))))))))))
 
 ;;; ============================================================================
 ;;; Pass 2: mem2reg (Promote :var-set / :var-get into Minimal SSA :phi Nodes!)
@@ -190,6 +192,7 @@
     (ir-compute-dominators fn)
     (return-from ir-mem2reg fn))
   (ir-compute-dominators fn)
+  (ir-compute-dominance-frontiers fn)
   (ir-mark-single-value-reads fn)
   (let* ((nvars (ir-func-next-var-id fn))
          (nb-id (ir-func-next-block-id fn))
@@ -337,11 +340,13 @@
 (defun ir-eliminate-trivial-phis (fn)
   (declare (optimize (speed 3) (safety 0)))
   (let ((changed t)
-        (any-changed nil))
-    (loop while changed do
-      (setf changed nil)
-      (let ((repl (make-array (ir-func-next-val-id fn) :initial-element nil)))
-        (declare (type simple-vector repl))
+        (repl nil))
+    (flet ((resolve (v)
+             (when repl
+               (loop for next = (svref repl (ir-val-id v)) while next do (setf v next)))
+             v))
+      (loop while changed do
+        (setf changed nil)
         (loop for bb across (ir-func-blocks fn) do
           (loop for insn across (ir-block-insns bb)
                 while (eq (ir-insn-op insn) :phi) do
@@ -350,27 +355,19 @@
                           (unique nil)
                           (trivial t))
                       (dolist (pair (ir-insn-aux insn))
-                        (let ((v (cdr pair)))
+                        (let ((v (resolve (cdr pair))))
                           (unless (eq v dst)
                             (cond
                               ((null unique) (setf unique v))
                               ((not (eq unique v)) (setf trivial nil) (return))))))
                       (when (and trivial unique)
-                        ;; Resolve unique through repl to avoid any mutual phi cycle!
-                        (let ((target unique))
-                          (loop
-                            (let ((nxt (svref repl (ir-val-id target))))
-                              (if (and nxt (not (eq nxt target)))
-                                  (setf target nxt)
-                                  (return))))
-                          (unless (eq target dst)
-                            (setf (svref repl (ir-val-id dst)) target
-                                  (ir-insn-dead-p insn) t
-                                  changed t
-                                  any-changed t))))))))
-        (when changed
-          (ir-apply-replacements fn repl))))
-    (when any-changed
+                        (unless repl
+                          (setf repl (make-array (ir-func-next-val-id fn) :initial-element nil)))
+                        (setf (svref repl (ir-val-id dst)) unique
+                              (ir-insn-dead-p insn) t
+                              changed t))))))))
+    (when repl
+      (ir-apply-replacements fn repl)
       (loop for bb across (ir-func-blocks fn) do (ir-compact-block bb)))))
 
 (defun ir-cleanup-cfg (fn &key rpo-first)
@@ -999,10 +996,14 @@
                   (setf (ir-insn-args i) (substitute join v (ir-insn-args i))))))
           (ir-insert-at-front exit phi))))))
 
+(defun ir-loops-p (fn)
+  (some (lambda (bb) (plusp (ir-block-loop-depth bb))) (ir-func-blocks fn)))
+
 (defun ir-peel-loops (fn)
+  (unless (ir-loops-p fn) (return-from ir-peel-loops))
   (let ((loops (ir-find-natural-loops fn)) (candidates nil))
     (loop for h across (ir-func-blocks fn) for preds = (ir-block-preds h)
-          for members = (gethash h loops)
+          for members = (cdr (assoc h loops :test #'eq))
           when (and members (= (length preds) 2)) do
       (let* ((entry (find-if-not (lambda (p) (gethash p members)) preds))
              (back (find-if (lambda (p) (gethash p members)) preds))
@@ -6204,11 +6205,14 @@
   "Keep an integer join raw when only its low word is used."
   (let ((uses (make-hash-table :test 'eq)) (phis nil))
     (loop for bb across (ir-func-blocks fn) do
+      (loop for insn across (ir-block-insns bb) while (eq (ir-insn-op insn) :phi) unless (ir-insn-dead-p insn) do
+        (let ((dst (ir-insn-dst insn)))
+          (when (and (eq (ir-val-rep dst) :tagged) (eq (ir-val-type dst) :integer))
+            (push insn phis)))))
+    (unless phis (return-from ir-unbox-low-word-phis))
+    (loop for bb across (ir-func-blocks fn) do
       (loop for insn across (ir-block-insns bb) unless (ir-insn-dead-p insn) do
         (cond ((eq (ir-insn-op insn) :phi)
-               (let ((dst (ir-insn-dst insn)))
-                 (when (and (eq (ir-val-rep dst) :tagged) (eq (ir-val-type dst) :integer))
-                   (push insn phis)))
                (dolist (pair (ir-insn-aux insn)) (push insn (gethash (cdr pair) uses))))
               (t (dolist (v (ir-insn-args insn)) (push insn (gethash v uses)))))))
     (loop for rest = (remove-if-not
@@ -7781,15 +7785,11 @@
           (return)))
       (unless has-loop (return-from ir-licm)))
     (let ((loops (ir-find-natural-loops fn)))
-      (when (= (hash-table-count loops) 0) (return-from ir-licm))
+      (unless loops (return-from ir-licm))
       ;; Process innermost loops first so invariants hoist across nested loops
-      (let ((loop-list nil)
+      (let ((loop-list (stable-sort (remove entry loops :key #'car :test #'eq)
+                                    #'< :key (lambda (lp) (hash-table-count (cdr lp)))))
             (modified nil))
-        (maphash (lambda (hdr body)
-                   (unless (eq hdr entry)
-                     (push (cons hdr body) loop-list)))
-                 loops)
-        (setf loop-list (sort loop-list #'< :key (lambda (lp) (hash-table-count (cdr lp)))))
         (dolist (lp loop-list)
           (let* ((hdr (car lp))
                  (body (cdr lp))
@@ -8080,8 +8080,8 @@
                                        (return))))
                            (when ok (return)))
                    ok)))
-        (maphash
-         (lambda (hdr body)
+        (mapc
+         (lambda (lp &aux (hdr (car lp)) (body (cdr lp)))
            (unless (eq hdr entry)
              (let* ((out-preds (remove-if (lambda (p) (gethash p body)) (ir-block-preds hdr)))
                     (in-preds (remove-if-not (lambda (p) (gethash p body)) (ir-block-preds hdr)))
@@ -8776,8 +8776,7 @@
 
 (defun ir-sink-exit-boxes (fn)
   ;; Move a box to the branch that uses it, or a pure exit-only op out of the loop.
-  (unless (some (lambda (bb) (plusp (ir-block-loop-depth bb))) (ir-func-blocks fn))
-    (return-from ir-sink-exit-boxes))
+  (unless (ir-loops-p fn) (return-from ir-sink-exit-boxes))
   (dotimes (_ 2)
     (let ((uses (make-array (ir-func-next-val-id fn) :initial-element nil))
           (sunk nil))
@@ -8895,6 +8894,10 @@
          (nvals (ir-func-next-val-id fn))
          (repl (make-array nvals :initial-element nil))
          (any-changed nil))
+    (unless (loop for bb across blocks thereis
+              (loop for insn across (ir-block-insns bb)
+                    thereis (member (ir-insn-op insn) '(:cons :check-list :check-cons))))
+      (return-from ir-forward-private-conses))
     (labels ((resolve (v)
                (let ((cur v))
                  (loop
@@ -10554,8 +10557,8 @@
                           (ir-insn-args insn) (list (cdar (ir-insn-aux insn)))
                           (ir-insn-aux insn) nil
                           changed t)))))
-      (when has-mv
-        (ir-merge-linear-blocks fn)))
+      (unless has-mv (return-from ir-optimize-values changed))
+      (ir-merge-linear-blocks fn))
     ;; Pass 1: Direct :values -> :mv-ref forwarding and same-block :phi + :mv-ref splitting.
     (labels ((pred-mv-live-to-br-p (pred vdef)
                (let* ((pinsns (ir-block-insns pred))

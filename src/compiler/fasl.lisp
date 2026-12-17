@@ -69,11 +69,25 @@
 (defun fw-u8 (fw b)
   (vector-push-extend (logand b #xFF) (fasl-writer-buf fw)))
 
+(defun fw-reserve (fw n)
+  "Extend the buffer by N bytes. Return the buffer and the index of the first new byte."
+  (let* ((buf (fasl-writer-buf fw))
+         (pos (fill-pointer buf))
+         (end (+ pos n))
+         (size (array-dimension buf 0)))
+    (when (> end size)
+      (setf buf (adjust-array buf (max end (* 2 size)))
+            (fasl-writer-buf fw) buf))
+    (setf (fill-pointer buf) end)
+    (values buf pos)))
+
 (defun fw-u32 (fw v)
-  (fw-u8 fw v)
-  (fw-u8 fw (ash v -8))
-  (fw-u8 fw (ash v -16))
-  (fw-u8 fw (ash v -24)))
+  (multiple-value-bind (buf pos) (fw-reserve fw 4)
+    (declare (fixnum pos))
+    (setf (aref buf pos) (logand v #xFF)
+          (aref buf (+ pos 1)) (logand (ash v -8) #xFF)
+          (aref buf (+ pos 2)) (logand (ash v -16) #xFF)
+          (aref buf (+ pos 3)) (logand (ash v -24) #xFF))))
 
 (defun fw-i64 (fw v)
   (fw-u8 fw v)
@@ -88,8 +102,8 @@
 (defun fw-raw-bytes (fw bytes)
   (let ((n (length bytes)))
     (fw-u32 fw n)
-    (dotimes (i n)
-      (fw-u8 fw (aref bytes i)))))
+    (multiple-value-bind (buf pos) (fw-reserve fw n)
+      (replace buf bytes :start1 pos))))
 
 (defun fw-string-raw (fw s)
   (let ((n (length s))
@@ -107,8 +121,10 @@
         (progn
           (fw-u8 fw 0)
           (fw-u32 fw n)
-          (dotimes (i n)
-            (fw-u8 fw (char-code (char s i))))))))
+          (multiple-value-bind (buf pos) (fw-reserve fw n)
+            (declare (fixnum pos))
+            (dotimes (i n)
+              (setf (aref buf (+ pos i)) (char-code (char s i)))))))))
 
 #+col
 (defun fr-require-bytes (fr count)
