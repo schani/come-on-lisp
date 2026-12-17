@@ -423,6 +423,10 @@
                  (,half ,(if (numberp d) (* 0.5d0 (abs d)) `(%dfloat-mul (%dfloat-abs ,dx) 0.5d0))))
             ,(wrap-check `(or (< ,ar ,half) (and (= ,ar ,half) (eq (%fixnum-logand ,qv 1) 0))))))))))
 
+(defun %wrapped-quotient (quotient divisor)
+  "Correct a signed 64-bit QUOTIENT that wrapped around."
+  (if (and (eql divisor -1) (eql quotient (- (ash 1 63)))) (ash 1 63) quotient))
+
 (defun %truncate2-q (a b)
   (when (and (integerp a) (integerp b))
     (return-from %truncate2-q (%int-trunc-q a b)))
@@ -1837,7 +1841,7 @@
                                   (values q ,(let ((rem `(%dfloat-sub ,d-var (%dfloat-from-fixnum q))))
                                                (if doublep rem `(%dfloat-to-sfloat ,rem))))))
                               (when (<= #x43d00000 (the fixnum (%fixnum-logand (%raw-u32-ref ,d-var 1) #x7fffffff)) #x7fefffff)
-                                (return-from ,op (values (%rt-call 13 ,d-var) ,(if doublep 0.0d0 0.0f0)))))))
+                                (return-from ,op (values (the integer (%rt-call 13 ,d-var)) ,(if doublep 0.0d0 0.0f0)))))))
                    (if doublep body `(let ((d (%sfloat-to-dfloat number))) ,body)))))))
     `(defun ,op (number &optional (divisor 1))
        ,(unit-arm t)
@@ -2069,14 +2073,14 @@
        (locally (declare (optimize (speed 3)))
          (cond ((%fixnump ,x) ,(if primary-only x `(values ,x 0)))
                ((%otherp-wt ,x 4)
-                (cond ((%floor-double-in-range-p ,x)
-                       ,(if primary-only
-                            (%int-round-dfloat-expr op `(the double-float ,x))
-                            `(let ((,q ,(%int-round-dfloat-expr op `(the double-float ,x))))
-                               (values ,q (%dfloat-sub (the double-float ,x) (%dfloat-from-fixnum ,q))))))
-                      ((<= #x43d00000 (the fixnum (%fixnum-logand (%raw-u32-ref ,x 1) #x7fffffff)) #x7fefffff)
-                       ,(if primary-only `(%rt-call 13 ,x) `(values (%rt-call 13 ,x) 0.0d0)))
-                      (t ,(funcall fallback df-expr))))
+                ,(if primary-only
+                     (funcall fallback `(the double-float ,x))
+                     `(cond ((%floor-double-in-range-p ,x)
+                             (let ((,q ,(%int-round-dfloat-expr op `(the double-float ,x))))
+                               (values ,q (%dfloat-sub (the double-float ,x) (%dfloat-from-fixnum ,q)))))
+                            ((<= #x43d00000 (the fixnum (%fixnum-logand (%raw-u32-ref ,x 1) #x7fffffff)) #x7fefffff)
+                             (values (the integer (%rt-call 13 ,x)) 0.0d0))
+                            (t ,(funcall fallback df-expr)))))
                ((%sfloatp ,x)
                 (let ((,d (%sfloat-to-dfloat (the single-float ,x))))
                   (if (%floor-double-in-range-p ,d)

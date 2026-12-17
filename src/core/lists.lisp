@@ -147,14 +147,17 @@
          (if tail
              (setq fast tail)
              (macrolet ((scan-eight ()
-                          `(progn
-                             ,@(loop for offset below 8 collect
-                                     `(let ((next (%cdr fast)))
-                                        (when (null next)
-                                          (return-from %list-length-or-dotted (+ len ,(1+ offset))))
-                                        (unless (consp next)
-                                          (return-from %list-length-or-dotted :dotted))
-                                        (setq fast next))))))
+                          (labels ((from (cell offset)
+                                     (if (= offset 8)
+                                         `(setq fast ,cell)
+                                         (let ((next (gensym "NEXT")))
+                                           `(let ((,next (%cdr ,cell)))
+                                              (when (null ,next)
+                                                (return-from %list-length-or-dotted (the fixnum (+ len ,(1+ offset)))))
+                                              (unless (consp ,next)
+                                                (return-from %list-length-or-dotted :dotted))
+                                              ,(from next (1+ offset)))))))
+                            (from 'fast 0))))
                (scan-eight))))
        (setq slow (%cdr slow) len (+ len 8))
        (when (eq fast slow) (return-from %list-length-or-dotted nil))
@@ -276,12 +279,16 @@
          (if tail
              (setq fast tail)
              (macrolet ((scan-eight ()
-                          `(progn
-                             ,@(loop for offset below 8 collect
-                                     `(let ((next (cdr fast)))
-                                        (unless (consp next)
-                                          (return-from %list-spine-length (values (+ len ,(1+ offset)) next fast)))
-                                        (setq fast next))))))
+                          (labels ((from (cell offset)
+                                     (if (= offset 8)
+                                         `(setq fast ,cell)
+                                         (let ((next (gensym "NEXT")))
+                                           `(let ((,next (cdr ,cell)))
+                                              (unless (consp ,next)
+                                                (return-from %list-spine-length
+                                                  (values (the fixnum (+ len ,(1+ offset))) ,next ,cell)))
+                                              ,(from next (1+ offset)))))))
+                            (from 'fast 0))))
                (scan-eight))))
        (setq slow (cdr slow) len (+ len 8))
        (when (eq fast slow) (%type-error list 'list))
@@ -1036,10 +1043,9 @@
        (when (null cur) (return-from col::%assq nil))
        (unless (consp cur) (%type-error cur 'list))
        (let ((pair (car cur)))
-         (when pair
-           (unless (consp pair) (%type-error pair 'list))
-           (when (eq item (car pair))
-             (return-from col::%assq pair))))
+         (unless (listp pair) (%type-error pair 'list))
+         (when (and (eq item (car pair)) pair)
+           (return-from col::%assq pair)))
        (setq cur (cdr cur))
        (go lp))))
 
@@ -1055,10 +1061,9 @@
        (when (null cur) (return-from col::%asseql nil))
        (unless (consp cur) (%type-error cur 'list))
        (let ((pair (car cur)))
-         (when pair
-           (unless (consp pair) (%type-error pair 'list))
-           (when (eql item (car pair))
-             (return-from col::%asseql pair))))
+         (unless (listp pair) (%type-error pair 'list))
+         (when (and (eql item (car pair)) pair)
+           (return-from col::%asseql pair)))
        (setq cur (cdr cur))
        (go lp))))
 
@@ -1118,7 +1123,7 @@
              (fboundp (cadr form)))
     (cadr form)))
 
-(defun %emit-list-search-loop (lst kind key-fn match-fn &optional item-var)
+(defun %emit-list-search-loop (lst kind key-fn match-fn &optional item-var eq-test-p)
   (let ((cur (gensym)) (pair (gensym)) (val (gensym))
         (lp (gensym)) (done (gensym)) (res (gensym)))
     (flet ((apply-key (expr) (if key-fn `(,key-fn ,expr) expr)))
@@ -1136,13 +1141,21 @@
                      (setq ,res ,(if (eq kind :adjoin) lst cur))
                      (go ,done))))
                ((:assoc :rassoc)
-                `(let ((,pair (%car ,cur)))
-                   (when ,pair
-                     (unless (consp ,pair) (%type-error ,pair 'list))
-                     (let ((,val ,(apply-key (if (eq kind :assoc) `(%car ,pair) `(%cdr ,pair)))))
-                       (when ,(funcall match-fn val)
-                         (setq ,res ,pair)
-                         (go ,done)))))))
+                (if (and eq-test-p (null key-fn))
+                    ;; Few pairs match, so look for NIL entries only afterwards.
+                    `(let ((,pair (%car ,cur)))
+                       (unless (listp ,pair) (%type-error ,pair 'list))
+                       (let ((,val ,(if (eq kind :assoc) `(%car ,pair) `(%cdr ,pair))))
+                         (when (and ,(funcall match-fn val) ,pair)
+                           (setq ,res ,pair)
+                           (go ,done))))
+                    `(let ((,pair (%car ,cur)))
+                       (when ,pair
+                         (unless (consp ,pair) (%type-error ,pair 'list))
+                         (let ((,val ,(apply-key (if (eq kind :assoc) `(%car ,pair) `(%cdr ,pair)))))
+                           (when ,(funcall match-fn val)
+                             (setq ,res ,pair)
+                             (go ,done))))))))
             (setq ,cur (%cdr ,cur))
             (go ,lp)
             ,done)
@@ -1166,15 +1179,15 @@
                     (locally (declare (optimize (safety 1)))
                       (do ((,p ,alist (cdr ,p))) ((null ,p))
                         (let ((,pair (car ,p)))
-                          (when (and ,pair (eq ,item (car ,pair))) (return ,pair))))))))))
+                          (when (and (eq ,item (car ,pair)) ,pair) (return ,pair))))))))))
         (:adjoin
          (let ((item (gensym)) (lst (gensym)))
            (return-from %expand-list-search-call
              `(locally (declare (optimize (speed 3) (safety 0)))
                 (let ((,item ,(second form)) (,lst ,(third form)))
-                  (if (%boxed-number-p ,item)
-                      ,(%emit-list-search-loop lst :adjoin nil (lambda (v) `(eql ,item ,v)) item)
-                      ,(%emit-list-search-loop lst :adjoin nil (lambda (v) `(eq ,item ,v)) item)))))))))
+                  (if (if (%boxed-number-p ,item) (col::%memeql ,item ,lst) (col::%memq ,item ,lst))
+                      ,lst
+                      (cons ,item ,lst)))))))))
     ;; Leave (:test #'eq/eql) member for frontend.lisp constant-list opts
     (when (and (eq kind :member) (= argc 5) (eq (fourth form) :test)
                (member (%sequence-standard-function (fifth form)) '(eq eql)))
@@ -1285,7 +1298,7 @@
                                           (t (= ,kvar ,v))))
                                 (otherwise `(,test-fn ,kvar ,v)))))))
                      (if negate `(not ,raw) raw)))
-                 item))))))))
+                 item (member test-fn '(eq eql))))))))))
 
 (defun %expand-member-assoc-if-call (form env kind negate)
   "Inline member-if/assoc-if/rassoc-if with literal lambda or standard predicate."

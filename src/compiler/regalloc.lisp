@@ -172,6 +172,7 @@
   (start 0 :type fixnum)
   (end 0 :type fixnum)
   (crosses-call-p nil)
+  (ranges nil) ; (start . end) pairs where VAL is live, if only a hole in the interval crosses a call
   (live-at-landing-p nil)
   (reg-class :tagged)) ; :tagged | :i64 | :fp
 
@@ -183,7 +184,7 @@
                :fadd :fsub :fmul :fdiv
                :fneg :fabs :fsqrt
                :f32-add :f32-sub :f32-mul :f32-div :insert-word-field
-               :call :call-sym :call-self :inc-if-i64 :select-i64 :select-f64 :fmul-masked :fdiv-masked :imadd)))
+               :call :call-sym :call-self :inc-if-i64 :select-i64 :select-f64 :fmul-masked :fdiv-masked :imadd :imsub)))
 
 (defun val-unused-after-insn-p (bb insn val)
   (let ((seen nil))
@@ -261,6 +262,88 @@
       (when (and calls (= (* 2 k) (the fixnum (car calls)))) (setf next-call (pop calls))))
     ordered))
 
+(defun clear-dead-call-crossings (intervals blocks bb-start bb-end calls nw val-gid live-in live-out multiple-defs)
+  "An interval is contiguous, so it can contain calls where its value is dead, as in an early exit.
+   Such a value may use a caller-saved register, which then holds garbage in the interval's holes."
+  (declare (optimize (speed 3) (safety 0))
+           (fixnum nw) (simple-vector blocks)
+           (type (simple-array (signed-byte 64) (*)) bb-start bb-end val-gid)
+           (type (simple-array (unsigned-byte 32) (*)) live-in live-out))
+  (let* ((nblocks (length blocks))
+         (first-call (make-array nblocks :element-type '(signed-byte 64) :initial-element -1))
+         (last-call (make-array nblocks :element-type '(signed-byte 64) :initial-element -1)))
+    (dotimes (b nblocks)
+      (loop while (and calls (< (the fixnum (car calls)) (aref bb-end b)))
+            do (let ((p (pop calls)))
+                 (when (minusp (aref first-call b)) (setf (aref first-call b) p))
+                 (setf (aref last-call b) p))))
+    (dolist (iv intervals)
+      (let* ((v (live-interval-val iv)) (g (1- (aref val-gid (ir-val-id v)))) (def (ir-val-def v)))
+        (declare (fixnum g))
+        (when (and (live-interval-crosses-call-p iv) (>= g 0) def (ir-insn-block def)
+                   (not (live-interval-live-at-landing-p iv))
+                   (not (member (ir-val-id v) multiple-defs)))
+          (let ((ranges nil) (mask (ash 1 (logand g 31))) (word (ash g -5)))
+            (declare (fixnum mask word))
+            (block check
+              (loop for b of-type fixnum
+                      from (let ((b (ir-block-rpo-num (ir-insn-block def))))
+                             (if (< (live-interval-start iv) (aref bb-start b)) 0 b))
+                        below nblocks
+                    while (<= (aref bb-start b) (live-interval-end iv)) do
+                (let ((in (/= 0 (logand mask (aref live-in (+ (* b nw) word)))))
+                      (out (/= 0 (logand mask (aref live-out (+ (* b nw) word))))))
+                  (when (or in out (eq (svref blocks b) (ir-insn-block def)))
+                    (let ((start (if in (1- (aref bb-start b)) (live-interval-start iv)))
+                          (end (if out (aref bb-end b) -1)))
+                      (declare (fixnum start end))
+                      (unless out
+                        (loop for insn across (ir-block-insns (svref blocks b))
+                              when (and (not (eq (ir-insn-op insn) :phi)) (member v (insn-uses-vals insn) :test #'eq))
+                                do (setf end (ir-insn-id insn))))
+                      (when (if in
+                                (and (>= (aref first-call b) 0) (< (aref first-call b) end))
+                                (if out
+                                    (< start (aref last-call b))
+                                    ;; A value that dies in its own block has no other ranges.
+                                    (return-from check)))
+                        (return-from check))
+                      (push (cons start end) ranges)))))
+              (setf (live-interval-crosses-call-p iv) nil
+                    (live-interval-ranges iv) ranges))))))))
+
+(defun live-at-p (iv position min-end)
+  "Is the value of IV, whose interval contains POSITION, live there and until MIN-END?"
+  (let ((ranges (live-interval-ranges iv)))
+    (or (null ranges)
+        (some (lambda (r) (and (< (the fixnum (car r)) (the fixnum position)) (>= (the fixnum (cdr r)) (the fixnum min-end))))
+              ranges))))
+
+(defun block-spill-weights (blocks)
+  "Estimated execution counts of BLOCKS, which are in RPO, in units of 1/1024 per call.
+   Branches split evenly, except into blocks that cannot return; a loop runs ten times."
+  (declare (optimize (speed 3) (safety 0)) (type vector blocks))
+  (let* ((n (length blocks)) (weights (make-array n :element-type '(signed-byte 64) :initial-element 0)))
+    (declare (fixnum n))
+    (dotimes (i n) (setf (ir-block-rpo-num (aref blocks i)) i))
+    (flet ((dead-end-p (bb) (eq (ir-insn-op (ir-block-last bb)) :unreachable)))
+      (dotimes (i n weights)
+        (let* ((bb (aref blocks i)) (depth (ir-block-loop-depth bb)) (p (if (= i 0) 1024 0)))
+          (declare (fixnum depth p))
+          (unless (dead-end-p bb)
+            (dolist (pred (ir-block-preds bb))
+              (when (< (the fixnum (ir-block-rpo-num pred)) i)
+                (let ((pd (ir-block-loop-depth pred)) (ways 0))
+                  (declare (fixnum pd ways))
+                  (unless (< depth pd)
+                    (dolist (succ (ir-block-succs pred))
+                      (unless (or (< (the fixnum (ir-block-loop-depth succ)) pd) (dead-end-p succ)) (incf ways))))
+                  (incf p (floor (aref weights (ir-block-rpo-num pred)) (max ways 1)))))))
+          (setf (aref weights i) (min p 1024)))))
+    (dotimes (i n weights)
+      (setf (aref weights i)
+            (* (max 1 (aref weights i)) (the fixnum (expt 10 (min 4 (the fixnum (ir-block-loop-depth (aref blocks i)))))))))))
+
 (defun compute-live-intervals (fn)
   "Assign linear instruction IDs in RPO order, compute exact block live-in/live-out
    using pruned global-only flat bitsets (filtering out block-local SSA values!),
@@ -276,6 +359,8 @@
            (bb-end   (make-array nblocks :element-type '(signed-byte 64) :initial-element 0))
            (val-vec  (make-array nvals :initial-element nil))
            (val-uses (make-array nvals :element-type '(signed-byte 64) :initial-element 0))
+           (val-costs (make-array nvals :element-type '(signed-byte 64) :initial-element 0))
+           (weights (block-spill-weights blocks))
            (def-bb      (make-array nvals :element-type '(signed-byte 64) :initial-element 0))
            (val-gid     (make-array nvals :element-type '(signed-byte 64) :initial-element 0))
            (global-vids (make-array nvals :element-type '(signed-byte 64) :initial-element 0))
@@ -292,7 +377,7 @@
            (pos 0))
       (declare (type fixnum nglobal pos)
                (type (simple-array (signed-byte 64) (*))
-                     bb-start bb-end val-uses def-bb val-gid global-vids))
+                     bb-start bb-end val-uses val-costs weights def-bb val-gid global-vids))
       ;; 1. Assign RPO indices, number instructions, collect val-uses, phi info,
       ;;    and identify global (cross-block / upward-exposed) SSA values!
       ;;    Note: def-bb stores (1+ bidx) and val-gid stores (1+ gid) so 0 = unset (zero fill loop!).
@@ -322,6 +407,7 @@
                        (declare (type fixnum vid))
                        (setf (svref val-vec vid) a)
                        (setf (aref val-uses vid) (+ (aref val-uses vid) uweight))
+                       (incf (aref val-costs vid) (aref weights bidx))
                        (when (/= (aref def-bb vid) bidx1)
                          (let ((g (ensure-global vid)))
                            (declare (type fixnum g))
@@ -349,13 +435,15 @@
                             (when s
                               (let ((sid (ir-val-id s)))
                                 (declare (type fixnum sid))
-                                (setf (aref val-uses sid) (+ (aref val-uses sid) uweight)))))))
+                                (setf (aref val-uses sid) (+ (aref val-uses sid) uweight))
+                                (incf (aref val-costs sid) (aref weights bidx)))))))
                       (dolist (a (insn-uses-vals insn)) (note-use a)))
                   (when dst
                     (let* ((vid (ir-val-id dst))
                            (prev1 (aref def-bb vid)))
                       (declare (type fixnum vid prev1))
                       (setf (svref val-vec vid) dst)
+                      (incf (aref val-costs vid) (aref weights bidx))
                       (when (and (> prev1 0) (/= prev1 bidx1))
                         (push (cons (- prev1 1) vid) extra-defs))
                       (setf (aref def-bb vid) bidx1))))
@@ -563,6 +651,10 @@
             ;; 4. Collect intervals and safe back-edge phi coalescing pairs!
             (let ((intervals (order-live-intervals iv-vec val-uses pos call-positions))
                   (backedge-coalesce nil))
+              (when (and (> nw 0) call-positions)
+                (clear-dead-call-crossings intervals (coerce blocks 'simple-vector) bb-start bb-end
+                                           (reverse call-positions) nw val-gid live-in live-out
+                                           (mapcar #'cdr extra-defs)))
               ;; Identify back-edge phi updates that can safely share pdst's physical register
               ;; even when pdst's linear interval extends past pred-bb into a loop exit!
               (when (> nw 0)
@@ -627,7 +719,7 @@
                                                 (setf (gethash v backedge-coalesce) pdst))))))))))))))))))
               (values intervals
                       backedge-coalesce
-                      val-uses (nreverse alloc-sites) (nreverse cold-sites)))))))))
+                      val-uses (nreverse alloc-sites) (nreverse cold-sites) val-costs))))))))
 
 ;;; ============================================================================
 ;;; Step 3: Linear Scan Allocation (Unified GP Pool + Separate FP Pool!)
@@ -797,7 +889,13 @@
                     (if fp-p n (local-arg-gp-reg n)))))
         (when (if fp-p is-fp (not is-fp)) (incf n))))))
 
-(defun allocate-gp-intervals (fn intervals &optional backedge-coalesce val-uses phi-hints)
+(defun spill-density (iv val-costs)
+  "The cost of keeping IV in memory, per instruction for which that frees a register."
+  (declare (type (simple-array (signed-byte 64) (*)) val-costs))
+  (floor (* 1024 (aref val-costs (ir-val-id (live-interval-val iv))))
+         (max 1 (- (live-interval-end iv) (live-interval-start iv)))))
+
+(defun allocate-gp-intervals (fn intervals backedge-coalesce val-uses val-costs phi-hints)
   "Unified Linear Scan for BOTH :tagged and :i64 GP intervals.
    Caller-saved x0..x15 are shared; callee-saved x19..x22 are strictly :tagged,
    callee-saved x23 is strictly :i64!
@@ -885,8 +983,7 @@
                       (def (ir-val-def val)))
                  (cond
                    ((rematerializable-def-p def) 0)
-                   (val-uses (aref (the (simple-array (signed-byte 64) (*)) val-uses) (ir-val-id val)))
-                   (t 1))))
+                   (t (spill-density iv val-costs)))))
              (try-take-callee (hint-reg rc)
                (if (eq rc :tagged)
                    (when free-ct
@@ -1028,7 +1125,7 @@
                                    active (ra-insert-active (cons iv reg) (ra-remove-eq candidate active))))
                            (setf (ir-val-loc v) (alloc-spill iv))))))))))))))
 
-(defun allocate-fp-intervals (fn intervals &optional backedge-coalesce phi-hints)
+(defun allocate-fp-intervals (fn intervals backedge-coalesce val-costs phi-hints)
   "Linear Scan for :fp intervals (d0..d7, d16..d29 caller-saved; d8..d15 callee-saved)."
   (let ((fp-ivs (let ((acc nil))
                   (dolist (iv intervals (nreverse acc))
@@ -1121,14 +1218,16 @@
                           (pushnew chosen (ir-func-used-callee-fp fn)))
                         (setf (ir-val-loc v) (list :fp chosen)
                               active (ra-insert-active (cons iv chosen) active)))
-                      (let ((candidate nil))
+                      (let ((candidate nil) (best-cost (spill-density iv val-costs)) (best-end (live-interval-end iv)))
                         (dolist (a active)
                           (when (and (or (not crosses) (member (cdr a) callee-fp))
                                      (or (null pinned-active)
                                          (not (member (live-interval-val (car a)) pinned-active :test #'eq))))
-                            (setf candidate a)))
-                        (if (and candidate
-                                 (> (live-interval-end (car candidate)) (live-interval-end iv)))
+                            (let ((cost (spill-density (car a) val-costs))
+                                  (end (live-interval-end (car a))))
+                              (when (or (< cost best-cost) (and (= cost best-cost) (> end best-end)))
+                                (setf candidate a best-cost cost best-end end)))))
+                        (if candidate
                             (let ((reg (cdr candidate))
                                   (victim-iv (car candidate)))
                               (setf (ir-val-loc (live-interval-val victim-iv)) (alloc-spill victim-iv)
@@ -1170,8 +1269,9 @@
           (declare (type fixnum p mask))
           (multiple-value-setq (tagged-gp active) (advance-live-intervals tagged-gp active p p))
           (dolist (iv active)
-            (let ((r (the fixnum (cadr (ir-val-loc (live-interval-val iv))))))
-              (setf mask (logior mask (ash 1 r)))))
+            (when (live-at-p iv p p)
+              (let ((r (the fixnum (cadr (ir-val-loc (live-interval-val iv))))))
+                (setf mask (logior mask (ash 1 r))))))
           (dolist (v (ir-insn-args insn))
             (when (eq (ir-val-rep v) :tagged)
               (let ((loc (ir-val-loc v)))
@@ -1212,12 +1312,13 @@
           (declare (type fixnum p tmask umask fmask))
           (multiple-value-setq (caller-ivs active) (advance-live-intervals caller-ivs active p (1+ p)))
           (dolist (iv active)
-            (let* ((v (live-interval-val iv))
-                   (r (the fixnum (cadr (ir-val-loc v)))))
-              (case (live-interval-reg-class iv)
-                (:tagged (setf tmask (logior tmask (ash 1 r))))
-                (:i64 (setf umask (logior umask (ash 1 r))))
-                (:fp (setf fmask (logior fmask (ash 1 r)))))))
+            (when (live-at-p iv p (1+ p))
+              (let* ((v (live-interval-val iv))
+                     (r (the fixnum (cadr (ir-val-loc v)))))
+                (case (live-interval-reg-class iv)
+                  (:tagged (setf tmask (logior tmask (ash 1 r))))
+                  (:i64 (setf umask (logior umask (ash 1 r))))
+                  (:fp (setf fmask (logior fmask (ash 1 r))))))))
           ;; Exclude dst's own register (if any)
           (let* ((dst (ir-insn-dst insn))
                  (dloc (and dst (ir-val-loc dst))))
@@ -1460,7 +1561,7 @@
         (ir-func-used-callee-fp fn) nil)
   (when (or (ir-func-needs-arg-save-p fn) (> (ir-func-min-args fn) 6))
     (setf (ir-func-has-calls-p fn) t))
-  (multiple-value-bind (intervals backedge-coalesce val-uses alloc-sites cold-sites)
+  (multiple-value-bind (intervals backedge-coalesce val-uses alloc-sites cold-sites val-costs)
       (compute-live-intervals fn)
     (dolist (iv intervals)
       (when (live-interval-live-at-landing-p iv)
@@ -1478,8 +1579,8 @@
                          (incf (ir-func-n-unboxed-spills fn)))))))))
     (setf intervals (delete-if #'live-interval-live-at-landing-p intervals))
     (let ((phi-hints (build-phi-hint-table fn)))
-      (allocate-gp-intervals fn intervals backedge-coalesce val-uses phi-hints)
-      (allocate-fp-intervals fn intervals backedge-coalesce phi-hints))
+      (allocate-gp-intervals fn intervals backedge-coalesce val-uses val-costs phi-hints)
+      (allocate-fp-intervals fn intervals backedge-coalesce val-costs phi-hints))
     (compute-gc-alloc-masks fn intervals alloc-sites)
     (compute-cold-stub-live-regs fn intervals cold-sites)
     (collect-phi-edge-moves fn))

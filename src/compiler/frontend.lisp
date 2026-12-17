@@ -398,7 +398,7 @@
 
 (defstruct fn-binding
   name
-  kind          ; :local | :closure | :contified
+  kind          ; :local | :closure | :contified | :interpreted
   ir-fn         ; target ir-func (for :local)
   var-binding   ; var-binding holding closure value (for :closure)
   min-args
@@ -412,13 +412,17 @@
   cont-join-bb  ; optional join ir-block for non-tail :contified labels
   cont-res-vid  ; optional result local var-id for non-tail :contified labels
   cont-clone-info ; optional (fdefs inner-env body-env) for per-site :contified-clone labels
-  inline-info)  ; optional (ll decls body def-env) for small non-recursive flet inlining
+  inline-info   ; optional (ll decls body def-env) for small non-recursive flet inlining
+  objects)      ; (function to call . function object) for :interpreted
+
+(defvar *unnameable-functions* nil
+  "Local functions whose compiled versions are not the function objects the program sees.")
 
 (defstruct block-binding
   name
   target-bb     ; exit basic block
   result-var-id ; local var-id receiving return value
-  owner-fn
+  owner-fn      ; NIL for a block of the interpreter, which TAG-VAL catches
   escaping-p
   tag-val       ; runtime tag value if escaping
   bind-depth    ; dynamic bind depth at block entry
@@ -427,9 +431,9 @@
   tail-p)       ; true if block itself is in tail position (enables mv & TCO return-from!)
 
 (defstruct tagbody-binding
-  owner-fn
+  owner-fn      ; NIL for a tagbody of the interpreter
   escaping-p
-  tags          ; alist: (tag . bb)
+  tags          ; alist: (tag . bb), or (tag . throw form) for the interpreter's
   tag-vals      ; alist: (tag . index) if escaping
   tag-sym       ; lexical var holding runtime tag cons if escaping
   bind-depth
@@ -2544,6 +2548,11 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                      :unbox-char :checked-unbox-char)
            :args (list v) :type :fixnum))
 
+(defun emit-call-end (fn bb callee)
+  "End BB after a call to CALLEE if it never returns."
+  (when (and (member callee '(cl:error cl-user::%type-error)) (not (ir-block-terminated-p bb)))
+    (ir-emit fn bb :unreachable :has-dst nil)))
+
 (defun emit-builtin-helper-call (fn bb helper arg-vals tail-p &optional (type :top))
   "Emit a direct :call-sym/:tail-call-sym to runtime HELPER with ARG-VALS."
   (let ((sym-v (emit-const-literal fn bb helper))
@@ -3935,7 +3944,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                        (ty-v (emit-const-literal fn err-bb 'cons)))
                    (ir-emit fn err-bb :call-sym :args (list err-sym-v c ty-v) :aux 'cl-user::%type-error
                             :rep :tagged :type :top)
-                   (ir-emit fn err-bb :ret :args (list (emit-const-literal fn err-bb nil)) :has-dst nil))
+                   (emit-call-end fn err-bb 'cl-user::%type-error))
                  (setf cur-bb ok-bb)))
              (ir-emit fn cur-bb (if (eq kw :rplaca) :rplaca :rplacd) :args (list c v) :has-dst nil)
              (values t c cur-bb)))))
@@ -6182,7 +6191,9 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                  cur-bb)))
       (t
        (let* ((vb (fn-binding-var-binding local-fb))
-              (fn-val (emit-var-read (env-with-bb env cur-bb) (var-binding-name vb))))
+              (fn-val (if vb
+                          (emit-var-read (env-with-bb env cur-bb) (var-binding-name vb))
+                          (emit-const-literal fn cur-bb (car (fn-binding-objects local-fb))))))
          (values (ir-emit fn cur-bb (if tail-p :tail-call :call)
                           :args (cons fn-val arg-vals) :rep :tagged :type :top)
                  cur-bb))))))
@@ -6389,9 +6400,11 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                           (multiple-value-bind (arg-vals cur-bb) (compile-args-list args env)
                             (let ((sym-v (emit-const-literal fn cur-bb op))
                                   (ret-ty (ftype-return-compiler-type op)))
-                              (values (ir-emit fn cur-bb (if tail-p :tail-call-sym :call-sym)
-                                               :args (cons sym-v arg-vals) :aux op
-                                               :rep :tagged :type ret-ty) cur-bb)))))))))))))))
+                              (values (prog1 (ir-emit fn cur-bb (if tail-p :tail-call-sym :call-sym)
+                                                      :args (cons sym-v arg-vals) :aux op
+                                                      :rep :tagged :type ret-ty)
+                                        (unless tail-p (emit-call-end fn cur-bb op)))
+                                      cur-bb)))))))))))))))
 
 (defun compile-form (form env tail-p)
   "Compile FORM in ENV; returns (values result-ir-val next-bb)."
@@ -6496,13 +6509,16 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                      (values (emit-closure-allocation env cf caps) bb)))
                   ((or (symbolp fspec) (and (consp fspec) (eq (car fspec) 'setf)))
                    (let ((fb (env-find-fn env fspec)))
-                     (if (and fb (eq (fn-binding-kind fb) :closure))
-                         (values (emit-var-read env (var-binding-name (fn-binding-var-binding fb))) bb)
-                         (let ((sv (emit-const-literal fn bb (if (consp fspec) (second fspec) fspec))))
-                           (values (ir-emit fn bb (if (consp fspec) :sym-setf-fn :sym-fn)
-                                            :args (list sv)
-                                            :aux (when (> (comp-env-safety env) 0) fspec)
-                                            :rep :tagged :type :function) bb)))))
+                     (when (and fb (member fspec *unnameable-functions* :test #'equal))
+                       (error "~S has no compiled function object" fspec))
+                     (case (and fb (fn-binding-kind fb))
+                       (:closure (values (emit-var-read env (var-binding-name (fn-binding-var-binding fb))) bb))
+                       (:interpreted (values (emit-const-literal fn bb (cdr (fn-binding-objects fb))) bb))
+                       (t (let ((sv (emit-const-literal fn bb (if (consp fspec) (second fspec) fspec))))
+                            (values (ir-emit fn bb (if (consp fspec) :sym-setf-fn :sym-fn)
+                                             :args (list sv)
+                                             :aux (when (> (comp-env-safety env) 0) fspec)
+                                             :rep :tagged :type :function) bb))))))
                   (t (error "Unsupported FUNCTION designator: ~S" fspec)))))
              (:lambda
               (multiple-value-bind (cf caps) (compile-lambda nil (first args) (cdr args) env)
@@ -6555,6 +6571,9 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
               (let* ((bname (first args)) (val-form (second args))
                      (blk (env-find-block env bname)))
                 (unless blk (error "RETURN-FROM unknown block ~S" bname))
+                (unless (block-binding-owner-fn blk)
+                  (return-from compile-form
+                    (compile-form `(throw ',(block-binding-tag-val blk) ,val-form) env tail-p)))
                 (when (and *protected-cleanups*
                            (eq fn (block-binding-owner-fn blk))
                            (> (comp-env-uwp-depth env) (block-binding-uwp-depth blk)))
@@ -6721,6 +6740,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
               (let ((tag (first args)))
                 (multiple-value-bind (tb tbb) (env-find-tag env tag)
                   (unless tb (error "GO to unknown tag ~S" tag))
+                  (unless (tagbody-binding-owner-fn tb)
+                    (return-from compile-form (compile-form tbb env tail-p)))
                   (let ((local-p (and (eq (tagbody-binding-owner-fn tb) fn)
                                       (= (comp-env-uwp-depth env) (tagbody-binding-uwp-depth tb)))))
                     (unless (ir-block-terminated-p bb)

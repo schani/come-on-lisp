@@ -387,6 +387,41 @@
             (funcall (jit-compile-lambda nil `(lambda () ,expanded))))))))
 
 #+col
+(defun jit-compile-in-env (form vars fns blocks tags redefined)
+  "Compile FORM in an environment of the interpreter. Return a thunk, or NIL if that is impossible.
+   The code shares the interpreter's variable cells and catch tags.
+   FORM defines compiled versions of the interpreted functions named in REDEFINED."
+  (when (and (eq *macroexpand-hook* #'funcall)
+             (notany (lambda (pair) (and (consp (cdr pair)) (eq (cadr pair) cl-user::*%feval-macro-tag*))) fns))
+    (let ((bindings nil) (specials nil) (fdefs nil) (*unnameable-functions* redefined))
+      (dolist (pair vars)
+        (let ((name (car pair)) (val (cdr pair)))
+          (unless (or (member name specials :test #'eq)
+                      (member name bindings :key #'var-binding-name :test #'eq))
+            (if (eq val cl-user::*%feval-special-marker*)
+                (push name specials)
+                (push (make-var-binding :name name :kind :symbol-macro
+                                        :expansion (if (and (consp val) (eq (car val) cl-user::*%feval-smac-tag*))
+                                                       (cdr val)
+                                                       `(cdr ',pair)))
+                      bindings)))))
+      (dolist (pair fns)
+        (push (make-fn-binding :name (car pair) :kind :interpreted :objects (cl-user::%feval-fn-objects (cdr pair))) fdefs))
+      (handler-case
+          (let ((*macrolet-definition-env*
+                  (make-comp-env
+                   :vars bindings :specials specials :fns (nreverse fdefs)
+                   :blocks (mapcar (lambda (tag) (make-block-binding :name (car tag) :tag-val tag)) blocks)
+                   :tagbodies (when tags
+                                (list (make-tagbody-binding
+                                       :tags (mapcar (lambda (tag)
+                                                       (cons (car tag) `(throw ',(cadr tag) ',(cddr tag))))
+                                                     tags))))
+                   :speed *compile-speed* :safety *compile-safety* :debug *compile-debug*)))
+            (jit-compile-lambda nil `(lambda () ,form)))
+        (error () nil)))))
+
+#+col
 (defun jit-eval-progn (forms)
   (when forms
     (do ((cur forms (cdr cur)))

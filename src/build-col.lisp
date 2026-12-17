@@ -44,6 +44,8 @@
       (finish-output)
       (load f))
     (col-comp::bind-jit-hooks)
+    ;; Only now: an interpreted compiler must not compile its own hot functions.
+    (setq *jit-lexical-hook* #'col-comp::jit-compile-in-env)
     (let ((elapsed (/ (- (get-internal-real-time) t0)
                       (float internal-time-units-per-second 1.0d0))))
       (format t "~&=== Self-compiled to native ARM64 in ~,2F s; saving ~A ===~%"

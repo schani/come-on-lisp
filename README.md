@@ -28,16 +28,16 @@ Each figure is the geometric mean of COL's speed relative to SBCL, so 100% means
 
 | Suite | Benchmarks | COL speed vs. SBCL | Slowest benchmark |
 |---|---:|---:|---:|
-| `make bench` (classic programs) | 13 | 155% | 86% (binary-trees) |
-| `benchmarks/cl-bench.lisp` (Gabriel benchmarks) | 14 | 152% | 104% (div2-rec) |
-| `benchmarks/shootout.lisp` | 9 | 145% | 91% (mandelbrot) |
-| `benchmarks/bench-selfcompile.lisp` (total) | 1 | 168% | |
-| `benchmarks/maxima/`: compiling Maxima 5.50.0 | 1 | 403% | |
-| `benchmarks/maxima/`: Maxima test suite (15,551 tests) | 1 | 138% | |
-| `benchmarks/adversarial.lisp` | 29 | 223% | 60% (apply-list-2M) |
-| `benchmarks/adversarial-rounds/` (rounds 1–17) | 2381 | 255–416% | 25%⁴ (large-live-set) |
+| `make bench` (classic programs) | 13 | 173% | 95% (mandelbrot) |
+| `benchmarks/cl-bench.lisp` (Gabriel benchmarks) | 14 | 163% | 106% (div2-rec) |
+| `benchmarks/shootout.lisp` | 9 | 155% | 98% (n-body) |
+| `benchmarks/bench-selfcompile.lisp` (total) | 1 | 145% | |
+| `benchmarks/maxima/`: compiling Maxima 5.50.0 | 1 | 285% | |
+| `benchmarks/maxima/`: Maxima test suite (15,551 tests) | 1 | 153% | |
+| `benchmarks/adversarial.lisp` | 29 | 252% | 100% (2d-fixnum-aref-4.5M) |
+| `benchmarks/adversarial-rounds/` (rounds 1–17) | 2381 | 265–431% | 66%⁴ (factorial-3000) |
 
-⁴ Excluding `seq/subseq-concatenate-100k` and `str/string-upcase-100k`, where SBCL skips most of the measured work. COL is slower than SBCL on 127 of the 2,381 rows, by more than 10% on 51. SBCL never collects during `gc/large-live-set`; the next slowest rows are at 60%. The OS-bound rows `stream5/ub8-partial-seek-roundtrip` and `thread5/condition-ping-pong` vary by up to 50% between runs; their best times are ahead of SBCL.
+⁴ COL is slower than SBCL on 86 of the 2,381 rows, by more than 10% on 23. The OS-bound rows `stream5/ub8-partial-seek-roundtrip` and `thread5/condition-ping-pong` vary by up to 50% between runs; their best times are ahead of SBCL.
 
 Against compiled GNU CLISP 2.49.92, COL is faster on all 2,428 benchmarks CLISP can run (slowest: 105%, `strings7/capitalise-word-region`; round 17 geomean 29.4×); see [`benchmarks/clisp/`](benchmarks/clisp/README.md).
 

@@ -1909,23 +1909,16 @@
     (let ((ig (gensym "ITEM-"))
           (pred (and (= (length stores) 1) (%pushnew-inline-test keys))))
       (if pred
-          (let ((lst (gensym "LST-")) (cur (gensym "CUR-"))
-                (blk (gensym "PNW-")) (lp (gensym "PNL-")))
+          (let ((lst (gensym "LST-")))
             `(let* ((,ig ,item)
                     ,@(mapcar #'list vars vals)
-                    (,lst ,reader)
-                    (,cur ,lst))
-               (block ,blk
-                 (tagbody
-                  ,lp
-                    (when (null ,cur)
-                      (let ((,(car stores) (cons ,ig ,lst)))
-                        (return-from ,blk ,writer)))
-                    (unless (consp ,cur) (%type-error ,cur 'list))
-                    (when (,pred ,ig (car (the cons ,cur)))
-                      (return-from ,blk ,lst))
-                    (setq ,cur (cdr (the cons ,cur)))
-                    (go ,lp)))))
+                    (,lst ,reader))
+               (if ,(case pred
+                      (eq `(col::%memq ,ig ,lst))
+                      (eql `(if (%boxed-number-p ,ig) (col::%memeql ,ig ,lst) (col::%memq ,ig ,lst)))
+                      (t `(member ,ig ,lst :test #',pred)))
+                   ,lst
+                   (let ((,(car stores) (cons ,ig ,lst))) ,writer))))
           `(let* ((,ig ,item) ,@(mapcar #'list vars vals)
                   (,(car stores) (adjoin ,ig ,reader ,@keys)) ,@(cdr stores))
              ,writer)))))

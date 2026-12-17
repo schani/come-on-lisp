@@ -634,6 +634,14 @@ the widetag of a simple vector, or negative for another vector."
            (%copy-vector-range seq 0 (length seq) nil))))
     (t (%type-error seq 'sequence))))
 
+(defun %subseq-length (vector start end)
+  "The length of (subseq VECTOR START END), for a simple VECTOR."
+  (declare (optimize (speed 3) (safety 0)))
+  (let* ((n (%hdr-data vector)) (e (or end n)))
+    (if (and (%fixnump start) (%fixnump e) (<= 0 (the fixnum start) (the fixnum e) (the fixnum n)))
+        (- (the fixnum e) (the fixnum start))
+        (length (subseq vector start end)))))
+
 (defun %subseq-list (cur start end)
   (declare (optimize (speed 3) (safety 0)) (fixnum start end))
   ;; An explicit end bounds the walk even on a circular list.

@@ -5,6 +5,7 @@
 *.cfasl3
 *.cfasl4
 *.cfasl5
+*.cfasl6
 *.fasl
 *.o
 *.dylib

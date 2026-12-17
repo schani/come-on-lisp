@@ -1730,6 +1730,13 @@
          (setf (gethash (cadr name) *%setf-compiler-macros*) fn))))
   fn)
 
+;; Functions that compare all elements of a list, for APPLY.
+(defconstant +list-comparisons+
+  '((char= . %list-char=) (char< . %list-char<) (char> . %list-char>)
+    (char<= . %list-char<=) (char>= . %list-char>=)
+    (char/= . %list-char/=) (char-not-equal . %list-char-not-equal)
+    (= . %list=) (< . %list<) (> . %list>) (<= . %list<=) (>= . %list>=)))
+
 (defun %apply-compiler-macro (form environment)
   (if (eq (car form) 'apply)
       (let* ((n (length form))
@@ -1768,6 +1775,8 @@
                  `(let (,@(mapcar #'list lvars leading)
                         (,tvar ,tail))
                     (list* ,@lvars (%apply-list-copy ,tvar ,k))))))
+          ((and unshadowed (eql n 3) (assoc fn-sym +list-comparisons+ :test #'eq))
+           (list (cdr (assoc fn-sym +list-comparisons+ :test #'eq)) (third form)))
           ((eql n 3) (cons (if known-fn '%apply-list '%apply-list-designator) (cdr form)))
           ((eql n 4) (cons (if known-fn '%apply-one-fn '%apply-one) (cdr form)))
           ((eql n 5) (cons (if known-fn '%apply-two-fn '%apply-two) (cdr form)))

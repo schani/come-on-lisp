@@ -12,9 +12,11 @@
 (defvar *sys-consts* (make-hash-table :test 'eq))
 (defvar *sys-vars* nil)     ; list of (name . byte-size) in declaration order
 (defvar *sys-defs* nil)     ; list of (:fun name params body) or (:asm name fn)
+(defvar *sys-inlines* (make-hash-table :test 'eq)) ; name -> (params . body)
 
 (defun sys-reset ()
   (clrhash *sys-consts*)
+  (clrhash *sys-inlines*)
   (setq *sys-vars* nil)
   (setq *sys-defs* nil))
 
@@ -37,6 +39,12 @@
            (append (remove-if (lambda (d) (eq (second d) ',name)) *sys-defs*)
                    (list (list :fun ',name ',params ',body))))
      ',name))
+
+(defmacro defsysinline (name params &body body)
+  "Define a function that each CALL expands in place. BODY must not use RETURN."
+  `(progn
+     (setf (gethash ',name *sys-inlines*) '(,params ,@body))
+     (defsysfun ,name ,params ,@body)))
 
 (defmacro defsysasm (name (buf-var ctx-var) &body body)
   `(progn
@@ -110,6 +118,12 @@
     (unless off (error "sys-compiler: unknown global variable ~S" var-name))
     (sys-emit-reloc-pair ctx :data reg off)))
 
+(defun sys-emit-access-data (ctx kind reg var-name)
+  "Load REG from a global word, or store it there. Clobbers x16."
+  (let ((off (gethash var-name (sys-ctx-var-offsets ctx))))
+    (unless off (error "sys-compiler: unknown global variable ~S" var-name))
+    (sys-emit-reloc-pair ctx kind reg off)))
+
 (defun sys-emit-load-cstr-addr (ctx reg str)
   (let ((off (sys-intern-cstr ctx str)))
     (sys-emit-reloc-pair ctx :data reg off)))
@@ -137,6 +151,8 @@
   name
   ctx
   (var-locs (make-hash-table :test 'eq)) ; var -> (:reg r) | (:slot off) | (:buf off)
+  (body nil)
+  (locals nil)            ; reversed list of all local var names
   (slot-vars nil)         ; deterministic list of spilled local var names
   (local-regs *local-regs*)
   (n-reg-locals 0)
@@ -164,6 +180,23 @@
             (push name (fn-env-slot-vars env))
             (incf (fn-env-n-slot-locals env)))))))
 
+(defun fn-alloc-locals (env params)
+  "Give registers to the locals used most, counting a loop's uses ten times.
+   A leaf function's parameters stay where they arrive."
+  (let ((uses (make-hash-table :test 'eq)) (names (reverse (fn-env-locals env))))
+    (labels ((walk (form weight)
+               (cond ((consp form)
+                      (let ((weight (if (eq (car form) 'while) (min (* weight 10) 100000) weight)))
+                        (loop for tail = form then (cdr tail) while (consp tail)
+                              do (walk (car tail) weight))))
+                     ((and form (symbolp form)) (incf (gethash form uses 0) weight)))))
+      (walk (fn-env-body env) 1))
+    (when (eq (fn-env-local-regs env) *leaf-local-regs*)
+      (dolist (p params) (fn-alloc-local env p))
+      (setf names (remove-if (lambda (v) (member v params)) names)))
+    (dolist (v (stable-sort names #'> :key (lambda (v) (gethash v uses 0))))
+      (fn-alloc-local env v))))
+
 (defun fn-scan-locals (env forms)
   (dolist (f forms)
     (when (consp f)
@@ -171,7 +204,7 @@
         ((let let*)
          (dolist (b (second f))
            (let ((v (if (consp b) (car b) b)))
-             (fn-alloc-local env v))
+             (pushnew v (fn-env-locals env)))
            (when (consp b)
              (fn-scan-locals env (cdr b))))
          (fn-scan-locals env (cddr f)))
@@ -310,6 +343,75 @@
        (:u8  (emit-ldrb-imm buf dst 16 0))))))
 
 ;;; ============================================================================
+;;; Constant Folding & Inlining
+;;; ============================================================================
+
+(defun sys-simplify-names (form)
+  "Replace constants in FORM, inline calls, fold constant arithmetic, and put constant operands last."
+  (cond
+    ((symbolp form)
+     (multiple-value-bind (v found) (gethash form *sys-consts*)
+       (cond (found v)
+             ((and (constantp form) (integerp (symbol-value form))) (symbol-value form))
+             (t form))))
+    ((atom form) form)
+    (t
+     (flet ((all (forms) (mapcar #'sys-simplify-names forms)))
+       (case (car form)
+         (cstr form)
+         (call
+          (let ((inline (gethash (second form) *sys-inlines*)))
+            (if inline
+                (sys-simplify-names (sys-inline-call inline (cddr form)))
+                (list* 'call (second form) (all (cddr form))))))
+         ((gref gset addr func-addr got-addr got-call got-call-var1 call-noreturn incf decf)
+          (list* (car form) (second form) (all (cddr form))))
+         (stack-buf (list* 'stack-buf (second form) (third form) (all (cdddr form))))
+         (setq (cons 'setq (loop for (v val) on (cdr form) by #'cddr
+                                 collect v collect (sys-simplify-names val))))
+         ((let let*)
+          (list* (car form)
+                 (mapcar (lambda (b) (if (consp b) (list (first b) (sys-simplify-names (second b))) b)) (second form))
+                 (all (cddr form))))
+         (cond (cons 'cond (mapcar #'all (cdr form))))
+         (t (sys-fold (car form) (all (cdr form)))))))))
+
+(defun sys-inline-call (inline args)
+  (let ((renames nil))
+    (labels ((rename (v) (push (cons v (make-symbol (symbol-name v))) renames))
+             (bindings (form)
+               (when (consp form)
+                 (when (member (car form) '(let let*))
+                   (dolist (b (second form)) (rename (if (consp b) (car b) b))))
+                 (loop for tail = form then (cdr tail) while (consp tail) do (bindings (car tail))))))
+      (mapc #'rename (first inline))
+      (bindings (rest inline))
+      `(let ,(mapcar (lambda (p a) (list (cdr (assoc p renames)) a)) (first inline) args)
+         ,@(sublis renames (rest inline))))))
+
+(defun sys-fold (op args)
+  (flet ((foldable (v) (and (integerp v) (<= (abs v) #x3FFFFFFFFFFFFFFF))))
+    (when (member op '(+ * logand logior logxor))
+      (let ((constants (remove-if-not #'integerp args)))
+        (when (and (cdr constants) (every #'foldable constants))
+          (let ((v (apply (ecase op (+ #'+) (* #'*) (logand #'logand) (logior #'logior) (logxor #'logxor))
+                          constants)))
+            (when (foldable v) (setf constants (list v)))))
+        (when (and constants (or (cdr args) (cdr constants)))
+          (setf args (append (remove-if #'integerp args) constants)))
+        (when (and (null (cdr args)) (integerp (car args)))
+          (return-from sys-fold (car args)))))
+    (let ((a (first args)) (b (second args)))
+      (cond
+        ((and (eq op '-) (= (length args) 2) (foldable a) (foldable b) (foldable (- a b))) (- a b))
+        ((and (eq op 'shl) (foldable a) (<= 0 a) (typep b '(integer 0 62)) (foldable (ash a b))) (ash a b))
+        ((and (eq op '*) (= (length args) 2) (typep b '(integer 1 #.(ash 1 62))) (= (logcount b) 1))
+         (list 'shl a (1- (integer-length b))))
+        ((and (eq op 'lsr) (foldable a) (<= 0 a) (typep b '(integer 0 62))) (ash a (- b)))
+        ((and (eq op '+) (= (length args) 2) (typep b '(integer -4095 -1))) (list '- a (- b)))
+        (t (cons op args))))))
+
+;;; ============================================================================
 ;;; Expression & Statement Code Generator
 ;;; ============================================================================
 
@@ -331,12 +433,16 @@
 (defun sys-emit-pair (env e1 e2 r1 r2)
   "Evaluate e1 into r1 and e2 into r2 without clobbering r1."
   (let ((buf (sys-ctx-buf (fn-env-ctx env))))
-    (sys-emit-expr env e1 r1)
-    (if (atom e2)
-        (sys-emit-expr env e2 r2)
-        (progn (emit-push1 buf r1)
-               (sys-emit-expr env e2 r2)
-               (emit-pop1 buf r1)))))
+    (cond ((atom e2)
+           (sys-emit-expr env e1 r1)
+           (sys-emit-expr env e2 r2))
+          ((and (atom e1) (sys-call-free-value-p e2))
+           (sys-emit-expr env e2 r2)
+           (sys-emit-expr env e1 r1))
+          (t (sys-emit-expr env e1 r1)
+             (emit-push1 buf r1)
+             (sys-emit-expr env e2 r2)
+             (emit-pop1 buf r1)))))
 
 (defun sys-call-free-value-p (expr)
   ;; These forms use x9..x17 for temporaries and write only their destination
@@ -396,6 +502,7 @@
     ((incf decf)
      (let ((name (second form)))
        (sys-assign env name (list (if (eq (car form) 'incf) '+ '-) name (or (third form) 1)))))
+    ((set-u64 set-u32 set-u8) (sys-emit-expr env form nil))
     (t (sys-emit-expr env form 9))))
 
 (defun sys-emit-cond-branch (env test target-label branch-if-true)
@@ -515,13 +622,11 @@
             (sys-emit-load-data-addr ctx dst (first args)))
 
            (gref
-            (sys-emit-load-data-addr ctx 16 (first args))
-            (emit-ldr-imm buf dst 16 0))
+            (sys-emit-access-data ctx :load dst (first args)))
 
            (gset
             (sys-emit-expr env (second args) dst)
-            (sys-emit-load-data-addr ctx 16 (first args))
-            (emit-str-imm buf dst 16 0))
+            (sys-emit-access-data ctx :store dst (first args)))
 
            (cstr
             (sys-emit-load-cstr-addr ctx dst (first args)))
@@ -573,13 +678,18 @@
 
            (while
             (let ((l-top (asm-make-label buf))
-                  (l-end (asm-make-label buf)))
+                  (l-test (asm-make-label buf))
+                  (l-end (asm-make-label buf))
+                  (forever (and (integerp (first args)) (/= (first args) 0))))
               (push l-end (fn-env-break-stack env))
-              (push l-top (fn-env-continue-stack env))
+              (push l-test (fn-env-continue-stack env))
+              (unless forever (emit-b buf l-test))
               (asm-bind-label buf l-top)
-              (sys-emit-cond-branch env (first args) l-end nil)
-              (sys-emit-expr env (cons 'progn (cdr args)) 9)
-              (emit-b buf l-top)
+              (dolist (form (cdr args)) (sys-discard env form))
+              (asm-bind-label buf l-test)
+              (if forever
+                  (emit-b buf l-top)
+                  (sys-emit-cond-branch env (first args) l-top t))
               (asm-bind-label buf l-end)
               (pop (fn-env-break-stack env))
               (pop (fn-env-continue-stack env))
@@ -697,50 +807,56 @@
 
            ;; Memory writes: (set-u64 base off val)
            ((set-u64 set-u32 set-u8)
-            (let* ((base-e (first args))
-                   (off-e (second args))
-                   (val-e (third args))
-                   (loc (and (integerp off-e) (sys-call-free-value-p val-e)
-                             (gethash base-e (fn-env-var-locs env))))
-                   (base-reg (and (eq (car loc) :reg) (cdr loc))))
-              (unless base-reg
-                (sys-emit-expr env base-e 9)
-                (emit-push1 buf 9))
-              (if (integerp off-e)
-                  (progn
-                    (sys-emit-expr env val-e dst)
-                    (if base-reg
-                        (emit-mov-reg buf 17 base-reg)
-                        (emit-pop1 buf 17))
-                    (cond
-                      ((= off-e 0)
-                       (ecase op
-                         (set-u64 (emit-str-imm buf dst 17 0))
-                         (set-u32 (emit-str-w-imm buf dst 17 0))
-                         (set-u8  (emit-strb-imm buf dst 17 0))))
-                      ((and (>= off-e -256) (<= off-e 255))
-                       (ecase op
-                         (set-u64 (emit-stur buf dst 17 off-e))
-                         (set-u32 (emit-stur-w buf dst 17 off-e))
-                         (set-u8  (emit-sturb buf dst 17 off-e))))
-                      (t
-                       (emit-mov-imm buf 16 off-e)
-                       (emit-add-reg buf 16 17 16)
-                       (ecase op
-                         (set-u64 (emit-str-imm buf dst 16 0))
-                         (set-u32 (emit-str-w-imm buf dst 16 0))
-                         (set-u8  (emit-strb-imm buf dst 16 0))))))
-                  (progn
-                    (sys-emit-expr env off-e 10)
-                    (emit-push1 buf 10)
-                    (sys-emit-expr env val-e dst)
-                    (emit-pop1 buf 16)
-                    (emit-pop1 buf 17)
-                    (emit-add-reg buf 16 17 16)
-                    (ecase op
-                      (set-u64 (emit-str-imm buf dst 16 0))
-                      (set-u32 (emit-str-w-imm buf dst 16 0))
-                      (set-u8  (emit-strb-imm buf dst 16 0)))))))
+            (let* ((base (first args)) (off (second args)) (val (third args))
+                   (simple (and (sys-call-free-value-p off) (sys-call-free-value-p val)))
+                   (base-reg (and simple (sys-local-reg env base)))
+                   (val-reg (and simple (sys-local-reg env val))))
+              (flet ((store (rb n)
+                       (if (and (> n 255) (zerop (mod n 8)) (<= n 4095))
+                           (ecase op
+                             (set-u64 (emit-str-imm buf val-reg rb n))
+                             (set-u32 (emit-str-w-imm buf val-reg rb n))
+                             (set-u8  (emit-strb-imm buf val-reg rb n)))
+                           (ecase op
+                             (set-u64 (emit-stur buf val-reg rb n))
+                             (set-u32 (emit-stur-w buf val-reg rb n))
+                             (set-u8  (emit-sturb buf val-reg rb n)))))
+                     (near-p (n) (and (integerp n) (or (<= -256 n 255) (and (zerop (mod n 8)) (<= 0 n 4095))))))
+                (cond
+                  (simple
+                   ;; Expressions without calls leave x11 alone.
+                   (unless val-reg
+                     (sys-emit-expr env val 11)
+                     (setf val-reg 11))
+                   (cond ((and base-reg (near-p off)) (store base-reg off))
+                         ((and (near-p off) (sys-call-free-value-p base))
+                          (sys-emit-expr env base 9)
+                          (store 9 off))
+                         ((sys-call-free-value-p base)
+                          (multiple-value-bind (rb ro) (sys-binary-regs env base off)
+                            (emit-add-reg buf 16 rb ro)
+                            (store 16 0)))
+                         (t (emit-push1 buf val-reg)
+                            (sys-emit-pair env base off 9 10)
+                            (emit-add-reg buf 16 9 10)
+                            (emit-pop1 buf 11)
+                            (setf val-reg 11)
+                            (store 16 0))))
+                  (t
+                   (sys-emit-pair env base off 9 10)
+                   (emit-add-reg buf 9 9 10)
+                   (emit-push1 buf 9)
+                   (sys-emit-expr env val 11)
+                   (emit-pop1 buf 16)
+                   (setf val-reg 11)
+                   (store 16 0))))
+              (when dst (emit-mov-reg buf dst val-reg))))
+
+           ;; Copy 16 bytes.
+           (copy16
+            (multiple-value-bind (to from) (sys-binary-regs env (first args) (second args))
+              (emit-ldp buf 16 17 from 0)
+              (emit-stp buf 16 17 to 0)))
 
            ;; Floating-point (IEEE-754 f64 bits in GP registers)
            (u64->f64bits
@@ -797,6 +913,11 @@
               (emit-bl buf (sys-get-fn-label ctx fn-name))
               (emit-mov-reg buf dst 0)))
 
+           ;; A call that a leaf function may make because it never returns
+           (call-noreturn
+            (sys-emit-args env (cdr args))
+            (emit-bl buf (sys-get-fn-label ctx (first args))))
+
            ;; Dynamic library (libSystem) call via GOT
            (got-call
             (let ((sym-name (first args))
@@ -844,14 +965,13 @@
 
 (defun sys-compile-fun (ctx name params body)
   (let* ((buf (sys-ctx-buf ctx))
+         (body (mapcar #'sys-simplify-names body))
          (leaf (not (sys-contains-call-p body)))
-         (env (make-fn-env :name name :ctx ctx
+         (env (make-fn-env :name name :ctx ctx :body body :locals (reverse params)
                            :local-regs (if leaf *leaf-local-regs* *local-regs*)
                            :ret-label (asm-make-label buf))))
-    ;; Bind parameters as first locals
-    (dolist (p params)
-      (fn-alloc-local env p))
     (fn-scan-locals env body)
+    (fn-alloc-locals env params)
     (fn-finalize-frame env)
 
     (asm-align buf 16)
@@ -959,7 +1079,7 @@
                  (target-va
                   (ecase kind
                     (:got  (+ got-vm (* 8 tgt)))
-                    (:data (+ data-vm tgt))
+                    ((:data :load :store) (+ data-vm tgt))
                     (:func (let ((foff (gethash tgt (sys-ctx-fn-offsets ctx))))
                              (unless foff
                                (error "sys-compiler: unknown func-addr target ~S" tgt))
@@ -967,10 +1087,14 @@
                  (tgt-page (logand target-va (lognot #xFFF)))
                  (page-delta (ash (- tgt-page pc-page) -12))
                  (page-off (logand target-va #xFFF)))
-            (sys-patch-u32 text-bytes pos (sys-encode-adrp reg page-delta))
+            (sys-patch-u32 text-bytes pos (sys-encode-adrp (if (member kind '(:load :store)) 16 reg) page-delta))
             (ecase kind
               (:got  (sys-patch-u32 text-bytes (+ pos 4)
                                     (sys-encode-ldr-imm12-u64 reg reg page-off)))
+              (:load (sys-patch-u32 text-bytes (+ pos 4)
+                                    (sys-encode-ldr-imm12-u64 reg 16 page-off)))
+              (:store (sys-patch-u32 text-bytes (+ pos 4)
+                                     (logxor #x00400000 (sys-encode-ldr-imm12-u64 reg 16 page-off))))
               ((:data :func)
                (sys-patch-u32 text-bytes (+ pos 4)
                               (sys-encode-add-imm12 reg reg page-off))))))

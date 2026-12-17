@@ -637,6 +637,71 @@
 (%define-char-neq char/= %char/=-slow nil)
 (%define-char-neq char-not-equal %char-not-equal-slow t)
 
+;;; (APPLY #'CHAR< list) and the like compare the elements of the list in place.
+;;; Anything unusual goes through the function, which signals the errors.
+(defmacro %define-list-comparison (name fn guard test)
+  `(defun ,name (list)
+     (declare (optimize (speed 3) (safety 0)))
+     (flet ((ok (x) (,guard x)))
+       (declare (inline ok))
+       (when (and (consp list) (ok (%car list)))
+         (let ((a (%car list)) (p (%cdr list)) (n 2))
+           (declare (type fixnum n))
+           (tagbody
+            next
+              (when (null p) (return-from ,name t))
+              (unless (and (consp p) (< n call-arguments-limit) (ok (%car p))) (go slow))
+              (let ((b (%car p)))
+                (unless (,@test a b) (go false))
+                (setq a b p (%cdr p) n (+ n 1)))
+              (go next)
+            false
+              (setq p (%cdr p) n (+ n 1))
+              (when (null p) (return-from ,name nil))
+              (when (and (consp p) (< n call-arguments-limit) (ok (%car p))) (go false))
+            slow)))
+       (%apply-list (function ,fn) list))))
+
+(defmacro %char-code-test (op a b)
+  `(,op (the fixnum (%unbox-char ,a)) (the fixnum (%unbox-char ,b))))
+(defmacro %fast-realp (x) `(or (%fixnump ,x) (realp ,x)))
+(defmacro %fast-numberp (x) `(or (%fixnump ,x) (numberp ,x)))
+
+(%define-list-comparison %list-char= char= %charp (eq))
+(%define-list-comparison %list-char< char< %charp (%char-code-test <))
+(%define-list-comparison %list-char> char> %charp (%char-code-test >))
+(%define-list-comparison %list-char<= char<= %charp (%char-code-test <=))
+(%define-list-comparison %list-char>= char>= %charp (%char-code-test >=))
+(%define-list-comparison %list= = %fast-numberp (=))
+(%define-list-comparison %list< < %fast-realp (<))
+(%define-list-comparison %list> > %fast-realp (>))
+(%define-list-comparison %list<= <= %fast-realp (<=))
+(%define-list-comparison %list>= >= %fast-realp (>=))
+
+(defmacro %define-list-char-neq (name fn code)
+  `(defun ,name (list)
+     (declare (optimize (speed 3) (safety 0)))
+     (let ((p list) (m0 0) (m1 0) (m2 0) (dup nil) (non-ascii nil))
+       (declare (type fixnum m0 m1 m2))
+       (when (consp list)
+         (tagbody
+          next
+            (when (null p) (return-from ,name t))
+            (when (and (consp p) (%charp (%car p)))
+              (let ((code (%unbox-char (%car p))))
+                (declare (type fixnum code))
+                (when (< code 128)
+                  (let ((code ,code))
+                    (declare (type fixnum code))
+                    (%char-neq-ascii-bit code m0 m1 m2 dup non-ascii))
+                  (unless dup
+                    (setq p (%cdr p))
+                    (go next)))))))
+       (%apply-list (function ,fn) list))))
+
+(%define-list-char-neq %list-char/= char/= code)
+(%define-list-char-neq %list-char-not-equal char-not-equal (%raw-u8-ref *%ascii-upcase-u8* code))
+
 (defmacro %case-code-equal (a b)
   `(or (= ,a ,b)
        (= (the fixnum (%case-code-up ,a)) (the fixnum (%case-code-up ,b)))))
