@@ -135,7 +135,10 @@
     (while (u> up found)
       (decf up +unwind-entry-size+)
       (when (or (= up found) (= (u64 up +ue-kind+) +unwind-protect+))
-        (set-u64 th +th-unwind-ptr+ up)
+        (set-u64 th +th-unwind-ptr+
+                 (if (and (= up found) (= (u64 up +ue-kind+) +unwind-tagbody+))
+                     (+ up +unwind-entry-size+)
+                     up))
         (let ((bindings (u64 up +ue-bind-sp+)))
           (when (u> (u64 th +th-bind-ptr+) bindings) (call unwind-bindings th bindings)))
         (unless (= up found)
@@ -162,7 +165,7 @@
     ;; Fast path: no unwind-protect between top and target — no Lisp/GC runs,
     ;; so unwind directly in place with zero _memcpy and zero c_root_ptr traffic!
     (when (= has-uwp 0)
-      (set-u64 th +th-unwind-ptr+ found)
+      (set-u64 th +th-unwind-ptr+ (if (= kind +unwind-tagbody+) (+ found +unwind-entry-size+) found))
       (let ((ebind (u64 found +ue-bind-sp+)))
         (when (u> (u64 th +th-bind-ptr+) ebind)
           (call unwind-bindings th ebind)))

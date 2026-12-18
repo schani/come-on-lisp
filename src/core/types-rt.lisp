@@ -3121,7 +3121,12 @@ Returns NIL if SPEC contains non-value leaves (strings/vectors/instances/etc.) o
                  form))
             (otherwise form))
           (case rt
-            ((vector simple-vector) `(%coerce-to-vector ,obj ,result-type))
+            ((vector simple-vector)
+             (let ((v (gensym "COERCE-")))
+               `(let ((,v ,obj))
+                  (if (listp ,v)
+                      (the simple-vector (%coerce-list-to-simple-vector ,v))
+                      (the ,rt (%coerce-to-vector ,v ,result-type))))))
             ((string simple-string) `(%coerce-to-string ,obj ,result-type))
             ((base-string simple-base-string) `(%coerce-to-base-string ,obj ,(eq rt 'simple-base-string)))
             ((bit-vector simple-bit-vector) `(%coerce-to-bit-vector ,obj ,(eq rt 'simple-bit-vector)))

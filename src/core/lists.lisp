@@ -273,26 +273,29 @@
   (let ((fast list) (slow list) (len 0))
     (declare (type fixnum len))
     (unless (consp fast) (return-from %list-spine-length (values 0 fast nil)))
-    (tagbody
-     scan
-       (let ((tail (%strided-list-tail fast)))
-         (if tail
-             (setq fast tail)
-             (macrolet ((scan-eight ()
-                          (labels ((from (cell offset)
-                                     (if (= offset 8)
-                                         `(setq fast ,cell)
-                                         (let ((next (gensym "NEXT")))
-                                           `(let ((,next (cdr ,cell)))
-                                              (unless (consp ,next)
-                                                (return-from %list-spine-length
-                                                  (values (the fixnum (+ len ,(1+ offset))) ,next ,cell)))
-                                              ,(from next (1+ offset)))))))
-                            (from 'fast 0))))
-               (scan-eight))))
-       (setq slow (cdr slow) len (+ len 8))
-       (when (eq fast slow) (%type-error list 'list))
-       (go scan))))
+    (macrolet ((scan-eight ()
+                 (labels ((from (cell offset)
+                            (if (= offset 8)
+                                `(setq fast ,cell)
+                                (let ((next (gensym "NEXT")))
+                                  `(let ((,next (%cdr ,cell)))
+                                     (unless (consp ,next)
+                                       (return-from %list-spine-length
+                                         (values (the fixnum (+ len ,(1+ offset))) ,next ,cell)))
+                                     ,(from next (1+ offset)))))))
+                   (from 'fast 0))))
+      (scan-eight)
+      (setq slow (%cdr slow) len 8)
+      (when (eq fast slow) (%type-error list 'list))
+      (tagbody
+       scan
+         (let ((tail (%strided-list-tail fast)))
+           (if tail
+               (setq fast tail)
+               (scan-eight)))
+         (setq slow (%cdr slow) len (+ len 8))
+         (when (eq fast slow) (%type-error list 'list))
+         (go scan)))))
 
 (defun butlast (list &optional (n 1))
   (unless (listp list) (%type-error list 'list))
@@ -924,25 +927,20 @@
                         (unless (consp pair) (%type-error pair 'list))
                         (let ((val ,val-expr)) (when ,match-expr (return pair)))))
                    `(let ((val ,val-expr)) (when ,match-expr (return cur)))))))
-    (cond
-      (spec-car-cdr
-       `(cond
-          ((null kf) ,(emit-loop '(%car cur)))
-          (key-car ,(emit-loop '(let ((el (%car cur)))
-                                  (if (consp el) (%car el)
-                                      (if (null el) nil (%type-error el 'list))))))
-          (key-cdr ,(emit-loop '(let ((el (%car cur)))
-                                  (if (consp el) (%cdr el)
-                                      (if (null el) nil (%type-error el 'list))))))
-          (t ,(emit-loop '(funcall (the function kf) (%car cur))))))
-      (alist-p
-       `(if kf
-            ,(emit-loop '(funcall (the function kf) (if rassoc-p (%cdr pair) (%car pair))))
-            ,(emit-loop '(if rassoc-p (%cdr pair) (%car pair)))))
-      (t
-       `(if kf
-            ,(emit-loop '(funcall (the function kf) (%car cur)))
-            ,(emit-loop '(%car cur)))))))
+    (let ((base (if alist-p '(if rassoc-p (%cdr pair) (%car pair)) '(%car cur))))
+      (if spec-car-cdr
+          `(cond
+             ((null kf) ,(emit-loop base))
+             (key-car ,(emit-loop `(let ((el ,base))
+                                     (if (consp el) (%car el)
+                                         (if (null el) nil (%type-error el 'list))))))
+             (key-cdr ,(emit-loop `(let ((el ,base))
+                                     (if (consp el) (%cdr el)
+                                         (if (null el) nil (%type-error el 'list))))))
+             (t ,(emit-loop `(funcall (the function kf) ,base))))
+          `(if kf
+               ,(emit-loop `(funcall (the function kf) ,base))
+               ,(emit-loop base))))))
 
 (defmacro %define-list-key-test (name alist-p negate &key opt-cons opt-bstr spec-car-cdr)
   `(defun ,name ,(if alist-p '(item list key test rassoc-p) '(item list key test))
@@ -959,7 +957,7 @@
 
 (%define-list-key-test %member-key-test nil nil :opt-cons t :opt-bstr t :spec-car-cdr t)
 (%define-list-key-test %member-test-not nil t)
-(%define-list-key-test %alist-key-test  t   nil)
+(%define-list-key-test %alist-key-test  t   nil :opt-cons t :opt-bstr t :spec-car-cdr t)
 (%define-list-key-test %alist-test-not  t   t :opt-bstr t)
 
 (defun %member-dispatch (item list key test test-not)
@@ -988,28 +986,31 @@
 
 (defmacro %define-list-find-if (name alist-p accessor negate)
   (let ((check (if negate 'unless 'when)))
-    (flet ((scan-loop (use-key)
-             `(do ((cur list (%cdr cur))) ((null cur) nil)
-                (unless (consp cur) (%type-error cur 'list))
-                ,(if alist-p
-                     `(let ((pair (%car cur)))
-                        (when pair
-                          (unless (consp pair) (%type-error pair 'list))
-                          (,check (funcall (the function f)
-                                           ,(if use-key
-                                                `(funcall (the function kf) (,accessor pair))
-                                                `(,accessor pair)))
-                            (return pair))))
-                     `(,check (funcall (the function f)
-                                       ,(if use-key
-                                            `(funcall (the function kf) (%car cur))
-                                            `(%car cur)))
-                        (return cur))))))
+    (flet ((scan-loop (key-mode)
+             (flet ((apply-k (base)
+                      (case key-mode
+                        (:none base)
+                        (:car `(let ((el ,base)) (if (consp el) (%car el) (if (null el) nil (%type-error el 'list)))))
+                        (:cdr `(let ((el ,base)) (if (consp el) (%cdr el) (if (null el) nil (%type-error el 'list)))))
+                        (:fn `(funcall (the function kf) ,base)))))
+               `(do ((cur list (%cdr cur))) ((null cur) nil)
+                  (unless (consp cur) (%type-error cur 'list))
+                  ,(if alist-p
+                       `(let ((pair (%car cur)))
+                          (when pair
+                            (unless (consp pair) (%type-error pair 'list))
+                            (,check (funcall (the function f) ,(apply-k `(,accessor pair)))
+                              (return pair))))
+                       `(,check (funcall (the function f) ,(apply-k '(%car cur)))
+                          (return cur)))))))
       `(defun ,name (pred list &key key)
          (locally (declare (optimize (speed 3) (safety 0)))
            (let ((f (if (functionp pred) pred (%coerce-fn pred)))
                  (kf (when key (if (functionp key) key (%coerce-fn key)))))
-             (if kf ,(scan-loop t) ,(scan-loop nil))))))))
+             (cond ((null kf) ,(scan-loop :none))
+                   ((eq kf #'car) ,(scan-loop :car))
+                   ((eq kf #'cdr) ,(scan-loop :cdr))
+                   (t ,(scan-loop :fn)))))))))
 
 (%define-list-find-if member-if     nil nil  nil)
 (%define-list-find-if member-if-not nil nil  t)
@@ -1180,6 +1181,16 @@
                       (do ((,p ,alist (cdr ,p))) ((null ,p))
                         (let ((,pair (car ,p)))
                           (when (and (eq ,item (car ,pair)) ,pair) (return ,pair))))))))))
+        (:rassoc
+         (let ((item (gensym)) (alist (gensym)) (res (gensym)))
+           (return-from %expand-list-search-call
+             `(let ((,item ,(second form)) (,alist ,(third form)))
+                (if (%boxed-number-p ,item)
+                    (locally (declare (notinline rassoc)) (rassoc ,item ,alist))
+                    (let ((,res (%rt-call 155 ,item ,alist)))
+                      (if (eq ,res 0)
+                          (locally (declare (notinline rassoc)) (rassoc ,item ,alist))
+                          ,res)))))))
         (:adjoin
          (let ((item (gensym)) (lst (gensym)))
            (return-from %expand-list-search-call
@@ -1249,15 +1260,15 @@
                (kvar (if (and (eq kind :adjoin) key-fn) (gensym) item))
                (hoist-eql (eq test-fn 'eql))
                (hoist-eqp (member test-fn '(equal equalp)))
-               (hoist-bstr (or (eq test-fn 'string=) (and (eq kind :adjoin) (not negate) (eq test-fn 'equal))))
+               (hoist-bstr (or (eq test-fn 'string=) (and (not negate) (eq test-fn 'equal))))
                (hoist-sci (eq test-fn 'string-equal))
                (nb (gensym)) (ia (gensym)) (id (gensym)) (ic (gensym)) (is (gensym)) (ias (gensym))
-               (bp (gensym)) (sl (gensym)) (li (gensym)) (tbl (gensym)) (lc (gensym)))
+               (bp (gensym)) (sl (gensym)) (li (gensym)) (tbl (gensym)) (lc (gensym)) (wt (gensym)))
           `(locally (declare (optimize (speed 3)))
              (let* ((,item ,(second form)) (,lst ,(third form))
                     ,@(unless (eq kvar item) `((,kvar (,key-fn ,item))))
                     ,@(when hoist-eql `((,nb (not (%boxed-number-p ,kvar)))))
-                    ,@(when (and hoist-eqp (not hoist-bstr))
+                    ,@(when hoist-eqp
                         `((,ic (consp ,kvar)) (,is (and (not ,ic) (symbolp ,kvar)))
                           (,ia (when ,ic (%car ,kvar))) (,id (when ,ic (%cdr ,kvar)))
                           (,ias (and ,ic (symbolp ,ia)))))
@@ -1276,13 +1287,24 @@
                    (let ((raw
                            (cond
                              (hoist-eql `(if ,nb (eq ,kvar ,v) (or (eq ,kvar ,v) (eql ,kvar ,v))))
+                             ((and hoist-bstr (eq test-fn 'equal))
+                              `(or (eq ,kvar ,v)
+                                   (cond
+                                     (,bp (cond ((%otherp-wt ,v 9)
+                                                 (%bstr-hoisted-match ,kvar ,v ,sl ,li ,lc))
+                                                ((and (%otherp ,v)
+                                                      (let ((,wt (%widetag-of ,v)))
+                                                        (or (= ,wt 10) (= ,wt 20))))
+                                                 (equal ,kvar ,v))))
+                                     (,ic (and (consp ,v)
+                                               (if ,ias (eq ,ia (%car ,v)) (or (eq ,ia (%car ,v)) (equal ,ia (%car ,v))))
+                                               (or (eq ,id (%cdr ,v)) (equal ,id (%cdr ,v)))))
+                                     (,is nil)
+                                     (t (equal ,kvar ,v)))))
                              ((or hoist-bstr hoist-sci)
-                              (let ((match `(if (and ,bp (%otherp-wt ,v 9))
-                                                (%bstr-hoisted-match ,kvar ,v ,sl ,li ,lc ,@(when hoist-sci (list tbl)))
-                                                ,(cond ((eq test-fn 'equal) `(equal ,kvar ,v))
-                                                       (hoist-sci `(%string-equal-ci-full ,kvar ,v))
-                                                       (t `(%string-equal-full ,kvar ,v))))))
-                                (if (eq test-fn 'equal) `(or (eq ,kvar ,v) ,match) match)))
+                              `(if (and ,bp (%otherp-wt ,v 9))
+                                   (%bstr-hoisted-match ,kvar ,v ,sl ,li ,lc ,@(when hoist-sci (list tbl)))
+                                   ,(if hoist-sci `(%string-equal-ci-full ,kvar ,v) `(%string-equal-full ,kvar ,v))))
                              (hoist-eqp
                               `(cond
                                  (,ic (and (consp ,v)
@@ -1301,7 +1323,7 @@
                  item (member test-fn '(eq eql))))))))))
 
 (defun %expand-member-assoc-if-call (form env kind negate)
-  "Inline member-if/assoc-if/rassoc-if with literal lambda or standard predicate."
+  "Inline member-if/assoc-if/rassoc-if with literal lambda, standard predicate, or dynamic predicate."
   (let* ((argc (length form))
          (pred-form (second form))
          (list-form (third form))
@@ -1316,17 +1338,26 @@
            (raw-key (when key-form (%list-callable-key key-form env)))
            (key-fn (if (and (eq raw-key 'identity) (%list-global-fn-p 'identity env))
                        nil raw-key)))
-      (when (or (not (or lam std-pred))
-                (and (= argc 5) (not (null key-form)) (not raw-key)))
+      (when (and (= argc 5) (not (null key-form)) (not raw-key))
         (return-from %expand-member-assoc-if-call form))
-      (let ((lst (gensym)))
-        `(locally (declare (optimize (speed 3)))
-           (let ((,lst ,list-form))
-             ,(%emit-list-search-loop
-               lst kind key-fn
-               (lambda (v)
-                 (let ((c (if lam `(,lam ,v) `(,std-pred ,v))))
-                   (if negate `(not ,c) c))))))))))
+      (let ((lst (gensym)) (pf (gensym)) (p0 (gensym)))
+        (if (or lam std-pred)
+            `(locally (declare (optimize (speed 3)))
+               (let ((,lst ,list-form))
+                 ,(%emit-list-search-loop
+                   lst kind key-fn
+                   (lambda (v)
+                     (let ((c (if lam `(,lam ,v) `(,std-pred ,v))))
+                       (if negate `(not ,c) c))))))
+            `(locally (declare (optimize (speed 3)))
+               (let* ((,p0 ,pred-form)
+                      (,lst ,list-form)
+                      (,pf (if (functionp ,p0) ,p0 (%coerce-fn ,p0))))
+                 ,(%emit-list-search-loop
+                   lst kind key-fn
+                   (lambda (v)
+                     (let ((c `(funcall (the function ,pf) ,v)))
+                       (if negate `(not ,c) c)))))))))))
 
 (dolist (spec '((member :member) (assoc :assoc) (rassoc :rassoc) (adjoin :adjoin)))
   (let ((name (first spec)) (kind (second spec)))

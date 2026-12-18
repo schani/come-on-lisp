@@ -161,8 +161,13 @@
                          (progn (setq all-int nil) (return))))
                    (if all-int (%upgrade-integer-range lo hi) 't)))
                 ((or (typep first 'single-float) (typep first 'double-float))
-                 (let ((ft (if (typep first 'single-float) 'single-float 'double-float)))
-                   (if (every (lambda (x) (typep x ft)) (cdr elts)) ft 't)))
+                 (let ((ft (if (typep first 'single-float) 'single-float 'double-float))
+                       (ok t))
+                   (dolist (x (cdr elts))
+                     (unless (if (eq ft 'single-float) (%sfloatp x) (%otherp-wt x 4))
+                       (setq ok nil)
+                       (return)))
+                   (if ok ft 't)))
                 ((characterp first)
                  (let ((max-c (%unbox-char first)) (all-ch t))
                    (dolist (x (cdr elts))
@@ -172,10 +177,17 @@
                    (cond ((not all-ch) 't) ((< max-c 256) 'base-char) (t 'character))))
                 ((complexp first)
                  (let* ((rp (realpart first))
-                        (ft (cond ((typep rp 'single-float) 'single-float)
-                                  ((typep rp 'double-float) 'double-float))))
-                   (if (and ft (every (lambda (x) (and (complexp x) (typep (realpart x) ft))) (cdr elts)))
-                       (list 'complex ft) 't)))
+                        (ft (cond ((%sfloatp rp) 'single-float)
+                                  ((%otherp-wt rp 4) 'double-float)))
+                        (ok (not (null ft))))
+                   (when ok
+                     (dolist (x (cdr elts))
+                       (unless (and (complexp x)
+                                    (let ((rx (realpart x)))
+                                      (if (eq ft 'single-float) (%sfloatp rx) (%otherp-wt rx 4))))
+                         (setq ok nil)
+                         (return))))
+                   (if ok (list 'complex ft) 't)))
                 (t 't))))))
        (or
         (let ((acc nil))
@@ -190,19 +202,57 @@
               ((nil) nil)
               (otherwise 't))
             't))
-       (otherwise
-        (let ((expanded (if (fboundp '%expand-deftype) (%expand-deftype typespec) typespec)))
+       (and
+        ;; Fast exact integer-range intersection for compound (AND ...) specs.
+        (let ((lo nil) (hi nil) (all-int-bounds t) (any-sub nil))
+          (dolist (sub (cdr typespec))
+            (setq any-sub t)
+            (let ((s (if (fboundp '%expand-deftype) (%expand-deftype sub) sub)))
+              (cond
+                ((eq s 'bit)
+                 (setq lo (if lo (max lo 0) 0) hi (if hi (min hi 1) 1)))
+                ((eq s 'fixnum)
+                 (setq lo (if lo (max lo most-negative-fixnum) most-negative-fixnum)
+                       hi (if hi (min hi most-positive-fixnum) most-positive-fixnum)))
+                ((eq s 'integer) nil)
+                ((and (consp s) (eq (car s) 'integer))
+                 (let* ((a (if (cdr s) (second s) '*))
+                        (b (if (cddr s) (third s) '*))
+                        (slo (cond ((eq a '*) nil) ((consp a) (1+ (car a))) ((integerp a) a) (t :bad)))
+                        (shi (cond ((eq b '*) nil) ((consp b) (1- (car b))) ((integerp b) b) (t :bad))))
+                   (if (or (eq slo :bad) (eq shi :bad))
+                       (progn (setq all-int-bounds nil) (return))
+                       (progn
+                         (when slo (setq lo (if lo (max lo slo) slo)))
+                         (when shi (setq hi (if hi (min hi shi) shi)))))))
+                ((and (consp s) (eq (car s) 'unsigned-byte) (cdr s) (integerp (second s)) (> (second s) 0))
+                 (let ((shi (1- (ash 1 (second s)))))
+                   (setq lo (if lo (max lo 0) 0) hi (if hi (min hi shi) shi))))
+                ((and (consp s) (eq (car s) 'signed-byte) (cdr s) (integerp (second s)) (> (second s) 0))
+                 (let* ((w (1- (second s))) (slo (- (ash 1 w))) (shi (1- (ash 1 w))))
+                   (setq lo (if lo (max lo slo) slo) hi (if hi (min hi shi) shi))))
+                ((and (consp s) (eq (car s) 'mod) (cdr s) (integerp (second s)) (> (second s) 0))
+                 (let ((shi (1- (second s))))
+                   (setq lo (if lo (max lo 0) 0) hi (if hi (min hi shi) shi))))
+                (t (setq all-int-bounds nil) (return)))))
           (cond
-            ((not (eq expanded typespec)) (upgraded-array-element-type expanded))
-            ((and (consp expanded) (eq (car expanded) 'and) (fboundp 'subtypep))
+            ((not any-sub) 't)
+            ((and all-int-bounds lo hi)
+             (if (> lo hi) nil (%upgrade-integer-range lo hi)))
+            ((fboundp 'subtypep)
              (dolist (candidate '(nil bit base-char character single-float double-float
                                   (complex single-float) (complex double-float) (unsigned-byte 2) (unsigned-byte 7) (unsigned-byte 8) (signed-byte 8)
                                   (unsigned-byte 15) (unsigned-byte 16) (signed-byte 16)
                                   (unsigned-byte 31) (unsigned-byte 32) (signed-byte 32)
                                   (unsigned-byte 63) (unsigned-byte 64) (signed-byte 64))
                                 t)
-               (when (subtypep expanded candidate) (return candidate))))
-            (t 't))))))
+               (when (subtypep typespec candidate) (return candidate))))
+            (t 't))))
+       (otherwise
+        (let ((expanded (if (fboundp '%expand-deftype) (%expand-deftype typespec) typespec)))
+          (if (not (eq expanded typespec))
+              (upgraded-array-element-type expanded)
+              't)))))
     (t 't)))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
@@ -3152,7 +3202,9 @@
                         (if setf-p
                             `(when (< (the fixnum (%obj-ref ,a 4)) 8) ,core)
                             core))))))
-           ,fallback)))))
+           ,(if (>= rank 2)
+                `(tagbody err ,fallback (go err))
+                fallback))))))
 
 (defmacro %define-nd-access (name rank &key setf-p col-order)
   (let* ((subs (subseq '(i j k l m n o p) 0 rank))
@@ -3619,15 +3671,13 @@
       (let* ((v (when setf-p (gensym "V-"))) (a (gensym "A-"))
              (subs (mapcar (lambda (s) (declare (ignore s)) (gensym "I-")) sub-forms))
              (type (if simple-p '(simple-array bit) '(array bit))))
-        (when (or (and (not simple-p) (<= 1 rank 4)) (and simple-p (<= 2 rank 4)))
-          (let ((guard (cond
-                         ((and (= rank 1) (not simple-p))
-                          `(or (%otherp-wt ,a 11)
-                               (and (%otherp-wt ,a 20) (eq (%hdr-data ,a) 1) (%otherp-wt (%obj-ref ,a 0) 11))))
-                         (simple-p
-                          `(and (%otherp-wt ,a 20) (eq (%hdr-data ,a) ,rank)
-                                (zerop (%fixnum-logand (%obj-ref ,a 4) 7)) (%otherp-wt (%obj-ref ,a 0) 11)))
-                         (t `(and (%otherp-wt ,a 20) (eq (%hdr-data ,a) ,rank) (%otherp-wt (%obj-ref ,a 0) 11))))))
+        ;; Ranks 1..2 non-simple BIT: guard bit-array & rank with a non-returning error block
+        ;; so ir-licm keeps no-hdr-mut-p = T and hoists 1- and 2-level displacement chains via aref.
+        (when (and (not simple-p) (<= 1 rank 2))
+          (let ((guard (if (= rank 1)
+                           `(or (%otherp-wt ,a 11)
+                                (and (%otherp-wt ,a 20) (eq (%hdr-data ,a) 1) (%otherp-wt (%obj-ref ,a 0) 11)))
+                           `(and (%otherp-wt ,a 20) (eq (%hdr-data ,a) 2) (%otherp-wt (%obj-ref ,a 0) 11)))))
             (return-from %expand-bit-nd-cm
               `(let (,@(when setf-p `((,v ,v-form))) (,a ,a-form) ,@(mapcar #'list subs sub-forms))
                  ,@(when setf-p `((unless (or (eq ,v 0) (eq ,v 1)) (tagbody e (%type-error ,v 'bit) (go e)))))
@@ -3636,7 +3686,8 @@
                      (if (typep ,a ',type) (%array-rank-error (array-rank ,a)) (%type-error ,a ',type))
                      (go e)))
                  ,(if setf-p `(setf (aref ,a ,@subs) ,v) `(the (integer 0 1) (aref ,a ,@subs)))))))
-        ;; Ranks 0, 5, 6: direct wt=11 fast path (avoids 17-way widetag dispatch in %expand-nd-aref-cm).
+        ;; Ranks 0 and 3..6 (BIT) and 0, 2..6 (SBIT): direct wt=11 fast path with non-returning error
+        ;; block so ir-licm keeps no-hdr-mut-p = T and eliminates the 17-way row-major-aref switch.
         (let* ((blk (gensym "BIT-")) (dat (gensym "D-")) (pos (gensym "P-")) (idx (gensym "IX-"))
                (dims (mapcar (lambda (s) (declare (ignore s)) (gensym "DM-")) sub-forms))
                (pos-expr (if (= rank 0) 0 idx))
@@ -3647,7 +3698,7 @@
                               (return-from ,blk ,(funcall op `(%obj-ref ,a 0) pos-expr)))
                            `(if (and (null (%obj-ref ,a 3)) (%otherp-wt (%obj-ref ,a 0) 11))
                                 (return-from ,blk ,(funcall op `(%obj-ref ,a 0) pos-expr))
-                                (%with-unwrapped-array-header (,dat ,pos ,a ,pos-expr :only-wt 11 :deep-p nil :silent-miss t)
+                                (%with-unwrapped-array-header (,dat ,pos ,a ,pos-expr :only-wt 11 :deep-p t :silent-miss t)
                                   (when ,dat (return-from ,blk ,(funcall op dat pos))))))))
           `(block ,blk
              (let (,@(when setf-p `((,v ,v-form))) (,a ,a-form) ,@(mapcar #'list subs sub-forms))
@@ -3665,9 +3716,11 @@
                              (let ((,idx ,(%horner-index-expr subs dims)))
                                (declare (type fixnum ,idx))
                                ,access))))))
-               ,(if setf-p
-                    `(locally (declare (notinline (setf ,name))) (funcall #'(setf ,name) ,v ,a ,@subs))
-                    `(locally (declare (notinline ,name)) (,name ,a ,@subs))))))))))
+               (tagbody err
+                 ,(if setf-p
+                      `(locally (declare (notinline (setf ,name))) (funcall #'(setf ,name) ,v ,a ,@subs))
+                      `(locally (declare (notinline ,name)) (,name ,a ,@subs)))
+                 (go err)))))))))
 
 (defmacro %bit-target-access (array idx simple-p setf-p val-sym ret-block on-miss)
   (let ((data (gensym "D-")) (off (gensym "O-")))
@@ -4189,7 +4242,7 @@
         (n size))
     (declare (type fixnum code n))
     (cond
-      ((< n 8)
+      ((<= n 256)
        (let ((s (%alloc-wide-string-for-overwrite n)))
          (unless (= n 0) (%fill-wide-u64-loop s n code))
          s))

@@ -438,7 +438,8 @@
   tag-sym       ; lexical var holding runtime tag cons if escaping
   bind-depth
   unwind-depth
-  (uwp-depth 0))
+  (uwp-depth 0)
+  (unwind-kind +unwind-block+))
 
 (defstruct (comp-env
              (:constructor make-comp-env)
@@ -6683,14 +6684,12 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                       (unless *captured-vars* (setf *captured-vars* (make-hash-table :test 'eq)))
                       (setf (gethash tag-sym *captured-vars*) t
                             env-with-tag (bind-new-var env tag-sym tag-val :decl-type :cons))
-                      (ir-emit fn bb :unwind-push :args (list tag-val) :aux (list +unwind-block+ land-bb nil) :has-dst nil)
+                      (let ((tb-kind (if terminal-exits +unwind-block+ +unwind-tagbody+)))
+                        (ir-emit fn bb :unwind-push :args (list tag-val) :aux (list tb-kind land-bb nil) :has-dst nil))
                       (if terminal-exits
                           (ir-emit fn land-bb :br :aux terminal-exits :has-dst nil)
                           (let ((cv (ir-emit fn land-bb :catch-val :rep :tagged :type :top)))
                             (ir-emit fn land-bb :br :aux disp-bb :has-dst nil)
-                            (let ((tag-v2 (emit-var-read (env-with-bb env-with-tag disp-bb) tag-sym)))
-                              (ir-emit fn disp-bb :unwind-push :args (list tag-v2)
-                                       :aux (list +unwind-block+ land-bb nil) :has-dst nil))
                             (let* ((esc-pairs (loop for pair in ordered-tags for idx from 0
                                                     when (and *escaping-tags* (gethash (car pair) *escaping-tags*))
                                                     collect (cons idx (cdr pair))))
@@ -6714,7 +6713,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                                    :tags ordered-tags :tag-vals tag-vals :tag-sym tag-sym
                                                    :bind-depth (comp-env-bind-depth env-with-tag)
                                                    :unwind-depth inner-unwind-depth
-                                                   :uwp-depth (comp-env-uwp-depth env-with-tag)))
+                                                   :uwp-depth (comp-env-uwp-depth env-with-tag)
+                                                   :unwind-kind (if (and escaping (not terminal-exits))
+                                                                    +unwind-tagbody+
+                                                                    +unwind-block+)))
                          (tb-env (copy-env env-with-tag :tagbodies (cons tb (comp-env-tagbodies env-with-tag))
                                                         :unwind-depth inner-unwind-depth))
                          (cur-bb bb))
@@ -6754,7 +6756,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                           (let* ((idx (cdr (assoc tag (tagbody-binding-tag-vals tb) :test #'eql)))
                                  (tag-v (emit-var-read (env-with-bb env bb) (tagbody-binding-tag-sym tb))))
                             (ir-emit fn bb :throw :args (list tag-v (emit-const-literal fn bb idx))
-                                     :aux +unwind-block+ :has-dst nil)))))
+                                     :aux (tagbody-binding-unwind-kind tb) :has-dst nil)))))
                   (values (emit-const-literal fn bb nil) bb))))
              (:catch
               (let* ((tag-form (first args)) (body (cdr args)))

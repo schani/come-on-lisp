@@ -1156,7 +1156,12 @@
       ((:alloc-sized-f64 :alloc-sized-sv :alloc-narrow-integer) (first (ir-insn-args def)))
       (:call-c (when (eql (ir-insn-aux def) col-abi::+rt-alloc-filled-halfword+)
                  (first (ir-insn-args def))))
-      (:alloc-vec (when (eq (ir-val-type (ir-insn-dst def)) :vec-f32) (second (ir-insn-args def))))
+      (:alloc-vec
+       (when (member (ir-val-type (ir-insn-dst def))
+                     '(:simple-vector :vec-f64 :vec-f32 :vec-i64 :vec-u64 :vec-i32 :vec-u32
+                       :vec-i16 :vec-u16 :vec-i8 :vec-u8 :vec-u2 :simple-bit-vec
+                       :simple-bstring :simple-string :vec-c128 :vec-c64))
+         (second (ir-insn-args def))))
       (:call-sym
        (when (member (ir-insn-aux def) '(col::%make-sv-init col::%make-i64-init col::%make-f64-init
                                          col::%make-u32-init col::%make-u8-init col::%make-numeric-vector))
@@ -4787,6 +4792,14 @@
        (let ((ii (spec-vector-index sc arr idx eff-aux)))
          (spec-require-range sc val '(integer 0 1))
          (spec-push sc :sbit-set nil (list arr ii val) :in-bounds)))
+      (:any-simple-string
+       (let* ((src (ir-copy-source arr)) (def (ir-val-def src))
+              (res (ir-new-val fn :type :character)))
+         (if (and def (< (ir-block-loop-depth (ir-insn-block def)) (ir-block-loop-depth (spec-ctx-bb sc))))
+             (let ((header (ir-new-val fn :rep :i64 :type :integer)))
+               (spec-push sc :simple-string-header header (list src) nil)
+               (spec-push sc :checked-char-set res (list val src idx header) 'cl:schar))
+             (spec-push sc :checked-char-set res (list val arr idx) 'cl:schar))))
       ((:simple-string :simple-bstring)
        (let* ((base-p (eq at :simple-bstring))
               (ii (spec-vector-index sc arr idx eff-aux)))
@@ -7018,7 +7031,21 @@
                                 (and (ir-val-const-p other)
                                      (typep (ir-val-const-val other) '(unsigned-byte 12)))))
                          (eq (ir-insn-block def) bb)
-                         (or (eq op :imul) (typep (ir-insn-aux def) '(unsigned-byte 6))))
+                         (or (and (eq op :imul)
+                                  ;; Do not fuse a loop-invariant multiply with a loop-variant addend:
+                                  ;; keeping them separate lets ir-licm hoist (* i stride) out of inner loops.
+                                  (not (and (> (ir-block-loop-depth bb) 0)
+                                            (let ((other (if (eq v a) b a)))
+                                              (and (ir-val-def other)
+                                                   (>= (ir-block-loop-depth (ir-insn-block (ir-val-def other)))
+                                                       (ir-block-loop-depth bb))))
+                                            (every (lambda (ma)
+                                                     (or (ir-val-const-p ma)
+                                                         (null (ir-val-def ma))
+                                                         (< (ir-block-loop-depth (ir-insn-block (ir-val-def ma)))
+                                                            (ir-block-loop-depth bb))))
+                                                   (ir-insn-args def)))))
+                             (typep (ir-insn-aux def) '(unsigned-byte 6))))
                 (unless counts (setf counts (ir-use-counts fn)))
                 (when (= (aref counts (ir-val-id v)) 1)
                   (let ((other (if (eq v a) b a)))

@@ -212,6 +212,7 @@
         `(let ((,x ,(second form)))
            (cond ((%fixnump ,x) ,(if numeratorp x 1))
                  ((%otherp-wt ,x 6) (%obj-ref ,x ,(if numeratorp 0 1)))
+                 ((%otherp-wt ,x 5) ,(if numeratorp x 1))
                  (t (locally (declare (notinline ,(car form))) (,(car form) ,x))))))
       form)))
 
@@ -1646,6 +1647,39 @@
 (%define-extremum max %max2 > 1)
 (%define-extremum min %min2 < -1)
 
+(defmacro %define-list-extremum (name fn bin-name fx-op)
+  `(defun ,name (list)
+     (declare (optimize (speed 3) (safety 0)))
+     (when (consp list)
+       (let ((best (%car list)) (p (%cdr list)) (n 1))
+         (declare (type fixnum n))
+         (tagbody
+            (when (%fixnump best) (go fx-loop))
+            (unless (realp best) (go slow))
+            (go gen-loop)
+          fx-loop
+            (when (null p) (return-from ,name best))
+            (unless (and (consp p) (< n call-arguments-limit)) (go slow))
+            (let ((x (%car p)))
+              (unless (%fixnump x) (go gen-check))
+              (when (,fx-op (the fixnum x) (the fixnum best)) (setq best x)))
+            (setq p (%cdr p) n (+ n 1))
+            (go fx-loop)
+          gen-loop
+            (when (null p) (return-from ,name best))
+            (unless (and (consp p) (< n call-arguments-limit)) (go slow))
+          gen-check
+            (let ((x (%car p)))
+              (unless (or (%fixnump x) (realp x)) (go slow))
+              (setq best (,bin-name best x)))
+            (setq p (%cdr p) n (+ n 1))
+            (go gen-loop)
+          slow)))
+     (%apply-list (function ,fn) list)))
+
+(%define-list-extremum %list-max max %max2 >)
+(%define-list-extremum %list-min min %min2 <)
+
 (defun gcd (&rest integers)
   (let ((acc 0))
     (dolist (n integers acc) (setq acc (%gcd2 acc n)))))
@@ -2355,10 +2389,10 @@
 
 (defun %float-round-1arg-expansion (op arg)
   (let ((x (gensym)))
-    `(let ((,x (- ,arg 0)))
+    `(let ((,x ,arg))
        (cond
          ((%otherp-wt ,x 4) (%late-call ',op (the double-float ,x)))
-         ((typep ,x (progn 'single-float)) (%late-call ',op (the single-float ,x)))
+         ((%sfloatp ,x) (%late-call ',op (the single-float ,x)))
          (t (locally (declare (notinline ,op)) (,op ,x)))))))
 
 (defmacro %fround-unit-fast (number divisor op)
@@ -3298,11 +3332,8 @@
   (or (%rt-call 322 a f) (%add2 a (rational f))))
 
 (defun rational (x)
-  (when (%otherp-wt x 4)
+  (when (or (%otherp-wt x 4) (%sfloatp x))
     (let ((r (%rt-call 400 x)))
-      (when r (return-from rational r))))
-  (when (%sfloatp x)
-    (let ((r (%rt-call 400 (%sfloat-to-dfloat x))))
       (when r (return-from rational r))))
   (cond
     ((rationalp x) x)
@@ -4933,7 +4964,8 @@
                  (t ,fb))))))
       (let ((s (second spec)) (p (third spec)))
         (cond
-          ((and (eq op 'ldb) (typep s '(integer 0 64)) (typep p '(integer 0 64)) (or (<= p 63) (zerop s)))
+          ((and (eq op 'ldb) (typep s '(integer 0 64)) (typep p '(integer 0 64))
+                (or (<= (+ s p) 64) (zerop s)))
            (let ((mask (1- (ash 1 s))))
              (if (zerop p) `(logand ,(third form) ,mask) `(logand (ash ,(third form) ,(- p)) ,mask))))
           ((and (eq op 'ldb) (typep s '(integer 1 32)) (integerp p) (<= 64 p 4096) (= (logand p 31) 0))
@@ -4947,6 +4979,15 @@
                          0)))
                   ((%fixnump ,v) (if (< (the fixnum ,v) 0) ,mask 0))
                   (t (or (%rt-call 463 ,v ,s ,p) (%ldb-field ,s ,p ,v)))))))
+          ((and (eq op 'ldb) (typep s '(integer 1 62)) (integerp p) (<= 1 p 4096))
+           (let ((v (gensym)) (mask (1- (ash 1 s))))
+             `(let ((,v ,(third form)))
+                (if (%fixnump ,v)
+                    (locally (declare (optimize (speed 3) (safety 0)))
+                      ,(if (>= p 62)
+                           `(if (< (the fixnum ,v) 0) ,mask 0)
+                           `(logand (the fixnum (ash (the fixnum ,v) ,(- p))) ,mask)))
+                    (or (%rt-call 463 ,v ,s ,p) (%ldb-field ,s ,p ,v))))))
           ((and (typep s '(integer 0 64)) (typep p '(integer 0 64)) (<= (+ s p) 64))
            (let ((shifted-mask (ash (1- (ash 1 s)) p)))
              (ecase op

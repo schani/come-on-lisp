@@ -37,7 +37,7 @@
    ;; Frame magic
    #:+frame-magic-lisp+ #:+frame-magic-entry+
    ;; Unwind kinds
-   #:+unwind-catch+ #:+unwind-block+ #:+unwind-protect+
+   #:+unwind-catch+ #:+unwind-block+ #:+unwind-protect+ #:+unwind-tagbody+
    ;; Core magic
    #:+core-magic+
    ;; Object field byte offsets (relative to UNTAGGED pointer)

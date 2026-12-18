@@ -85,6 +85,7 @@
 (defconstant +unwind-catch+   1)
 (defconstant +unwind-block+   2)
 (defconstant +unwind-protect+ 3)
+(defconstant +unwind-tagbody+ 4)
 
 ;;; Core file magic ("COL0001\0")
 (defconstant +core-magic+ #x434F4C3030303100)

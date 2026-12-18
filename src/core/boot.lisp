@@ -1735,7 +1735,8 @@
   '((char= . %list-char=) (char< . %list-char<) (char> . %list-char>)
     (char<= . %list-char<=) (char>= . %list-char>=)
     (char/= . %list-char/=) (char-not-equal . %list-char-not-equal)
-    (= . %list=) (< . %list<) (> . %list>) (<= . %list<=) (>= . %list>=)))
+    (= . %list=) (< . %list<) (> . %list>) (<= . %list<=) (>= . %list>=)
+    (max . %list-max) (min . %list-min)))
 
 (defun %apply-compiler-macro (form environment)
   (if (eq (car form) 'apply)

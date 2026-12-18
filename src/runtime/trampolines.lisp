@@ -389,7 +389,12 @@
     (emit-cbnz buf 15 l-uwp-fast)
 
     ;; Matched target in x16 with ZERO intervening unwind-protects!
-    (emit-str-imm buf 16 27 +th-unwind-ptr+)
+    ;; Keep persistent +unwind-tagbody+ entries on the unwind stack so escaping GO
+    ;; does not have to re-push the 96-byte entry on every jump.
+    (emit-add-imm buf 10 16 +unwind-entry-size+)
+    (emit-cmp-imm buf 8 +unwind-tagbody+)
+    (emit-csel buf 10 10 16 +cc-eq+)
+    (emit-str-imm buf 10 27 +th-unwind-ptr+)
     (emit-ldr-imm buf 10 16 +ue-bind-sp+)
     (emit-ldr-imm buf 11 27 +th-bind-ptr+)
     (emit-cmp-reg buf 11 10)
@@ -535,7 +540,11 @@
     (emit-b buf l-uwp-lp)
 
     (asm-bind-label buf l-uwp-found)
-    (emit-str-imm buf 16 27 +th-unwind-ptr+)
+    (emit-ldr-imm buf 10 16 +ue-kind+)
+    (emit-add-imm buf 11 16 +unwind-entry-size+)
+    (emit-cmp-imm buf 10 +unwind-tagbody+)
+    (emit-csel buf 10 11 16 +cc-eq+)
+    (emit-str-imm buf 10 27 +th-unwind-ptr+)
     (emit-ldr-imm buf 10 16 +ue-bind-sp+)
     (emit-ldr-imm buf 11 27 +th-bind-ptr+)
     (emit-cmp-reg buf 11 10)
