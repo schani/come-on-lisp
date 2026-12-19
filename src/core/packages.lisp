@@ -148,6 +148,16 @@
   (setq *%pkgs-with-imports*
         (%pkg-note-sym pkg sym *%pkgs-with-imports*)))
 (defvar *package-name-version* 0)
+(defvar *package-structure-counter* 0)
+(defvar *package-site-epoch* 0)
+
+(defun %bump-package-site-epoch ()
+  (declare (optimize (speed 3) (safety 0)))
+  (let ((next (the fixnum (+ (the fixnum *package-structure-counter*) 1))))
+    (declare (fixnum next))
+    (setq *package-structure-counter* next)
+    (setq *package-site-epoch*
+          (if (eq (%obj-ref *package-local-nicknames* 1) 0) next -2))))
 
 (defun %register-package-names (p)
   (let ((ht *packages-by-name*)
@@ -255,6 +265,7 @@
         (rplacd entry actual)
         (setf (gethash pkg *package-local-nicknames*)
               (cons (cons nick actual) plns)))
+    (%bump-package-site-epoch)
     pkg))
 
 (defun col::remove-package-local-nickname (old-nickname &optional (package-designator *package*))
@@ -267,6 +278,7 @@
         (if remaining
             (setf (gethash pkg *package-local-nicknames*) remaining)
             (remhash pkg *package-local-nicknames*)))
+      (%bump-package-site-epoch)
       t)))
 
 (defun col::package-locally-nicknamed-by-list (package)
@@ -290,7 +302,8 @@
     (when register
       (push p *all-packages*)
       (%register-package-names p)
-      (incf *package-name-version*))
+      (incf *package-name-version*)
+      (%bump-package-site-epoch))
     p))
 
 (defmacro %def-package-op (name args &body body)
@@ -309,6 +322,7 @@
       (push p *all-packages*)
       (%register-package-names p)
       (incf *package-name-version*)
+      (%bump-package-site-epoch)
       p)))
 
 (%def-package-op rename-package (pkg new-name &optional new-nicknames)
@@ -331,7 +345,8 @@
             (%obj-set p 0 name)
             (%obj-set p 1 nicknames)
             (%register-package-names p)
-            (incf *package-name-version*))))
+            (incf *package-name-version*)
+            (%bump-package-site-epoch))))
     p))
 
 (defun %pkg-clear-home-symbols (ht p)
@@ -386,6 +401,7 @@
        (%obj-set p 0 nil)
        (%obj-set p 1 nil)
        (incf *package-name-version*)
+       (%bump-package-site-epoch)
        t))))
 
 (defun %check-package-conflict (name sym package)
@@ -435,6 +451,7 @@
                       up-ext))))
         (%obj-set p 4 (cons up (%obj-ref p 4)))
         (%obj-set up 5 (cons p (%obj-ref up 5)))
+        (%bump-package-site-epoch)
         (return-from use-package t)))
     (let ((uses (if (listp packages-to-use) packages-to-use (list packages-to-use)))
           (pending nil)
@@ -452,17 +469,22 @@
                        (setf (gethash name names) sym))
                      (%obj-ref up 3))
             (push up pending))))
-      (dolist (up (nreverse pending) t)
-        (%obj-set p 4 (cons up (%obj-ref p 4)))
-        (%obj-set up 5 (cons p (%obj-ref up 5)))))))
+      (when pending
+        (dolist (up (nreverse pending))
+          (%obj-set p 4 (cons up (%obj-ref p 4)))
+          (%obj-set up 5 (cons p (%obj-ref up 5))))
+        (%bump-package-site-epoch))
+      t)))
 
 (%def-package-op unuse-package (packages-to-unuse &optional (package *package*))
   (let ((p (%pkg-designator package))
         (uses (if (listp packages-to-unuse) packages-to-unuse (list packages-to-unuse))))
-    (dolist (u uses t)
+    (dolist (u uses)
       (let ((up (%pkg-designator u)))
         (%obj-set p 4 (remove up (%obj-ref p 4) :test #'eq))
-        (%obj-set up 5 (remove p (%obj-ref up 5) :test #'eq))))))
+        (%obj-set up 5 (remove p (%obj-ref up 5) :test #'eq))))
+    (%bump-package-site-epoch)
+    t))
 
 (defun %find-symbol-wide (s pkg)
   (declare (optimize (speed 3) (safety 0)))
@@ -713,6 +735,8 @@
       (if hash
           (%pkg-ht-insert-new-with-hash table key sym hash)
           (col::%ht-set sym key table))
+      (when (and keyword-p (%obj-ref pkg 5))
+        (%bump-package-site-epoch))
       (values sym nil))))
 
 (defun %intern-2 (string package)
@@ -833,38 +857,35 @@
 
 (defun %package-symbol-site-miss (name package site intern-p missing-package)
   (declare (optimize (speed 3) (safety 0)))
-  (let* ((version *package-name-version*)
-         (p (if missing-package (or (find-package package) (error missing-package package))
-                (%pkg-designator package))))
-    (when (eq (%obj-ref *package-local-nicknames* 1) 0)
-      (dolist (which '(3 2))
-        (let* ((table (%obj-ref p which))
-               (keys (%obj-ref table 3))
-               (slot (%ht-probe-equal-bstring name keys (%obj-ref table 8))))
-          (when (>= (the fixnum slot) 0)
-            (let ((status (if (eq which 3) :external :internal)))
-              (setf (car site) (vector version table keys slot (%svref keys slot) status))
-              (return-from %package-symbol-site-miss (values (%svref (%obj-ref table 4) slot) status)))))))
-    (if intern-p (intern name p) (find-symbol name p))))
+  (let* ((epoch *package-site-epoch*)
+         (p (if missing-package
+                (or (find-package package) (error missing-package package))
+                (if (%otherp-wt package 22) package (%pkg-designator package)))))
+    (multiple-value-bind (sym status)
+        (if intern-p (%intern-2 name p) (%find-symbol-2 name p))
+      (when (and status
+                 (>= (the fixnum epoch) 0)
+                 (eq epoch *package-site-epoch*))
+        (rplaca site (vector epoch sym status)))
+      (values sym status))))
 
 (defmacro %package-symbol-site (name package intern-p &optional missing-package)
-  ;; Revalidate the name resolution and the occupied slot, then load its current value.
-  (let ((site (gensym)) (hit (gensym)) (table (gensym)) (keys (gensym)) (slot (gensym)))
-    `(let* ((,site (load-time-value (list nil))) (,hit (car ,site)))
-       (block nil
-         (when (and ,hit (eq (%obj-ref *package-local-nicknames* 1) 0)
-                    (eq (%svref ,hit 0) *package-name-version*))
-           (let ((,table (%svref ,hit 1)) (,keys (%svref ,hit 2)) (,slot (%svref ,hit 3)))
-             (when (and (eq ,keys (%obj-ref ,table 3))
-                        (eq (%svref ,keys ,slot) (%svref ,hit 4)))
-               (return (values (%svref (%obj-ref ,table 4) ,slot) (%svref ,hit 5))))))
-         (%package-symbol-site-miss ,name ,package ,site ,intern-p ,missing-package)))))
+  ;; Validate cached positive lookup via global structural epoch (disabled when PLNs exist).
+  (let ((site (gensym)) (hit (gensym)))
+    `(let* ((,site (load-time-value (list (vector -1 nil nil))))
+            (,hit (locally (declare (optimize (speed 3) (safety 0))) (%car ,site))))
+       (if (locally (declare (optimize (speed 3) (safety 0)))
+             (eq (%svref ,hit 0) *package-site-epoch*))
+           (locally (declare (optimize (speed 3) (safety 0)))
+             (values (%svref ,hit 1) (%svref ,hit 2)))
+           (%package-symbol-site-miss ,name ,package ,site ,intern-p ,missing-package)))))
 
 (defun %package-symbol-compiler-macro (form env)
   (declare (ignore env))
   (if (= (length form) 3)
       (let ((name (second form)) (package (third form)))
         (if (and (simple-base-string-p name)
+                 (< (length name) 128)
                  (or (stringp package) (characterp package) (keywordp package)
                      (and (consp package) (eq (car package) 'quote) (symbolp (second package)))))
             `(%package-symbol-site ,name ,package ,(eq (car form) 'intern))
@@ -930,6 +951,7 @@
                 (remhash name int)
                 (col::%ht-set sym name ext)
                 (%note-pkg-export p sym)
+                (%bump-package-site-epoch)
                 (return-from export t))
               (progn
                 (multiple-value-bind (aother astatus) (%find-accessible-symbol name p)
@@ -939,6 +961,7 @@
                   (dolist (user users) (%check-package-conflict name sym user)))
                 (col::%ht-set sym name ext)
                 (%note-pkg-export p sym)
+                (%bump-package-site-epoch)
                 (return-from export t))))))
     (let ((syms (if (listp symbols) symbols (list symbols)))
           (users (%obj-ref p 5))
@@ -986,6 +1009,7 @@
                 (unless (and (not (null sym)) (eq (%sym-pkg sym) p))
                   (setq *%pkgs-with-foreign-exports*
                         (%pkg-note-sym p sym *%pkgs-with-foreign-exports*))))))
+          (%bump-package-site-epoch)
           t)))))
 
 (%def-package-op unexport (symbols &optional (package *package*))
@@ -998,6 +1022,7 @@
           (when (and found (eq other sym))
             (%pkg-bstr-remhash name ext)
             (col::%ht-set sym name (%obj-ref p 2))
+            (%bump-package-site-epoch)
             (return-from unexport t)))
         (multiple-value-bind (other status) (%find-accessible-symbol name p)
           (unless (and status (eq other sym))
@@ -1038,7 +1063,8 @@
                         (%obj-set ext 1 (1- (the fixnum (%obj-ref ext 1))))
                         (col::%ht-set sym name int)))
                     (when (%pkg-bstr-remhash name ext)
-                      (col::%ht-set sym name int)))))))
+                      (col::%ht-set sym name int))))))
+            (%bump-package-site-epoch))
         t))))
 
 (%def-package-op import (symbols &optional (package *package*))
@@ -1058,7 +1084,8 @@
              (col::%ht-set sym name (%obj-ref p 2))
              (%note-pkg-import p sym)
              (when (null (symbol-package sym))
-               (%sym-set-pkg sym p)))))
+               (%sym-set-pkg sym p))
+             (%bump-package-site-epoch))))
         (return-from import t)))
     (let ((syms (if (listp symbols) symbols (list symbols))))
       (when (null syms) (return-from import t))
@@ -1125,6 +1152,7 @@
                   (%sym-set-pkg sym p))))
             (when imported-any
               (setq *%pkgs-with-imports* (%pkg-mark-many p *%pkgs-with-imports*)))
+            (%bump-package-site-epoch)
             t))))))
 
 (%def-package-op shadow (symbol-names &optional (package *package*))
@@ -1134,9 +1162,10 @@
       (let ((s (if (stringp nm) nm (string nm))))
         (multiple-value-bind (sym status) (%find-accessible-symbol s p)
           (unless (or (eq status :external) (eq status :internal))
-            (setq sym (make-symbol s))
+            (setq sym (make-symbol (if (stringp nm) (copy-seq s) s)))
             (%sym-set-pkg sym p)
-            (col::%ht-set sym s (%obj-ref p 2)))
+            (col::%ht-set sym (%sym-name sym) (%obj-ref p 2))
+            (%bump-package-site-epoch))
           (let ((sh (%obj-ref p 6)))
             (unless (%pkg-memq sym sh)
               (%obj-set p 6 (cons sym sh)))))))))
@@ -1159,7 +1188,10 @@
             (when (member status '(:external :internal))
               (%remove-present-symbol old name p status))
             (setf (gethash name (%obj-ref p 2)) sym)
-            (%note-pkg-import p sym))
+            (%note-pkg-import p sym)
+            (%bump-package-site-epoch))
+          (when (null (symbol-package sym))
+            (%sym-set-pkg sym p))
           (%obj-set p 6 (adjoin sym (%obj-ref p 6) :test #'eq)))))))
 
 (%def-package-op unintern (sym &optional (package *package*))
@@ -1213,6 +1245,7 @@
           (remhash name (if (eq status :external) ext int)))
       (when (eq (symbol-package sym) p)
         (%sym-set-pkg sym nil))
+      (%bump-package-site-epoch)
       t)))
 
 ;;; ============================================================================
@@ -1614,6 +1647,67 @@
                                  1 int-ht ext-ht st7))))))
                 (go loop)))))))))
 
+(defun %pkg-iter-resolve-pkgs (packages)
+  (declare (optimize (speed 3) (safety 0)))
+  (cond
+    ((%otherp-wt packages 22) packages)
+    ((null packages) nil)
+    ((consp packages)
+     (if (null (%cdr packages))
+         (let ((p (%car packages)))
+           (if (%otherp-wt p 22) p (%pkg-designator p)))
+         (mapcar (lambda (p) (if (%otherp-wt p 22) p (%pkg-designator p))) packages)))
+    (t (%pkg-designator packages))))
+
+(defun %pkg-iter-next-simple (pkgs slot-idx)
+  "Advance PKGS (nil, a single package, or a list of packages) to the next package
+   whose table at SLOT-IDX (3 = external, 2 = internal) is non-empty.
+   Returns (values remaining-pkgs pkg keys vals end)."
+  (declare (optimize (speed 3) (safety 0)) (fixnum slot-idx))
+  (tagbody
+   lp
+     (unless pkgs
+       (return-from %pkg-iter-next-simple (values nil nil nil nil 0)))
+     (let ((p (if (%otherp-wt pkgs 22)
+                  (prog1 pkgs (setq pkgs nil))
+                  (prog1 (%car pkgs) (setq pkgs (%cdr pkgs))))))
+       (let ((ht (%obj-ref p slot-idx)))
+         (unless (eq (%obj-ref ht 1) 0)
+           (let ((keys (%obj-ref ht 3)))
+             (return-from %pkg-iter-next-simple
+               (values pkgs p keys (%obj-ref ht 4) (the fixnum (%hdr-data keys))))))))
+     (go lp)))
+
+(defun %pkg-iter-next-present (pkgs cur-pkg)
+  "Advance to next non-empty external/internal table across PKGS.
+   Returns (values remaining-pkgs pkg next-cur-pkg keys vals kind end)."
+  (declare (optimize (speed 3) (safety 0)))
+  (tagbody
+   lp
+     (when cur-pkg
+       (let ((ht (%obj-ref cur-pkg 2)))
+         (unless (eq (%obj-ref ht 1) 0)
+           (let ((keys (%obj-ref ht 3)))
+             (return-from %pkg-iter-next-present
+               (values pkgs cur-pkg nil keys (%obj-ref ht 4) :internal (the fixnum (%hdr-data keys))))))))
+     (unless pkgs
+       (return-from %pkg-iter-next-present (values nil nil nil nil nil nil 0)))
+     (let ((p (if (%otherp-wt pkgs 22)
+                  (prog1 pkgs (setq pkgs nil))
+                  (prog1 (%car pkgs) (setq pkgs (%cdr pkgs))))))
+       (let ((ext (%obj-ref p 3)))
+         (unless (eq (%obj-ref ext 1) 0)
+           (let ((keys (%obj-ref ext 3)))
+             (return-from %pkg-iter-next-present
+               (values pkgs p p keys (%obj-ref ext 4) :external (the fixnum (%hdr-data keys)))))))
+       (let ((int (%obj-ref p 2)))
+         (unless (eq (%obj-ref int 1) 0)
+           (let ((keys (%obj-ref int 3)))
+             (return-from %pkg-iter-next-present
+               (values pkgs p nil keys (%obj-ref int 4) :internal (the fixnum (%hdr-data keys))))))))
+     (setq cur-pkg nil)
+     (go lp)))
+
 (defmacro with-package-iterator ((name package-list &rest symbol-types) &body body)
   (when (null symbol-types)
     (error 'simple-program-error
@@ -1628,35 +1722,99 @@
          (error 'simple-program-error
                 :format-control "WITH-PACKAGE-ITERATOR: invalid symbol-type ~S"
                 :format-arguments (list st)))))
-    (let ((state (gensym)) (keys (gensym)) (vals (gensym)) (kind (gensym))
-          (pkg (gensym)) (check-inh (gensym)) (int-ht (gensym)) (ext-ht (gensym))
-          (seen (gensym)) (end (gensym)) (index (gensym))
-          (k (gensym)) (symbol (gensym)) (blk (gensym)))
-      `(let ((,state (%pkg-iter-init ,package-list ,want-mask))
-             (,keys nil) (,vals nil) (,kind nil) (,pkg nil)
-             (,check-inh nil) (,int-ht nil) (,ext-ht nil) (,seen nil)
-             (,end 0) (,index 0))
-         (declare (fixnum ,end ,index))
-         (macrolet ((,name ()
-                      '(locally (declare (optimize (speed 3) (safety 0)))
-                         (do () (nil)
-                           (when (%advance-strong-hash-cursor ,keys ,end ,index t)
-                             (let ((,k (%svref ,keys (1- ,index)))
-                                   (,symbol (%svref ,vals (1- ,index))))
-                               (when (or (null ,check-inh)
-                                         (if (%fixnump ,check-inh)
-                                             (%pkg-iter-inherited-ok-p ,k ,symbol ,int-ht ,ext-ht ,seen)
-                                             (if (consp ,check-inh)
-                                                 (do ((,blk ,check-inh (%cdr ,blk))) ((null ,blk) t)
-                                                   (when (eq (%car ,blk) ,symbol) (return nil)))
-                                                 (not (eq ,symbol ,check-inh)))))
-                                 (return (values t ,symbol ,(if (cdr symbol-types) kind (car symbol-types)) ,pkg)))))
-                           (when (= ,index ,end)
-                             (multiple-value-setq (,keys ,vals ,kind ,pkg ,check-inh ,int-ht ,ext-ht ,seen)
-                               (%pkg-iter-next-table ,state))
-                             (unless ,keys (return (values nil nil nil nil)))
-                             (setq ,index 0 ,end (%hdr-data ,keys)))))))
-           ,@body)))))
+    (cond
+      ((or (= want-mask 1) (= want-mask 2))
+       (let ((slot-idx (if (= want-mask 1) 3 2))
+             (kind-kw (if (= want-mask 1) :external :internal))
+             (pkgs (gensym)) (pkg (gensym)) (keys (gensym)) (vals (gensym))
+             (end (gensym)) (index (gensym)) (i (gensym))
+             (done (gensym)) (lp (gensym)))
+         `(let ((,pkgs nil) (,pkg nil) (,keys nil) (,vals nil) (,end 0) (,index 0))
+            (declare (fixnum ,end ,index))
+            (multiple-value-setq (,pkgs ,pkg ,keys ,vals ,end)
+              (%pkg-iter-next-simple (%pkg-iter-resolve-pkgs ,package-list) ,slot-idx))
+            (macrolet ((,name ()
+                         '(locally (declare (optimize (speed 3) (safety 0)))
+                            (block ,done
+                              (tagbody
+                               ,lp
+                                 (when (< ,index ,end)
+                                   (let ((,i ,index))
+                                     (declare (fixnum ,i))
+                                     (setq ,index (+ ,i 1))
+                                     (when (%otherp (%svref ,keys ,i))
+                                       (return-from ,done (values t (%svref ,vals ,i) ,kind-kw ,pkg)))
+                                     (go ,lp)))
+                                 (unless ,pkgs
+                                   (return-from ,done (values nil nil nil nil)))
+                                 (multiple-value-setq (,pkgs ,pkg ,keys ,vals ,end)
+                                   (%pkg-iter-next-simple ,pkgs ,slot-idx))
+                                 (unless ,keys
+                                   (return-from ,done (values nil nil nil nil)))
+                                 (setq ,index 0)
+                                 (go ,lp))))))
+              ,@body))))
+      ((= want-mask 3)
+       (let ((pkgs (gensym)) (pkg (gensym)) (cur-pkg (gensym))
+             (keys (gensym)) (vals (gensym)) (kind (gensym))
+             (end (gensym)) (index (gensym)) (i (gensym))
+             (done (gensym)) (lp (gensym)))
+         `(let ((,pkgs nil) (,pkg nil) (,cur-pkg nil) (,keys nil) (,vals nil) (,kind nil)
+                (,end 0) (,index 0))
+            (declare (fixnum ,end ,index))
+            (multiple-value-setq (,pkgs ,pkg ,cur-pkg ,keys ,vals ,kind ,end)
+              (%pkg-iter-next-present (%pkg-iter-resolve-pkgs ,package-list) nil))
+            (macrolet ((,name ()
+                         '(locally (declare (optimize (speed 3) (safety 0)))
+                            (block ,done
+                              (tagbody
+                               ,lp
+                                 (when (< ,index ,end)
+                                   (let ((,i ,index))
+                                     (declare (fixnum ,i))
+                                     (setq ,index (+ ,i 1))
+                                     (when (%otherp (%svref ,keys ,i))
+                                       (return-from ,done (values t (%svref ,vals ,i) ,kind ,pkg)))
+                                     (go ,lp)))
+                                 (unless (or ,pkgs ,cur-pkg)
+                                   (return-from ,done (values nil nil nil nil)))
+                                 (multiple-value-setq (,pkgs ,pkg ,cur-pkg ,keys ,vals ,kind ,end)
+                                   (%pkg-iter-next-present ,pkgs ,cur-pkg))
+                                 (unless ,keys
+                                   (return-from ,done (values nil nil nil nil)))
+                                 (setq ,index 0)
+                                 (go ,lp))))))
+              ,@body))))
+      (t
+       (let ((state (gensym)) (keys (gensym)) (vals (gensym)) (kind (gensym))
+             (pkg (gensym)) (check-inh (gensym)) (int-ht (gensym)) (ext-ht (gensym))
+             (seen (gensym)) (end (gensym)) (index (gensym))
+             (k (gensym)) (symbol (gensym)) (blk (gensym)))
+         `(let ((,state (%pkg-iter-init ,package-list ,want-mask))
+                (,keys nil) (,vals nil) (,kind nil) (,pkg nil)
+                (,check-inh nil) (,int-ht nil) (,ext-ht nil) (,seen nil)
+                (,end 0) (,index 0))
+            (declare (fixnum ,end ,index))
+            (macrolet ((,name ()
+                         '(locally (declare (optimize (speed 3) (safety 0)))
+                            (do () (nil)
+                              (when (%advance-strong-hash-cursor ,keys ,end ,index t)
+                                (let ((,k (%svref ,keys (1- ,index)))
+                                      (,symbol (%svref ,vals (1- ,index))))
+                                  (when (or (null ,check-inh)
+                                            (if (%fixnump ,check-inh)
+                                                (%pkg-iter-inherited-ok-p ,k ,symbol ,int-ht ,ext-ht ,seen)
+                                                (if (consp ,check-inh)
+                                                    (do ((,blk ,check-inh (%cdr ,blk))) ((null ,blk) t)
+                                                      (when (eq (%car ,blk) ,symbol) (return nil)))
+                                                    (not (eq ,symbol ,check-inh)))))
+                                    (return (values t ,symbol ,(if (cdr symbol-types) kind (car symbol-types)) ,pkg)))))
+                              (when (= ,index ,end)
+                                (multiple-value-setq (,keys ,vals ,kind ,pkg ,check-inh ,int-ht ,ext-ht ,seen)
+                                  (%pkg-iter-next-table ,state))
+                                (unless ,keys (return (values nil nil nil nil)))
+                                (setq ,index 0 ,end (%hdr-data ,keys)))))))
+              ,@body)))))))
 
 (defun %ensure-package (name nicknames use shadow shadowing-import-from import-from export intern &optional local-nicknames)
   (let ((p (%find-package-global name)))
@@ -1849,6 +2007,7 @@
             (export (intern nm cl-pkg) cl-pkg))))
     ;; Keep both genesis symbols AND *all-packages* strongly rooted for GC!
     (%set-global-roots (cons *all-packages* (%global-roots)))
+    (%bump-package-site-epoch)
     t))
 
 (%bootstrap-packages)

@@ -222,10 +222,32 @@
 
 (defun %loop-declarable-type-p (type)
   "True if the default initial value of a loop variable of TYPE belongs to TYPE."
-  (or (member type '(fixnum double-float single-float bit))
-      (and (consp type) (consp (cdr type)) (null (cddr type))
-           (or (and (member (car type) '(unsigned-byte signed-byte)) (typep (second type) '(integer 1 62)))
-               (and (eq (car type) 'mod) (typep (second type) '(integer 1 #.(ash 1 62))))))))
+  (or (member type '(fixnum double-float long-float single-float short-float bit
+                     integer signed-byte unsigned-byte))
+      (and (consp type) (consp (cdr type))
+           (or (and (null (cddr type))
+                    (or (and (member (car type) '(unsigned-byte signed-byte))
+                             (integerp (second type))
+                             (<= 1 (second type) 64))
+                        (and (eq (car type) 'mod)
+                             (integerp (second type))
+                             (<= 1 (second type) #.(ash 1 64)))))
+               (and (eq (car type) 'integer) (null (cdddr type))
+                    (or (eq (second type) '*) (and (integerp (second type)) (<= (second type) 0)))
+                    (or (null (cddr type)) (eq (third type) '*)
+                        (and (integerp (third type)) (>= (third type) 0))))))))
+
+(defun %loop-dvar-type-decls (pat tspec &optional check-default-p)
+  "Return list of (type T var) declarations for destructuring pattern PAT with TSPEC."
+  (cond
+    ((or (null pat) (null tspec)) nil)
+    ((symbolp pat)
+     (when (or (not check-default-p) (%loop-declarable-type-p tspec))
+       (list `(type ,tspec ,pat))))
+    ((consp pat)
+     (append (%loop-dvar-type-decls (car pat) (if (consp tspec) (car tspec) tspec) check-default-p)
+             (%loop-dvar-type-decls (cdr pat) (if (consp tspec) (cdr tspec) tspec) check-default-p)))
+    (t nil)))
 
 (defun %loop-parse-type (rest)
   "Return (values type-spec remaining-tokens)."
@@ -316,7 +338,9 @@
                       (tail (when (member kind '(:collect :append :nconc :maximize :minimize))
                               (make-symbol "LTAIL")))
                       (df-v (when minmax-split (make-symbol "LDFACC")))
-                      (init (when (member kind '(:sum :count :maximize :minimize))
+                      (named-minmax (and into-var (member kind '(:maximize :minimize))))
+                      (init (when (or (member kind '(:sum :count))
+                                      (and (not into-var) (member kind '(:maximize :minimize))))
                               (cond ((and type (member type '(double-float long-float))) 0.0d0)
                                     ((and type (member type '(single-float short-float float))) 0.0f0)
                                     ((and type (subtypep type 'float)) (coerce 0 type))
@@ -324,7 +348,8 @@
                       (entry (if df-v (list kind v tail df-v) (list kind v tail))))
                  (when into-var (register-user-var into-var))
                  (push (list v (if (and (not into-var) list-acc) '(cons nil nil) init)) bindings)
-                 (when (and (or into-var (not list-acc)) type (member type '(fixnum double-float single-float)))
+                 (when (and (or into-var (not list-acc)) (not named-minmax)
+                            type (%loop-declarable-type-p type))
                    (push `(type ,type ,v) loop-decls))
                  (if into-var
                      (progn
@@ -568,11 +593,11 @@
                      (otherwise (error 'simple-program-error :format-control "Unexpected LOOP clause ~S"
                                        :format-arguments (list kw))))))
 
-               (assign-driver (var expr)
+               (assign-driver (var expr &optional var-type)
                  (let ((temp (gensym "LDRIVER-")))
                    (add-binding temp nil)
                    (push `(setq ,temp ,expr) pre-tests)
-                   (push (%loop-dvar-assign var temp) driver-assignments)))
+                   (push (%loop-dvar-assign var (if var-type `(the ,var-type ,temp) temp)) driver-assignments)))
 
                (parse-for-clause (&optional parallelp)
                  "Parse a single FOR/AS variable driver (supports AND parallel stepping)."
@@ -599,22 +624,32 @@
                               (add-binding fn step-fn)
                               (setq step-fn fn)))
                           (dolist (v (%loop-dvar-vars var)) (register-user-var v))
-                          (dolist (binding (%loop-dvar-bindings var (if is-in `(car ,cell) cell)))
-                            (push binding driver-bindings))
-                          (if is-in
-                              (progn
-                                (push `(when (null ,cell) (go %loop-end)) pre-tests)
+                          (let ((typed-in (and is-in (symbolp var) (not (null var))
+                                               (%loop-declarable-type-p var-type))))
+                            (if typed-in
+                                (progn
+                                  (push (list var `(if (consp ,cell)
+                                                       (the ,var-type (car ,cell))
+                                                       ,(%loop-default-init-for-type var-type)))
+                                        driver-bindings)
+                                  (push `(type ,var-type ,var) loop-decls))
+                                (dolist (binding (%loop-dvar-bindings var (if is-in `(car ,cell) cell)))
+                                  (push binding driver-bindings)))
+                            (if is-in
+                                (progn
+                                  (push `(when (null ,cell) (go %loop-end)) pre-tests)
+                                  (let ((val-expr (if typed-in `(the ,var-type (car ,cell)) `(car ,cell))))
+                                    (if is-par
+                                        (assign-driver var val-expr (when typed-in var-type))
+                                        (push (%loop-dvar-assign var val-expr) driver-assignments))))
                                 (if is-par
-                                    (assign-driver var `(car ,cell))
-                                    (push (%loop-dvar-assign var `(car ,cell)) driver-assignments)))
-                              (if is-par
-                                  (progn
-                                    (assign-driver var `(and (consp ,cell) ,cell))
-                                    (push `(unless (consp ,cell) (go %loop-end)) driver-limits))
-                                  (push `(if (consp ,cell)
-                                             ,(%loop-dvar-assign var cell)
-                                             (progn ,(%loop-dvar-assign var nil) (go %loop-end)))
-                                        pre-tests)))
+                                    (progn
+                                      (assign-driver var `(and (consp ,cell) ,cell))
+                                      (push `(unless (consp ,cell) (go %loop-end)) driver-limits))
+                                    (push `(if (consp ,cell)
+                                               ,(%loop-dvar-assign var cell)
+                                               (progn ,(%loop-dvar-assign var nil) (go %loop-end)))
+                                          pre-tests))))
                           (push (cond
                                   (direct-step `(setq ,cell (,direct-step ,cell)))
                                   (has-by `(setq ,cell (funcall ,step-fn ,cell)))
@@ -735,57 +770,66 @@
                                  (when need-key (add-binding key-v nil))
                                  (when need-val (add-binding val-v nil))
                                  (push `(type fixnum ,end-v ,index) loop-decls)
-                                 (dolist (v (%loop-dvar-vars var))
-                                   (register-user-var v)
-                                   (push (list v nil) driver-bindings))
-                                 (when using-var
-                                   (dolist (v (%loop-dvar-vars using-var))
-                                     (register-user-var v)
-                                     (push (list v nil) driver-bindings)))
-                                 (push
-                                  `(locally (declare (optimize (speed 3) (safety 0)))
-                                     (cond
-                                       ((not (or ,sparse ,weak))
-                                        (tagbody
-                                         ,scan-lbl
-                                           (when (>= ,index ,end-v) (go %loop-end))
-                                           (let ((,found-v (%svref ,keys ,index)))
-                                             (when (and (not (eq ,found-v ,unused-v))
-                                                        (not (eq ,found-v ,deleted-v)))
-                                               ,@(when need-key `((setq ,key-v ,found-v)))
-                                               ,@(when need-val `((setq ,val-v (%svref ,vals ,index))))
-                                               (setq ,index (+ ,index 1))
-                                               (go ,hit-lbl)))
-                                           (setq ,index (+ ,index 1))
-                                           (go ,scan-lbl)
-                                         ,hit-lbl))
-                                       (,sparse
-                                        (let ((,found-v (the fixnum (%ht-next-sparse-index ,keys ,index))))
-                                          (declare (fixnum ,found-v))
-                                          (when (< ,found-v 0) (go %loop-end))
-                                          ,@(when need-key `((setq ,key-v (%svref ,keys ,found-v))))
-                                          ,@(when need-val `((setq ,val-v (%svref ,vals ,found-v))))
-                                          (setq ,index (+ ,found-v 1))))
-                                       (t
-                                        (tagbody
-                                         ,wscan-lbl
-                                           (when (>= ,index ,end-v) (go %loop-end))
-                                           (let ((,found-v (%svref ,keys ,index)))
+                                 (let ((typed-var (and (symbolp var) (not (null var))
+                                                       (%loop-declarable-type-p var-type))))
+                                   (if typed-var
+                                       (progn
+                                         (register-user-var var)
+                                         (push (list var (%loop-default-init-for-type var-type)) driver-bindings)
+                                         (push `(type ,var-type ,var) loop-decls))
+                                       (dolist (v (%loop-dvar-vars var))
+                                         (register-user-var v)
+                                         (push (list v nil) driver-bindings)))
+                                   (when using-var
+                                     (dolist (v (%loop-dvar-vars using-var))
+                                       (register-user-var v)
+                                       (push (list v nil) driver-bindings)))
+                                   (push
+                                    `(locally (declare (optimize (speed 3) (safety 0)))
+                                       (cond
+                                         ((not (or ,sparse ,weak))
+                                          (tagbody
+                                           ,scan-lbl
+                                             (when (>= ,index ,end-v) (go %loop-end))
+                                             (let ((,found-v (%svref ,keys ,index)))
+                                               (when (and (not (eq ,found-v ,unused-v))
+                                                          (not (eq ,found-v ,deleted-v)))
+                                                 ,@(when need-key `((setq ,key-v ,found-v)))
+                                                 ,@(when need-val `((setq ,val-v (%svref ,vals ,index))))
+                                                 (setq ,index (+ ,index 1))
+                                                 (go ,hit-lbl)))
                                              (setq ,index (+ ,index 1))
-                                             (when (%weak-entry-p ,found-v)
-                                               ,@(when need-key `((setq ,key-v (%inst-ref ,found-v 0))))
-                                               ,@(when need-val `((setq ,val-v (%inst-ref ,found-v 1))))
-                                               (go ,hit-lbl)))
-                                           (go ,wscan-lbl)
-                                         ,hit-lbl))))
-                                  pre-tests)
-                                 ;; key-v / val-v are already private temps populated in pre-tests!
-                                 (push (%loop-dvar-assign var (if is-key key-v val-v)) driver-assignments)
-                                 (when using-var
-                                   (push (%loop-dvar-assign using-var
-                                                            (if (%loop-kw-in using-kind '("HASH-KEY" "HASH-KEYS"))
-                                                                key-v val-v))
-                                         driver-assignments))))
+                                             (go ,scan-lbl)
+                                           ,hit-lbl))
+                                         (,sparse
+                                          (let ((,found-v (the fixnum (%ht-next-sparse-index ,keys ,index))))
+                                            (declare (fixnum ,found-v))
+                                            (when (< ,found-v 0) (go %loop-end))
+                                            ,@(when need-key `((setq ,key-v (%svref ,keys ,found-v))))
+                                            ,@(when need-val `((setq ,val-v (%svref ,vals ,found-v))))
+                                            (setq ,index (+ ,found-v 1))))
+                                         (t
+                                          (tagbody
+                                           ,wscan-lbl
+                                             (when (>= ,index ,end-v) (go %loop-end))
+                                             (let ((,found-v (%svref ,keys ,index)))
+                                               (setq ,index (+ ,index 1))
+                                               (when (%weak-entry-p ,found-v)
+                                                 ,@(when need-key `((setq ,key-v (%inst-ref ,found-v 0))))
+                                                 ,@(when need-val `((setq ,val-v (%inst-ref ,found-v 1))))
+                                                 (go ,hit-lbl)))
+                                             (go ,wscan-lbl)
+                                           ,hit-lbl))))
+                                    pre-tests)
+                                   ;; key-v / val-v are already private temps populated in pre-tests!
+                                   (let ((src (if is-key key-v val-v)))
+                                     (push (%loop-dvar-assign var (if typed-var `(the ,var-type ,src) src))
+                                           driver-assignments))
+                                   (when using-var
+                                     (push (%loop-dvar-assign using-var
+                                                              (if (%loop-kw-in using-kind '("HASH-KEY" "HASH-KEYS"))
+                                                                  key-v val-v))
+                                           driver-assignments)))))
                               ((%loop-kw-in what '("SYMBOL" "SYMBOLS" "PRESENT-SYMBOL" "PRESENT-SYMBOLS"
                                                    "EXTERNAL-SYMBOL" "EXTERNAL-SYMBOLS"))
                                (let ((ext-only (%loop-kw-in what '("EXTERNAL-SYMBOL" "EXTERNAL-SYMBOLS")))
@@ -931,18 +975,66 @@
                           (let* ((cnt-var (make-symbol "LNUM"))
                                  (sv (or stp-var 1))
                                  (num-type
-                                   (when (and var-type (member var-type '(fixnum double-float single-float) :test #'eq)
-                                              (or (null start-var) (typep start-var var-type) (symbolp start-var))
-                                              (or (typep sv var-type) (symbolp sv)))
+                                   (when (and var-type
+                                              (or (member var-type '(fixnum double-float long-float
+                                                                     single-float short-float bit)
+                                                          :test #'eq)
+                                                  (and (consp var-type) (consp (cdr var-type)) (null (cddr var-type))
+                                                       (or (and (member (car var-type) '(unsigned-byte signed-byte))
+                                                                (integerp (second var-type))
+                                                                (<= 1 (second var-type) 64))
+                                                           (and (eq (car var-type) 'mod)
+                                                                (integerp (second var-type))
+                                                                (<= 1 (second var-type) #.(ash 1 64)))))
+                                                  (and (consp var-type) (eq (car var-type) 'integer)
+                                                       (consp (cdr var-type)) (consp (cddr var-type))
+                                                       (null (cdddr var-type))
+                                                       (integerp (second var-type)) (integerp (third var-type))
+                                                       (>= (second var-type) most-negative-fixnum)
+                                                       (<= (third var-type) most-positive-fixnum)))
+                                              (let ((eff-init (if start-var start-var
+                                                                  (cond
+                                                                    ((member var-type '(double-float long-float)) 0.0d0)
+                                                                    ((member var-type '(single-float short-float)) 0.0f0)
+                                                                    (t 0)))))
+                                                (or (symbolp eff-init) (typep eff-init var-type)))
+                                              (or (symbolp sv)
+                                                  (typep sv var-type)
+                                                  (and (null stp-var)
+                                                       (member var-type '(double-float long-float
+                                                                          single-float short-float)))))
                                      var-type))
+                                 (cnt-type
+                                   (cond
+                                     ((null num-type) nil)
+                                     ((member num-type '(fixnum double-float long-float
+                                                         single-float short-float))
+                                      num-type)
+                                     ((eq num-type 'bit) 'fixnum)
+                                     ((consp num-type)
+                                      (case (car num-type)
+                                        (unsigned-byte
+                                         (if (<= (second num-type) 61)
+                                             'fixnum
+                                             (when (eq dir :up) '(unsigned-byte 64))))
+                                        (signed-byte
+                                         (if (<= (second num-type) 62) 'fixnum '(signed-byte 64)))
+                                        (mod
+                                         (if (<= (second num-type) #.(ash 1 61))
+                                             'fixnum
+                                             (when (eq dir :up) '(unsigned-byte 64))))
+                                        (integer
+                                         (when (and (> (second num-type) most-negative-fixnum)
+                                                    (< (third num-type) most-positive-fixnum))
+                                           'fixnum))))))
                                  (init-v (if start-var start-var
-                                             (case num-type
-                                               (double-float 0.0d0)
-                                               (single-float 0.0f0)
-                                               (otherwise 0)))))
+                                             (cond
+                                               ((member num-type '(double-float long-float)) 0.0d0)
+                                               ((member num-type '(single-float short-float)) 0.0f0)
+                                               (t 0)))))
                             (add-binding cnt-var init-v)
-                            (when num-type
-                              (push `(type ,num-type ,cnt-var) loop-decls))
+                            (when cnt-type
+                              (push `(type ,cnt-type ,cnt-var) loop-decls))
                             (when (and var (symbolp var))
                               (register-user-var var)
                               (push (list var init-v) driver-bindings)
@@ -999,7 +1091,9 @@
                                     (cond
                                       ((not has-init)
                                        (dolist (pair (%loop-dvar-typed-bindings wvar ts))
-                                         (add-binding (car pair) (cadr pair))))
+                                         (add-binding (car pair) (cadr pair)))
+                                       (dolist (decl (%loop-dvar-type-decls wvar ts t))
+                                         (push decl loop-decls)))
                                       ((symbolp wvar)
                                        (when (or wvar need-anon-p)
                                          (add-binding (or wvar (gensym "LWITH-")) val-expr)
@@ -1041,8 +1135,12 @@
 
                         (:repeat
                          (next)
-                         (let ((cnt (gensym "LREP-")))
-                           (add-binding cnt (next))
+                         (let ((cnt (gensym "LREP-"))
+                               (rep-expr (next)))
+                           (add-binding cnt rep-expr)
+                           (when (and (integerp rep-expr)
+                                      (<= most-negative-fixnum rep-expr most-positive-fixnum))
+                             (push `(type fixnum ,cnt) loop-decls))
                            (push `(when (<= ,cnt 0) (go %loop-end)) pre-tests)
                            (push `(setq ,cnt (- ,cnt 1)) step-forms)))
 

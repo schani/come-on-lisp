@@ -16,6 +16,7 @@
 (defsysconst +o-excl+      #x800)
 (defsysconst +r-ok+        4)
 (defsysconst +rusage-self+ 0)
+(defsysconst +clock-process-cputime-id+ 12) ; macOS CLOCK_PROCESS_CPUTIME_ID
 
 ;; macOS ARM64 struct stat offsets
 (defsysconst +stat-size+     144)
@@ -38,13 +39,20 @@
 (defsysvar g-argv 8)
 (defsysvar g-rt-table 4096) ; 512 * 8 bytes
 (defsysvar g-thread col-abi::+th-size+)
-;; Local timezone validated-interval cache (4 slots * 32 bytes: [lo, span, east-fix, std-fix]).
-;; Invariant: g-tz-count > 0 implies g-tz-clean = 1 (tzset called for current environment).
+;; ARM64 Generic Timer (CNTVCT_EL0) scaling and gated CPU run-time clock:
+;; g-cnt-scale = round(10^9 * 2^54 / CNTFRQ_EL0) so ns = (cntvct_el0 * g-cnt-scale) >> 54.
+;; g-run-clock = [last-ticks, last-tagged-ns, window-ticks] (24 bytes).
+(defsysvar g-cnt-scale 8)
+(defsysvar g-run-clock 24)
+;; Local timezone direct-mapped validated-bucket cache:
+;; 128 slots * 32 bytes (4096 B), bucket width = 2^19 s = 524,288 s (~6.07 d < 6.92 d min TZDB gap).
+;; 128 buckets span ~777 days (> 2.1 years) without hash collisions.
+;; Slot layout (32 bytes): [gen<<20 | span, lo, east-fix, std-fix].
+;; g-tz-active-gen = 0 means dirty (tzset needed); valid entries always have gen >= 1.
 ;; std-fix = 1 (odd sentinel, never a tagged fixnum) means standard time (not DST).
-(defsysvar g-tz-clean 8)
-(defsysvar g-tz-count 8)
-(defsysvar g-tz-next 8)
-(defsysvar g-tz-slots 128)
+(defsysvar g-tz-active-gen 8)
+(defsysvar g-tz-next-gen 8)
+(defsysvar g-tz-slots 4096)
 
 ;;; ============================================================================
 ;;; JIT Code Memory & Non-Local Unwind (replaces runtime/jit.c)
@@ -555,15 +563,80 @@
         (when (u64 owner 0) (got-call "_free" (u64 owner 0)))
         (if val (call os-decode-utf8 th val (got-call "_strlen" val)) (u64 th +th-nil+))))))
 
-(defsysfun rt-os-real-time-ns (th)
-  (shl (call monotonic-ns) 1))
+(defsysasm read-cntvct (buf ctx)
+  (declare (ignore ctx))
+  (asm-emit32 buf #xd53be040) ; mrs x0, cntvct_el0
+  (emit-ret buf))
 
-(defsysfun rt-os-run-time-ns (th)
-  (stack-buf ru 144
-    (got-call "_getrusage" +rusage-self+ ru)
-    (let ((sec  (+ (u64 ru 0) (u64 ru 16)))
-          (usec (+ (s32 ru 8) (s32 ru 24))))
-      (shl (* (+ (* sec 1000000) usec) 1000) 1))))
+(defsysasm read-cntfrq (buf ctx)
+  (declare (ignore ctx))
+  (asm-emit32 buf #xd53be000) ; mrs x0, cntfrq_el0
+  (emit-ret buf))
+
+(defsysfun rt-os-run-time-slow ()
+  (stack-buf ts 16
+    (let* ((ticks (call read-cntvct))
+           (p (addr g-run-clock))
+           (prev (u64 p 8)))
+      (when (/= (asr (shl (got-call "_clock_gettime" +clock-process-cputime-id+ ts) 32) 32) 0)
+        (return prev))
+      (let* ((ns (+ (* (u64 ts 0) 1000000000) (u64 ts 8)))
+             (tagged (shl ns 1)))
+        (when (u< tagged prev)
+          (setq tagged prev))
+        (set-u64 p 0 ticks)
+        (set-u64 p 8 tagged)
+        tagged))))
+
+(defsysfun init-clocks ()
+  ;; Compute scale = round(10^9 * 2^54 / freq) via 54-step binary long division.
+  ;; At 24 MHz (Apple Silicon), scale = 750599937895082667 (exact to < 0.04 ns/year).
+  (let* ((freq (call read-cntfrq))
+         (scale (shl 1 54))
+         (win 1200))
+    (when (u> freq 0)
+      (let ((q (udiv 1000000000 freq))
+            (r (urem 1000000000 freq))
+            (i 0))
+        (while (u< i 54)
+          (setq r (shl r 1))
+          (setq q (shl q 1))
+          (when (u>= r freq)
+            (setq r (- r freq))
+            (setq q (+ q 1)))
+          (incf i 1))
+        (when (u>= (shl r 1) freq)
+          (setq q (+ q 1)))
+        (setq scale q))
+      ;; 250 us refresh window for CLOCK_PROCESS_CPUTIME_ID (6000 ticks at 24 MHz).
+      (let ((w (udiv freq 4000)))
+        (setq win (if (u> w 0) w 1))))
+    (gset g-cnt-scale scale)
+    (let ((p (addr g-run-clock)))
+      (set-u64 p 0 0)
+      (set-u64 p 8 0)
+      (set-u64 p 16 win))
+    (call rt-os-run-time-slow)
+    0))
+
+(defsysasm rt-os-real-time-ns (buf ctx)
+  (sys-emit-access-data ctx :load 9 'g-cnt-scale)
+  (asm-emit32 buf #xd53be04a) ; mrs x10, cntvct_el0
+  (emit-mul buf 11 10 9)      ; x11 = lo64(ticks * scale)
+  (emit-umulh buf 12 10 9)    ; x12 = hi64(ticks * scale)
+  (asm-emit32 buf #x93cbd980) ; extr x0, x12, x11, #54 => (ticks * scale) >> 54
+  (emit-lsl-imm buf 0 0 1)    ; tag as fixnum
+  (emit-ret buf))
+
+(defsysasm rt-os-run-time-ns (buf ctx)
+  (asm-emit32 buf #xd53be049) ; mrs x9, cntvct_el0
+  (sys-emit-load-data-addr ctx 10 'g-run-clock)
+  (emit-ldp buf 11 0 10 0)    ; x11 = last_ticks, x0 = last_tagged_ns
+  (emit-ldr-imm buf 13 10 16) ; x13 = window_ticks
+  (emit-sub-reg buf 12 9 11)  ; x12 = now - last_ticks
+  (emit-cmp-reg buf 12 13)
+  (emit-b-cond buf +cc-hs+ (sys-get-fn-label ctx 'rt-os-run-time-slow))
+  (emit-ret buf))
 
 (defsysfun rt-os-unix-time (th)
   (shl (got-call "_time" 0) 1))
@@ -577,22 +650,24 @@
 
 (defsysfun rt-os-setenv-tz (th name-str val-str)
   (let ((r (call rt-os-setenv th name-str val-str)))
-    (gset g-tz-count 0)
-    (gset g-tz-clean 0)
+    (gset g-tz-active-gen 0)
     r))
 
 (defsysfun rt-ffi-call-tz (th fn-sap gp-vec fp-vec stack-vec ret-type-fix)
   (let ((r (call rt-ffi-call th fn-sap gp-vec fp-vec stack-vec ret-type-fix)))
-    (gset g-tz-count 0)
-    (gset g-tz-clean 0)
+    (gset g-tz-active-gen 0)
     r))
 
 (defsysfun rt-os-local-timezone-slow (th sec)
-  (when (= (gref g-tz-clean) 0)
+  (when (= (gref g-tz-active-gen) 0)
     (got-call "_tzset")
-    (gset g-tz-count 0)
-    (gset g-tz-next 0)
-    (gset g-tz-clean 1))
+    (let ((ng (+ (gref g-tz-next-gen) 1)))
+      ;; Guard against 44-bit generation wraparound (slot word 0 packs gen<<20 | span).
+      (when (= (lsr (shl ng 20) 20) 0)
+        (got-call "_memset" (addr g-tz-slots) 0 4096)
+        (setq ng 1))
+      (gset g-tz-next-gen ng)
+      (gset g-tz-active-gen ng)))
   (stack-buf clock 8
     (stack-buf tm 56
       (stack-buf tm2 56
@@ -608,51 +683,58 @@
             (set-u32 tm 32 0)
             (let ((standard-clock (got-call "_mktime" tm)))
               (setq std-fix (shl (+ east (- sec standard-clock)) 1))))
-          ;; Probe [sec - 2 days, sec + 4 days] (6-day span < 6.92d min TZDB transition gap).
-          ;; Only cache if lo, sec, and hi all share identical (tm_gmtoff, tm_isdst, tm_zone).
+          ;; Probe aligned 2^19 s (~6.07 d < 6.92 d min TZDB transition gap) bucket [lo, hi].
+          ;; If only one endpoint matches sec, cache the validated half-interval [lo, sec] or [sec, hi].
           (when (and (> sec -1000000000000000) (< sec 1000000000000000))
-            (let ((lo (- sec 172800))
-                  (hi (+ sec 345600))
-                  (ok 0))
-              (set-u64 clock 0 lo)
-              (when (/= (got-call "_localtime_r" clock tm2) 0)
-                (when (and (= (u64 tm2 40) east)
-                           (= (s32 tm2 32) isdst)
-                           (= (u64 tm2 48) zone))
-                  (set-u64 clock 0 hi)
-                  (when (/= (got-call "_localtime_r" clock tm2) 0)
-                    (when (and (= (u64 tm2 40) east)
+            (let* ((bucket (asr sec 19))
+                   (lo (shl bucket 19))
+                   (hi (+ lo 524287))
+                   (lo-ok 0)
+                   (hi-ok 0))
+              (if (= lo sec)
+                  (setq lo-ok 1)
+                  (progn
+                    (set-u64 clock 0 lo)
+                    (when (and (/= (got-call "_localtime_r" clock tm2) 0)
+                               (= (u64 tm2 40) east)
                                (= (s32 tm2 32) isdst)
                                (= (u64 tm2 48) zone))
-                      (setq ok 1)))))
-              (when ok
-                (let* ((idx (gref g-tz-next))
-                       (slot (+ (addr g-tz-slots) (shl idx 5))))
-                  (set-u64 slot 0 lo)
-                  (set-u64 slot 8 518400) ; hi - lo = 6 * 86400
+                      (setq lo-ok 1))))
+              (if (= hi sec)
+                  (setq hi-ok 1)
+                  (progn
+                    (set-u64 clock 0 hi)
+                    (when (and (/= (got-call "_localtime_r" clock tm2) 0)
+                               (= (u64 tm2 40) east)
+                               (= (s32 tm2 32) isdst)
+                               (= (u64 tm2 48) zone))
+                      (setq hi-ok 1))))
+              (when (or lo-ok hi-ok)
+                (let* ((slot-lo (if lo-ok lo sec))
+                       (slot-hi (if hi-ok hi sec))
+                       (span (- slot-hi slot-lo))
+                       (slot (+ (addr g-tz-slots) (shl (logand bucket 127) 5))))
+                  (set-u64 slot 0 (logior (shl (gref g-tz-active-gen) 20) span))
+                  (set-u64 slot 8 slot-lo)
                   (set-u64 slot 16 east-fix)
-                  (set-u64 slot 24 std-fix)
-                  (gset g-tz-next (logand (+ idx 1) 3))
-                  (let ((cnt (gref g-tz-count)))
-                    (when (u< cnt 4)
-                      (gset g-tz-count (+ cnt 1))))))))
+                  (set-u64 slot 24 std-fix)))))
           (if (= std-fix 1)
               east-fix
               (call col-alloc-cons th east-fix std-fix)))))))
 
 (defsysfun rt-os-local-timezone (th unix-time)
-  (let* ((sec (asr unix-time 1))
-         (cnt (gref g-tz-count)))
-    (when cnt
-      (let* ((p (addr g-tz-slots))
-             (end (+ p (shl cnt 5))))
-        (while (u< p end)
-          (when (u<= (- sec (u64 p 0)) (u64 p 8))
-            (let ((std (u64 p 24)))
-              (if (= std 1)
-                  (return (u64 p 16))
-                  (return (call col-alloc-cons th (u64 p 16) std)))))
-          (incf p 32))))
+  (let ((sec (asr unix-time 1))
+        (gen (gref g-tz-active-gen)))
+    (when gen
+      (let* ((bucket (asr sec 19))
+             (slot (+ (addr g-tz-slots) (shl (logand bucket 127) 5)))
+             (w0 (u64 slot 0)))
+        (when (and (= (lsr w0 20) gen)
+                   (u<= (- sec (u64 slot 8)) (logand w0 #xFFFFF)))
+          (let ((std (u64 slot 24)))
+            (if (= std 1)
+                (return (u64 slot 16))
+                (return (call col-alloc-cons th (u64 slot 16) std)))))))
     (call rt-os-local-timezone-slow th sec)))
 
 (defsysfun rt-os-sleep-ns (th ns-fix)
@@ -666,7 +748,10 @@
             (call col-gil-release th))
           (got-call "_nanosleep" ts 0)
           (when rel-gil
-            (call col-gil-acquire th))))))
+            (call col-gil-acquire th))))
+      ;; Force fresh CLOCK_PROCESS_CPUTIME_ID sample after any sleep.
+      (let ((p (addr g-run-clock)))
+        (set-u64 p 0 (- (call read-cntvct) (u64 p 16))))))
   (u64 th +th-nil+))
 
 (defsysfun rt-os-exit (th code-fix)
@@ -3279,6 +3364,7 @@
     (set-u64 th +th-c-root-base+ cr)
     (set-u64 th +th-c-root-ptr+  cr))
   (set-u64 th +th-rt-table+ (call init-rt-table))
+  (call init-clocks)
   (set-u64 th +th-t+ (u64 th +th-nil+))
   (set-u64 th +th-global-roots+ (u64 th +th-nil+))
   (set-u64 th +th-flags+ 1)

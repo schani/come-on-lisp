@@ -56,6 +56,8 @@
 (defsysvar g-last-minor-old-end 8) ; old-top at end of most recent gc-minor (before any widens)
 (defsysvar g-last-minor-ptr-end 8) ; highest end-addr of any pointer-bearing object in latest gc-minor
 (defsysvar g-scan-wrote 8)       ; set when gc-evac / gc-evac-range rewrites a pointer
+(defsysvar g-widen-nursery-heavy 8) ; set when gc-widen-check-nursery scanned >1MB of pointer-bearing objects
+(defsysvar g-nursery-raw-end 8)  ; high-water mark of leading pointer-free raw objects in nursery
 ;; COL_GC_STRESS=N collects after every N allocated bytes and again at the next
 ;; poll, and shortens thread slices.
 (defsysvar g-gc-stress 8)
@@ -310,8 +312,9 @@
 ;;   bits 40..63: dirty-epoch (latest minor-GC epoch when this page was writable/rewritten)
 ;; mode: 0 = internal GC/widen open (no grace inflation), 1 = user write fault (adaptive grace),
 ;;       2 = foreign-exposed (pinned writable until full GC).
-;; card[8] layout: bits 0..7 = state/grace, bits 8..13 = hw-faults (0..63),
-;;                 bit 14 = bstr-summary-valid (#x4000), bit 15 = ever-dirty flag (#x8000),
+;; card[8] layout: bits 0..7 = state/grace, bits 8..12 = hw-faults (0..31),
+;;                 bit 13 = in-epoch-dirty (#x2000), bit 14 = bstr-summary-valid (#x4000),
+;;                 bit 15 = ever-dirty flag (#x8000),
 ;;                 bits 16..39 = birth-epoch, bits 40..63 = dirty-epoch.
 (defsysfun gc-open-page (page mode)
   (let* ((index (lsr (- page (gref g-from-base)) 14))
@@ -320,26 +323,49 @@
          (state (logand cur #xFF))
          (birth-bits (logand cur #xFFFFFF0000)))
     (if (= state 0)
-        (let* ((n (gref g-dirty-count))
-               (ever-dirty (logand cur #x8000))
-               (old-hw (logand (lsr cur 8) #x3F))
-               (hw (if (= mode 1)
-                       (if (u< old-hw 63) (+ old-hw 1) 63)
-                       old-hw))
-               (grace (if (and (= mode 1) (u>= hw 2) (u< n 1024))
-                          (let ((g (shl hw 2)))
-                            (if (u> g 16) 16 g))
-                          1))
-               (ep (gref g-minor-epoch)))
-          (when (u> ep #xFFFFFF) (setq ep #xFFFFFF))
-          (when (= ever-dirty 0)
-            (let ((en (gref g-ever-dirty-count)))
-              (set-u64 (gref g-ever-dirty-list) (shl en 3) index)
-              (gset g-ever-dirty-count (+ en 1))))
-          (set-u64 (gref g-dirty-list) (shl n 3) index)
-          (gset g-dirty-count (+ n 1))
-          (set-u64 card 8 (logior (shl ep 40) birth-bits #x8000 (shl hw 8) grace))
-          (call gc-protect page +gc-page-size+ +prot-rw+))
+        (progn
+          ;; A full old-gen page completely covered by a single non-base-string raw
+          ;; object can never hold Lisp pointers. Make it writable without adding it
+          ;; to g-dirty-list/g-ever-dirty-list, and mark its bstr summary empty.
+          (when (and (= mode 1) (u<= (+ page +gc-page-size+) (gref g-old-top)))
+            (let ((obj (u64 card 0)))
+              (when (/= obj 0)
+                (let ((hdr (u64 obj 0)))
+                  (when (= (logand hdr 15) +tag-header+)
+                    (let ((wt (logand (lsr hdr 4) 255)))
+                      (when (and (or (= wt +wt-double-float+) (= wt +wt-bignum+)
+                                     (and (u>= wt +wt-simple-string+) (u<= wt +wt-vec-u8+))
+                                     (u>= wt +wt-sap+))
+                                 (u>= (+ obj (call headered-object-size hdr)) (+ page +gc-page-size+)))
+                        (let ((bstr-tbl (gref g-card-bstr)))
+                          (when (/= bstr-tbl 0)
+                            (let ((entry (+ bstr-tbl (shl index 4))))
+                              (set-u64 entry 0 0)
+                              (set-u64 entry 8 #xFFFFFFFF)
+                              (set-u64 card 8 (logior birth-bits #x4000)))))
+                        (call gc-protect page +gc-page-size+ +prot-rw+)
+                        (return 0))))))))
+          (let* ((n (gref g-dirty-count))
+                 (ever-dirty (logand cur #x8000))
+                 (in-ep (logand cur #x2000))
+                 (old-hw (logand (lsr cur 8) #x1F))
+                 (hw (if (= mode 1)
+                         (if (u< old-hw 31) (+ old-hw 1) 31)
+                         old-hw))
+                 (grace (if (and (= mode 1) (u>= hw 2) (u< n 1024))
+                            (let ((g (shl hw 2)))
+                              (if (u> g 16) 16 g))
+                            1))
+                 (ep (gref g-minor-epoch)))
+            (when (u> ep #xFFFFFF) (setq ep #xFFFFFF))
+            (when (= ever-dirty 0)
+              (let ((en (gref g-ever-dirty-count)))
+                (set-u64 (gref g-ever-dirty-list) (shl en 3) index)
+                (gset g-ever-dirty-count (+ en 1))))
+            (set-u64 (gref g-dirty-list) (shl n 3) index)
+            (gset g-dirty-count (+ n 1))
+            (set-u64 card 8 (logior (shl ep 40) birth-bits #x8000 in-ep (shl hw 8) grace))
+            (call gc-protect page +gc-page-size+ +prot-rw+)))
         (when (/= (logand cur #x4000) 0)
           (set-u64 card 8 (logand cur (lognot #x4000)))
           (call gc-protect page +gc-page-size+ +prot-rw+)))
@@ -928,6 +954,7 @@
     (gset g-ever-dirty-count 0)
     (gset g-epoch-dirty-count 0)
     (gset g-minor-epoch 0)
+    (gset g-widen-nursery-heavy 0)
     (gset g-nursery-old-base old)
     (gset g-last-minor-old-top 0)
     (gset g-last-minor-old-end 0)
@@ -935,6 +962,7 @@
     (call gc-index-pages base old)
     (gset g-old-top old)
     (gset g-nursery nursery)
+    (gset g-nursery-raw-end nursery)
     (when (u> old base) (call gc-protect base (- old base) 1))
     (call gc-set-allocation th nursery end)
     1))
@@ -1089,8 +1117,15 @@
          (ep24 (if (u> ep #xFFFFFF) #xFFFFFF ep))
          (widen-pg (if (gref g-widening) (logand old (lognot 16383)) 0)))
     (gset g-minor-epoch ep)
+    (gset g-widen-nursery-heavy 0)
     (gset g-last-minor-old-top old)
     (gset g-last-minor-ptr-end old)
+    (let ((ei 0) (ec (gref g-epoch-dirty-count)) (el (gref g-epoch-dirty-list)))
+      (while (u< ei ec)
+        (let* ((eidx (u64 el (shl ei 3)))
+               (ecard (+ cards (shl eidx 4))))
+          (set-u64 ecard 8 (logand (u64 ecard 8) (lognot #x2000))))
+        (incf ei 1)))
     (gset g-epoch-dirty-count 0)
     (set-u64 th +th-alloc-bytes+ (+ (u64 th +th-alloc-bytes+) (- (u64 th +th-alloc-ptr+) nursery)))
     (gset g-free-ptr old)
@@ -1158,7 +1193,6 @@
                  (pg (+ base (shl idx 14)))
                  (card (+ cards (shl idx 4)))
                  (cur (u64 card 8))
-                 (hi (logand cur (lognot #x40FF)))
                  (st (logand cur #xFF)))
             (if (or (u>= st 2)
                     (and (/= frontier 0) (= pg frontier))
@@ -1171,16 +1205,18 @@
                     (call gc-protect pg +gc-page-size+ +prot-rw+))
                   (set-u64 pages (shl retained 3) idx)
                   (incf retained 1))
-                (progn
-                  (when (= (lsr cur 40) ep24)
+                (let ((in-ep (logand cur #x2000)))
+                  (when (and (= (lsr cur 40) ep24) (= in-ep 0))
                     (let ((ec (gref g-epoch-dirty-count)))
                       (set-u64 (gref g-epoch-dirty-list) (shl ec 3) idx)
-                      (gset g-epoch-dirty-count (+ ec 1))))
-                  (if (/= (logand cur #x4000) 0)
-                      (set-u64 card 8 (logand cur (lognot #xFF)))
-                      (progn
-                        (set-u64 card 8 hi)
-                        (call gc-protect pg +gc-page-size+ 1))))))
+                      (gset g-epoch-dirty-count (+ ec 1)))
+                    (setq in-ep #x2000))
+                  ;; Always stamp dirty-epoch = ep24 when transitioning a writable
+                  ;; or cooling page to clean/RO so gc-widen-old never skips pages
+                  ;; that received old-gen pointers while PROT_RW.
+                  (set-u64 card 8 (logior (shl ep24 40) (logand cur #x000000FFFFFFFF00) in-ep))
+                  (when (= (logand cur #x4000) 0)
+                    (call gc-protect pg +gc-page-size+ 1)))))
           (incf i 1))
         ;; Register a brand-new partial frontier page in g-dirty-list (already PROT_RW).
         (when (and (/= frontier 0) (u>= frontier page))
@@ -1270,6 +1306,7 @@
           (setq nursery (- (gref g-from-end) target))
           (gset g-nursery nursery))))
     (call gc-set-allocation th nursery (gref g-from-end))
+    (gset g-nursery-raw-end nursery)
     (call gc-record-pause th t0)))
 
 (defsysfun gc-full (th reg-save reg-mask request)
@@ -1291,6 +1328,7 @@
       (gset g-ever-dirty-count 0)
       (gset g-epoch-dirty-count 0)
       (gset g-minor-epoch 0)
+      (gset g-widen-nursery-heavy 0)
       (gset g-nursery-old-base 0)
       (gset g-last-minor-old-top 0)
       (gset g-last-minor-old-end 0)
@@ -1299,6 +1337,7 @@
              (+ (u64 th +th-alloc-bytes+)
                 (- (u64 th +th-alloc-ptr+) (gref g-allocation-start))))
     (gset g-nursery 0)
+    (gset g-nursery-raw-end 0)
     ;; Fast path: reuse cached matching-size semispace to avoid mmap/munmap and zero-fill faults.
     ;; Skip when high-survival promotions already pushed old-gen past half of old-size (avoiding double evacuation).
     (when (and (/= (gref g-to-base) 0) (= (gref g-to-size) old-size) (= (gref g-widening) 0)
@@ -1949,7 +1988,11 @@
                    (cond
                      ((or (and (= n 2) (= lay 0))
                           (and (= n 4) (or (= lay 0) (= (logand lay 15) 14))))
-                      (return 0))
+                      ;; Index weak-pointer (value + secondary) / weak-pair (key + value)
+                      ;; slots directly so pages holding weak objects can still be cached
+                      ;; in g-card-bstr instead of forcing repeated full page scans.
+                      (setq start (+ scan 16)
+                            end (+ scan 32)))
                      ((= (logand lay 15) +tag-other+)
                       (let ((lp (logand lay +untag-mask+)))
                         (when (= (logand (u64 lp 0) 15) +tag-forward+)
@@ -2159,6 +2202,107 @@
     (emit-mov-reg buf 0 2)
     (emit-ret buf)))
 
+;; Skip entries in g-ever-dirty-list[I..EDC) that cannot point to the widened
+;; base string (idx >= first-idx, clean with dirty-epoch < from-ep, or cached
+;; g-card-bstr summary excluding (off4, bit)). Returns first candidate I, or EDC.
+(defsysasm gc-widen-skip-ever-dirty-asm (buf ctx)
+  ;; (gc-widen-skip-ever-dirty-asm edl cards bstr-tbl i edc first-idx from-ep off4)
+  (declare (ignore ctx))
+  (let ((lp (asm-make-label buf))
+        (chk-bstr (asm-make-label buf))
+        (skip (asm-make-label buf))
+        (done (asm-make-label buf)))
+    (emit-lsr-imm buf 9 7 6)
+    (emit-eor-reg buf 9 7 9)
+    (emit-mov-imm buf 8 1)
+    (emit-lsl-reg buf 8 8 9)       ; x8 = bit
+    (asm-bind-label buf lp)
+    (emit-cmp-reg buf 3 4)         ; i < edc?
+    (emit-b-cond buf +cc-hs+ done)
+    (emit-ldr-reg-lsl3 buf 9 0 3)  ; x9 = idx = edl[i]
+    (emit-cmp-reg buf 9 5)         ; idx < first-idx?
+    (emit-b-cond buf +cc-hs+ skip)
+    (emit-lsl-imm buf 11 9 4)      ; x11 = idx << 4
+    (emit-add-reg buf 12 1 11)
+    (emit-ldr-imm buf 10 12 8)     ; x10 = cur = cards[idx].flags
+    (emit-tst-imm buf 10 #xFF)     ; state != 0?
+    (emit-b-cond buf +cc-ne+ chk-bstr)
+    (emit-lsr-imm buf 12 10 40)    ; dirty-epoch
+    (emit-cmp-reg buf 12 6)        ; dirty-epoch >= from-ep?
+    (emit-b-cond buf +cc-lo+ skip)
+    (asm-bind-label buf chk-bstr)
+    (emit-tbz buf 10 14 done)      ; #x4000 == 0 -> must inspect
+    (emit-cbz buf 2 done)          ; bstr-tbl == 0 -> must inspect
+    (emit-add-reg buf 12 2 11)
+    (emit-ldr-imm buf 13 12 0)     ; bloom
+    (emit-tst-reg buf 13 8)        ; (bloom & bit) == 0?
+    (emit-b-cond buf +cc-eq+ skip)
+    (emit-ldr-imm buf 13 12 8)     ; lohi
+    (emit-ubfm buf 14 13 0 31)     ; lo32
+    (emit-cmp-reg buf 7 14)        ; off4 < lo32?
+    (emit-b-cond buf +cc-lo+ skip)
+    (emit-lsr-imm buf 14 13 32)    ; hi32
+    (emit-cmp-reg buf 7 14)        ; off4 > hi32?
+    (emit-b-cond buf +cc-hi+ skip)
+    (emit-b buf done)
+    (asm-bind-label buf skip)
+    (emit-add-imm buf 3 3 1)
+    (emit-b buf lp)
+    (asm-bind-label buf done)
+    (emit-mov-reg buf 0 3)
+    (emit-ret buf)))
+
+;; Scan nursery [START, END) for VALUE and replace with NEW-VAL.
+;; Advances g-nursery-raw-end past leading pointer-free raw objects so repeated
+;; old-gen widens skip previously-verified raw buffers in O(1), skips any
+;; remaining large raw objects (>= 1024B) via header size without touching payload
+;; cache lines, and delegates pointer-bearing runs to gc-widen-check-aligned.
+(defsysfun gc-widen-check-nursery (start end value new-val)
+  (let ((r (gref g-nursery-raw-end)))
+    (when (and (u>= r start) (u<= r end))
+      (setq start r)))
+  ;; Exclude +wt-simple-base-string+ so Fast Path 1 in-place widening cannot grow
+  ;; an object behind g-nursery-raw-end.
+  (while (u< start end)
+    (let ((hdr (u64 start 0)))
+      (if (= (logand hdr 15) +tag-header+)
+          (let ((wt (logand (lsr hdr 4) 255)))
+            (if (or (= wt +wt-double-float+) (= wt +wt-bignum+)
+                    (and (u>= wt +wt-simple-string+) (u<= wt +wt-vec-u8+))
+                    (u>= wt +wt-sap+))
+                (incf start (call headered-object-size hdr))
+                (break)))
+          (break))))
+  (gset g-nursery-raw-end start)
+  (when (u>= start end)
+    (return 0))
+  (when (u<= (- end start) 65536)
+    (call gc-widen-check-aligned start end value new-val 0)
+    (return 0))
+  (let ((scan start) (run-start start) (ptr-bytes 0))
+    (while (u< scan end)
+      (let ((hdr (u64 scan 0)))
+        (if (/= (logand hdr 15) +tag-header+)
+            (incf scan 16)
+            (let* ((wt (logand (lsr hdr 4) 255))
+                   (sz (call headered-object-size hdr)))
+              (if (and (u>= sz 1024)
+                       (or (= wt +wt-bignum+)
+                           (and (u>= wt +wt-simple-base-string+) (u<= wt +wt-vec-u8+))
+                           (u>= wt +wt-sap+)))
+                  (progn
+                    (when (u< run-start scan)
+                      (incf ptr-bytes (- scan run-start))
+                      (call gc-widen-check-aligned run-start scan value new-val 0))
+                    (incf scan sz)
+                    (setq run-start scan))
+                  (incf scan sz))))))
+    (when (u< run-start scan)
+      (incf ptr-bytes (- scan run-start))
+      (call gc-widen-check-aligned run-start scan value new-val 0))
+    (when (u> ptr-bytes (* 1024 1024))
+      (gset g-widen-nursery-heavy 1))))
+
 ;; Widen FROM in the nursery without triggering a minor collection.
 ;; Only roots, currently dirty old-gen pages, and [nursery, to) can reference FROM.
 (defsysfun gc-widen-nursery (th from)
@@ -2188,6 +2332,8 @@
     (let* ((i 0) (dc (gref g-dirty-count)) (pages (gref g-dirty-list))
            (cards (gref g-cards)) (bstr-tbl (gref g-card-bstr))
            (retained 0) (nspan (- end nursery))
+           (ep (gref g-minor-epoch))
+           (ep24 (if (u> ep #xFFFFFF) #xFFFFFF ep))
            (off4 (lsr (- from base) 4))
            (bit (shl 1 (logand (logxor off4 (lsr off4 6)) 63))))
       (while (u< i dc)
@@ -2212,8 +2358,13 @@
                         (call gc-widen-check-page base page next value))))))
               (let ((has-nptr (call has-ptr-in-range page next nursery nspan)))
                 (if (and (= has-nptr 0) (/= st 2) (u< next old))
-                    (progn
-                      (set-u64 card 8 (logand cur (lognot #x40FF)))
+                    (let ((in-ep (logand cur #x2000)))
+                      (when (and (= in-ep 0) (/= (gref g-last-minor-old-top) 0))
+                        (let ((ec (gref g-epoch-dirty-count)))
+                          (set-u64 (gref g-epoch-dirty-list) (shl ec 3) idx)
+                          (gset g-epoch-dirty-count (+ ec 1)))
+                        (setq in-ep #x2000))
+                      (set-u64 card 8 (logior (shl ep24 40) (logand cur #x000000FFFFFFBF00) in-ep))
                       (call gc-protect page +gc-page-size+ 1))
                     (progn
                       (set-u64 pages (shl retained 3) idx)
@@ -2332,7 +2483,8 @@
                          (when (u> next ptr-end) (setq next ptr-end))
                          (call gc-widen-check-range base page low next value))
                        (incf idx 1)))))))
-         (let ((i 0) (ec (gref g-epoch-dirty-count)) (el (gref g-epoch-dirty-list)))
+         (let ((i 0) (ec (gref g-epoch-dirty-count)) (el (gref g-epoch-dirty-list))
+               (ptr-end (gref g-last-minor-ptr-end)))
            (while (u< i ec)
              (let* ((idx (u64 el (shl i 3)))
                     (page (+ base (shl idx 14)))
@@ -2341,8 +2493,16 @@
                  (let ((cur (u64 cards (+ (shl idx 4) 8))))
                    (unless (and (/= (logand cur #x4000) 0) (/= bstr-tbl 0)
                                 (= (logand (u64 bstr-tbl (shl idx 4)) bit) 0))
-                     (when (u> next last-top) (setq next last-top))
-                     (call gc-widen-check-page base page next value)))))
+                     (let ((hi (if (u> next last-top) last-top next)))
+                       (call gc-widen-check-page base page hi value)))))
+               (when (and (u> next ptr-end) (u< page last-end))
+                 (let ((cur (u64 cards (+ (shl idx 4) 8))))
+                   (unless (and (/= (logand cur #x4000) 0) (/= bstr-tbl 0)
+                                (= (logand (u64 bstr-tbl (shl idx 4)) bit) 0))
+                     (let ((lo (if (u< page ptr-end) ptr-end page))
+                           (hi (if (u> next last-end) last-end next)))
+                       (when (u< lo hi)
+                         (call gc-widen-check-range base page lo hi value)))))))
              (incf i 1)))
          (let ((i 0) (dc (gref g-dirty-count)) (dl (gref g-dirty-list))
                (ptr-end (gref g-last-minor-ptr-end)))
@@ -2410,21 +2570,18 @@
                  (incf idx 1))))
            (let ((i 0) (edc (gref g-ever-dirty-count)) (edl (gref g-ever-dirty-list)))
              (while (u< i edc)
-               (let ((idx (u64 edl (shl i 3))))
-                 (when (u< idx first-idx)
-                   (let ((cur (u64 cards (+ (shl idx 4) 8))))
-                     (when (and (or (/= (logand cur #xFF) 0) (u>= (lsr cur 40) from-ep))
-                                (not (and (/= (logand cur #x4000) 0) (/= bstr-tbl 0)
-                                          (= (logand (u64 bstr-tbl (shl idx 4)) bit) 0))))
-                       (let* ((page (+ base (shl idx 14)))
-                              (next (+ page +gc-page-size+)))
-                         (when (u> next old) (setq next old))
-                         (call gc-widen-check-page base page next value))))))
-               (incf i 1)))))))
+               (setq i (call gc-widen-skip-ever-dirty-asm edl cards bstr-tbl i edc first-idx from-ep off4))
+               (when (u< i edc)
+                 (let* ((idx (u64 edl (shl i 3)))
+                        (page (+ base (shl idx 14)))
+                        (next (+ page +gc-page-size+)))
+                   (when (u> next old) (setq next old))
+                   (call gc-widen-check-page base page next value))
+                 (incf i 1))))))))
     (let ((nursery (gref g-nursery))
           (ap (u64 th +th-alloc-ptr+)))
       (when (and (/= nursery 0) (u< nursery ap))
-        (call gc-widen-check-aligned nursery ap value new-val 0)))
+        (call gc-widen-check-nursery nursery ap value new-val)))
     (when (or (gref g-weak-pairs) (gref g-weak-head))
       (call gc-scan-to-space th (gref g-free-ptr)))
     (gset g-from-end end)
@@ -2462,16 +2619,23 @@
       (set-u64 root 0 string)
       (set-u64 th +th-c-root-ptr+ (+ root 8))
       (cond
-        ((or (= nursery 0) (u> (+ (- ap nursery) size) (- nursery old)))
+        ((= nursery 0)
          (gset g-widening from)
          (call gc-full th 0 0 size))
         ((u>= from nursery)
-         (if (and (u<= (- ap nursery) 65536) (u<= (+ ap wide-size) ae))
-             (call gc-widen-nursery th from)
-             (progn (gset g-widening from)
-                    (call gc-minor th 0 0 size))))
+         (cond
+           ((and (u<= (- ap nursery) 65536) (u<= (+ ap wide-size) ae))
+            (call gc-widen-nursery th from))
+           ((u<= (+ (- ap nursery) size) (- nursery old))
+            (gset g-widening from)
+            (call gc-minor th 0 0 size))
+           (t
+            (gset g-widening from)
+            (call gc-full th 0 0 size))))
         (t
-         (when (u> (- ap nursery) 65536)
+         (when (and (/= (gref g-widen-nursery-heavy) 0)
+                    (u> (- ap nursery) (* 1024 1024))
+                    (u<= (+ (- ap nursery) size) (- nursery old)))
            (call gc-minor th 0 0 0))
          (if (u<= (+ (gref g-old-top) wide-size) (gref g-nursery))
              (call gc-widen-old th from)
@@ -2583,17 +2747,39 @@
 
 (defsysasm fill-words (buf ctx)
   (declare (ignore ctx))
-  (let ((pairs (asm-make-label buf))
+  (let ((vec128 (asm-make-label buf))
+        (vec64 (asm-make-label buf))
+        (pairs (asm-make-label buf))
         (tail (asm-make-label buf))
         (done (asm-make-label buf)))
+    (emit-cmp-imm buf 1 8)
+    (emit-b-cond buf +cc-lo+ pairs)
+    (asm-emit32 buf #x4e080c40)         ; dup v0.2d, x2
+    (emit-cmp-imm buf 1 16)
+    (emit-b-cond buf +cc-lo+ vec64)
+    (asm-bind-label buf vec128)
+    (asm-emit32 buf #xad000000)         ; stp q0, q0, [x0]
+    (asm-emit32 buf #xad010000)         ; stp q0, q0, [x0, #32]
+    (asm-emit32 buf #xad020000)         ; stp q0, q0, [x0, #64]
+    (asm-emit32 buf #xad030000)         ; stp q0, q0, [x0, #96]
+    (emit-add-imm buf 0 0 128)
+    (emit-sub-imm buf 1 1 16)
+    (emit-cmp-imm buf 1 16)
+    (emit-b-cond buf +cc-hs+ vec128)
+    (asm-bind-label buf vec64)
+    (emit-cmp-imm buf 1 8)
+    (emit-b-cond buf +cc-lo+ pairs)
+    (asm-emit32 buf #xad000000)         ; stp q0, q0, [x0]
+    (asm-emit32 buf #xad010000)         ; stp q0, q0, [x0, #32]
+    (emit-add-imm buf 0 0 64)
+    (emit-sub-imm buf 1 1 8)
+    (asm-bind-label buf pairs)
     (emit-cmp-imm buf 1 2)
     (emit-b-cond buf +cc-lo+ tail)
-    (asm-bind-label buf pairs)
     (emit-stp buf 2 2 0 0)
     (emit-add-imm buf 0 0 16)
     (emit-sub-imm buf 1 1 2)
-    (emit-cmp-imm buf 1 2)
-    (emit-b-cond buf +cc-hs+ pairs)
+    (emit-b buf pairs)
     (asm-bind-label buf tail)
     (emit-cbz buf 1 done)
     (emit-str-imm buf 2 0 0)

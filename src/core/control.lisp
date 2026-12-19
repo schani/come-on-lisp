@@ -740,22 +740,30 @@
                             (need-sentinel (and (not contiguous) (not def-const-p)))
                             (sentinel (when need-sentinel (gensym "CASE-MISS-")))
                             (vec (make-array span :initial-element (if need-sentinel sentinel def-const-val)))
-                            (all-fx (and check-fixnum-vals (or need-sentinel (fixnum-const-p def-const-val))))
+                            (all-fx (and check-fixnum-vals
+                                         (or contiguous need-sentinel (fixnum-const-p def-const-val))))
                             (res-v (gensym "CRES-")))
                        (dolist (e entries)
                          (multiple-value-bind (ok val) (const-body-val (cdr e))
                            (declare (ignore ok))
                            (when (and all-fx (not (fixnum-const-p val))) (setq all-fx nil))
                            (setf (svref vec (- (car e) lo)) val)))
-                       (let ((lookup `(svref ',vec (- ,val-expr ,lo))))
-                         `(if (and (<= ,lo ,val-expr) (<= ,val-expr ,hi))
-                              ,(if need-sentinel
-                                   `(let ((,res-v ,lookup))
-                                      (if (eq ,res-v ',sentinel)
-                                          ,default-expr
-                                          ,(if all-fx `(the fixnum ,res-v) res-v)))
-                                   (if all-fx `(the fixnum ,lookup) lookup))
-                              ,default-expr)))))
+                       (let* ((idx-expr (if (= lo 0) val-expr `(- ,val-expr ,lo)))
+                              (lookup `(%svref ',vec ,idx-expr))
+                              (miss (if (and all-fx exhaustive-p (null custom-default-fn))
+                                        `(the fixnum ,default-expr)
+                                        default-expr)))
+                         (values
+                          `(if (and (<= ,lo ,val-expr) (<= ,val-expr ,hi))
+                               ,(if need-sentinel
+                                    `(let ((,res-v ,lookup))
+                                       (if (eq ,res-v ',sentinel)
+                                           ,miss
+                                           ,(if all-fx `(the fixnum ,res-v) res-v)))
+                                    (if all-fx `(the fixnum ,lookup) lookup))
+                               ,miss)
+                          (and all-fx (or (and exhaustive-p (null custom-default-fn))
+                                          (and def-const-p (fixnum-const-p def-const-val)))))))))
                  (build-jump-table-dispatch (val-expr tag-entries lo hi def-tag is-char)
                    (let* ((span (1+ (- hi lo)))
                           (tags-vec (make-array span :initial-element def-tag)))
@@ -821,8 +829,13 @@
                    (cond
                      ((and all-const-arms (<= span 512)
                            (if is-char (or (<= span 128) (>= (* nkeys 4) span)) (>= (* nkeys 4) span)))
-                      `(let ((,kv ,keyform))
-                         ,(wrap-guard (build-const-vec-lookup val-expr entries nkeys lo hi nil) default-expr)))
+                      (multiple-value-bind (lookup-form all-fx-p)
+                          (build-const-vec-lookup val-expr entries nkeys lo hi t)
+                        `(let ((,kv ,keyform))
+                           ,(wrap-guard lookup-form
+                                        (if (and all-fx-p exhaustive-p (null custom-default-fn))
+                                            `(the fixnum ,default-expr)
+                                            default-expr)))))
                      ((and (>= nkeys 8) (<= span 256) (<= span (* nkeys 2)) (%compiler-macro-env-p env))
                       (let ((exit-blk (gensym "CASE-BLK-")) (def-tag (gensym "CASE-DEF-")))
                         (wrap-arms-tagbody exit-blk def-tag

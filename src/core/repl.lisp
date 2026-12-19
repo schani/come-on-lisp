@@ -21,6 +21,7 @@
 (defvar *compile-print* nil)
 (defvar *compile-file-pathname* nil)
 (defvar *compile-file-truename* nil)
+(defvar *%in-compilation-unit* nil)
 (defvar *modules* nil)
 
 ;; REPL history variables
@@ -44,8 +45,18 @@
 (defun get-internal-real-time ()
   (%rt-call 53)) ; RT_OS_REAL_TIME_NS
 
+(setf (compiler-macro-function 'get-internal-real-time)
+      (lambda (form env)
+        (declare (ignore env))
+        (if (equal form '(get-internal-real-time)) '(%rt-call 53) form)))
+
 (defun get-internal-run-time ()
   (%rt-call 54)) ; RT_OS_RUN_TIME_NS
+
+(setf (compiler-macro-function 'get-internal-run-time)
+      (lambda (form env)
+        (declare (ignore env))
+        (if (equal form '(get-internal-run-time)) '(%rt-call 54) form)))
 
 (defun get-universal-time ()
   (%rt-call 184))
@@ -218,6 +229,7 @@
 ;;; ============================================================================
 
 (defvar *%interp-specials* (make-hash-table :test 'eq))
+(defvar *%feval-fn-docs* (make-hash-table :test 'eq :weakness :key))
 (defvar *%feval-special-marker* (cons :feval-special nil))
 (defvar *%feval-smac-tag* (cons :feval-smac nil))
 (defvar *%feval-macro-tag* (cons :feval-macro nil))
@@ -314,9 +326,54 @@
                  (values form nil))))))
     (t (values form nil))))
 
+(defun %feval-iter-macro-fn (iter-fn)
+  (lambda (form env)
+    (declare (ignore env))
+    (when (cdr form)
+      (error 'simple-program-error :format-control "Too many arguments to ~S" :format-arguments (list (car form))))
+    (list 'funcall iter-fn)))
+
+(defun %feval-macro-env (vars fns)
+  (when (or vars fns)
+    (let ((macs nil) (smacs nil))
+      (when fns
+        (if (null (cdr fns))
+            (let* ((p (car fns)) (e (cdr p)))
+              (setq macs (list (cons (car p)
+                                     (cond ((and (consp e) (eq (car e) *%feval-macro-tag*)) (cdr e))
+                                           ((and (consp e) (eq (car e) *%feval-iter-tag*)) (%feval-iter-macro-fn (cdr e))))))))
+            (let ((seen nil))
+              (dolist (p fns (setq macs (nreverse macs)))
+                (let ((k (car p)))
+                  (unless (member k seen :test #'eq)
+                    (push k seen)
+                    (let ((e (cdr p)))
+                      (push (cons k (cond ((and (consp e) (eq (car e) *%feval-macro-tag*)) (cdr e))
+                                          ((and (consp e) (eq (car e) *%feval-iter-tag*)) (%feval-iter-macro-fn (cdr e)))))
+                            macs))))))))
+      (when vars
+        (if (null (cdr vars))
+            (let* ((p (car vars)) (v (cdr p)))
+              (setq smacs (list (cons (car p)
+                                      (if (and (consp v) (eq (car v) *%feval-smac-tag*))
+                                          (cdr v)
+                                          :%shadowed)))))
+            (let ((seen nil))
+              (dolist (p vars (setq smacs (nreverse smacs)))
+                (let ((k (car p)))
+                  (unless (member k seen :test #'eq)
+                    (push k seen)
+                    (let ((v (cdr p)))
+                      (push (cons k (if (and (consp v) (eq (car v) *%feval-smac-tag*))
+                                        (cdr v)
+                                        :%shadowed))
+                            smacs))))))))
+      (list :%col-env nil macs smacs))))
+
 (defun %feval-macroexpand-1 (form vars fns blocks tags)
+  (declare (ignore blocks tags))
   (if (or vars fns)
-      (macroexpand-1 form (%make-env vars fns blocks tags))
+      (macroexpand-1 form (%feval-macro-env vars fns))
       (macroexpand-1 form)))
 
 (defun %interp-eval-with-dyn-bindings (dyn-pairs thunk)
@@ -327,7 +384,7 @@
 (defvar *%interp-closure-blocks* (list (cons (cons :interp-closure nil) nil)))
 
 (defun %interp-make-closure (ll body vars fns blocks tags &optional name)
-  (multiple-value-bind (forms decl-specials) (%feval-skip-decls body t)
+  (multiple-value-bind (forms decl-specials doc) (%feval-skip-decls body t)
     (let ((req nil) (opt nil) (rest-var nil) (keys nil) (keyp nil) (allow-others nil) (aux nil)
           (mode :req))
       (dolist (item ll)
@@ -357,56 +414,59 @@
             (wrapped-forms (if name
                                (list `(block ,(if (consp name) (second name) name) ,@forms))
                                forms)))
-        (lambda (&rest args)
-          (let ((cvars vars)
-                (dyn-bindings nil)
-                (cur-args args))
-            (flet ((bind-var (sym val)
-                     (if (or (%interp-special-p sym) (member sym decl-specials :test #'eq))
-                         (progn
-                           (push (cons sym val) dyn-bindings)
-                           (push (cons sym *%feval-special-marker*) cvars))
-                         (push (cons sym val) cvars)))
-                   (eval-init (init-form)
-                     (%interp-eval-with-dyn-bindings
-                      (reverse dyn-bindings)
-                      (lambda () (%feval init-form cvars fns cblocks tags)))))
-              (dolist (r req)
-                (when (null cur-args)
-                  (error 'simple-program-error :format-control "Too few arguments to ~S" :format-arguments (list name)))
-                (bind-var r (car cur-args))
-                (setq cur-args (cdr cur-args)))
-              (dolist (o opt)
-                (let ((ov (first o)) (oinit (second o)) (osupp (third o)))
-                  (if cur-args
-                      (progn (bind-var ov (car cur-args))
-                             (when osupp (bind-var osupp t))
-                             (setq cur-args (cdr cur-args)))
-                      (progn (bind-var ov (eval-init oinit))
-                             (when osupp (bind-var osupp nil))))))
-              (when (and cur-args (not rest-var) (not keyp))
-                (error 'simple-program-error :format-control "Too many arguments to ~S" :format-arguments (list name)))
-              (when rest-var (bind-var rest-var cur-args))
-              (when keyp
-                (%check-keyword-arguments cur-args allowed name allow-others)
-                (dolist (k keys)
-                  (let ((kw (first k)) (kv (second k)) (kinit (third k)) (ksupp (fourth k))
-                        (found nil) (kval nil))
-                    (do ((p cur-args (cddr p))) ((null p))
-                      (when (eq (car p) kw)
-                        (setq found t kval (cadr p))
-                        (return)))
-                    (if found
-                        (progn (bind-var kv kval) (when ksupp (bind-var ksupp t)))
-                        (progn (bind-var kv (eval-init kinit)) (when ksupp (bind-var ksupp nil)))))))
-              (dolist (a aux)
-                (bind-var (first a) (eval-init (second a))))
-              (dolist (sp decl-specials)
-                (unless (assoc sp dyn-bindings :test #'eq)
-                  (push (cons sp *%feval-special-marker*) cvars)))
-              (%interp-eval-with-dyn-bindings
-               (nreverse dyn-bindings)
-               (lambda () (%feval-progn wrapped-forms cvars fns cblocks tags))))))))))
+        (let ((fn
+                (lambda (&rest args)
+                  (let ((cvars vars)
+                        (dyn-bindings nil)
+                        (cur-args args))
+                    (flet ((bind-var (sym val)
+                             (if (or (%interp-special-p sym) (member sym decl-specials :test #'eq))
+                                 (progn
+                                   (push (cons sym val) dyn-bindings)
+                                   (push (cons sym *%feval-special-marker*) cvars))
+                                 (push (cons sym val) cvars)))
+                           (eval-init (init-form)
+                             (%interp-eval-with-dyn-bindings
+                              (reverse dyn-bindings)
+                              (lambda () (%feval init-form cvars fns cblocks tags)))))
+                      (dolist (r req)
+                        (when (null cur-args)
+                          (error 'simple-program-error :format-control "Too few arguments to ~S" :format-arguments (list name)))
+                        (bind-var r (car cur-args))
+                        (setq cur-args (cdr cur-args)))
+                      (dolist (o opt)
+                        (let ((ov (first o)) (oinit (second o)) (osupp (third o)))
+                          (if cur-args
+                              (progn (bind-var ov (car cur-args))
+                                     (when osupp (bind-var osupp t))
+                                     (setq cur-args (cdr cur-args)))
+                              (progn (bind-var ov (eval-init oinit))
+                                     (when osupp (bind-var osupp nil))))))
+                      (when (and cur-args (not rest-var) (not keyp))
+                        (error 'simple-program-error :format-control "Too many arguments to ~S" :format-arguments (list name)))
+                      (when rest-var (bind-var rest-var cur-args))
+                      (when keyp
+                        (%check-keyword-arguments cur-args allowed name allow-others)
+                        (dolist (k keys)
+                          (let ((kw (first k)) (kv (second k)) (kinit (third k)) (ksupp (fourth k))
+                                (found nil) (kval nil))
+                            (do ((p cur-args (cddr p))) ((null p))
+                              (when (eq (car p) kw)
+                                (setq found t kval (cadr p))
+                                (return)))
+                            (if found
+                                (progn (bind-var kv kval) (when ksupp (bind-var ksupp t)))
+                                (progn (bind-var kv (eval-init kinit)) (when ksupp (bind-var ksupp nil)))))))
+                      (dolist (a aux)
+                        (bind-var (first a) (eval-init (second a))))
+                      (dolist (sp decl-specials)
+                        (unless (assoc sp dyn-bindings :test #'eq)
+                          (push (cons sp *%feval-special-marker*) cvars)))
+                      (%interp-eval-with-dyn-bindings
+                       (nreverse dyn-bindings)
+                       (lambda () (%feval-progn wrapped-forms cvars fns cblocks tags))))))))
+          (when doc (setf (gethash fn *%feval-fn-docs*) doc))
+          fn)))))
 
 (defun %interp-make-macro-expander (mname mll mbody vars fns blocks tags)
   (multiple-value-bind (plain-p nargs) (%feval-plain-ll-p mll)
@@ -435,7 +495,7 @@
                   (if needs-block
                       (let ((btag (cons mname nil)))
                         (catch btag
-                          (%feval-progn forms call-vars fns (cons (cons mname btag) blocks) tags)))
+                          (%feval-progn forms call-vars fns (cons btag blocks) tags)))
                       (%feval-progn forms call-vars fns blocks tags))))))))))
   (multiple-value-bind (clean-ll whole-var env-var) (%strip-env-param mll t)
     ;; Convert dotted tail in clean-ll to &rest for destructuring-bind compatibility
@@ -475,8 +535,8 @@
   (unless (and (consp body)
                (or (and allow-doc (stringp (car body)) (consp (cdr body)))
                    (and (consp (car body)) (eq (caar body) 'declare))))
-    (return-from %feval-skip-decls (values body nil)))
-  (let ((cur body) (specials nil) (seen-doc nil))
+    (return-from %feval-skip-decls (values body nil nil)))
+  (let ((cur body) (specials nil) (doc nil))
     (tagbody
      lp
        (when (consp cur)
@@ -488,10 +548,10 @@
                   (dolist (s (cdr d)) (push s specials))))
               (setq cur (cdr cur))
               (go lp))
-             ((and allow-doc (not seen-doc) (stringp item) (consp (cdr cur)))
-              (setq seen-doc t cur (cdr cur))
+             ((and allow-doc (null doc) (stringp item) (consp (cdr cur)))
+              (setq doc item cur (cdr cur))
               (go lp))))))
-    (values cur specials)))
+    (values cur specials doc)))
 
 (defun %feval-plain-ll-p (ll)
   (declare (optimize (speed 3) (safety 0)))
@@ -620,10 +680,10 @@
 
 (defun %feval-make-fn (fname ll fbody vars fns blocks tags &optional named-p)
   (declare (optimize (speed 3) (safety 0)))
-  (multiple-value-bind (fforms fsp) (%feval-skip-decls fbody t)
+  (multiple-value-bind (fforms fsp fdoc) (%feval-skip-decls fbody t)
     (multiple-value-bind (plain arity) (%feval-plain-ll-p ll)
       (if (and (or (not named-p) (symbolp fname)) plain (null fsp))
-          (let ((entry (%alloc-vec 8 13 8)))
+          (let ((entry (%alloc-vec 8 14 8)))
             (%svset entry 0 *%feval-fn-tag*)
             (%svset entry 1 (and named-p fname))
             (%svset entry 2 ll)
@@ -637,6 +697,7 @@
             (%svset entry 10 nil)
             (%svset entry 11 nil)
             (%svset entry 12 nil)
+            (%svset entry 13 fdoc)
             entry)
           (%interp-make-closure ll fbody vars fns blocks tags (and named-p fname))))))
 
@@ -656,6 +717,8 @@
                         (3 (entry-lambda a b c))
                         (t (lambda (&rest call-args) (%feval-apply-fast-fn-list entry call-args)))))))
             (%svset entry 10 fn)
+            (let ((doc (%svref entry 13)))
+              (when doc (setf (gethash fn *%feval-fn-docs*) doc)))
             fn))
       entry))
 
@@ -843,28 +906,45 @@
     (t :invalid)))
 
 (defun %feval-parse-loop-action (cur)
-  "Parse trailing ((SUM|COUNT|COLLECT|DO) body-expr) and return (values action body-expr) or NIL."
-  (when (and (consp cur) (consp (cdr cur)) (null (cddr cur)))
-    (let* ((akw (car cur))
-           (action
-             (cond
-               ((or (%feval-loop-kw-p akw "SUM") (%feval-loop-kw-p akw "SUMMING")) :sum)
-               ((or (%feval-loop-kw-p akw "COUNT") (%feval-loop-kw-p akw "COUNTING")) :count)
-               ((or (%feval-loop-kw-p akw "COLLECT") (%feval-loop-kw-p akw "COLLECTING")) :collect)
-               ((or (%feval-loop-kw-p akw "DO") (%feval-loop-kw-p akw "DOING")) :do)
-               (t nil)))
-           (body-expr (cadr cur)))
-      (when (and action
-                 (or (not (eq action :do)) (consp body-expr))
-                 (not (%feval-contains-sym-p body-expr 'loop-finish)))
-        (values action body-expr)))))
+  "Parse trailing ([WHEN|UNLESS cond] action body-expr) and return (values action body-expr cond-kind cond-expr) or NIL."
+  (let ((cond-kind nil)
+        (cond-expr nil))
+    (when (and (consp cur) (consp (cdr cur)) (consp (cddr cur))
+               (or (%feval-loop-kw-p (car cur) "WHEN")
+                   (%feval-loop-kw-p (car cur) "UNLESS")))
+      (setq cond-kind (if (%feval-loop-kw-p (car cur) "WHEN") :when :unless)
+            cond-expr (cadr cur)
+            cur (cddr cur)))
+    (when (and (consp cur) (consp (cdr cur)) (null (cddr cur)))
+      (let* ((akw (car cur))
+             (action
+               (cond
+                 ((or (%feval-loop-kw-p akw "SUM") (%feval-loop-kw-p akw "SUMMING")) :sum)
+                 ((or (%feval-loop-kw-p akw "COUNT") (%feval-loop-kw-p akw "COUNTING")) :count)
+                 ((or (%feval-loop-kw-p akw "COLLECT") (%feval-loop-kw-p akw "COLLECTING")) :collect)
+                 ((or (%feval-loop-kw-p akw "APPEND") (%feval-loop-kw-p akw "APPENDING")) :append)
+                 ((or (%feval-loop-kw-p akw "NCONC") (%feval-loop-kw-p akw "NCONCING")) :nconc)
+                 ((or (%feval-loop-kw-p akw "MINIMIZE") (%feval-loop-kw-p akw "MINIMIZING")) :minimize)
+                 ((or (%feval-loop-kw-p akw "MAXIMIZE") (%feval-loop-kw-p akw "MAXIMIZING")) :maximize)
+                 ((%feval-loop-kw-p akw "THEREIS") :thereis)
+                 ((%feval-loop-kw-p akw "ALWAYS") :always)
+                 ((%feval-loop-kw-p akw "NEVER") :never)
+                 ((or (%feval-loop-kw-p akw "DO") (%feval-loop-kw-p akw "DOING")) :do)
+                 (t nil)))
+             (body-expr (cadr cur)))
+        (when (and action
+                   (or (not (eq action :do)) (consp body-expr))
+                   (not (and cond-kind (symbolp body-expr) (%feval-loop-kw-p body-expr "IT")))
+                   (not (and cond-kind (%feval-contains-sym-p cond-expr 'loop-finish)))
+                   (not (%feval-contains-sym-p body-expr 'loop-finish)))
+          (values action body-expr cond-kind cond-expr))))))
 
 (defun %feval-parse-simple-loop (args)
   "Match simple single-clause LOOP forms:
-   1. (FOR/AS var [FROM/UPFROM start] (BELOW|TO|UPTO) limit [BY step] (SUM|COUNT|COLLECT|DO) expr)
-   2. (FOR/AS var-or-pat IN list-expr [BY step-fn] (SUM|COUNT|COLLECT|DO) expr)
-   3. (FOR/AS var BEING (THE|EACH) (HASH-KEY[S]|HASH-VALUE[S]) (OF|IN) ht [USING (...)] (SUM|COUNT|COLLECT|DO) expr)
-   Returns (values limit-kind var start-expr limit-expr step-expr action body-expr) or NIL."
+   1. (FOR/AS var [FROM/UPFROM start] (BELOW|TO|UPTO) limit [BY step] [WHEN|UNLESS c] action expr)
+   2. (FOR/AS var-or-pat (IN|ON) list-expr [BY step-fn] [WHEN|UNLESS c] action expr)
+   3. (FOR/AS var BEING (THE|EACH) (HASH-KEY[S]|HASH-VALUE[S]) (OF|IN) ht [USING (...)] [WHEN|UNLESS c] action expr)
+   Returns (values limit-kind var start-expr limit-expr step-expr action body-expr cond-kind cond-expr) or NIL."
   (when (and (consp args)
              (or (%feval-loop-kw-p (car args) "FOR") (%feval-loop-kw-p (car args) "AS"))
              (consp (cdr args)))
@@ -872,19 +952,20 @@
           (cur (cddr args)))
       (when (consp cur)
         (cond
-          ;; Case 2: FOR/AS pat IN list-expr [BY step-fn] action body
-          ((%feval-loop-kw-p (car cur) "IN")
-           (when (and (consp (cdr cur)) (not (eq (%feval-loop-pat-p var nil) :invalid)))
-             (let ((list-expr (cadr cur))
-                   (step-fn nil))
-               (setq cur (cddr cur))
-               (when (and (consp cur) (%feval-loop-kw-p (car cur) "BY"))
-                 (unless (consp (cdr cur)) (return-from %feval-parse-simple-loop nil))
-                 (setq step-fn (cadr cur) cur (cddr cur)))
-               (multiple-value-bind (action body-expr) (%feval-parse-loop-action cur)
-                 (when action
-                   (values :in var list-expr nil step-fn action body-expr))))))
-          ;; Case 3: FOR/AS var BEING (THE|EACH) (HASH-KEY[S]|HASH-VALUE[S]) (OF|IN) ht [USING ((... v2))] action body
+          ;; Case 2: FOR/AS pat (IN|ON) list-expr [BY step-fn] [WHEN|UNLESS c] action body
+          ((or (%feval-loop-kw-p (car cur) "IN") (%feval-loop-kw-p (car cur) "ON"))
+           (let ((lk (if (%feval-loop-kw-p (car cur) "IN") :in :on)))
+             (when (and (consp (cdr cur)) (not (eq (%feval-loop-pat-p var nil) :invalid)))
+               (let ((list-expr (cadr cur))
+                     (step-fn nil))
+                 (setq cur (cddr cur))
+                 (when (and (consp cur) (%feval-loop-kw-p (car cur) "BY"))
+                   (unless (consp (cdr cur)) (return-from %feval-parse-simple-loop nil))
+                   (setq step-fn (cadr cur) cur (cddr cur)))
+                 (multiple-value-bind (action body-expr cond-kind cond-expr) (%feval-parse-loop-action cur)
+                   (when action
+                     (values lk var list-expr nil step-fn action body-expr cond-kind cond-expr)))))))
+          ;; Case 3: FOR/AS var BEING (THE|EACH) (HASH-KEY[S]|HASH-VALUE[S]) (OF|IN) ht [USING ((... v2))] [WHEN|UNLESS c] action body
           ((%feval-loop-kw-p (car cur) "BEING")
            (when (and (or (null var) (%feval-plain-var-p var))
                       (consp (cdr cur))
@@ -915,10 +996,10 @@
                                   (or (null uv) (and (%feval-plain-var-p uv) (not (eq uv var)))))
                        (return-from %feval-parse-simple-loop nil))
                      (setq other-var uv cur (cddr cur))))
-                 (multiple-value-bind (action body-expr) (%feval-parse-loop-action cur)
+                 (multiple-value-bind (action body-expr cond-kind cond-expr) (%feval-parse-loop-action cur)
                    (when action
-                     (values kind var ht-expr other-var nil action body-expr)))))))
-          ;; Case 1: numeric FOR/AS var [FROM/UPFROM start] (BELOW|TO|UPTO) limit [BY step] action body
+                     (values kind var ht-expr other-var nil action body-expr cond-kind cond-expr)))))))
+          ;; Case 1: numeric FOR/AS var [FROM/UPFROM start] (BELOW|TO|UPTO) limit [BY step] [WHEN|UNLESS c] action body
           ((%feval-plain-var-p var)
            (let ((start-expr 0)
                  (limit-kind nil)
@@ -939,9 +1020,9 @@
              (when (and (consp cur) (%feval-loop-kw-p (car cur) "BY"))
                (unless (consp (cdr cur)) (return-from %feval-parse-simple-loop nil))
                (setq step-expr (cadr cur) cur (cddr cur)))
-             (multiple-value-bind (action body-expr) (%feval-parse-loop-action cur)
+             (multiple-value-bind (action body-expr cond-kind cond-expr) (%feval-parse-loop-action cur)
                (when action
-                 (values limit-kind var start-expr limit-expr step-expr action body-expr))))))))))
+                 (values limit-kind var start-expr limit-expr step-expr action body-expr cond-kind cond-expr))))))))))
 
 (defun %feval-rest-of-loop (action body-expr var start below-p limit step acc)
   "A form that runs the iterations from START of a numeric LOOP whose value so far is ACC.
@@ -962,9 +1043,16 @@
           ,end)
        ,(if (eq action :collect) `(nreverse ,a) a))))
 
-(defun %feval-simple-loop (limit-kind var start-expr limit-expr step-expr action body-expr vars fns blocks tags)
+(defun %feval-simple-loop (limit-kind var start-expr limit-expr step-expr action body-expr
+                           cond-kind cond-expr vars fns blocks tags)
   (declare (optimize (speed 3) (safety 1)))
-  (macrolet ((body ()
+  (macrolet ((cond-ok ()
+               '(or (null cond-kind)
+                    (let ((cv (%feval cond-expr loop-vars fns loop-blocks tags)))
+                      (if (eq cond-kind :when) cv (not cv)))))
+             (guarded (form)
+               `(when (cond-ok) ,form))
+             (body ()
                '(%feval-hot-step native hot-start body-forms loop-vars fns loop-blocks tags))
              ;; ITER-MAC takes a step, the loop's value, the value accumulated so far, and the
              ;; loop's value if native code ran the remaining iterations and returned RESULT.
@@ -972,47 +1060,109 @@
                `(case action
                   (:sum
                    (let ((acc 0))
-                     (,iter-mac (setq acc (+ acc (body))) acc acc result)))
+                     (,iter-mac (guarded (setq acc (+ acc (body)))) acc acc result)))
                   (:count
                    (let ((acc 0))
                      ,@(when fixnum-count-p '((declare (fixnum acc))))
-                     (,iter-mac (when (body) (setq acc (+ acc 1))) acc acc result)))
+                     (,iter-mac (guarded (when (body) (setq acc (+ acc 1)))) acc acc result)))
                   (:collect
                    (let* ((head (cons nil nil)) (tail head))
-                     (,iter-mac (let ((c (cons (body) nil)))
-                                  (rplacd tail c) (setq tail c))
+                     (,iter-mac (guarded (let ((c (cons (body) nil)))
+                                           (rplacd tail c) (setq tail c)))
                                 (cdr head) nil (progn (rplacd tail result) (cdr head)))))
+                  (:append
+                   (let* ((head (cons nil nil)) (tail head))
+                     (,iter-mac (guarded
+                                  (let ((src (body)))
+                                    (tagbody
+                                     alp
+                                       (when (consp src)
+                                         (let ((c (cons (car src) nil)))
+                                           (rplacd tail c)
+                                           (setq tail c src (cdr src))
+                                           (go alp)))
+                                       (when src (rplacd tail src)))))
+                                (cdr head) nil nil)))
+                  (:nconc
+                   (let* ((head (cons nil nil)) (tail head))
+                     (,iter-mac (guarded
+                                  (let ((chunk (body)))
+                                    (when chunk
+                                      (rplacd tail chunk)
+                                      (if (consp chunk)
+                                          (setq tail (last chunk))
+                                          (setq tail chunk)))))
+                                (cdr head) nil nil)))
+                  (:minimize
+                   (let ((acc nil) (seen nil))
+                     (,iter-mac (guarded
+                                  (let ((v (body)))
+                                    (when (or (null seen) (< v acc))
+                                      (setq acc v seen t))))
+                                acc nil nil)))
+                  (:maximize
+                   (let ((acc nil) (seen nil))
+                     (,iter-mac (guarded
+                                  (let ((v (body)))
+                                    (when (or (null seen) (> v acc))
+                                      (setq acc v seen t))))
+                                acc nil nil)))
+                  (:thereis
+                   (,iter-mac (guarded
+                                (let ((v (body)))
+                                  (when v (return-from %feval-simple-loop v))))
+                              nil nil nil))
+                  (:always
+                   (,iter-mac (guarded
+                                (unless (body) (return-from %feval-simple-loop nil)))
+                              t nil nil))
+                  (:never
+                   (,iter-mac (guarded
+                                (when (body) (return-from %feval-simple-loop nil)))
+                              t nil nil))
                   (otherwise
-                   (,iter-mac (body) nil nil result)))))
+                   (,iter-mac (guarded (body)) nil nil result)))))
     (let* ((btag (cons nil nil))
            (loop-blocks (cons btag blocks))
            (body-forms (list body-expr))
            (native nil)
            (hot-start *%feval-ticks*))
       (cond
-        ((eq limit-kind :in)
-         (let* ((lst (%feval start-expr vars fns blocks tags))
-                (step-fn (when step-expr (%feval step-expr vars fns blocks tags)))
-                (loop-vars vars)
-                (pat-cells nil))
-           (labels ((build-pat (p)
-                      (cond ((null p) nil)
-                            ((symbolp p) (let ((c (cons p nil))) (push c loop-vars) c))
-                            (t (cons (build-pat (car p)) (build-pat (cdr p))))))
-                    (bind-pat (pc v)
-                      (cond ((null pc) nil)
-                            ((and (car pc) (symbolp (car pc))) (rplacd pc v))
-                            (t (bind-pat (car pc) (if (consp v) (car v) nil))
-                               (bind-pat (cdr pc) (if (consp v) (cdr v) nil))))))
-             (setq pat-cells (build-pat var))
-             (catch btag
-               (macrolet ((iter (step-body ret-expr &rest native)
-                            (declare (ignore native))
-                            `(do ((p lst (if step-fn (funcall step-fn p) (cdr p))))
-                                 ((atom p) (when p (%type-error p 'list)) ,ret-expr)
-                               (bind-pat pat-cells (car p))
-                               ,step-body)))
-                 (run-action iter t))))))
+        ((or (eq limit-kind :in) (eq limit-kind :on))
+         (let* ((on-p (eq limit-kind :on))
+                (lst (%feval start-expr vars fns blocks tags))
+                (step-fn (when step-expr (%feval step-expr vars fns blocks tags))))
+           (if (and (symbolp var) var)
+               (let* ((cell (cons var nil))
+                      (loop-vars (cons cell vars)))
+                 (catch btag
+                   (macrolet ((iter (step-body ret-expr &rest native)
+                                (declare (ignore native))
+                                `(do ((p lst (if step-fn (funcall step-fn p) (cdr p))))
+                                     ((atom p) (when (and p (not on-p)) (%type-error p 'list)) ,ret-expr)
+                                   (rplacd cell (if on-p p (car p)))
+                                   ,step-body)))
+                     (run-action iter t))))
+               (let ((loop-vars vars)
+                     (pat-cells nil))
+                 (labels ((build-pat (p)
+                            (cond ((null p) nil)
+                                  ((symbolp p) (let ((c (cons p nil))) (push c loop-vars) c))
+                                  (t (cons (build-pat (car p)) (build-pat (cdr p))))))
+                          (bind-pat (pc v)
+                            (cond ((null pc) nil)
+                                  ((and (car pc) (symbolp (car pc))) (rplacd pc v))
+                                  (t (bind-pat (car pc) (if (consp v) (car v) nil))
+                                     (bind-pat (cdr pc) (if (consp v) (cdr v) nil))))))
+                   (setq pat-cells (build-pat var))
+                   (catch btag
+                     (macrolet ((iter (step-body ret-expr &rest native)
+                                  (declare (ignore native))
+                                  `(do ((p lst (if step-fn (funcall step-fn p) (cdr p))))
+                                       ((atom p) (when (and p (not on-p)) (%type-error p 'list)) ,ret-expr)
+                                     (bind-pat pat-cells (if on-p p (car p)))
+                                     ,step-body)))
+                       (run-action iter t))))))))
         ((or (eq limit-kind :hash-keys) (eq limit-kind :hash-values))
          (let* ((ht (%feval start-expr vars fns blocks tags))
                 (keys-p (eq limit-kind :hash-keys))
@@ -1041,13 +1191,15 @@
                 (step (if (eql step-expr 1) 1 (%feval step-expr vars fns blocks tags)))
                 (cell (cons var start))
                 (loop-vars (cons cell vars))
-                (below-p (eq limit-kind :below)))
+                (below-p (eq limit-kind :below))
+                (can-tier-up (and (null cond-kind)
+                                  (member action '(:sum :count :collect :do) :test #'eq))))
            (macrolet ((run-num (j-var lim-var stp-var fixnum-p)
                         `(macrolet ((body () '(%feval body-expr loop-vars fns loop-blocks tags))
                                     (iter (step-body ret-expr acc-expr native-ret-expr)
                                       `(do () ((if below-p (>= ,',j-var ,',lim-var) (> ,',j-var ,',lim-var)) ,ret-expr)
                                          (rplacd cell ,',j-var)
-                                         (when (%feval-hot-p hot-start)
+                                         (when (and can-tier-up (%feval-hot-p hot-start))
                                            (setq hot-start (%feval-restart-tick))
                                            (let ((rest (%feval-compile
                                                         (%feval-rest-of-loop action body-expr var ,',j-var below-p
@@ -1503,7 +1655,7 @@
                       (funcall (the function (cdr entry))))
                      ((and (consp entry) (eq (car entry) *%feval-macro-tag*))
                       (ev (funcall (or *macroexpand-hook* #'funcall)
-                                   (cdr entry) form (%make-env vars fns blocks tags))))
+                                   (cdr entry) form (%feval-macro-env vars fns))))
                      (t (%feval-call-global entry args vars fns blocks tags))))))))
          (case op
            (quote (car args))
@@ -1630,9 +1782,52 @@
             (multiple-value-prog1 (ev (car args)) (%feval-progn (cdr args) vars fns blocks tags)))
 
            (multiple-value-call
-            (let ((fn (ev (car args))) (all-vals nil))
-              (dolist (f (cdr args)) (setq all-vals (nconc all-vals (multiple-value-list (ev f)))))
-              (apply fn all-vals)))
+            (let ((fn-form (car args))
+                  (val-forms (cdr args)))
+              (when (and (consp fn-form)
+                         (or (and (eq (car fn-form) 'lambda) (eq *macroexpand-hook* #'funcall))
+                             (and (eq (car fn-form) 'function) (consp (cdr fn-form)) (null (cddr fn-form))
+                                  (consp (cadr fn-form)) (eq (caadr fn-form) 'lambda))))
+                (let ((lform (if (eq (car fn-form) 'lambda) fn-form (cadr fn-form))))
+                  (multiple-value-bind (fforms fsp) (%feval-skip-decls (cddr lform) t)
+                    (multiple-value-bind (plain arity) (%feval-plain-ll-p (cadr lform))
+                      (declare (ignore arity))
+                      (when (and plain (null fsp))
+                        (let ((p (cadr lform))
+                              (new-vars vars)
+                              (too-many nil))
+                          (dolist (f val-forms)
+                            (if (and (consp f) (eq (car f) 'values)
+                                     (not (and fns (assoc 'values fns :test #'eq))))
+                                (dolist (vf (cdr f))
+                                  (let ((v (ev vf)))
+                                    (if p
+                                        (setq new-vars (cons (cons (car p) v) new-vars) p (cdr p))
+                                        (setq too-many t))))
+                                (let ((vs (multiple-value-list (ev f))))
+                                  (dolist (v vs)
+                                    (if p
+                                        (setq new-vars (cons (cons (car p) v) new-vars) p (cdr p))
+                                        (setq too-many t))))))
+                          (when too-many
+                            (error 'simple-program-error
+                                   :format-control "Too many arguments to ~S" :format-arguments (list nil)))
+                          (when p
+                            (error 'simple-program-error
+                                   :format-control "Too few arguments to ~S" :format-arguments (list nil)))
+                          (return-from %feval (%feval-progn fforms new-vars fns blocks tags))))))))
+              (let ((fn (ev fn-form)))
+                (cond
+                  ((null val-forms) (funcall fn))
+                  ((null (cdr val-forms)) (multiple-value-call fn (ev (car val-forms))))
+                  (t
+                   (let* ((head (cons nil nil)) (tail head))
+                     (dolist (f val-forms)
+                       (let ((vs (multiple-value-list (ev f))))
+                         (when vs
+                           (rplacd tail vs)
+                           (setq tail (last vs)))))
+                     (%apply-list fn (cdr head))))))))
 
            (flet
             (let ((defs (car args)) (new-fns fns))
@@ -1659,10 +1854,38 @@
                   (%feval-progn forms body-vars new-fns blocks tags)))))
 
            (macrolet
-            (let ((new-fns fns))
+            (let ((new-fns fns) (mac-vars nil) (mac-fns nil))
+              (when vars
+                (let ((has-smac nil))
+                  (dolist (p vars) (when (smac-entry-p (cdr p)) (setq has-smac t) (return)))
+                  (when has-smac
+                    (let ((seen nil) (acc nil))
+                      (dolist (p vars (setq mac-vars (nreverse acc)))
+                        (unless (member (car p) seen :test #'eq)
+                          (push (car p) seen)
+                          (when (smac-entry-p (cdr p)) (push p acc))))))))
+              (when fns
+                (let ((has-mac nil))
+                  (dolist (p fns)
+                    (when (and (consp (cdr p))
+                               (or (eq (cadr p) *%feval-macro-tag*)
+                                   (eq (cadr p) *%feval-iter-tag*)))
+                      (setq has-mac t) (return)))
+                  (when has-mac
+                    (let ((seen nil) (acc nil))
+                      (dolist (p fns (setq mac-fns (nreverse acc)))
+                        (unless (member (car p) seen :test #'eq)
+                          (push (car p) seen)
+                          (when (and (consp (cdr p))
+                                     (or (eq (cadr p) *%feval-macro-tag*)
+                                         (eq (cadr p) *%feval-iter-tag*)))
+                            (push (if (eq (cadr p) *%feval-iter-tag*)
+                                      (cons (car p) (cons *%feval-macro-tag* (%feval-iter-macro-fn (cddr p))))
+                                      p)
+                                  acc))))))))
               (dolist (d (car args))
                 (push (cons (car d) (cons *%feval-macro-tag*
-                                          (%interp-make-macro-expander (car d) (cadr d) (cddr d) vars fns blocks tags)))
+                                          (%interp-make-macro-expander (car d) (cadr d) (cddr d) mac-vars mac-fns nil nil)))
                       new-fns))
               (multiple-value-bind (forms decl-sp) (%feval-skip-decls (cdr args))
                 (let ((body-vars vars))
@@ -1724,12 +1947,14 @@
                          slp
                            (%feval-hot-step native hot-start args vars fns loop-blocks tags)
                            (go slp))))
-                    (multiple-value-bind (limit-kind var start-expr limit-expr step-expr action body-expr)
+                    (multiple-value-bind (limit-kind var start-expr limit-expr step-expr action body-expr cond-kind cond-expr)
                         (%feval-parse-simple-loop args)
                       (if limit-kind
                           (%feval-simple-loop limit-kind var start-expr limit-expr step-expr action body-expr
-                                              vars fns blocks tags)
-                          (ev-mexp form))))
+                                              cond-kind cond-expr vars fns blocks tags)
+                          (ev (if fns
+                                  (%feval-macroexpand-1 form vars fns blocks tags)
+                                  (macroexpand-1 form))))))
                 (ev-mexp form)))
 
            (the (ev (cadr args)))
@@ -1892,9 +2117,24 @@
                   (do ((p args (cddr p))) ((null p) res)
                     (when (null (cdr p)) (return-from %feval (ev-mexp form)))
                     (let ((place (car p)) (val-form (cadr p)))
-                      (do () ((not (and (consp place) (eq (car place) 'the)
-                                        (consp (cdr place)) (consp (cddr place)) (null (cdddr place)))))
-                        (setq place (caddr place)))
+                      (tagbody
+                       unwrap-place
+                         (cond
+                           ((and (consp place) (eq (car place) 'the)
+                                 (consp (cdr place)) (consp (cddr place)) (null (cdddr place)))
+                            (setq place (caddr place))
+                            (go unwrap-place))
+                           ((and (symbolp place) place)
+                            (let ((c (and vars (assoc place vars :test #'eq))))
+                              (cond
+                                ((and c (smac-entry-p (cdr c)))
+                                 (setq place (cddr c))
+                                 (go unwrap-place))
+                                ((and (null c) (%global-symbol-macros-p))
+                                 (multiple-value-bind (gexp found) (%symbol-macro-expansion place)
+                                   (when found
+                                     (setq place gexp)
+                                     (go unwrap-place)))))))))
                       (macrolet ((fallback () `(setq res (ev-mexp (list 'setf place val-form))))
                                  (setf-1 (setter &optional check)
                                    `(if (and (consp pargs) (null (cdr pargs)))
@@ -2106,40 +2346,77 @@
                                         (setq res val)))
                                     (fallback)))
                                (otherwise
-                                (if (and (= (%fixnum-logand (%sym-flags pop) 12) 0)
-                                         (not (%unboundp (%sym-setf-fn pop)))
-                                         (not (gethash pop *col-setf-expanders*)))
-                                    (let ((sfn (%sym-setf-fn pop)))
-                                      (cond
-                                        ((and (consp pargs) (null (cdr pargs)))
-                                         (let ((a (ev (car pargs))) (val (ev val-form)))
-                                           (setq res (locally (declare (optimize (safety 1))) (funcall sfn val a)))))
-                                        ((and (consp pargs) (consp (cdr pargs)) (null (cddr pargs)))
-                                         (let ((a (ev (car pargs))) (b (ev (cadr pargs))) (val (ev val-form)))
-                                           (setq res (locally (declare (optimize (safety 1))) (funcall sfn val a b)))))
-                                        ((null pargs)
-                                         (let ((val (ev val-form)))
-                                           (setq res (locally (declare (optimize (safety 1))) (funcall sfn val)))))
-                                        (t
-                                         (let ((ev-args nil))
-                                           (dolist (pa pargs) (push (ev pa) ev-args))
-                                           (let ((val (ev val-form)))
-                                             (setq res (locally (declare (optimize (safety 1)))
-                                                         (%apply-list sfn (cons val (nreverse ev-args))))))))))
-                                    (fallback))))))
+                                (let ((exp-fn (gethash pop *col-setf-expanders*)))
+                                  (cond
+                                    ((and (= (%fixnum-logand (%sym-flags pop) 12) 0)
+                                          (not (%unboundp (%sym-setf-fn pop)))
+                                          (null exp-fn))
+                                     (let ((sfn (%sym-setf-fn pop)))
+                                       (cond
+                                         ((and (consp pargs) (null (cdr pargs)))
+                                          (let ((a (ev (car pargs))) (val (ev val-form)))
+                                            (setq res (locally (declare (optimize (safety 1))) (funcall sfn val a)))))
+                                         ((and (consp pargs) (consp (cdr pargs)) (null (cddr pargs)))
+                                          (let ((a (ev (car pargs))) (b (ev (cadr pargs))) (val (ev val-form)))
+                                            (setq res (locally (declare (optimize (safety 1))) (funcall sfn val a b)))))
+                                         ((null pargs)
+                                          (let ((val (ev val-form)))
+                                            (setq res (locally (declare (optimize (safety 1))) (funcall sfn val)))))
+                                         (t
+                                          (let ((ev-args nil))
+                                            (dolist (pa pargs) (push (ev pa) ev-args))
+                                            (let ((val (ev val-form)))
+                                              (setq res (locally (declare (optimize (safety 1)))
+                                                          (%apply-list sfn (cons val (nreverse ev-args)))))))))))
+                                    (exp-fn
+                                     (multiple-value-bind (tvars tvals svars writer reader)
+                                         (funcall exp-fn place (%feval-macro-env vars fns))
+                                       (declare (ignore reader))
+                                       (if (and (consp svars) (null (cdr svars)))
+                                           (let ((ev-vars vars))
+                                             (do ((tv tvars (cdr tv)) (te tvals (cdr te))) ((null tv))
+                                               (setq ev-vars (cons (cons (car tv) (%feval (car te) ev-vars fns blocks tags)) ev-vars)))
+                                             (let ((v (ev val-form)))
+                                               (setq ev-vars (cons (cons (car svars) v) ev-vars))
+                                               (setq res (%feval writer ev-vars fns blocks tags))))
+                                           (fallback))))
+                                    (t (fallback))))))))
                           (t (fallback)))))))
                 (ev-mexp form)))
 
            ((incf decf)
-            (fast-macro (and (consp args) (plain-sym-place-p (car args))
+            (fast-macro (and (consp args)
                              (or (null (cdr args)) (and (consp (cdr args)) (null (cddr args)))))
-              (let* ((sym (car args))
-                     (l (lex-cell sym))
-                     (delta (if (cdr args) (ev (cadr args)) 1))
-                     (cur (if l (cdr l) (symbol-value sym)))
-                     (nv (if (eq op 'incf) (+ cur delta) (- cur delta))))
-                (write-sym-place sym l nv)
-                nv)))
+              (let ((place (car args)))
+                (tagbody
+                 unwrap-incf
+                   (when (and (symbolp place) place)
+                     (let ((c (and vars (assoc place vars :test #'eq))))
+                       (cond
+                         ((and c (smac-entry-p (cdr c)))
+                          (setq place (cddr c))
+                          (go unwrap-incf))
+                         ((and (null c) (%global-symbol-macros-p))
+                          (multiple-value-bind (gexp found) (%symbol-macro-expansion place)
+                            (when found
+                              (setq place gexp)
+                              (go unwrap-incf))))))))
+                (cond
+                  ((and (symbolp place) place)
+                   (let* ((l (lex-cell place))
+                          (delta (if (cdr args) (ev (cadr args)) 1))
+                          (cur (if l (cdr l) (symbol-value place)))
+                          (nv (if (eq op 'incf) (+ cur delta) (- cur delta))))
+                     (write-sym-place place l nv)
+                     nv))
+                  ((%feval-simple-place-p place vars fns)
+                   (let* ((desc (%feval-eval-place place vars fns blocks tags))
+                          (delta (if (cdr args) (ev (cadr args)) 1))
+                          (cur (%feval-read-place desc))
+                          (nv (if (eq op 'incf) (+ cur delta) (- cur delta))))
+                     (%feval-store-place desc nv)
+                     nv))
+                  (t (ev-mexp form))))))
 
            ((rotatef shiftf)
             (let ((is-rot (eq op 'rotatef)))
@@ -2922,6 +3199,25 @@
                     (push (cons sp *%feval-special-marker*) new-vars))
                   (%feval-progn forms new-vars fns blocks tags)))))
 
+           (with-condition-restarts
+            (fast-macro (and (consp args) (consp (cdr args)))
+              (let* ((cond-val (ev (car args)))
+                     (restarts-val (ev (cadr args)))
+                     (*%condition-restart-assocs*
+                       (cons (cons cond-val restarts-val) *%condition-restart-assocs*)))
+                (%feval-progn (cddr args) vars fns blocks tags))))
+
+           (with-compilation-unit
+            (fast-macro (and (consp args) (listp (car args))
+                             (let ((opts (car args)))
+                               (or (null opts)
+                                   (and (consp opts) (eq (car opts) :override)
+                                        (consp (cdr opts)) (null (cddr opts))))))
+              (let ((opts (car args)))
+                (when opts (ev (cadr opts)))
+                (let ((*%in-compilation-unit* t))
+                  (%feval-progn (cdr args) vars fns blocks tags)))))
+
            (with-standard-io-syntax
             (fast-macro t
               (multiple-value-bind (forms decl-sp) (%feval-skip-decls args)
@@ -3077,8 +3373,6 @@
         (merge-pathnames output-file (make-pathname :type +fasl-pathname-type+ :defaults in))
         (make-pathname :type +fasl-pathname-type+ :defaults in))))
 
-(defvar *%in-compilation-unit* nil)
-
 (defmacro with-compilation-unit ((&key override) &body body)
   (declare (ignore override))
   `(let ((*%in-compilation-unit* t))
@@ -3215,8 +3509,10 @@
 (defmethod documentation ((fn function) (doc-type (eql t)))
   (multiple-value-bind (doc present) (gethash (cons fn t) *%documentation-table*)
     (if present doc
-        (let ((info (%obj-ref (%obj-ref fn 1) 2)))
-          (when (simple-vector-p info) (svref info 1))))))
+        (multiple-value-bind (fdoc fpresent) (gethash fn *%feval-fn-docs*)
+          (if fpresent fdoc
+              (let ((info (%obj-ref (%obj-ref fn 1) 2)))
+                (when (simple-vector-p info) (svref info 1))))))))
 
 (defmethod documentation ((fn function) (doc-type (eql 'function)))
   (documentation fn t))
