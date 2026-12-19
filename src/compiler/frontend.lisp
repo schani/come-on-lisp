@@ -3061,7 +3061,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                    :aux (list (first args) (char-code ch) t)
                                    :type :simple-bstring) bb))))))))
     (:vector
-     (when (and (eq op-sym 'cl:vector) (<= n 16) (not (env-notinline-p env op-sym)))
+     (when (and (eq op-sym 'cl:vector) (<= n 64) (not (env-notinline-p env op-sym)))
        (multiple-value-bind (items bb) (compile-args-list args env)
          (let* ((word (emit-const-literal fn bb 8))
                 (size (emit-const-literal fn bb n))

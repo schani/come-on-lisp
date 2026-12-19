@@ -2999,16 +2999,16 @@ Sites pushed out of a set go to a list of at most 8."
 
 (defmacro %ternary-cache-base (c1 c2 c3)
   `(%fixnum-logand
-    (%fixnum-ash (%fixnum-logxor (%fixnum-mul (the fixnum (%svref ,c1 9)) 31)
-                                 (%fixnum-logxor (%fixnum-mul (the fixnum (%svref ,c2 9)) 7)
-                                                 (the fixnum (%svref ,c3 9))))
+    (%fixnum-ash (+ (%fixnum-mul (the fixnum (%svref ,c1 9)) 37)
+                    (+ (%fixnum-mul (the fixnum (%svref ,c2 9)) 7)
+                       (the fixnum (%svref ,c3 9))))
                  3)
-    248))
+    2040))
 
 (defun %gf-ternary-emf (gf a b c)
   (declare (optimize (speed 3) (safety 0)))
   (let ((cache (%svref gf 9)))
-    (when (= (the fixnum (%hdr-data cache)) 256)
+    (when (= (the fixnum (%hdr-data cache)) 2048)
       (let* ((c1 (%dispatch-class a)) (c2 (%dispatch-class b)) (c3 (%dispatch-class c))
              (base (%ternary-cache-base c1 c2 c3)))
         (declare (fixnum base))
@@ -3020,7 +3020,7 @@ Sites pushed out of a set go to a list of at most 8."
 (defun %ternary-cache-put (gf c1 c2 c3 emf)
   (declare (optimize (speed 3) (safety 0)))
   (let* ((old (%svref gf 9))
-         (cache (if (= (the fixnum (%hdr-data old)) 256) old (%alloc-vec 8 256 8)))
+         (cache (if (= (the fixnum (%hdr-data old)) 2048) old (%alloc-vec 8 2048 8)))
          (base (%ternary-cache-base c1 c2 c3)))
     (declare (fixnum base))
     (when (and (%svref cache base)
@@ -3377,11 +3377,15 @@ Sites pushed out of a set go to a list of at most 8."
 (defmacro %dispatch-key-hash (key mask)
   `(%dispatch-bits-hash (%obj-bits ,key) ,mask))
 
-;; A site holds 64 two-way sets, then one overflow list per set.
+;; A site holds 64 (len 192) or 256 (len 768) two-way sets, then one overflow list per set.
+(defmacro %site-overflow-slot (site index)
+  `(+ (if (= (the fixnum (%hdr-data ,site)) 768) 512 128)
+      (%fixnum-ash ,index -1)))
+
 (defun %site-overflow-entry (site index fn keys)
   (declare (optimize (speed 3) (safety 0)) (fixnum index))
   (let ((generation *clos-dispatch-generation*))
-    (dolist (entry (%svref site (+ 128 (%fixnum-ash index -1))) nil)
+    (dolist (entry (%svref site (%site-overflow-slot site index)) nil)
       (when (and (eq (%svref entry 0) generation) (eq (%svref entry 1) fn)
                  (let ((i 3))
                    (declare (fixnum i))
@@ -3392,7 +3396,7 @@ Sites pushed out of a set go to a list of at most 8."
 
 (defun %site-room-p (site index)
   "Drop a set's stale overflow entries; false when live ones fill it."
-  (let* ((slot (+ 128 (ash index -1)))
+  (let* ((slot (%site-overflow-slot site index))
          (live (remove *clos-dispatch-generation* (%svref site slot)
                        :key (lambda (entry) (%svref entry 0)) :test-not #'eq)))
     (%svset site slot live)
@@ -3400,11 +3404,30 @@ Sites pushed out of a set go to a list of at most 8."
 
 (defun %site-add (site index entry)
   (let ((old (%svref site (logior index 1)))
-        (slot (+ 128 (ash index -1))))
+        (slot (%site-overflow-slot site index)))
     (when (and old (eq (%svref old 0) *clos-dispatch-generation*))
       (%svset site slot (cons old (%svref site slot))))
     (%svset site (logior index 1) (%svref site index))
     (%svset site index entry)))
+
+(defun %layout-tuple-miss-3 (site index fn a b c)
+  (declare (optimize (speed 3) (safety 0)) (fixnum index))
+  (let ((la (%inst-layout a)) (lb (%inst-layout b)) (lc (%inst-layout c))
+        (generation *clos-dispatch-generation*)
+        (entry nil))
+    (dolist (e (%svref site (%site-overflow-slot site index)))
+      (when (and (eq (%svref e 0) generation) (eq (%svref e 1) fn)
+                 (eq (%svref e 3) la) (eq (%svref e 4) lb) (eq (%svref e 5) lc))
+        (setq entry e)
+        (return)))
+    (unless entry
+      (when (%site-room-p site index)
+        (setq entry (%layout-tuple-entry fn (list a b c)))
+        (when entry (%site-add site index entry))))
+    (if entry
+        (let ((payload (%svref entry 2)))
+          (if (consp payload) (car payload) (funcall (the function payload) a b c)))
+        (funcall fn a b c))))
 
 (defun %layout-tuple-miss (site index fn &rest args)
   (let ((entry (%site-overflow-entry site index fn (mapcar (lambda (arg) (%inst-layout arg)) args))))
@@ -3427,11 +3450,28 @@ Sites pushed out of a set go to a list of at most 8."
   (let* ((args (loop for f in forms collect (gensym))) (fn (gensym)) (site (gensym))
          (layouts (loop for a in args collect (gensym))) (index (gensym))
          (entry (gensym)) (payload (gensym)) (gen (gensym)) (exit (gensym))
+         (large-p (> (length args) 2))
+         (ternary-p (= (length args) 3))
          (hash-expr
-           (reduce (lambda (h l)
-                     `(%fixnum-logxor (%fixnum-ash ,h -3) (%obj-bits ,l)))
-                   (cdr layouts)
-                   :initial-value `(%obj-bits ,(car layouts))))
+           (if large-p
+               (reduce (lambda (h l)
+                         `(+ (%fixnum-mul ,h 37) (%obj-bits ,l)))
+                       (cdr layouts)
+                       :initial-value `(%obj-bits ,(car layouts)))
+               (reduce (lambda (h l)
+                         `(%fixnum-logxor (%fixnum-ash ,h -3) (%obj-bits ,l)))
+                       (cdr layouts)
+                       :initial-value `(%obj-bits ,(car layouts)))))
+         (index-expr
+           (if large-p
+               `(%fixnum-logand (%fixnum-ash (%fixnum-mul ,hash-expr 2654435761) -23) 510)
+               `(%dispatch-bits-hash ,hash-expr 126)))
+         (site-init
+           (if large-p
+               `(let ((site (make-array 768 :initial-element nil)))
+                  (fill site (make-array ,(+ 3 (length args)) :initial-element nil) :end 512))
+               `(let ((site (make-array 192 :initial-element nil)))
+                  (fill site (make-array ,(+ 3 (length args)) :initial-element nil) :end 128))))
          (match-cond
            `(and ,@(loop for l in layouts for i from 3 collect `(eq ,l (%svref ,entry ,i)))
                  (eq (%svref ,entry 0) ,gen)
@@ -3443,16 +3483,15 @@ Sites pushed out of a set go to a list of at most 8."
        (if (and ,@(loop for a in args collect `(%instancep ,a)))
            (let* (,@(loop for l in layouts for a in args collect `(,l (%inst-layout ,a)))
                   (,gen *clos-dispatch-generation*)
-                  (,site (load-time-value (let ((site (make-array 192 :initial-element nil)))
-                                            (fill site (make-array ,(+ 3 (length args)) :initial-element nil) :end 128))))
-                  (,index (%dispatch-bits-hash ,hash-expr 126))
+                  (,site (load-time-value ,site-init))
+                  (,index ,index-expr)
                   (,entry (%svref ,site ,index)))
              (block ,exit
                (unless ,match-cond
                  (setq ,entry (%svref ,site (%fixnum-logior ,index 1)))
                  (unless ,match-cond
                    (return-from ,exit
-                     (%layout-tuple-miss ,site ,index ,fn ,@args))))
+                     (,(if ternary-p '%layout-tuple-miss-3 '%layout-tuple-miss) ,site ,index ,fn ,@args))))
                ,hit-body))
            (funcall ,fn ,@args)))))
 

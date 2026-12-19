@@ -1654,19 +1654,95 @@
         ((or (eq test 'equal) (eq test #'equal)) 'equal)
         ((or (eq test 'equalp) (eq test #'equalp)) 'equalp)))
 
+(defun %sublis-test-kind (test)
+  (cond ((or (null test) (eq test 'eql) (eq test #'eql)) 'eql)
+        ((or (eq test 'eq) (eq test #'eq)) 'eq)
+        ((or (eq test 'equal) (eq test #'equal)) 'equal)
+        ((or (eq test 'equalp) (eq test #'equalp)) 'equalp)
+        ((or (eq test 'string=) (eq test #'string=)) 'string=)
+        ((or (eq test 'string-equal) (eq test #'string-equal)) 'string-equal)
+        ((or (eq test 'char=) (eq test #'char=)) 'char=)
+        ((or (eq test 'char-equal) (eq test #'char-equal)) 'char-equal)
+        ((or (eq test '=) (eq test #'=)) '=)))
+
+(defvar *sublis-miss* (cons nil nil))
+
 (defun %sublis-build-ht (alist ht-test len)
   (declare (optimize (speed 3) (safety 0)) (fixnum len))
-  (let ((ht (make-hash-table :test ht-test :size len)))
+  (let ((ht (make-hash-table :test ht-test :size len))
+        (miss *sublis-miss*))
     (do ((p alist (%cdr p))) ((null p) ht)
       (let ((pair (%car p)))
         (when pair
           (let ((k (%car pair)))
-            (multiple-value-bind (old present) (gethash k ht)
-              (declare (ignore old))
-              (unless present
-                (setf (gethash k ht) (%cdr pair))))))))))
+            (when (eq (gethash k ht miss) miss)
+              (setf (gethash k ht) (%cdr pair)))))))))
 
-(defvar *sublis-miss* (cons nil nil))
+(defun %sublis-build-string-ht (alist ht-test len)
+  (declare (optimize (speed 3) (safety 0)) (fixnum len))
+  (let ((ht (make-hash-table :test ht-test :size len))
+        (miss *sublis-miss*))
+    (do ((p alist (%cdr p))) ((null p) ht)
+      (let ((pair (%car p)))
+        (when pair
+          (let* ((k (%car pair))
+                 (sk (cond ((stringp k) k)
+                           ((or (symbolp k) (characterp k)) (string k))
+                           (t (return-from %sublis-build-string-ht nil)))))
+            (when (eq (gethash sk ht miss) miss)
+              (setf (gethash sk ht) (%cdr pair)))))))))
+
+(defun %sublis-build-num-ht (alist len)
+  (declare (optimize (speed 3) (safety 0)) (fixnum len))
+  (let ((ht (make-hash-table :test 'equalp :size len))
+        (miss *sublis-miss*))
+    (do ((p alist (%cdr p))) ((null p) ht)
+      (let ((pair (%car p)))
+        (when pair
+          (let ((k (%car pair)))
+            (unless (numberp k) (return-from %sublis-build-num-ht nil))
+            (when (eq (gethash k ht miss) miss)
+              (setf (gethash k ht) (%cdr pair)))))))))
+
+(defun %sublis-build-char-table (alist ci-p)
+  (declare (optimize (speed 3) (safety 0)))
+  (do ((p alist (%cdr p))) ((null p))
+    (let ((pair (%car p)))
+      (when pair
+        (let ((k (%car pair)))
+          (unless (and (characterp k) (< (the fixnum (%unbox-char k)) 128))
+            (return-from %sublis-build-char-table (values nil nil)))))))
+  (let ((present (%alloc-vec 19 128 1))
+        (vals (%alloc-vec 8 128 8)))
+    (do ((p alist (%cdr p))) ((null p) (values present vals))
+      (let ((pair (%car p)))
+        (when pair
+          (let ((c (%unbox-char (%car pair)))
+                (v (%cdr pair)))
+            (declare (fixnum c))
+            (when (= 0 (the fixnum (%raw-u8-ref present c)))
+              (%raw-u8-set present c 1)
+              (%svset vals c v)
+              (when ci-p
+                (let ((c2 (cond ((and (>= c 65) (<= c 90)) (+ c 32))
+                                ((and (>= c 97) (<= c 122)) (- c 32))
+                                (t c))))
+                  (declare (fixnum c2))
+                  (unless (= c c2)
+                    (%raw-u8-set present c2 1)
+                    (%svset vals c2 v)))))))))))
+
+(defun %sublis-build-char-ht (alist ht-test len)
+  (declare (optimize (speed 3) (safety 0)) (fixnum len))
+  (let ((ht (make-hash-table :test ht-test :size len))
+        (miss *sublis-miss*))
+    (do ((p alist (%cdr p))) ((null p) ht)
+      (let ((pair (%car p)))
+        (when pair
+          (let ((k (%car pair)))
+            (unless (characterp k) (return-from %sublis-build-char-ht nil))
+            (when (eq (gethash k ht miss) miss)
+              (setf (gethash k ht) (%cdr pair)))))))))
 
 (defmacro %define-sublis-fast (fn-name destructive)
   (flet ((scan-a (kvar match-expr)
@@ -1675,9 +1751,11 @@
                 (when pair
                   (let ((,kvar (%car pair)))
                     (when ,match-expr (return (%cdr pair))))))))
+         (safe-key-expr ()
+           '(if kf (locally (declare (optimize (safety 1))) (funcall (the function kf) tr)) tr))
          (num-walk (fx-lookup)
            `(%sublis-walk tree miss tr
-              (let ((tk (if kf (funcall (the function kf) tr) tr)))
+              (let ((tk (if kf (locally (declare (optimize (safety 1))) (funcall (the function kf) tr)) tr)))
                 (cond
                   ((%fixnump tk) ,fx-lookup)
                   ((numberp tk)
@@ -1694,7 +1772,7 @@
                     :destructive ,destructive :atom-only nil)))
            (run-keyed (match-expr)
              `(%sublis-walk tree miss tr
-                (let ((tk (if kf (funcall (the function kf) tr) tr)))
+                (let ((tk ,(safe-key-expr)))
                   ,(scan-a 'ak match-expr))
                 :destructive ,destructive :atom-only nil)))
       `(defun ,fn-name (alist tree key test test-not)
@@ -1705,39 +1783,86 @@
              (%sublis-scan-alist alist)
            (declare (fixnum len lo hi))
            (when (= len 0) (return-from ,fn-name tree))
-           (let ((ht-test (and (null test-not) (%sublis-hash-test test)))
+           (let ((test-kind (and (null test-not) (%sublis-test-kind test)))
+                 (ht-test (and (null test-not) (%sublis-hash-test test)))
                  (kf (when key (if (functionp key) key (%coerce-fn key))))
                  (miss *sublis-miss*))
-             ;; Fast O(1) dense-array / hash lookup for :test #'= when all alist keys are fixnums
-             (when (and (null test-not) (or (eq test '=) (eq test #'=)) (>= len 8) all-fixnum)
-               (locally (declare (optimize (speed 3) (safety 0)))
-                 (let* ((limit (* 8 (min len 131072)))
-                        (width (if (and (< lo 0) (>= hi 0) (or (<= lo (- limit)) (>= hi limit)))
-                                   limit (- hi lo))))
-                   (declare (fixnum limit width))
-                   (if (< width limit)
-                       (let ((present (%alloc-vec 19 (+ width 1) 1))
-                             (vals (%alloc-vec 8 (+ width 1) 8)))
-                         (do ((p alist (%cdr p))) ((null p))
-                           (let ((pair (%car p)))
-                             (when pair
-                               (let ((slot (- (the fixnum (%car pair)) lo)))
-                                 (declare (fixnum slot))
-                                 (when (= 0 (the fixnum (%raw-u8-ref present slot)))
-                                   (%raw-u8-set present slot 1)
-                                   (%svset vals slot (%cdr pair)))))))
-                         (return-from ,fn-name
-                           ,(num-walk
-                             '(let ((v (the fixnum tk)))
-                                (declare (fixnum v))
-                                (if (and (<= lo v) (<= v hi))
-                                    (let ((slot (- v lo)))
-                                      (declare (fixnum slot))
-                                      (if (= 1 (the fixnum (%raw-u8-ref present slot)))
-                                          (%svref vals slot) miss))
-                                    miss)))))
-                       (let ((ht (%sublis-build-ht alist 'eql len)))
-                         (return-from ,fn-name ,(num-walk '(gethash tk ht miss))))))))
+             ;; Fast O(1) dense-array / hash lookup for :test #'=
+             (when (eq test-kind '=)
+               (when (and (>= len 8) all-fixnum)
+                 (locally (declare (optimize (speed 3) (safety 0)))
+                   (let* ((limit (* 8 (min len 131072)))
+                          (width (if (and (< lo 0) (>= hi 0) (or (<= lo (- limit)) (>= hi limit)))
+                                     limit (- hi lo))))
+                     (declare (fixnum limit width))
+                     (if (< width limit)
+                         (let ((present (%alloc-vec 19 (+ width 1) 1))
+                               (vals (%alloc-vec 8 (+ width 1) 8)))
+                           (do ((p alist (%cdr p))) ((null p))
+                             (let ((pair (%car p)))
+                               (when pair
+                                 (let ((slot (- (the fixnum (%car pair)) lo)))
+                                   (declare (fixnum slot))
+                                   (when (= 0 (the fixnum (%raw-u8-ref present slot)))
+                                     (%raw-u8-set present slot 1)
+                                     (%svset vals slot (%cdr pair)))))))
+                           (return-from ,fn-name
+                             ,(num-walk
+                               '(let ((v (the fixnum tk)))
+                                  (declare (fixnum v))
+                                  (if (and (<= lo v) (<= v hi))
+                                      (let ((slot (- v lo)))
+                                        (declare (fixnum slot))
+                                        (if (= 1 (the fixnum (%raw-u8-ref present slot)))
+                                            (%svref vals slot) miss))
+                                      miss)))))
+                         (let ((ht (%sublis-build-ht alist 'eql len)))
+                           (return-from ,fn-name ,(num-walk '(gethash tk ht miss))))))))
+               (when (>= len 10)
+                 (let ((ht (%sublis-build-num-ht alist len)))
+                   (when ht
+                     (return-from ,fn-name
+                       (%sublis-walk tree miss tr
+                         (let ((tk ,(safe-key-expr)))
+                           (if (numberp tk) (gethash tk ht miss) (%type-error tk 'number)))
+                         :destructive ,destructive :atom-only nil))))))
+             ;; Fast O(1) lookup for :test #'string= / #'string-equal
+             (when (and (or (eq test-kind 'string=) (eq test-kind 'string-equal)) (>= len 10))
+               (let ((ht (%sublis-build-string-ht alist (if (eq test-kind 'string=) 'equal 'equalp) len)))
+                 (when ht
+                   (return-from ,fn-name
+                     (%sublis-walk tree miss tr
+                       (let* ((tk ,(safe-key-expr))
+                              (sk (if (stringp tk) tk (string tk))))
+                         (gethash sk ht miss))
+                       :destructive ,destructive :atom-only nil)))))
+             ;; Fast O(1) ASCII table / hash lookup for :test #'char= / #'char-equal
+             (when (and (or (eq test-kind 'char=) (eq test-kind 'char-equal)) (>= len 6))
+               (let ((ci-p (eq test-kind 'char-equal)))
+                 (multiple-value-bind (present vals) (%sublis-build-char-table alist ci-p)
+                   (if present
+                       (return-from ,fn-name
+                         (%sublis-walk tree miss tr
+                           (let ((tk ,(safe-key-expr)))
+                             (unless (characterp tk) (%type-error tk 'character))
+                             (let ((c (%unbox-char tk)))
+                               (declare (fixnum c))
+                               (if (< c 128)
+                                   (if (= 1 (the fixnum (%raw-u8-ref present c)))
+                                       (%svref vals c)
+                                       miss)
+                                   (if ci-p
+                                       ,(scan-a 'ak '(char-equal tk ak))
+                                       ,(scan-a 'ak '(char= tk ak))))))
+                           :destructive ,destructive :atom-only nil))
+                       (when (>= len 10)
+                         (let ((ht (%sublis-build-char-ht alist (if ci-p 'equalp 'eql) len)))
+                           (when ht
+                             (return-from ,fn-name
+                               (%sublis-walk tree miss tr
+                                 (let ((tk ,(safe-key-expr)))
+                                   (if (characterp tk) (gethash tk ht miss) (%type-error tk 'character)))
+                                 :destructive ,destructive :atom-only nil)))))))))
              ;; Hash table path for eq/eql/equal/equalp with >= 10 entries
              (when (and ht-test (>= len 10))
                (let ((ht (%sublis-build-ht alist ht-test len)))
@@ -1755,7 +1880,7 @@
                           :destructive ,destructive :atom-only t)))
                      (t
                       (%sublis-walk tree miss tr
-                        (gethash (if kf (funcall (the function kf) tr) tr) ht miss)
+                        (gethash ,(safe-key-expr) ht miss)
                         :destructive ,destructive :atom-only nil))))))
              (locally (declare (optimize (speed 3) (safety 0)))
                (cond
@@ -1780,10 +1905,16 @@
                     ((eq ht-test 'eql) ,(run-keyed '(or (eq tk ak) (eql tk ak))))
                     ((eq ht-test 'equal) ,(run-keyed '(or (eq tk ak) (equal tk ak))))
                     ((eq ht-test 'equalp) ,(run-keyed '(or (eq tk ak) (equalp tk ak))))
-                    (t (let ((tf (if (functionp test) test (%coerce-fn test)))) ,(run-keyed '(funcall (the function tf) tk ak))))))
+                    ((eq test-kind 'string=) ,(run-keyed '(string= tk ak)))
+                    ((eq test-kind 'string-equal) ,(run-keyed '(string-equal tk ak)))
+                    ((eq test-kind 'char=) ,(run-keyed '(char= tk ak)))
+                    ((eq test-kind 'char-equal) ,(run-keyed '(char-equal tk ak)))
+                    ((eq test-kind '=) ,(run-keyed '(= tk ak)))
+                    (t (let ((tf (if (functionp test) test (%coerce-fn test))))
+                         ,(run-keyed '(locally (declare (optimize (safety 1))) (funcall (the function tf) tk ak)))))))
                  (t
                   (let ((tnf (if (functionp test-not) test-not (%coerce-fn test-not))))
-                    ,(run-keyed '(not (funcall (the function tnf) tk ak)))))))))))))
+                    ,(run-keyed '(not (locally (declare (optimize (safety 1))) (funcall (the function tnf) tk ak))))))))))))))
 
 (%define-sublis-fast %sublis-fast nil)
 (%define-sublis-fast %nsublis-fast t)

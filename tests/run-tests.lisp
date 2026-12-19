@@ -11173,6 +11173,34 @@ ab!" out :start 1 :end 6)
             (dotimes (i 20) (make-list (* i 37)) (check-equalp (bytes) first))))
       (mapc (lambda (f) (when (probe-file f) (delete-file f))) (list source fasl)))))
 
+(deftest equalp-hash-table-narrow-array-rehash-and-numeric-consistency
+  (let ((ht (make-hash-table :test #'equalp))
+        (keys (make-array 48)))
+    (dotimes (i 48)
+      (let ((k (case (mod i 3)
+                 (0 (let ((a (make-array 16 :element-type '(unsigned-byte 7) :initial-element 1)))
+                      (setf (aref a 0) (logand i #x7f)) a))
+                 (1 (let ((a (make-array 16 :element-type '(signed-byte 15) :initial-element -2)))
+                      (setf (aref a 0) i) a))
+                 (2 (let ((a (make-array '(4 4) :element-type '(unsigned-byte 7) :initial-element 3)))
+                      (setf (aref a 0 0) (logand i #x7f)) a)))))
+        (setf (svref keys i) k
+              (gethash k ht) (+ i 1))))
+    (dotimes (i 48)
+      (check-equalp (gethash (svref keys i) ht) (+ i 1))))
+  ;; Numeric and complex EQUALP key consistency across rehash
+  (let ((ht (make-hash-table :test #'equalp)))
+    (setf (gethash (ash 1 64) ht) :b64
+          (gethash (ash 3 80) ht) :b80
+          (gethash #C(5.0d0 0.0d0) ht) :c5
+          (gethash most-negative-fixnum ht) :mnf)
+    (dotimes (i 40) (setf (gethash (+ (ash (+ i 1) 64) 0) ht) i))
+    (check-equalp (gethash (float (ash 1 64) 1d0) ht) 0)
+    (check-equalp (gethash (float (ash 3 80) 1d0) ht) :b80)
+    (check-equalp (gethash 5 ht) :c5)
+    (check-equalp (gethash #C(5.0d0 -0.0d0) ht) :c5)
+    (check-equalp (gethash (float most-negative-fixnum 1d0) ht) :mnf)))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

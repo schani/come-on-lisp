@@ -456,6 +456,28 @@
                (and (symbolp s) s
                     (not (and (cl-user::%global-symbol-macros-p)
                               (nth-value 1 (cl-user::%symbol-macro-expansion s))))))
+             (place-ok-p (place in-loop)
+               (cond
+                 ((symbolp place) (plain-sym-place-p place))
+                 ((and (consp place) (symbolp (car place)))
+                  (let ((pop (car place)))
+                    (cond
+                      ((member pop
+                               '(svref aref row-major-aref car cdr first rest cadr second third fourth
+                                 fifth sixth seventh eighth ninth tenth
+                                 caar cdar cddr caddr cadddr fill-pointer
+                                 nth elt char schar bit sbit symbol-value gethash slot-value get subseq)
+                               :test #'eq)
+                       (walk-list (cdr place) in-loop nil))
+                      ((eq pop 'getf)
+                       (and (consp (cdr place)) (consp (cddr place))
+                            (or (null (cdddr place)) (and (consp (cdddr place)) (null (cddddr place))))
+                            (place-ok-p (cadr place) in-loop)
+                            (walk-list (cddr place) in-loop nil)))
+                      ((member pop '(ldb mask-field) :test #'eq)
+                       (and (consp (cdr place)) (consp (cddr place)) (null (cdddr place))
+                            (walk (cadr place) in-loop nil)
+                            (place-ok-p (caddr place) in-loop))))))))
              (walk-list (lst in-loop in-store)
                (do ((p lst (cdr p))) ((atom p) t)
                  (unless (walk (car p) in-loop in-store) (return nil))))
@@ -490,9 +512,31 @@
                       ((defun defmacro defmethod defgeneric defstruct defclass
                         define-compiler-macro define-setf-expander defsetf
                         deftype define-condition define-method-combination
-                        macrolet symbol-macrolet eval-when
+                        macrolet eval-when
                         load-time-value in-package defpackage)
                        nil)
+                      (symbol-macrolet
+                       (and (consp (cdr x)) (listp (cadr x))
+                            (let ((smacs nil))
+                              (and (do ((bs (cadr x) (cdr bs))) ((null bs) t)
+                                     (unless (and (consp bs) (consp (car bs)) (consp (cdar bs)) (null (cddar bs))
+                                                  (let ((s (caar bs)))
+                                                    (and (symbolp s) s
+                                                         (= (logand (cl-user::%sym-flags s) 3) 0)))
+                                                  (walk (cadar bs) in-loop t))
+                                       (return nil))
+                                     (push (caar bs) smacs))
+                                   (do ((b (cddr x) (cdr b)))
+                                       ((not (and (consp b) (consp (car b)) (eq (caar b) 'declare)))
+                                        (walk-list b in-loop in-store))
+                                     (dolist (spec (cdar b))
+                                       (when (and (consp spec) (eq (car spec) 'special))
+                                         (dolist (sp (cdr spec))
+                                           (when (member sp smacs :test #'eq)
+                                             (return-from walk nil))))))))))
+                      (multiple-value-prog1
+                       (and (consp (cdr x)) (walk (cadr x) in-loop in-store)
+                            (walk-list (cddr x) in-loop nil)))
                       (function
                        (and (consp (cdr x)) (null (cddr x))
                             (let ((spec (cadr x)))
@@ -508,8 +552,10 @@
                               (walk start-expr in-loop nil) (walk limit-expr in-loop nil)
                               (walk step-expr in-loop nil) (walk body-expr t nil))))
                       ((dotimes dolist do do*) (walk-list (cdr x) t nil))
-                      ((case ecase typecase etypecase)
-                       (and (consp (cdr x)) (walk (cadr x) in-loop nil)
+                      ((case ecase ccase typecase etypecase ctypecase)
+                       (and (consp (cdr x))
+                            (or (not (eq op 'ctypecase)) (plain-sym-place-p (cadr x)))
+                            (walk (cadr x) in-loop nil)
                             (do ((cs (cddr x) (cdr cs))) ((atom cs) (null cs))
                               (unless (and (consp (car cs)) (walk-list (cdar cs) in-loop in-store)) (return nil)))))
                       ((setq psetq psetf)
@@ -526,32 +572,20 @@
                            (unless
                                (cond
                                  ((symbolp place)
-                                  (and (not (and (cl-user::%global-symbol-macros-p)
-                                                 (nth-value 1 (cl-user::%symbol-macro-expansion place))))
+                                  (and (plain-sym-place-p place)
                                        (walk val in-loop (or in-store (special-p place)))))
                                  ((and (consp place) (eq (car place) 'values))
                                   (and (do ((vp (cdr place) (cdr vp))) ((atom vp) (null vp))
                                          (unless (plain-sym-place-p (car vp)) (return nil)))
                                        (walk val in-loop (or in-store (some #'special-p (cdr place))))))
-                                 ((and (consp place) (symbolp (car place))
-                                       (member (car place)
-                                               '(svref aref car cdr first rest cadr second third fourth
-                                                 fifth sixth seventh eighth ninth tenth
-                                                 caar cdar cddr caddr cadddr fill-pointer
-                                                 nth elt char schar bit sbit symbol-value gethash slot-value get)
-                                               :test #'eq))
-                                  (and (walk-list (cdr place) in-loop nil) (walk val in-loop t)))
-                                 ((and (consp place) (eq (car place) 'getf)
-                                       (consp (cdr place)) (consp (cddr place))
-                                       (or (null (cdddr place)) (and (consp (cdddr place)) (null (cddddr place))))
-                                       (plain-sym-place-p (cadr place)))
-                                  (and (walk-list (cddr place) in-loop nil) (walk val in-loop t))))
+                                 ((place-ok-p place in-loop)
+                                  (walk val in-loop t)))
                              (return nil)))))
                       ((rotatef shiftf)
                        (let ((rot (eq op 'rotatef)))
                          (and (or rot (and (consp (cdr x)) (consp (cddr x))))
                               (do ((p (cdr x) (cdr p))) ((if rot (null p) (null (cdr p))) (or rot (walk (car p) in-loop t)))
-                                (unless (and (consp p) (plain-sym-place-p (car p))) (return nil))))))
+                                (unless (and (consp p) (place-ok-p (car p) in-loop)) (return nil))))))
                       (ignore-errors (walk-list (cdr x) in-loop in-store))
                       (handler-bind
                        (and (consp (cdr x)) (listp (cadr x))
@@ -573,9 +607,20 @@
                                                        (and (null (cddr (cadr c))) (symbolp (caadr c)) (caadr c))))
                                                (walk-body (cddr c) in-loop in-store))
                                     (return nil)))))))
+                      (restart-bind
+                       (and (consp (cdr x)) (listp (cadr x))
+                            (do ((bs (cadr x) (cdr bs))) ((null bs) t)
+                              (unless (and (consp bs) (consp (car bs)) (symbolp (caar bs))
+                                           (consp (cdar bs)) (walk (cadar bs) in-loop nil)
+                                           (do ((p (cddar bs) (cddr p))) ((null p) t)
+                                             (unless (and (consp p) (consp (cdr p))
+                                                          (member (car p) '(:report-function :interactive-function :test-function) :test #'eq)
+                                                          (walk (cadr p) in-loop nil))
+                                               (return nil))))
+                                (return nil)))
+                            (walk-list (cddr x) in-loop in-store)))
                       (restart-case
                        (and (consp (cdr x))
-                            (not (and (consp (cadr x)) (member (caadr x) '(error signal warn cerror) :test #'eq)))
                             (walk (cadr x) in-loop in-store)
                             (do ((cs (cddr x) (cdr cs))) ((null cs) t)
                               (unless (consp cs) (return nil))
@@ -629,8 +674,27 @@
                                                      (consp (cdddr spec)) (null (cddddr spec))
                                                      (walk (cadddr spec) in-loop nil)))))
                                    (walk-body (cddr x) in-loop in-store)))))
+                      (with-open-stream
+                       (and (consp (cdr x)) (consp (cadr x))
+                            (let ((spec (cadr x)))
+                              (and (symbolp (car spec)) (car spec)
+                                   (consp (cdr spec)) (null (cddr spec))
+                                   (walk (cadr spec) in-loop nil)
+                                   (walk-body (cddr x) in-loop in-store)))))
+                      (check-type
+                       (and (consp (cdr x)) (consp (cddr x))
+                            (or (null (cdddr x))
+                                (and (consp (cdddr x)) (null (cddddr x)) (stringp (cadddr x))))
+                            (walk (cadr x) in-loop nil)))
+                      (assert
+                       (and (consp (cdr x))
+                            (walk (cadr x) in-loop nil)
+                            (or (null (cddr x))
+                                (and (consp (cddr x)) (listp (caddr x))
+                                     (walk-list (caddr x) in-loop nil)
+                                     (walk-list (cdddr x) in-loop nil)))))
                       (pushnew
-                       (and (consp (cdr x)) (consp (cddr x)) (plain-sym-place-p (caddr x))
+                       (and (consp (cdr x)) (consp (cddr x)) (place-ok-p (caddr x) in-loop)
                             (walk (cadr x) in-loop t)
                             (do ((p (cdddr x) (cddr p))) ((null p) t)
                               (unless (and (consp p) (consp (cdr p))
@@ -639,7 +703,7 @@
                                 (return nil)))))
                       (remf
                        (and (consp (cdr x)) (consp (cddr x)) (null (cdddr x))
-                            (plain-sym-place-p (cadr x)) (walk (caddr x) in-loop nil)))
+                            (place-ok-p (cadr x) in-loop) (walk (caddr x) in-loop nil)))
                       (destructuring-bind
                        (and (consp (cdr x)) (consp (cddr x)) (walk-ll-inits (cadr x) in-loop)
                             (walk (caddr x) in-loop nil) (walk-list (cdddr x) in-loop in-store)))
@@ -703,19 +767,20 @@
                 (return-from jit-eval-form (cl-user::%feval form nil nil nil nil))))
             (jit-eval-lexical form))
 
-           ((macrolet symbol-macrolet) (jit-eval-lexical form))
+           (macrolet (jit-eval-lexical form))
 
-           ((block catch tagbody labels flet multiple-value-bind multiple-value-call
+           ((symbol-macrolet block catch tagbody labels flet multiple-value-bind multiple-value-call
              multiple-value-prog1 unwind-protect dotimes dolist values setq setf
-             rotatef shiftf psetq psetf pushnew remf handler-bind handler-case restart-case
-             ignore-errors with-output-to-string with-input-from-string cond when unless
-             and or case typecase etypecase destructuring-bind prog1 prog2 prog prog*
+             rotatef shiftf psetq psetf pushnew remf handler-bind handler-case restart-bind restart-case
+             ignore-errors with-open-stream with-output-to-string with-input-from-string
+             check-type assert cond when unless and or
+             case ecase ccase typecase etypecase ctypecase destructuring-bind prog1 prog2 prog prog*
              the locally progv loop)
             (if (and (null *macrolet-definition-env*)
                      (eq *macroexpand-hook* #'funcall)
                      (jit-feval-eligible-p form))
                 (cl-user::%feval form nil nil nil nil)
-                (if (eq op 'flet)
+                (if (or (eq op 'flet) (eq op 'symbol-macrolet))
                     (jit-eval-lexical form)
                     (multiple-value-bind (exp expanded) (cl:macroexpand-1 form)
                       (if expanded (jit-eval-form exp) (eval-thunk))))))
