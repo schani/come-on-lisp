@@ -20,7 +20,7 @@
 
 (defun inline-simple-vector-length (args)
   (let ((n (and args (ir-val-const-val (first args)))))
-    (when (typep n '(integer 0 32)) n)))
+    (when (typep n '(integer 0 64)) n)))
 
 (defun insn-clobbers-caller-saved-p (op &optional args)
   "Does OP invoke a Lisp/C call or slow-path that clobbers caller-saved x0..x15, d0..d7, d16..d29?"
@@ -71,7 +71,7 @@
       :df-sqrt :df-abs :df-neg
       :alloc-small-string :alloc-instance :alloc-symbol :alloc-ratio :alloc-complex :alloc-func :short-list-vector
       :alloc-wide-string-for-overwrite
-      :rest-list :call-c-f64 :alloc-small-array :alloc-list-vector :alloc-bit-vec :alloc-narrow-integer :f64-round-integer :s64-neg-checked :f64-rem-from-q :f64-int-from-q :f64-fround-div-q :vector-push-raw :fexp-checked :guarded-libm :box-known-high :alloc-vector-elements :prime-fixnum-quotient)
+      :rest-list :call-c-f64 :alloc-small-array :alloc-list-vector :alloc-bit-vec :alloc-narrow-integer :f64-round-integer :s64-neg-checked :f64-rem-from-q :f64-int-from-q :f64-fround-div-q :vector-push-raw :fexp-checked :guarded-libm :box-known-high :alloc-vector-elements :prime-fixnum-quotient :fixnum-quotient)
      t)
     (:alloc-sized-sv (inline-simple-vector-length args))
     ((:add-generic :sub-generic)

@@ -1795,7 +1795,8 @@ Sites pushed out of a set go to a list of at most 8."
                        ((equal (%inst-ref m 2) '(:before)) (push m bs))
                        ((equal (%inst-ref m 2) '(:after)) (push m as))
                        ((and allow-around-p (equal (%inst-ref m 2) '(:around))
-                             (or (consp (%inst-ref m 9)) (functionp (%inst-ref m 11))))
+                             (or (functionp (%inst-ref m 11))
+                                 (and (consp (%inst-ref m 11)) (eq (car (%inst-ref m 11)) :rest))))
                         (push m ars))
                        (t (return-from %compile-slot-constructor nil))))
                (unless prim (return-from %compile-slot-constructor nil))
@@ -1923,7 +1924,7 @@ Sites pushed out of a set go to a list of at most 8."
                (wrap-ctor (alloc-with :unrolled (list chain-expr)))))
             (arounds
              (when (or has-befores shared-afters afters
-                       (not (every (lambda (m) (consp (%inst-ref m 9))) arounds)))
+                       (not (every (lambda (m) (and (consp (%inst-ref m 11)) (eq (car (%inst-ref m 11)) :rest))) arounds)))
                (return-from %compile-slot-constructor nil))
              (let* ((primary
                       (eval `(lambda (,obj ,actual ,originalp)
@@ -1936,7 +1937,7 @@ Sites pushed out of a set go to a list of at most 8."
                                      ,core-init ,obj)
                                    (apply #'shared-initialize ,obj t ,actual)))))
                     (initialize (dolist (m arounds primary)
-                                  (setq primary (funcall (cdr (%inst-ref m 9)) m primary)))))
+                                  (setq primary (funcall (cdr (%inst-ref m 11)) m primary)))))
                (wrap-ctor (alloc-with :unrolled `((funcall ',initialize ,obj (list ,@plist) t))))))
             (t
              (wrap-ctor (alloc-with (when has-befores :loop) core-steps)))))))))
@@ -2644,27 +2645,46 @@ Sites pushed out of a set go to a list of at most 8."
           afters (remove-if (lambda (m) (%inst-ref m 10)) afters))
     (when (or befores afters)
       (let* ((req-args (loop repeat arity collect (gensym "ARG")))
-             (opt-specs (when (> nopt 0)
-                          (loop repeat nopt collect (list (gensym "OPT") nil (gensym "OPTP")))))
-             (ll (if opt-specs `(,@req-args &optional ,@opt-specs) req-args))
              (rev-afters (reverse afters)))
-        (labels ((emit-call (callee call-args)
-                   `(funcall ',callee ,@call-args))
-                 (emit-body (call-args)
-                   (let ((bcalls (loop for m in befores collect (emit-call (funcall (%inst-ref m 9) m nil) call-args)))
-                         (acalls (loop for m in rev-afters collect (emit-call (funcall (%inst-ref m 9) m nil) call-args))))
-                     `(progn
-                        ,@bcalls
-                        ,(if acalls
-                             `(multiple-value-prog1 ,(emit-call fn call-args) ,@acalls)
-                             (emit-call fn call-args)))))
-                 (emit-opt-dispatch (k)
-                   (if (= k 0)
-                       (emit-body req-args)
-                       `(if ,(third (nth (1- k) opt-specs))
-                            ,(emit-body (append req-args (mapcar #'first (subseq opt-specs 0 k))))
-                            ,(emit-opt-dispatch (1- k))))))
-          (setq fn (eval `(lambda ,ll ,(emit-opt-dispatch nopt)))))))
+        (if (null nopt)
+            (let ((bfns (mapcar (lambda (m) (funcall (%inst-ref m 9) m nil)) befores))
+                  (afns (mapcar (lambda (m) (funcall (%inst-ref m 9) m nil)) rev-afters))
+                  (inner fn))
+              (setq fn
+                    (cond
+                      ((and bfns afns)
+                       (lambda (&rest call-args)
+                         (dolist (bf bfns) (apply bf call-args))
+                         (multiple-value-prog1 (apply inner call-args)
+                           (dolist (af afns) (apply af call-args)))))
+                      (bfns
+                       (lambda (&rest call-args)
+                         (dolist (bf bfns) (apply bf call-args))
+                         (apply inner call-args)))
+                      (t
+                       (lambda (&rest call-args)
+                         (multiple-value-prog1 (apply inner call-args)
+                           (dolist (af afns) (apply af call-args))))))))
+            (let* ((opt-specs (when (> nopt 0)
+                                (loop repeat nopt collect (list (gensym "OPT") nil (gensym "OPTP")))))
+                   (ll (if opt-specs `(,@req-args &optional ,@opt-specs) req-args)))
+              (labels ((emit-call (callee call-args)
+                         `(funcall ',callee ,@call-args))
+                       (emit-body (call-args)
+                         (let ((bcalls (loop for m in befores collect (emit-call (funcall (%inst-ref m 9) m nil) call-args)))
+                               (acalls (loop for m in rev-afters collect (emit-call (funcall (%inst-ref m 9) m nil) call-args))))
+                           `(progn
+                              ,@bcalls
+                              ,(if acalls
+                                   `(multiple-value-prog1 ,(emit-call fn call-args) ,@acalls)
+                                   (emit-call fn call-args)))))
+                       (emit-opt-dispatch (k)
+                         (if (= k 0)
+                             (emit-body req-args)
+                             `(if ,(third (nth (1- k) opt-specs))
+                                  ,(emit-body (append req-args (mapcar #'first (subseq opt-specs 0 k))))
+                                  ,(emit-opt-dispatch (1- k))))))
+                (setq fn (eval `(lambda ,ll ,(emit-opt-dispatch nopt)))))))))
     (%fast-method-chain arounds fn)))
 
 (defun %compile-direct-method-form (form methods arity short-operator &optional (nopt 0))
@@ -2807,10 +2827,9 @@ Sites pushed out of a set go to a list of at most 8."
               afters (nreverse afters))
         (when (null primaries)
           (error "No primary method for generic function ~S" (svref gf-desc 0)))
-        (when (and (or opt-count (not (or befores afters)))
-                   (every (lambda (m) (functionp (%inst-ref m 9))) applicable))
+        (when (every (lambda (m) (functionp (%inst-ref m 9))) applicable)
           (return-from %effective-method-function
-            (%fast-effective-method (svref gf-desc 1) arounds befores primaries afters (or opt-count 0))))
+            (%fast-effective-method (svref gf-desc 1) arounds befores primaries afters opt-count)))
         (setq befores (mapcar (lambda (m) (%inst-ref m 4)) befores)
               afters (mapcar (lambda (m) (%inst-ref m 4)) afters))
         ;; Fast path: single primary method, no before/after/around!
@@ -3683,7 +3702,7 @@ Sites pushed out of a set go to a list of at most 8."
              (return-from %expand-gf-call (%expand-tag-site name forms :builtin)))))
     (when (and methods (not indirect) (= (svref gf 1) 1)
                (member '&key (svref gf 11)) forms (evenp (length (cdr forms)))
-               (some (lambda (m) (not (%inst-ref m 11))) methods)
+               (some (lambda (m) (not (functionp (%inst-ref m 11)))) methods)
                (loop for p on (cdr forms) by #'cddr always (keywordp (car p))))
       (return-from %expand-gf-call (%expand-keyword-site name forms)))
     (when (and methods (not (svref gf 7)) (>= (length forms) (svref gf 1))
@@ -3850,6 +3869,28 @@ Sites pushed out of a set go to a list of at most 8."
     (3 (if fixed-arity-p
            (lambda (a b c) (%gf-trampoline-body gf (a b c) nil))
            (lambda (a b c &rest more) (%gf-trampoline-body gf (a b c) more))))
+    (4 (if fixed-arity-p
+           (lambda (a b c d)
+             (let ((emf (when (and (not (%svref gf 7)) (fixnump (%svref gf 3)))
+                          (%gf-unary-emf gf (case (%svref gf 3) (0 a) (1 b) (2 c) (t d))))))
+               (if emf (funcall (the function emf) a b c d)
+                   (%gf-dispatch-slow gf (list a b c d)))))
+           (lambda (a b c d &rest more)
+             (let ((emf (when (and (not (%svref gf 7)) (fixnump (%svref gf 3)))
+                          (%gf-unary-emf gf (case (%svref gf 3) (0 a) (1 b) (2 c) (t d))))))
+               (if emf (if more (apply (the function emf) a b c d more) (funcall (the function emf) a b c d))
+                   (%gf-dispatch-slow gf (list* a b c d more)))))))
+    (5 (if fixed-arity-p
+           (lambda (a b c d e)
+             (let ((emf (when (and (not (%svref gf 7)) (fixnump (%svref gf 3)))
+                          (%gf-unary-emf gf (case (%svref gf 3) (0 a) (1 b) (2 c) (3 d) (t e))))))
+               (if emf (funcall (the function emf) a b c d e)
+                   (%gf-dispatch-slow gf (list a b c d e)))))
+           (lambda (a b c d e &rest more)
+             (let ((emf (when (and (not (%svref gf 7)) (fixnump (%svref gf 3)))
+                          (%gf-unary-emf gf (case (%svref gf 3) (0 a) (1 b) (2 c) (3 d) (t e))))))
+               (if emf (if more (apply (the function emf) a b c d e more) (funcall (the function emf) a b c d e))
+                   (%gf-dispatch-slow gf (list* a b c d e more)))))))
     (otherwise
      (lambda (&rest args)
        (when (or (< (length args) nreq) (and fixed-arity-p (> (length args) nreq)))
@@ -4297,7 +4338,30 @@ Sites pushed out of a set go to a list of at most 8."
                              (%cnm-arg-compatible-form old new i eql-mask spec-mask am-cell)))
                 (funcall ,next ,@nvars)
                 (%call-method-next ,method ,next (list ,@orig-args) (list ,@nvars))))))
-      (t `(%call-method-next ,method ,next (list ,@orig-args) (list ,@call-args))))))
+      (t `(%call-method-next ,method ,next (list ,@orig-args) (list ,@call-args)))))
+
+  (defun %decls-pure-p (decls)
+    (every (lambda (d)
+             (and (consp d) (eq (car d) 'declare)
+                  (notany (lambda (spec) (and (consp spec) (eq (car spec) 'special))) (cdr d))))
+           decls))
+
+  (defun %expand-direct-var-cnm (call-args method next required rest generation eql-mask spec-mask am-cell)
+    (cond
+      ((null call-args)
+       `(if (functionp ,next)
+            (apply ,next ,@required ,rest)
+            (%call-method-next ,method ,next (list* ,@required ,rest) nil)))
+      ((and (>= (length call-args) (length required)) generation)
+       (let* ((nvars (loop for a in call-args collect (gensym "CNM-ARG-")))
+              (req-nvars (subseq nvars 0 (length required))))
+         `(let ,(mapcar #'list nvars call-args)
+            (if (and (eq ,generation *clos-dispatch-generation*)
+                     ,@(loop for old in required for new in req-nvars for i from 0 collect
+                             (%cnm-arg-compatible-form old new i eql-mask spec-mask am-cell)))
+                (funcall ,next ,@nvars)
+                (%call-method-next ,method ,next (list* ,@required ,rest) (list ,@nvars))))))
+      (t `(%call-method-next ,method ,next (list* ,@required ,rest) (list ,@call-args))))))
 
 (defmacro %fixed-method-entry (method next vars args decls body)
   (let* ((arity (length args))
@@ -4368,6 +4432,8 @@ Sites pushed out of a set go to a list of at most 8."
          (rest-var (when (eq (car suffix) '&rest) (second suffix)))
          (key-method-suffix (if rest-var (cddr method-suffix) method-suffix))
          (rest (gensym)) (generation (gensym))
+         (eql-mask (gensym)) (spec-mask (gensym)) (am-cell (gensym))
+         (direct-only (and (not optional) (%cnm-direct-only-p body)))
          (opts (when optional
                  (loop for p in (cdr suffix) collect (list (gensym) (when (consp p) (second p)) (gensym)))))
          (ll (if optional `(,@required &optional ,@opts) `(,@required &rest ,rest ,@key-method-suffix)))
@@ -4376,35 +4442,76 @@ Sites pushed out of a set go to a list of at most 8."
                             `(append ,@(loop for p in opts collect `(when ,(third p) (list ,(first p)))))
                             rest)))
          (slow `(%call-method-next ,method ,next ,args more)))
-    (labels ((forward (tail supplied)
-               (if tail
-                   `(if ,(third (car tail))
-                        ,(forward (cdr tail) (append supplied (list (caar tail))))
-                        (funcall ,next ,@required ,@supplied))
-                   `(funcall ,next ,@required ,@supplied))))
-      `(lambda (,method ,next)
-         (let (,@(unless optional `((,generation (when (functionp ,next) (nth-value 0 (%fast-next-check-info ,method)))))))
-           (lambda ,ll
-             (let (,@(mapcar #'list params required)
-                   ,@(when rest-var `((,rest-var ,rest)))
-                   ,@(loop for p in (cdr suffix) for v in opts append
-                           (cons (list (if (consp p) (first p) p) (first v))
-                                 (when (and (consp p) (third p)) (list (list (third p) (third v)))))))
-               ,@decls
-               (flet ((next-method-p () (not (null ,next)))
-                      (call-next-method (&rest more)
-                        (cond ((and (null more) (functionp ,next))
-                               ,(cond ((not optional) `(apply ,next ,@required ,rest))
-                                      ((> (length opts) 8) `(apply ,next ,args))
-                                      (t (forward opts nil))))
-                              ,@(unless optional
-                                  `(((and (eq ,generation *clos-dispatch-generation*)
-                                          ,@(when (cdr required) `((nthcdr ,(1- (length required)) more)))
-                                          ,@(loop for v in required for i from 0 collect
-                                                  `(eq ,(if (zerop i) '(car more) `(nth ,i more)) ,v)))
-                                     (apply ,next more))))
-                              (t ,slow))))
-                 ,body))))))))
+    (cond
+      (direct-only
+       `(lambda (,method ,next)
+          (multiple-value-bind (,generation ,eql-mask ,spec-mask ,am-cell)
+              (if (functionp ,next) (%fast-next-check-info ,method) (values nil 0 0 nil))
+            (declare (type fixnum ,eql-mask ,spec-mask)
+                     (ignorable ,generation ,eql-mask ,spec-mask ,am-cell))
+            (lambda ,ll
+              (let (,@(mapcar #'list params required)
+                    ,@(when rest-var `((,rest-var ,rest))))
+                ,@decls
+                (flet ((next-method-p () (not (null ,next))))
+                  (macrolet ((call-next-method (&rest cnm-args)
+                               (%expand-direct-var-cnm cnm-args ',method ',next ',required ',rest
+                                                       ',generation ',eql-mask ',spec-mask ',am-cell)))
+                    ,body)))))))
+      ((and (not optional) (= (length required) 1))
+       (let ((n0 (gensym "N0-")) (p0 (gensym "P0-")) (more (gensym "MORE-")))
+         `(lambda (,method ,next)
+            (multiple-value-bind (,generation ,eql-mask ,spec-mask ,am-cell)
+                (if (functionp ,next) (%fast-next-check-info ,method) (values nil 0 0 nil))
+              (declare (type fixnum ,eql-mask ,spec-mask)
+                       (ignorable ,generation ,eql-mask ,spec-mask ,am-cell))
+              (lambda ,ll
+                (let (,@(mapcar #'list params required)
+                      ,@(when rest-var `((,rest-var ,rest))))
+                  ,@decls
+                  (flet ((next-method-p () (not (null ,next)))
+                         (call-next-method (&optional (,n0 nil ,p0) &rest ,more)
+                           (cond
+                             ((and (not ,p0) (functionp ,next))
+                              (apply ,next ,(first required) ,rest))
+                             ((and ,p0 (eq ,generation *clos-dispatch-generation*)
+                                   ,(%cnm-arg-compatible-form (first required) n0 0 eql-mask spec-mask am-cell))
+                              (if ,more
+                                  (apply ,next ,n0 ,more)
+                                  (funcall ,next ,n0)))
+                             (t (%call-method-next ,method ,next (list* ,(first required) ,rest)
+                                                   (when ,p0 (cons ,n0 ,more)))))))
+                    ,body)))))))
+      (t
+       (labels ((forward (tail supplied)
+                  (if tail
+                      `(if ,(third (car tail))
+                           ,(forward (cdr tail) (append supplied (list (caar tail))))
+                           (funcall ,next ,@required ,@supplied))
+                      `(funcall ,next ,@required ,@supplied))))
+         `(lambda (,method ,next)
+            (let (,@(unless optional `((,generation (when (functionp ,next) (nth-value 0 (%fast-next-check-info ,method)))))))
+              (lambda ,ll
+                (let (,@(mapcar #'list params required)
+                      ,@(when rest-var `((,rest-var ,rest)))
+                      ,@(loop for p in (cdr suffix) for v in opts append
+                              (cons (list (if (consp p) (first p) p) (first v))
+                                    (when (and (consp p) (third p)) (list (list (third p) (third v)))))))
+                  ,@decls
+                  (flet ((next-method-p () (not (null ,next)))
+                         (call-next-method (&rest more)
+                           (cond ((and (null more) (functionp ,next))
+                                  ,(cond ((not optional) `(apply ,next ,@required ,rest))
+                                         ((> (length opts) 8) `(apply ,next ,args))
+                                         (t (forward opts nil))))
+                                 ,@(unless optional
+                                     `(((and (eq ,generation *clos-dispatch-generation*)
+                                             ,@(when (cdr required) `((nthcdr ,(1- (length required)) more)))
+                                             ,@(loop for v in required for i from 0 collect
+                                                     `(eq ,(if (zerop i) '(car more) `(nth ,i more)) ,v)))
+                                        (apply ,next more))))
+                                 (t ,slow))))
+                    ,body))))))))))
 
 (defmacro %positional-keyword-entry (params keys decls body &optional rest-var)
   (let* ((call (gensym)) (has-next (gensym))
@@ -4537,18 +4644,35 @@ Sites pushed out of a set go to a list of at most 8."
                         (funcall (funcall ,entry *%clos-current-method* *%clos-next-methods*) ,@rev-ll))
                       t ',sll ,doc ,entry
                       (%fixed-method-entry ,method ,cnm-next ,rev-ll ,args ,decls (block ,bname ,@forms))
-                      ,(when (and (or (null qualifiers) (and (null decls) (member qualifiers '((:before) (:after)) :test #'equal)))
+                      ,(when (and (or (null qualifiers) (and (%decls-pure-p decls) (member qualifiers '((:before) (:after)) :test #'equal)))
                                   (null (cdr forms)) (%literal-dispatch-argument-p (car forms)))
                          `(list ,(car forms)))
                       ,(when (and (null decls) (null qualifiers) (null (cdr forms)))
                          `',(%method-slot-access rev-ll (car forms))))))
                 (t
-                 `(%define-method-function ',name ',qualifiers (list ,@(nreverse spec-exprs))
-                    (lambda ,rev-ll ,@decls ,(wrap-cnm `(block ,bname ,@forms)))
-                    ,fixed-p ',sll ,doc
-                    ,@(when (and (equal qualifiers '(:around)) (eq (second rev-ll) '&rest) (= (length rev-ll) 3))
-                        `(,(gensym "METHOD-ENTRY")
-                          (%rest-around-entry ,rev-ll ,decls (block ,bname ,@forms))))))))))))))
+                 (let* ((nreq (%count-req-params rev-ll))
+                        (params (subseq rev-ll 0 nreq))
+                        (suffix (nthcdr nreq rev-ll))
+                        (pure-rest-p (and (eq (first suffix) '&rest) (consp (cdr suffix)) (null (cddr suffix))))
+                        (entry (when pure-rest-p (gensym "METHOD-ENTRY")))
+                        (method (gensym "METHOD"))
+                        (next (gensym "NEXT"))
+                        (rest-around-p (and (equal qualifiers '(:around)) pure-rest-p (= nreq 1)))
+                        (const-form (when (and pure-rest-p
+                                               (or (null qualifiers)
+                                                   (and (%decls-pure-p decls)
+                                                        (member qualifiers '((:before) (:after)) :test #'equal)))
+                                               (null (cdr forms))
+                                               (%literal-dispatch-argument-p (car forms)))
+                                      `(list ,(car forms)))))
+                   `(%define-method-function ',name ',qualifiers (list ,@(nreverse spec-exprs))
+                      (lambda ,rev-ll ,@decls ,(wrap-cnm `(block ,bname ,@forms)))
+                      ,fixed-p ',sll ,doc ,entry
+                      ,(when entry
+                         `(%variable-method-entry ,method ,next ,params ,suffix ,suffix ,decls (block ,bname ,@forms)))
+                      ,const-form nil
+                      ,(when rest-around-p
+                         `(%rest-around-entry ,rev-ll ,decls (block ,bname ,@forms))))))))))))))
 
 ;;; ============================================================================
 ;;; Standard CLOS Generic Functions

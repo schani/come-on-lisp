@@ -408,6 +408,34 @@
                (lambda () (%feval-progn wrapped-forms cvars fns cblocks tags))))))))))
 
 (defun %interp-make-macro-expander (mname mll mbody vars fns blocks tags)
+  (multiple-value-bind (plain-p nargs) (%feval-plain-ll-p mll)
+    (declare (ignore nargs))
+    (when plain-p
+      (multiple-value-bind (forms decl-sp) (%feval-skip-decls mbody t)
+        (when (null decl-sp)
+          (let ((needs-block (%feval-needs-block-p forms mname)))
+            (return-from %interp-make-macro-expander
+              (lambda (form env)
+                (declare (ignore env))
+                (let ((arg-tail (cdr form))
+                      (call-vars vars)
+                      (p mll))
+                  (do () ((null p))
+                    (unless (consp arg-tail)
+                      (error 'program-error
+                             :format-control "Too few arguments to macro ~S"
+                             :format-arguments (list mname)))
+                    (push (cons (car p) (car arg-tail)) call-vars)
+                    (setq p (cdr p) arg-tail (cdr arg-tail)))
+                  (when arg-tail
+                    (error 'program-error
+                           :format-control "Too many arguments to macro ~S"
+                           :format-arguments (list mname)))
+                  (if needs-block
+                      (let ((btag (cons mname nil)))
+                        (catch btag
+                          (%feval-progn forms call-vars fns (cons (cons mname btag) blocks) tags)))
+                      (%feval-progn forms call-vars fns blocks tags))))))))))
   (multiple-value-bind (clean-ll whole-var env-var) (%strip-env-param mll t)
     ;; Convert dotted tail in clean-ll to &rest for destructuring-bind compatibility
     (let ((fixed-ll nil) (tail clean-ll))
