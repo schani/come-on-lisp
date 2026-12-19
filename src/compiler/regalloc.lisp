@@ -791,7 +791,7 @@
                       (if (and (ir-func-local-unboxed-p fn) (ir-func-ret-reps fn))
                           (values (loop for a in args for r in (ir-func-ret-reps fn)
                                         unless (member r '(:f64 :f32)) collect a)
-                                  4)
+                                  8)
                           (values args 4)))
                      (:ret (if (and (ir-func-local-unboxed-p fn)
                                     (member (ir-func-ret-rep fn) '(:f64 :f32)))
@@ -800,7 +800,7 @@
                      (t (values nil 0)))
                  (loop for value in values for r below limit
                        do (setf (svref hints (ir-val-id value))
-                                (if (and (= limit 10) (>= r 6)) (local-arg-gp-reg r) r))))))
+                                (if (and (> limit 6) (>= r 6)) (local-arg-gp-reg r) r))))))
     hints))
 
 (defun func-can-use-extra-caller-regs-p (fn)
@@ -816,7 +816,7 @@
          (loop for insn across (ir-block-insns bb) always
            (member (ir-insn-op insn)
                    '(:arg :phi :copy :const-i64 :const-tagged :const-nil :const-t
-                     :box-fixnum :unbox-fixnum :iadd :isub :imul :iand :ior :ixor :iboole :u64-minmax
+                     :box-fixnum :unbox-fixnum :iadd :isub :imul :iand :ior :ixor :iboole :u64-minmax :u64-s64-minmax
                      :inot :ineg :iadd32 :isub32 :ror32 :ror64 :ishl-imm :ishr-imm :iushr-imm
                      :word-logical-imm :extract-word-field :iadd-shifted :iinteger-length :isqrt-u64 :igcd :ilcm
                      :br :br-cmp :br-mask :ret))))))
@@ -886,7 +886,7 @@
       (let ((is-fp (or (eq r :f64) (eq r :f32))))
         (when (= i idx)
           (return (when (if fp-p is-fp (not is-fp))
-                    (if fp-p n (local-arg-gp-reg n)))))
+                    (if fp-p (if (< n 8) n (+ n 8)) (local-arg-gp-reg n)))))
         (when (if fp-p is-fp (not is-fp)) (incf n))))))
 
 (defun spill-density (iv val-costs)

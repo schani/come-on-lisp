@@ -11201,6 +11201,19 @@ ab!" out :start 1 :end 6)
     (check-equalp (gethash #C(5.0d0 -0.0d0) ht) :c5)
     (check-equalp (gethash (float most-negative-fixnum 1d0) ht) :mnf)))
 
+(deftest round-fround-float-ratio-halfway-ties
+  ;; Exact halfway ties with float / ratio must obey ANSI banker's rounding (round-to-even)
+  (check= (nth-value 0 (round 23.75d0 5/6)) 28)
+  (check= (nth-value 0 (round 28.75d0 5/6)) 34)
+  (check= (nth-value 0 (round -23.75d0 5/6)) -28)
+  (check= (nth-value 0 (round -28.75d0 5/6)) -34)
+  (check= (nth-value 0 (round 26.25d0 5/6)) 32)
+  (check= (nth-value 0 (fround 23.75d0 5/6)) 28.0d0)
+  (check= (nth-value 0 (fround 26.25d0 5/6)) 32.0d0)
+  (check= (nth-value 0 (fround 28.75d0 5/6)) 34.0d0)
+  (check= (nth-value 0 (round 23.75f0 5/6)) 28)
+  (check= (nth-value 0 (fround 23.75f0 5/6)) 28.0f0))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

@@ -69,7 +69,7 @@
       :const-pool :arg :opt-arg :nargs :rest-list :rest-length :arg-dyn-idx :env-ref :make-closure :phi :copy :mv-ref
       :cons :alloc-complex :complex-part :alloc-sized-sv :alloc-small-string :box-fixnum :unbox-fixnum :box-f64 :unbox-f64 :box-f32 :unbox-f32
       :dyadic-denominator :fixnum-length :i64->f64 :i64->f32 :u64->f64 :u64->f32
-      :umulh :imsub :iadd :isub :imul :udiv :ineg :iand :ior :ixor :inot :iboole :u64-minmax :ishl :ishl-imm :ishr :ishr-imm
+      :umulh :imsub :iadd :isub :imul :udiv :ineg :iand :ior :ixor :inot :iboole :u64-minmax :u64-s64-minmax :ishl :ishl-imm :ishr :ishr-imm
       :iash :imod :icmp :icmp-bool :matrix-storage :matrix-columns :integer-low-word :box-s64 :box-u64
       :simple-vector-limit :row-major-storage :word-ash :iushr-imm
       :fneg :fabs :fsin :fcos :ftan :fatan :fatan2 :fsinh :fcosh :ftanh :fasinh :fexp :flog :fpow :frintn :frintp :frintm :frintz :frintn-s :frintp-s :frintm-s :frintz-s :fcopysign :fcopysign-s
@@ -1746,7 +1746,21 @@
                         (rlo (funcall choose alo blo)) (rhi (funcall choose ahi bhi)))
                    (setf new-lo rlo new-hi rhi
                          new-ty (if (and (<= +col-fixnum-min+ rlo) (<= rhi +col-fixnum-max+))
-                                    :fixnum :s64))))))))
+                                    :fixnum :s64))))
+                ((or (and (eq ta :u64) (member tb '(:s64 :fixnum)))
+                     (and (eq tb :u64) (member ta '(:s64 :fixnum))))
+                 (let* ((u (if (eq ta :u64) a b))
+                        (s (if (eq ta :u64) b a))
+                        (ts (ir-val-type s))
+                        (ulo (or (ir-val-lo u) 0))
+                        (uhi (or (ir-val-hi u) #xffffffffffffffff))
+                        (slo (or (ir-val-lo s) (if (eq ts :fixnum) +col-fixnum-min+ (- (ash 1 63)))))
+                        (shi (or (ir-val-hi s) (if (eq ts :fixnum) +col-fixnum-max+ (1- (ash 1 63)))))
+                        (rlo (funcall choose ulo slo)) (rhi (funcall choose uhi shi)))
+                   (setf new-lo rlo new-hi rhi
+                         new-ty (cond ((and (<= +col-fixnum-min+ rlo) (<= rhi +col-fixnum-max+)) :fixnum)
+                                      ((eq sym 'cl:min) :s64)
+                                      (t :u64)))))))))
          (cl:map
           (when (and (>= n 3) (ir-val-def (first cargs))
                      (eq (ir-insn-op (ir-val-def (first cargs))) :const-pool))
@@ -1944,11 +1958,13 @@
                       (member (ir-val-type a1) '(:fixnum :s64))
                       (not (eq old-ty :fixnum)))
                  (setf new-ty :s64))
-                ((and (member (ir-val-type a0) '(:double-float :single-float))
-                      (member (ir-val-type a1) '(:double-float :single-float)))
-                 (setf new-ty (if (and (eq (ir-val-type a0) :single-float)
-                                       (eq (ir-val-type a1) :single-float))
-                                  :single-float :double-float))))))))))
+                ((and (or (member (ir-val-type a0) '(:double-float :single-float))
+                          (member (ir-val-type a1) '(:double-float :single-float)))
+                      (type-subtypep (ir-val-type a0) :real)
+                      (type-subtypep (ir-val-type a1) :real))
+                 (setf new-ty (if (or (eq (ir-val-type a0) :double-float)
+                                      (eq (ir-val-type a1) :double-float))
+                                  :double-float :single-float))))))))))
     (values new-ty new-lo new-hi)))
 
 (defun ir-propagate-types (fn)
@@ -2132,7 +2148,21 @@
                               (setf new-ty :real)
                               (unless (member old-ty '(:fixnum :s64 :u64)) (setf new-ty :integer))))
                          ((and (not div-p) (type-subtypep t0 :real) (type-subtypep t1 :real))
-                          (unless (type-subtypep old-ty :real) (setf new-ty :real))))))
+                          (unless (type-subtypep old-ty :real) (setf new-ty :real))))
+                       ;; Backward refinement: if (+ (sqrt float) real) or (- ...) is declared float,
+                       ;; the sqrt cannot be complex (complex + real is always complex in ANSI CL).
+                       (when (and (member op '(:add-generic :sub-generic))
+                                  (member old-ty '(:double-float :single-float)))
+                         (dolist (pair (list (cons a0 t1) (cons a1 t0)))
+                           (let* ((sv (car pair))
+                                  (ot (cdr pair))
+                                  (sd (ir-val-def sv)))
+                             (when (and sd (eq (ir-insn-op sd) :sqrt-generic)
+                                        (type-subtypep ot :real)
+                                        (not (member (ir-val-type sv) '(:double-float :single-float))))
+                               (let ((at (ir-val-type (first (ir-insn-args sd)))))
+                                 (when (member at '(:double-float :single-float))
+                                   (setf (ir-val-type sv) at changed t)))))))))
                     (:sqrt-generic
                      (let ((t0 (ir-val-type (first args))))
                        (cond
@@ -5155,6 +5185,17 @@
                              (list (spec-ensure-word sc (first sargs))
                                    (spec-ensure-word sc (second sargs)))
                              :i64 :u64 :box-u64)))
+         ((and (ir-val-const-p b) (eql (ir-val-const-val b) -64)
+               (let ((d (ir-val-def a)))
+                 (and d (eq (ir-insn-op d) :mul-generic)
+                      (every (lambda (x) (u64-value-p fn x nil)) (ir-insn-args d)))))
+          (let ((margs (ir-insn-args (ir-val-def a)))
+                (fxp (eq td :fixnum)))
+            (unless fxp (setf (ir-val-type dst) :u64))
+            (spec-emit-boxed sc dst :umulh
+                             (list (spec-ensure-word sc (first margs))
+                                   (spec-ensure-word sc (second margs)))
+                             :i64 (if fxp :fixnum :u64) (if fxp :box-fixnum :box-u64))))
          ((spec-signed-right-shift sc a b dst))
          ((and (member ta '(:u64 :s64)) (typep (word-literal fn b) '(integer * 0)))
           (let* ((u64p (eq ta :u64))
@@ -5303,9 +5344,12 @@
                           (list (if (eq (ir-val-type a) :fixnum) (spec-ensure-i64 sc a) (spec-ensure-word sc a))
                                 (if (eq (ir-val-type b) :fixnum) (spec-ensure-i64 sc b) (spec-ensure-word sc b)))
                           :i64 rty (if (eq rty :fixnum) :box-fixnum :box-s64) sym)))
-      ((and (member (ir-val-type a) '(:double-float :single-float))
-            (member (ir-val-type b) '(:double-float :single-float)))
-       (if (and (eq (ir-val-type a) :single-float) (eq (ir-val-type b) :single-float))
+      ((and (or (member (ir-val-type a) '(:double-float :single-float))
+                (member (ir-val-type b) '(:double-float :single-float)))
+            (member (ir-val-type a) '(:double-float :single-float :fixnum :s64 :u64))
+            (member (ir-val-type b) '(:double-float :single-float :fixnum :s64 :u64)))
+       (if (and (not (eq (ir-val-type a) :double-float))
+                (not (eq (ir-val-type b) :double-float)))
            (spec-emit-boxed sc dst :f32-div-rem (list (spec-ensure-f32 sc a) (spec-ensure-f32 sc b))
                             :f32 :single-float :box-f32 (if (eq sym 'cl:mod) :mod :rem))
            (let* ((mode (if (eq sym 'cl:mod) :floor :truncate))
@@ -5353,12 +5397,16 @@
                  (t (spec-emit-boxed sc dst :float-sf-generic (list a) :f32 :single-float :box-f32)))))
         ((and (not self-p)
               (or (and (float-coercion-p fn sym cargs 'double-float)
-                       (member (ir-val-type (first cargs)) '(:fixnum :s64 :u64 :single-float :double-float)))
+                       (or (member (ir-val-type (first cargs)) '(:fixnum :s64 :u64 :single-float :double-float))
+                           (mixed-extremum-p (first cargs))
+                           (mixed-extremum-f32-p (first cargs))))
                   (and (eq sym 'cl:float) (= n 2) (eq (ir-val-type (second cargs)) :double-float))))
          (let ((a (first cargs)))
-           (cond ((or (member (ir-val-type a) '(:fixnum :s64 :u64 :double-float)) (finite-single-val-p a))
+           (cond ((or (member (ir-val-type a) '(:fixnum :s64 :u64 :double-float))
+                      (finite-single-val-p a)
+                      (mixed-extremum-p a))
                   (spec-push sc :box-f64 dst (list (spec-ensure-f64 sc a)) nil))
-                 ((eq (ir-val-type a) :single-float)
+                 ((or (eq (ir-val-type a) :single-float) (mixed-extremum-f32-p a))
                   (spec-emit-boxed sc dst :f32->f64-checked (list (spec-ensure-f32 sc a))
                                    :f64 :double-float :box-f64))
                  (t (spec-emit-boxed sc dst :float-df-generic (list a) :f64 :double-float :box-f64)))))
@@ -5434,6 +5482,18 @@
                     ((and (u64-value-p fn a) (u64-value-p fn b) (or (eq ta :u64) (eq tb :u64)))
                      (spec-emit-boxed sc dst :u64-minmax (list (spec-ensure-word sc a) (spec-ensure-word sc b))
                                       :i64 :u64 (if (eq (ir-val-type dst) :fixnum) :box-fixnum :box-u64) sym))
+                    ((or (and (eq ta :u64) (member tb '(:s64 :fixnum)))
+                         (and (eq tb :u64) (member ta '(:s64 :fixnum))))
+                     (let* ((u (if (eq ta :u64) a b))
+                            (s (if (eq ta :u64) b a))
+                            (min-p (eq sym 'cl:min))
+                            (fxp (eq (ir-val-type dst) :fixnum))
+                            (rty (cond (fxp :fixnum) (min-p :s64) (t :u64)))
+                            (box (cond (fxp :box-fixnum) (min-p :box-s64) (t :box-u64))))
+                       (spec-emit-boxed sc dst :u64-s64-minmax
+                                        (list (spec-ensure-word sc u)
+                                              (if (eq (ir-val-type s) :fixnum) (spec-ensure-i64 sc s) (spec-ensure-word sc s)))
+                                        :i64 rty box sym)))
                     ((and (not (mixed-extremum-p dst)) (not (mixed-extremum-f32-p dst)) (not self-p))
                      (spec-push sc :generic-minmax dst cargs sym))
                     (t (keep))))))
@@ -7694,7 +7754,7 @@
             :c64-pack :c64-mul :c64-add :c64-sub :c64-scale :c64-part :unbox-c64 :fcmp-bool
             :i64->f64 :i64->f32 :f32->f64 :iadd :isub :imul :iand :ior :ixor
             :ishl-imm :ishr-imm :fadd :fsub :fmul :fdiv :fsqrt :fabs :f32-add :f32-sub :f32-mul :f32-div :fsqrt-single
-            :fextremum :fixnum-minmax :u64-minmax :iboole :box-fixnum :unbox-fixnum :fneg :aref-complex-part :aref-complex-f32-part :bounded-complex-components :bounded-complex-f32-components :cond-br
+            :fextremum :fixnum-minmax :u64-minmax :u64-s64-minmax :iboole :box-fixnum :unbox-fixnum :fneg :aref-complex-part :aref-complex-f32-part :bounded-complex-components :bounded-complex-f32-components :cond-br
             :conditional-compare :select-i64 :select-f64 :inc-if-i64 :cset-i64 :iadd-shifted
             :box-f64 :unbox-f64 :box-f32 :unbox-f32 :f32-neg :f32-abs :fhypot-f32 :f64->f32 :f64->f32-checked :f64-signum :f32-signum :ilogcount :iinteger-length :isqrt-u64 :igcd :ilcm :ror32 :ror64 :icmp-bool :eq :complex-part-f32 :alloc-complex :complex-part :div-generic
             :frintn :frintp :frintm :frintz :frintn-s :frintp-s :frintm-s :frintz-s :fcopysign :fcopysign-s
@@ -7890,8 +7950,10 @@
         (aux (ir-insn-aux insn)))
     (cond
       ((member op '(:simple-vector-limit :const-f64 :const-f32 :const-c64 :unbox-fixnum :i64->f64 :i64->f32 :u64->f64 :u64->f32 :f32->f64
-                    :fneg :fabs :ineg :inot :env-ref
-                    :iadd :isub :imul :iand :ior :ixor :iboole :u64-minmax :ishl-imm :ishr-imm
+                    :fneg :fabs :f32-neg :f32-abs :ineg :inot :env-ref
+                    :fadd :fsub :fmul :fdiv :fsqrt :f32-add :f32-sub :f32-mul :f32-div :fsqrt-single :fextremum
+                    :iadd :isub :imul :umulh :imsub :imadd :iand :ior :ixor :iboole
+                    :u64-minmax :u64-s64-minmax :fixnum-minmax :u64-avg :ishl-imm :ishr-imm :iushr-imm
                     :matrix-rows :matrix-columns :structure-match :matrix-axis :simple-string-header :shift-word-left))
        t)
       ((eq op :const-i64)
@@ -8530,33 +8592,47 @@
                (let ((op (ir-insn-op insn))
                      (args (ir-insn-args insn)))
                  (case op
-                   ((:unbox-f64 :i64->f64 :vlen :ineg :inot :fneg :fabs :fsqrt :integer-low-word
+                   ((:unbox-f64 :i64->f64 :vlen :ineg :inot :fneg :fabs :fsqrt :fsqrt-single :integer-low-word
                      :unbox-f32 :f32->f64 :f64->f32 :f32-neg :f32-abs
                      :f64-bits :f32-bits :u64->f64 :u64->f32)
                     (pack1 (ecase op
                              (:unbox-f64 2) (:i64->f64 3) (:vlen 5) (:ineg 6) (:inot 7)
-                             (:fneg 8) (:fabs 9) (:fsqrt 10) (:integer-low-word 26)
+                             (:fneg 8) (:fabs 9) (:fsqrt 10) (:fsqrt-single 76) (:integer-low-word 26)
                              (:unbox-f32 35) (:f32->f64 36)
                              (:f64->f32 37) (:f32-neg 38) (:f32-abs 39) (:f64-bits 45)
                              (:f32-bits 46) (:u64->f64 61) (:u64->f32 62))
                            (canon-id (car args))))
                    ((:unbox-fixnum :check-list)
                     (pack1 (if (eq op :unbox-fixnum) 1 24) (canon-id (ir-copy-source (car args)))))
-                   ((:isub :idiv :fsub :fdiv :fx-sdiv-checked :f64-checked-div :udiv :f32-checked-div)
+                   ((:isub :idiv :fsub :fdiv :f32-sub :f32-div :fx-sdiv-checked :f64-checked-div :udiv :f32-checked-div)
                     (pack2 (ecase op
-                             (:isub 20) (:idiv 21) (:fsub 22) (:fdiv 23)
+                             (:isub 20) (:idiv 21) (:fsub 22) (:fdiv 23) (:f32-sub 74) (:f32-div 75)
                              (:fx-sdiv-checked 33) (:f64-checked-div 50) (:udiv 59) (:f32-checked-div 63))
                            (canon-id (car args)) (canon-id (cadr args))))
-                   ((:imul :ior :ixor :fadd :fmul :f32-mul)
-                    (pack2-comm (ecase op (:imul 14) (:ior 16) (:ixor 17) (:fadd 18) (:fmul 19) (:f32-mul 72))
+                   ((:imul :ior :ixor :fadd :fmul :f32-add :f32-mul :umulh :u64-avg)
+                    (pack2-comm (ecase op (:imul 14) (:ior 16) (:ixor 17) (:fadd 18) (:fmul 19)
+                                          (:f32-add 73) (:f32-mul 72) (:umulh 77) (:u64-avg 78))
                                 (car args) (cadr args)))
+                   (:u64-minmax
+                    (pack2-comm (if (eq (ir-insn-aux insn) 'cl:min) 79 80) (car args) (cadr args)))
+                   (:fixnum-minmax
+                    (pack2-comm (+ (if (eq (ir-val-rep (ir-insn-dst insn)) :i64) 81 83)
+                                   (if (eq (ir-insn-aux insn) 'cl:min) 0 1))
+                                (car args) (cadr args)))
+                   (:fextremum
+                    (pack2 (+ (if (eq (ir-val-rep (ir-insn-dst insn)) :f32) 87 85)
+                              (if (eq (ir-insn-aux insn) 'cl:min) 0 1))
+                           (canon-id (car args)) (canon-id (cadr args))))
+                   (:u64-s64-minmax
+                    (pack2 (if (eq (ir-insn-aux insn) 'cl:min) 90 91)
+                           (canon-id (car args)) (canon-id (cadr args))))
                    ((:f64-fround-div-q :f64-rem-from-q :f32-fround-div-q :f32-rem-from-q)
                     (pack2 (+ (ecase op (:f64-fround-div-q 51) (:f64-rem-from-q 55)
                                         (:f32-fround-div-q 64) (:f32-rem-from-q 68))
                               (ecase (ir-insn-aux insn) (:floor 0) (:truncate 1) (:ceiling 2) (:round 3)))
                            (canon-id (car args)) (canon-id (cadr args))))
-                   ((:ishl-imm :ishr-imm :matrix-axis :c64-part)
-                    (pack2 (ecase op (:ishl-imm 11) (:ishr-imm 12) (:matrix-axis 31) (:c64-part 44))
+                   ((:ishl-imm :ishr-imm :iushr-imm :matrix-axis :c64-part)
+                    (pack2 (ecase op (:ishl-imm 11) (:ishr-imm 12) (:iushr-imm 89) (:matrix-axis 31) (:c64-part 44))
                            (canon-id (car args)) (ir-insn-aux insn)))
                    ((:complex-part :complex-part-f32)
                     (pack2 (if (eq op :complex-part) 40 41) (canon-id (ir-copy-source (car args))) (ir-insn-aux insn)))
@@ -8771,6 +8847,9 @@
                          (not (mixed-extremum-f32-p (ir-insn-dst insn)))
                          (not (and (eq (ir-insn-op insn) :mul-generic)
                                    (eq (ir-insn-aux insn) :exact-complex-operands)))
+                         (not (and (member (ir-insn-op insn) '(:add-generic :sub-generic :mul-generic))
+                                   (every (lambda (x) (type-subtypep (ir-val-type x) :integer))
+                                          (ir-insn-args insn))))
                          (not (and (eq (ir-insn-op insn) :div-generic)
                                    (eq (ir-insn-aux insn) :nonzero-word-divisor)))
                          (not (and (eq (ir-insn-op insn) :call-sym)
@@ -11092,7 +11171,12 @@
   (when (ir-bound-loop-counters fn) (ir-propagate-types fn))
   (when (ir-optimize-values fn)
     (ir-propagate-types fn)
-    (when (ir-fold-float-type-tests fn) (ir-propagate-types fn)))
+    (when (ir-fold-float-type-tests fn) (ir-propagate-types fn))
+    (when (loop for bb across (ir-func-blocks fn) thereis
+            (loop for i across (ir-block-insns bb) for dst = (ir-insn-dst i)
+                  thereis (and dst (member (ir-val-type dst) '(:complex-f64 :complex-f32)))))
+      (ir-split-complex-phis fn)
+      (ir-guard-complex-division fn (ir-expand-complex-doubles fn))))
   (ir-specialize-ops fn)
   (ir-unbox-phis fn)
   (ir-dce fn)
@@ -11146,16 +11230,23 @@
          (touched (make-hash-table :test 'eq))
          (cands (make-hash-table :test 'eq)))
     (unless locals (return-from ir-unbox-local-sigs nil))
-    ;; Reject any local referenced from nested closures (sub-funcs).
-    (labels ((mark-sub (f)
-               (loop for bb across (ir-func-blocks f) do
-                 (loop for i across (ir-block-insns bb)
-                       when (and (not (ir-insn-dead-p i))
-                                 (member (ir-insn-op i) '(:call-local :tail-call-local)))
-                         do (setf (gethash (ir-insn-aux i) escaped) t)))
-               (dolist (sf (ir-func-sub-funcs f)) (mark-sub sf))
-               (dolist (lf (ir-func-local-funcs f)) (mark-sub lf))))
-      (dolist (sf (ir-func-sub-funcs fn)) (mark-sub sf)))
+    ;; Reject any local referenced from live nested closures (sub-funcs).
+    (let ((live-subs (make-hash-table :test 'eq)))
+      (dolist (f all-fns)
+        (loop for bb across (ir-func-blocks f) do
+          (loop for i across (ir-block-insns bb)
+                when (and (not (ir-insn-dead-p i)) (eq (ir-insn-op i) :make-closure))
+                  do (setf (gethash (ir-insn-aux i) live-subs) t))))
+      (labels ((mark-sub (f)
+                 (loop for bb across (ir-func-blocks f) do
+                   (loop for i across (ir-block-insns bb)
+                         when (and (not (ir-insn-dead-p i))
+                                   (member (ir-insn-op i) '(:call-local :tail-call-local)))
+                           do (setf (gethash (ir-insn-aux i) escaped) t)))
+                 (dolist (sf (ir-func-sub-funcs f)) (mark-sub sf))
+                 (dolist (lf (ir-func-local-funcs f)) (mark-sub lf))))
+        (dolist (sf (ir-func-sub-funcs fn))
+          (when (gethash sf live-subs) (mark-sub sf)))))
     (labels
         ((type->reps (ty)
            (case ty
@@ -11193,7 +11284,7 @@
              ((null rspec) (values :tagged nil))
              ((eq rspec :complex-f64) (values nil '(:f64 :f64)))
              ((and (consp rspec) (eq (car rspec) :mv))
-              (values nil (mapcar #'type->single-rep (cdr rspec))))
+              (values nil (expand-reps (cdr rspec))))
              (t (values (type->single-rep rspec) nil))))
          (insert-unbox (cf bb pos a ty)
            "Insert unboxing insns for A of type TY before POS in BB; return (values raw-list new-pos)."
@@ -11229,7 +11320,7 @@
              (t
               (ir-emit-at cf bb pos (type->box ty) (list (first raws)) :dst dst :type ty)
               (1+ pos))))
-         (infer-scalar-ret-type (lf vals allow-complex-p)
+         (infer-scalar-ret-type (lf vals mv-p)
            (declare (ignore lf))
            (labels ((rec-call-p (v)
                       (let ((d (ir-val-def v)))
@@ -11253,7 +11344,7 @@
                  ((and (some (lambda (ty) (eq ty :single-float)) rtypes)
                        (every (lambda (v) (float-expr-p v :single-float 3)) vals))
                   :single-float)
-                 ((and allow-complex-p (every (lambda (ty) (eq ty :complex-f64)) rtypes)) :complex-f64)
+                 ((every (lambda (ty) (eq ty :complex-f64)) rtypes) :complex-f64)
                  ((every (lambda (ty) (eq ty :complex-f32)) rtypes) :complex-f32)
                  ((and (some (lambda (ty) (eq ty :u64)) rtypes)
                        (every (lambda (v)
@@ -11266,7 +11357,7 @@
                        (every (lambda (ty) (member ty '(:s64 :fixnum))) rtypes))
                   :s64)
                  ((every (lambda (ty) (eq ty :fixnum)) rtypes)
-                  (if allow-complex-p nil :fixnum))
+                  (if mv-p :fixnum nil))
                  (t nil)))))
          (arg-matches-pty-p (a pty)
            (let ((aty (ir-val-type a)))
@@ -11329,18 +11420,18 @@
                      (setf ret-spec nil))
                     (ret-mvs
                      (let ((k (length (ir-insn-args (first ret-mvs)))))
-                       (when (and (<= 2 k 4)
+                       (when (and (<= 2 k 8)
                                   (every (lambda (r) (= (length (ir-insn-args r)) k)) ret-mvs))
                          (let* ((mv-tys (loop for j below k
                                               collect (infer-scalar-ret-type
-                                                       lf (mapcar (lambda (r) (nth j (ir-insn-args r))) ret-mvs) nil)))
-                                (rreps (mapcar #'type->single-rep mv-tys)))
+                                                       lf (mapcar (lambda (r) (nth j (ir-insn-args r))) ret-mvs) t)))
+                                (rreps (expand-reps mv-tys)))
                            (multiple-value-bind (rgp rfp) (count-reg-classes rreps)
-                             (when (and (<= rgp 4) (<= rfp 4))
+                             (when (and (<= rgp 8) (<= rfp 16))
                                (setf ret-spec (cons :mv mv-tys))))))))
                     (rets
                      (setf ret-spec (infer-scalar-ret-type
-                                     lf (mapcar (lambda (r) (first (ir-insn-args r))) rets) t)))
+                                     lf (mapcar (lambda (r) (first (ir-insn-args r))) rets) nil)))
                     (tail-locals
                      (setf ret-spec :unknown)))
                   (unless (eq ret-spec :invalid)
@@ -11352,7 +11443,7 @@
                                            params))
                            (preps (expand-reps ptypes)))
                       (multiple-value-bind (pgp pfp) (count-reg-classes preps)
-                        (when (and (<= pgp 10) (<= pfp 8))
+                        (when (and (<= pgp 10) (<= pfp 16))
                           (setf (gethash lf cands)
                                 (list :lf lf :nparams nparams :ptypes ptypes :preps preps
                                       :rets rets :ret-mvs ret-mvs :tail-locals tail-locals
@@ -11513,7 +11604,7 @@
                 (let* ((bb (ir-insn-block r)) (pos (position r (ir-block-insns bb) :test #'eq)) (new-rargs nil))
                   (loop for rv in (ir-insn-args r) for ty in (cdr rspec) do
                     (multiple-value-bind (raws npos) (insert-unbox lf bb pos rv ty)
-                      (setf pos npos) (push (first raws) new-rargs)))
+                      (setf pos npos) (dolist (raw raws) (push raw new-rargs))))
                   (setf (ir-insn-args r) (nreverse new-rargs)))))
              (rspec
               (dolist (r rets)
@@ -11547,39 +11638,78 @@
                  (setf (ir-insn-args ins) (nreverse new-args))
                  (cond
                    ((and tail-mismatch (consp rspec) (eq (car rspec) :mv))
-                    (let* ((mv-tys (cdr rspec)) (t0 (first mv-tys))
-                           (raw0 (ir-new-val cf :rep (type->single-rep t0) :type (or t0 :top)))
-                           (raws (list raw0)) (ipos (1+ pos)) (boxed nil))
+                    (let* ((mv-tys (cdr rspec)) (t0 (first mv-tys)) (c128-0 (eq t0 :complex-f64))
+                           (raw0 (ir-new-val cf :rep (if c128-0 :f64 (type->single-rep t0))
+                                                :type (if c128-0 :double-float (or t0 :top))))
+                           (ipos (1+ pos)) (slot 0) (grouped-raws nil) (boxed nil))
                       (setf (ir-insn-op ins) :call-local (ir-insn-dst ins) raw0 (ir-val-def raw0) ins)
-                      (loop for j from 1 below (length mv-tys) for tj in (cdr mv-tys) do
-                        (push (ir-emit-at cf bb ipos :mv-ref-raw (list raw0) :aux j
-                                          :rep (type->single-rep tj) :type (or tj :top)) raws)
-                        (incf ipos))
-                      (loop for rj in (nreverse raws) for tj in mv-tys do
+                      (loop for tj in mv-tys for j from 0 do
+                        (cond
+                          ((eq tj :complex-f64)
+                           (let* ((r0 (if (= j 0) raw0
+                                          (prog1 (ir-emit-at cf bb ipos :mv-ref-raw (list raw0)
+                                                             :aux slot :rep :f64 :type :double-float)
+                                            (incf ipos))))
+                                  (r1 (prog1 (ir-emit-at cf bb ipos :mv-ref-raw (list raw0)
+                                                         :aux (1+ slot) :rep :f64 :type :double-float)
+                                        (incf ipos))))
+                             (push (list r0 r1) grouped-raws)
+                             (incf slot 2)))
+                          (t
+                           (let ((r0 (if (= j 0) raw0
+                                         (prog1 (ir-emit-at cf bb ipos :mv-ref-raw (list raw0)
+                                                            :aux slot :rep (type->single-rep tj) :type (or tj :top))
+                                           (incf ipos)))))
+                             (push (list r0) grouped-raws)
+                             (incf slot 1)))))
+                      (loop for rlist in (nreverse grouped-raws) for tj in mv-tys do
                         (if tj
                             (let ((bd (ir-new-val cf :rep :tagged :type tj)))
-                              (setf ipos (insert-box cf bb ipos bd (list rj) tj)) (push bd boxed))
-                            (push rj boxed)))
+                              (setf ipos (insert-box cf bb ipos bd rlist tj)) (push bd boxed))
+                            (push (first rlist) boxed)))
                       (ir-emit-at cf bb ipos :ret-mv (nreverse boxed) :has-dst nil)))
                    ((and (not tail-mismatch) (member op '(:call-self :call-local)) (ir-insn-dst ins)
                          (consp rspec) (eq (car rspec) :mv))
                     (let* ((old-d (ir-insn-dst ins)) (mv-tys (cdr rspec)) (k (length mv-tys)) (t0 (first mv-tys))
+                           (c128-0 (eq t0 :complex-f64))
+                           (ret-starts (let ((idx 0) (v (make-array k)))
+                                         (loop for ty in mv-tys for j from 0 do
+                                           (setf (aref v j) idx) (incf idx (length (type->reps ty))))
+                                         v))
                            (call-dst (if t0
-                                         (let ((r0 (ir-new-val cf :rep (type->single-rep t0) :type t0)))
+                                         (let ((r0 (ir-new-val cf :rep (if c128-0 :f64 (type->single-rep t0))
+                                                                  :type (if c128-0 :double-float t0))))
                                            (setf (ir-insn-dst ins) r0 (ir-val-def r0) ins) r0)
                                          old-d))
-                           (to-box (when t0 (list (list old-d (list call-dst) t0))))
-                           (to-nil nil) (last-pos pos))
+                           (last-pos pos)
+                           (to-box (cond
+                                     (c128-0
+                                      (let ((r0-im (ir-emit-at cf bb (1+ pos) :mv-ref-raw (list call-dst)
+                                                               :aux 1 :rep :f64 :type :double-float)))
+                                        (setf last-pos (1+ pos))
+                                        (list (list old-d (list call-dst r0-im) :complex-f64))))
+                                     (t0 (list (list old-d (list call-dst) t0)))))
+                           (to-nil nil))
                       (dolist (mi mvs)
-                        (let ((idx (ir-insn-aux mi)) (mdst (ir-insn-dst mi)))
-                          (setf last-pos (position mi (ir-block-insns bb) :test #'eq))
+                        (let* ((idx (ir-insn-aux mi)) (mdst (ir-insn-dst mi))
+                               (mpos (position mi (ir-block-insns bb) :test #'eq)))
+                          (setf last-pos mpos)
                           (if (< idx k)
-                              (let ((tj (nth idx mv-tys)))
-                                (setf (ir-insn-op mi) :mv-ref-raw (ir-insn-args mi) (list call-dst))
-                                (when tj
-                                  (let ((rj (ir-new-val cf :rep (type->single-rep tj) :type tj)))
-                                    (setf (ir-insn-dst mi) rj (ir-val-def rj) mi)
-                                    (push (list mdst (list rj) tj) to-box))))
+                              (let ((tj (nth idx mv-tys))
+                                    (s (aref ret-starts idx)))
+                                (setf (ir-insn-op mi) :mv-ref-raw (ir-insn-args mi) (list call-dst) (ir-insn-aux mi) s)
+                                (cond
+                                  ((eq tj :complex-f64)
+                                   (let* ((rj0 (ir-new-val cf :rep :f64 :type :double-float))
+                                          (rj1 (ir-emit-at cf bb (1+ mpos) :mv-ref-raw (list call-dst)
+                                                           :aux (1+ s) :rep :f64 :type :double-float)))
+                                     (setf (ir-insn-dst mi) rj0 (ir-val-def rj0) mi
+                                           last-pos (1+ mpos))
+                                     (push (list mdst (list rj0 rj1) :complex-f64) to-box)))
+                                  (tj
+                                   (let ((rj (ir-new-val cf :rep (type->single-rep tj) :type tj)))
+                                     (setf (ir-insn-dst mi) rj (ir-val-def rj) mi)
+                                     (push (list mdst (list rj) tj) to-box)))))
                               (progn (setf (ir-insn-dead-p mi) t) (push mdst to-nil)))))
                       (let ((ipos (1+ last-pos)))
                         (dolist (b (nreverse to-box))
@@ -11602,18 +11732,20 @@
                         (setf ipos (insert-box cf bb ipos box-d raws rspec))
                         (when tail-mismatch (ir-emit-at cf bb ipos :ret (list box-d) :has-dst nil)))))))))))
        cands))
-    ;; Propagate newly known return types, split complex phis, specialize ops, cancel box/unbox, and DCE!
+    ;; Propagate newly known return types, expand complex ops, split complex phis, specialize ops, cancel box/unbox, DCE, and sink exit boxes!
     (maphash (lambda (f _)
                (declare (ignore _))
                (ir-propagate-types f)
                (when (loop for bb across (ir-func-blocks f) thereis
                        (loop for i across (ir-block-insns bb) for d = (ir-insn-dst i)
-                             thereis (and d (eq (ir-val-type d) :complex-f64))))
-                 (ir-split-complex-phis f))
+                             thereis (and d (member (ir-val-type d) '(:complex-f64 :complex-f32)))))
+                 (ir-split-complex-phis f)
+                 (ir-guard-complex-division f (ir-expand-complex-doubles f)))
                (ir-specialize-ops f)
                (ir-unbox-phis f)
                (ir-cancel-box-unbox f)
                (ir-const-fold-and-peephole f)
-               (ir-dce f))
+               (ir-dce f)
+               (ir-sink-exit-boxes f))
              touched)
     (> (hash-table-count touched) 0)))

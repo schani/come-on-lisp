@@ -789,6 +789,10 @@
                   (setf (cg-ctx-guarded-entry-edge ctx) (cons term (if (eq fast yes) no yes))))
                 (return)))))))))
 
+(defun local-arg-fp-reg (idx)
+  (declare (type fixnum idx))
+  (if (< idx 8) idx (+ idx 8))) ; 0..7 -> d0..d7, 8..21 -> d16..d29 (all caller-saved)
+
 (defun local-arg-reg-info (fn idx)
   "Return (values reg-class reg-num) for IDX-th arg of FN."
   (if (ir-func-local-unboxed-p fn)
@@ -796,7 +800,7 @@
         (loop for r in (ir-func-param-reps fn) for i from 0 do
           (if (= i idx)
               (return (if (member r '(:f64 :f32))
-                          (values :fp fp)
+                          (values :fp (local-arg-fp-reg fp))
                           (values :gp (local-arg-gp-reg gp))))
               (if (member r '(:f64 :f32)) (incf fp) (incf gp)))))
       (values :gp (if (< idx 6) idx (local-arg-gp-reg idx)))))
@@ -809,8 +813,8 @@
           (loop for r in reps for i from 0 do
             (if (= i idx)
                 (return (if (member r '(:f64 :f32))
-                            (values :fp fp)
-                            (values :gp gp)))
+                            (values :fp (local-arg-fp-reg fp))
+                            (values :gp (local-arg-gp-reg gp))))
                 (if (member r '(:f64 :f32)) (incf fp) (incf gp)))))
         (if (member (ir-func-ret-rep fn) '(:f64 :f32))
             (values :fp 0)
@@ -4585,6 +4589,18 @@ must materialize (x0=val, x6=1) before branching."
          (emit-csel buf rd a b (if (eq op :fixnum-minmax)
                                    (if (eq aux 'cl:min) +cc-lt+ +cc-gt+)
                                    (if (eq aux 'cl:min) +cc-lo+ +cc-hi+)))
+         (store-gp-dst ctx dst rd)))
+      (:u64-s64-minmax
+       ;; (first args) = u64, (second args) = s64.
+       ;; P = (rs >= 0) && (ru <u rs): min -> (if P ru rs), max -> (if P rs ru).
+       (let ((ru (val-gp-reg ctx (first args) +reg-tmp0+))
+             (rs (val-gp-reg ctx (second args) +reg-tmp1+))
+             (rd (dst-gp-reg dst +reg-tmp0+)))
+         (emit-cmp-imm buf rs 0)
+         (emit-ccmp-reg buf ru rs 2 +cc-ge+)
+         (if (eq aux 'cl:min)
+             (emit-csel buf rd ru rs +cc-lo+)
+             (emit-csel buf rd rs ru +cc-lo+))
          (store-gp-dst ctx dst rd)))
       (:iboole
        (let ((ra (val-gp-reg ctx (first args) +reg-tmp0+))
