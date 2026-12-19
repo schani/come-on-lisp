@@ -1100,7 +1100,7 @@
   (values nil nil nil))
 
 (defun %feval-simple-place-p (place vars fns)
-  "Return T if PLACE can be evaluated in 2 phases (subforms then store) directly by %FEVAL."
+  "Return T if PLACE can be evaluated in 2 phases (subforms then read/store) directly by %FEVAL."
   (declare (optimize (speed 3) (safety 0)))
   (cond
     ((and (symbolp place) place)
@@ -1113,24 +1113,46 @@
                             (assoc (list 'setf (car place)) fns :test #'equal)))))
      (let ((pop (car place)) (pargs (cdr place)))
        (case pop
-         ((car first cdr rest cadr second caddr third cadddr fourth
-           fifth sixth seventh eighth ninth tenth caar cdar cddr
-           fill-pointer symbol-value)
+         ((car first cdr rest
+           caar cadr cdar cddr
+           caaar caadr cadar caddr cdaar cdadr cddar cdddr
+           caaaar caaadr caadar caaddr cadaar cadadr caddar cadddr
+           cdaaar cdaadr cdadar cdaddr cddaar cddadr cdddar cddddr
+           second third fourth fifth sixth seventh eighth ninth tenth
+           fill-pointer symbol-value symbol-plist)
           (and (consp pargs) (null (cdr pargs))))
          ((svref row-major-aref slot-value char schar bit sbit elt nth)
           (and (consp pargs) (consp (cdr pargs)) (null (cddr pargs))))
-         ((aref get gethash)
+         ((get gethash subseq)
           (and (consp pargs) (consp (cdr pargs))
                (or (null (cddr pargs)) (and (consp (cddr pargs)) (null (cdddr pargs))))))
+         (aref
+          (and (consp pargs)
+               (do ((q (cdr pargs) (cdr q))) ((null q) t) (unless (consp q) (return nil)))))
+         (the
+          (and (consp pargs) (consp (cdr pargs)) (null (cddr pargs))
+               (%feval-simple-place-p (cadr pargs) vars fns)))
+         (apply
+          (and (consp pargs) (consp (cdr pargs))
+               (let ((fn-form (car pargs)))
+                 (and (consp fn-form) (member (car fn-form) '(function quote) :test #'eq)
+                      (consp (cdr fn-form)) (null (cddr fn-form))
+                      (symbolp (cadr fn-form)) (cadr fn-form)
+                      (let ((fn-name (cadr fn-form)))
+                        (and (not (and fns (or (assoc fn-name fns :test #'eq)
+                                               (assoc (list 'setf fn-name) fns :test #'equal))))
+                             (= (%fixnum-logand (%sym-flags fn-name) 12) 0)
+                             (not (%unboundp (%sym-setf-fn fn-name)))))))
+               (do ((q (cdr pargs) (cdr q))) ((null q) t) (unless (consp q) (return nil)))))
          (otherwise
           (and (= (%fixnum-logand (%sym-flags pop) 12) 0)
-               (not (member pop '(the apply values getf ldb mask-field) :test #'eq))
-               (not (gethash pop *col-setf-expanders*))
+               (not (member pop '(values getf ldb mask-field) :test #'eq))
                (not (%unboundp (%sym-setf-fn pop)))
+               (not (gethash pop *col-setf-expanders*))
                (do ((q pargs (cdr q))) ((null q) t) (unless (consp q) (return nil))))))))))
 
 (defun %feval-eval-place (place vars fns blocks tags)
-  "Evaluate subforms of PLACE left-to-right and return a pre-evaluated store descriptor."
+  "Evaluate subforms of PLACE left-to-right and return a pre-evaluated place descriptor."
   (declare (optimize (speed 3) (safety 0)))
   (if (symbolp place)
       (let* ((c (and vars (assoc place vars :test #'eq)))
@@ -1138,9 +1160,13 @@
         (list :sym place lcell))
       (let ((pop (car place)) (pargs (cdr place)))
         (case pop
-          ((car first cdr rest cadr second caddr third cadddr fourth
-            fifth sixth seventh eighth ninth tenth caar cdar cddr
-            fill-pointer symbol-value)
+          ((car first cdr rest
+            caar cadr cdar cddr
+            caaar caadr cadar caddr cdaar cdadr cddar cdddr
+            caaaar caaadr caadar caaddr cadaar cadadr caddar cadddr
+            cdaaar cdaadr cdadar cdaddr cddaar cddadr cdddar cddddr
+            second third fourth fifth sixth seventh eighth ninth tenth
+            fill-pointer symbol-value symbol-plist)
            (list pop (%feval (car pargs) vars fns blocks tags)))
           ((svref row-major-aref slot-value char schar bit sbit elt nth)
            (let ((a (%feval (car pargs) vars fns blocks tags))
@@ -1148,20 +1174,93 @@
              (list pop a b)))
           (aref
            (let ((a (%feval (car pargs) vars fns blocks tags))
-                 (i (%feval (cadr pargs) vars fns blocks tags)))
+                 (idxs (cdr pargs)))
+             (cond
+               ((and (consp idxs) (null (cdr idxs)))
+                (list :aref1 a (%feval (car idxs) vars fns blocks tags)))
+               ((and (consp idxs) (consp (cdr idxs)) (null (cddr idxs)))
+                (let ((i (%feval (car idxs) vars fns blocks tags))
+                      (j (%feval (cadr idxs) vars fns blocks tags)))
+                  (list :aref2 a i j)))
+               (t
+                (let ((ev-idxs nil))
+                  (dolist (ix idxs) (push (%feval ix vars fns blocks tags) ev-idxs))
+                  (list* :aref-n a (nreverse ev-idxs)))))))
+          (subseq
+           (let ((s (%feval (car pargs) vars fns blocks tags))
+                 (st (%feval (cadr pargs) vars fns blocks tags)))
              (if (cddr pargs)
-                 (list :aref2 a i (%feval (caddr pargs) vars fns blocks tags))
-                 (list :aref1 a i))))
+                 (list :subseq3 s st (%feval (caddr pargs) vars fns blocks tags))
+                 (list :subseq2 s st))))
           ((get gethash)
            (let ((a (%feval (car pargs) vars fns blocks tags))
                  (b (%feval (cadr pargs) vars fns blocks tags)))
-             (when (cddr pargs) (%feval (caddr pargs) vars fns blocks tags))
-             (list pop a b)))
+             (if (cddr pargs)
+                 (list pop a b (%feval (caddr pargs) vars fns blocks tags))
+                 (list pop a b))))
+          (the (%feval-eval-place (cadr pargs) vars fns blocks tags))
+          (apply
+           (let* ((fn-name (cadar pargs))
+                  (sfn (%sym-setf-fn fn-name))
+                  (ev-args nil))
+             (dolist (pa (cdr pargs)) (push (%feval pa vars fns blocks tags) ev-args))
+             (list* :apply fn-name sfn (nreverse ev-args))))
           (otherwise
            (let ((sfn (%sym-setf-fn pop))
                  (ev-args nil))
              (dolist (pa pargs) (push (%feval pa vars fns blocks tags) ev-args))
-             (list* :sfn sfn (nreverse ev-args))))))))
+             (list* :sfn pop sfn (nreverse ev-args))))))))
+
+(defun %feval-read-place (desc)
+  "Read the current value from a descriptor produced by %FEVAL-EVAL-PLACE."
+  (declare (optimize (speed 3) (safety 1)))
+  (let ((kind (car desc)))
+    (case kind
+      (:sym
+       (let ((sym (cadr desc)) (lcell (caddr desc)))
+         (if lcell (cdr lcell) (symbol-value sym))))
+      (:sfn
+       (let ((fn (symbol-function (cadr desc))) (sargs (cdddr desc)))
+         (cond
+           ((null sargs) (funcall fn))
+           ((null (cdr sargs)) (funcall fn (car sargs)))
+           ((null (cddr sargs)) (funcall fn (car sargs) (cadr sargs)))
+           (t (%apply-list fn sargs)))))
+      (:apply
+       (let ((fn (symbol-function (cadr desc))) (aargs (cdddr desc)))
+         (cond
+           ((null (cdr aargs)) (apply fn (car aargs)))
+           ((null (cddr aargs)) (apply fn (car aargs) (cadr aargs)))
+           ((null (cdddr aargs)) (apply fn (car aargs) (cadr aargs) (caddr aargs)))
+           (t (apply #'apply fn aargs)))))
+      (svref (svref (cadr desc) (caddr desc)))
+      (:aref1 (aref (cadr desc) (caddr desc)))
+      (:aref2 (aref (cadr desc) (caddr desc) (cadddr desc)))
+      (:aref-n (apply #'aref (cadr desc) (cddr desc)))
+      (row-major-aref (row-major-aref (cadr desc) (caddr desc)))
+      (:subseq2 (subseq (cadr desc) (caddr desc)))
+      (:subseq3 (subseq (cadr desc) (caddr desc) (cadddr desc)))
+      ((car first) (car (cadr desc)))
+      ((cdr rest) (cdr (cadr desc)))
+      ((cadr second) (cadr (cadr desc)))
+      ((caar cdar cddr
+        caaar caadr cadar caddr cdaar cdadr cddar cdddr
+        caaaar caaadr caadar caaddr cadaar cadadr caddar cadddr
+        cdaaar cdaadr cdadar cdaddr cddaar cddadr cdddar cddddr
+        third fourth fifth sixth seventh eighth ninth tenth
+        symbol-plist)
+       (funcall (%sym-fn kind) (cadr desc)))
+      (fill-pointer (fill-pointer (cadr desc)))
+      (symbol-value (symbol-value (cadr desc)))
+      (slot-value (slot-value (cadr desc) (caddr desc)))
+      (char (char (cadr desc) (caddr desc)))
+      (schar (schar (cadr desc) (caddr desc)))
+      (bit (bit (cadr desc) (caddr desc)))
+      (sbit (sbit (cadr desc) (caddr desc)))
+      (elt (elt (cadr desc) (caddr desc)))
+      (nth (nth (cadr desc) (caddr desc)))
+      (get (if (cdddr desc) (get (cadr desc) (caddr desc) (cadddr desc)) (get (cadr desc) (caddr desc))))
+      (gethash (if (cdddr desc) (gethash (cadr desc) (caddr desc) (cadddr desc)) (gethash (cadr desc) (caddr desc)))))))
 
 (defun %feval-store-place (desc val)
   "Store VAL into a descriptor produced by %FEVAL-EVAL-PLACE."
@@ -1177,32 +1276,38 @@
                (%sym-set-val sym val)))
          val))
       (:sfn
-       (let ((sfn (cadr desc)) (sargs (cddr desc)))
+       (let ((sfn (caddr desc)) (sargs (cdddr desc)))
          (cond
            ((null sargs) (funcall sfn val))
            ((null (cdr sargs)) (funcall sfn val (car sargs)))
            ((null (cddr sargs)) (funcall sfn val (car sargs) (cadr sargs)))
            (t (%apply-list sfn (cons val sargs))))))
+      (:apply
+       (let ((sfn (caddr desc)) (aargs (cdddr desc)))
+         (cond
+           ((null (cdr aargs)) (apply sfn val (car aargs)))
+           ((null (cddr aargs)) (apply sfn val (car aargs) (cadr aargs)))
+           ((null (cdddr aargs)) (apply sfn val (car aargs) (cadr aargs) (caddr aargs)))
+           (t (apply #'apply sfn val aargs)))))
       (svref (setf (svref (cadr desc) (caddr desc)) val))
       (:aref1 (setf (aref (cadr desc) (caddr desc)) val))
       (:aref2 (setf (aref (cadr desc) (caddr desc) (cadddr desc)) val))
+      (:aref-n (apply #'(setf aref) val (cadr desc) (cddr desc)))
       (row-major-aref (setf (row-major-aref (cadr desc) (caddr desc)) val))
+      (:subseq2 (setf (subseq (cadr desc) (caddr desc)) val))
+      (:subseq3 (setf (subseq (cadr desc) (caddr desc) (cadddr desc)) val))
       ((car first) (let ((a (cadr desc))) (unless (consp a) (%type-error a 'cons)) (setf (car a) val)))
       ((cdr rest) (let ((a (cadr desc))) (unless (consp a) (%type-error a 'cons)) (setf (cdr a) val)))
       ((cadr second) (let ((a (cadr desc)))
                        (unless (and (consp a) (consp (cdr a))) (%type-error (if (consp a) (cdr a) a) 'cons))
                        (setf (cadr a) val)))
-      ((caddr third) (setf (third (cadr desc)) val))
-      ((cadddr fourth) (setf (fourth (cadr desc)) val))
-      (fifth (setf (fifth (cadr desc)) val))
-      (sixth (setf (sixth (cadr desc)) val))
-      (seventh (setf (seventh (cadr desc)) val))
-      (eighth (setf (eighth (cadr desc)) val))
-      (ninth (setf (ninth (cadr desc)) val))
-      (tenth (setf (tenth (cadr desc)) val))
-      (caar (setf (caar (cadr desc)) val))
-      (cdar (setf (cdar (cadr desc)) val))
-      (cddr (setf (cddr (cadr desc)) val))
+      ((caar cdar cddr
+        caaar caadr cadar caddr cdaar cdadr cddar cdddr
+        caaaar caaadr caadar caaddr cadaar cadadr caddar cadddr
+        cdaaar cdaadr cdadar cdaddr cddaar cddadr cdddar cddddr
+        third fourth fifth sixth seventh eighth ninth tenth
+        symbol-plist)
+       (funcall (%sym-setf-fn kind) val (cadr desc)))
       (fill-pointer (setf (fill-pointer (cadr desc)) val))
       (symbol-value (setf (symbol-value (cadr desc)) val))
       (slot-value (setf (slot-value (cadr desc) (caddr desc)) val))
@@ -1745,23 +1850,30 @@
             (let ((is-ctypecase (eq op 'ctypecase)))
               (fast-macro (and (consp args)
                                (or (not is-ctypecase)
-                                   (plain-sym-place-p (car args)))
+                                   (%feval-simple-place-p (car args) vars fns))
                                (do ((p (cdr args) (cdr p))) ((null p) t)
                                  (unless (and (consp p) (consp (car p))) (return nil))))
-                (let ((val (ev (car args))))
+                (let* ((place (car args))
+                       (compound-place (and is-ctypecase (consp place)))
+                       (desc (when compound-place (%feval-eval-place place vars fns blocks tags)))
+                       (val (if compound-place (%feval-read-place desc) (ev place))))
                   (do ((p (cdr args) (cdr p)))
                       ((null p)
                        (cond
                          ((eq op 'etypecase)
                           (%type-error val (cons 'or (mapcar #'car (cdr args)))))
                          (is-ctypecase
-                          (let ((expected (cons 'or (mapcar #'car (cdr args))))
-                                (place (car args)))
+                          (let ((expected (cons 'or (mapcar #'car (cdr args)))))
                             (tagbody
                              ct-retry
                                (let ((new-val (%ccase-type-error val expected)))
-                                 (write-sym-place place (lex-cell place) new-val)
-                                 (setq val new-val))
+                                 (if compound-place
+                                     (progn
+                                       (%feval-store-place desc new-val)
+                                       (setq val (%feval-read-place desc)))
+                                     (progn
+                                       (write-sym-place place (lex-cell place) new-val)
+                                       (setq val new-val))))
                                (do ((q (cdr args) (cdr q))) ((null q))
                                  (let* ((cl (car q)) (ts (car cl)) (bd (cdr cl)))
                                    (when (fast-typep val ts)
@@ -1780,6 +1892,9 @@
                   (do ((p args (cddr p))) ((null p) res)
                     (when (null (cdr p)) (return-from %feval (ev-mexp form)))
                     (let ((place (car p)) (val-form (cadr p)))
+                      (do () ((not (and (consp place) (eq (car place) 'the)
+                                        (consp (cdr place)) (consp (cddr place)) (null (cdddr place)))))
+                        (setq place (caddr place)))
                       (macrolet ((fallback () `(setq res (ev-mexp (list 'setf place val-form))))
                                  (setf-1 (setter &optional check)
                                    `(if (and (consp pargs) (null (cdr pargs)))
@@ -1856,19 +1971,51 @@
                                ((cadr second)
                                 (setf-1 cadr (unless (and (consp a) (consp (cdr a)))
                                                (%type-error (if (consp a) (cdr a) a) 'cons))))
-                               ((caddr third) (setf-1 third))
-                               ((cadddr fourth) (setf-1 fourth))
-                               (fifth (setf-1 fifth))
-                               (sixth (setf-1 sixth))
-                               (seventh (setf-1 seventh))
-                               (eighth (setf-1 eighth))
-                               (ninth (setf-1 ninth))
-                               (tenth (setf-1 tenth))
-                               (caar (setf-1 caar))
-                               (cdar (setf-1 cdar))
-                               (cddr (setf-1 cddr))
+                               ((caar cdar cddr
+                                 caaar caadr cadar caddr cdaar cdadr cddar cdddr
+                                 caaaar caaadr caadar caaddr cadaar cadadr caddar cadddr
+                                 cdaaar cdaadr cdadar cdaddr cddaar cddadr cdddar cddddr
+                                 third fourth fifth sixth seventh eighth ninth tenth
+                                 symbol-plist)
+                                (if (and (consp pargs) (null (cdr pargs)))
+                                    (let ((a (ev (car pargs))) (val (ev val-form)))
+                                      (setq res (locally (declare (optimize (safety 1)))
+                                                  (funcall (%sym-setf-fn pop) val a))))
+                                    (fallback)))
                                (fill-pointer (setf-1 fill-pointer))
                                (symbol-value (setf-1 symbol-value))
+                               (apply
+                                (let ((fn-form (and (consp pargs) (car pargs)))
+                                      (app-args (and (consp pargs) (cdr pargs))))
+                                  (if (and (consp app-args)
+                                           (consp fn-form) (member (car fn-form) '(function quote) :test #'eq)
+                                           (consp (cdr fn-form)) (null (cddr fn-form))
+                                           (symbolp (cadr fn-form)) (cadr fn-form)
+                                           (let ((fn-name (cadr fn-form)))
+                                             (and (not (and fns (or (assoc fn-name fns :test #'eq)
+                                                                    (assoc (list 'setf fn-name) fns :test #'equal))))
+                                                  (= (%fixnum-logand (%sym-flags fn-name) 12) 0)
+                                                  (not (%unboundp (%sym-setf-fn fn-name)))))
+                                           (do ((q app-args (cdr q))) ((null q) t) (unless (consp q) (return nil))))
+                                      (let ((sfn (%sym-setf-fn (cadr fn-form))))
+                                        (cond
+                                          ((null (cdr app-args))
+                                           (let ((a1 (ev (car app-args))) (val (ev val-form)))
+                                             (setq res (locally (declare (optimize (safety 1))) (apply sfn val a1)))))
+                                          ((null (cddr app-args))
+                                           (let ((a1 (ev (car app-args))) (a2 (ev (cadr app-args))) (val (ev val-form)))
+                                             (setq res (locally (declare (optimize (safety 1))) (apply sfn val a1 a2)))))
+                                          ((null (cdddr app-args))
+                                           (let ((a1 (ev (car app-args))) (a2 (ev (cadr app-args))) (a3 (ev (caddr app-args)))
+                                                 (val (ev val-form)))
+                                             (setq res (locally (declare (optimize (safety 1))) (apply sfn val a1 a2 a3)))))
+                                          (t
+                                           (let ((ev-args nil))
+                                             (dolist (pa app-args) (push (ev pa) ev-args))
+                                             (let ((val (ev val-form)))
+                                               (setq res (locally (declare (optimize (safety 1)))
+                                                           (apply #'apply sfn val (nreverse ev-args)))))))))
+                                      (fallback))))
                                (slot-value (setf-2 slot-value))
                                (char (setf-2 char))
                                (schar (setf-2 schar))
@@ -1960,9 +2107,8 @@
                                     (fallback)))
                                (otherwise
                                 (if (and (= (%fixnum-logand (%sym-flags pop) 12) 0)
-                                         (not (eq pop 'apply))
-                                         (not (gethash pop *col-setf-expanders*))
-                                         (not (%unboundp (%sym-setf-fn pop))))
+                                         (not (%unboundp (%sym-setf-fn pop)))
+                                         (not (gethash pop *col-setf-expanders*)))
                                     (let ((sfn (%sym-setf-fn pop)))
                                       (cond
                                         ((and (consp pargs) (null (cdr pargs)))
@@ -2281,8 +2427,9 @@
                                                                pushnew remf incf decf push pop prog1 prog2 prog prog*
                                                                multiple-value-bind dotimes dolist loop
                                                                handler-bind handler-case restart-bind restart-case
-                                                               ignore-errors with-open-stream with-input-from-string
-                                                               with-output-to-string check-type assert destructuring-bind)
+                                                               with-simple-restart ignore-errors with-open-stream
+                                                               with-input-from-string with-output-to-string
+                                                               check-type assert destructuring-bind)
                                                         :test #'eq))
                                             (return)
                                             (multiple-value-bind (exp expanded)
@@ -2380,6 +2527,31 @@
                                    (%feval-make-fn nil (car entry) (cdr entry) vars fns blocks tags nil)
                                    (cdr caught))))))))))))
 
+           (with-simple-restart
+            (fast-macro (and (consp args) (consp (car args))
+                             (let ((spec (car args)))
+                               (and (symbolp (car spec)) (consp (cdr spec))
+                                    (do ((p (cddr spec) (cdr p))) ((null p) t)
+                                      (unless (consp p) (return nil))))))
+              (let* ((spec (car args))
+                     (rname (car spec))
+                     (fmt-ctrl (cadr spec))
+                     (fmt-args (cddr spec))
+                     (tag (cons nil nil))
+                     (rep (if (and (null fmt-args) (stringp fmt-ctrl) (not (position #\~ fmt-ctrl)))
+                              (let ((s fmt-ctrl)) (lambda (st) (write-string s st)))
+                              (lambda (st)
+                                (let ((ctrl (ev fmt-ctrl)) (fargs nil))
+                                  (dolist (a fmt-args) (push (ev a) fargs))
+                                  (apply #'format st ctrl (nreverse fargs))))))
+                     (robj (%allocate-restart rname (lambda () (throw tag nil)) rep nil nil)))
+                (block wsr-done
+                  (catch tag
+                    (return-from wsr-done
+                      (let ((*%restart-clusters* (cons (list robj) *%restart-clusters*)))
+                        (%feval-progn (cdr args) vars fns blocks tags))))
+                  (values nil t)))))
+
            (with-open-stream
             (fast-macro (and (consp args) (consp (car args))
                              (let ((spec (car args)))
@@ -2440,7 +2612,8 @@
                                     (do ((p (cddr spec) (cddr p))) ((null p) t)
                                       (unless (and (consp p) (consp (cdr p))
                                                    (case (car p)
-                                                     (:index (plain-sym-place-p (cadr p)))
+                                                     (:index (or (null (cadr p))
+                                                                 (%feval-simple-place-p (cadr p) vars fns)))
                                                      ((:start :end) t)
                                                      (otherwise nil)))
                                         (return nil))))))
@@ -2449,12 +2622,12 @@
                      (str-form (cadr spec))
                      (start-form 0) (has-start nil)
                      (end-form nil) (has-end nil)
-                     (idx-place nil))
+                     (idx-place nil) (has-index nil))
                 (do ((p (cddr spec) (cddr p))) ((null p))
                   (case (car p)
                     (:start (unless has-start (setq start-form (cadr p) has-start t)))
                     (:end (unless has-end (setq end-form (cadr p) has-end t)))
-                    (:index (unless idx-place (setq idx-place (cadr p))))))
+                    (:index (unless has-index (setq idx-place (cadr p) has-index t)))))
                 (let* ((str-val (ev str-form))
                        (start-val (if has-start (ev start-form) 0))
                        (end-val (if has-end (ev end-form) nil))
@@ -2463,7 +2636,12 @@
                                `(unwind-protect
                                      (if idx-place
                                          (multiple-value-prog1 (%feval-progn cforms ,env-vars fns blocks tags)
-                                           (write-sym-place idx-place (lex-cell idx-place) (file-position stream)))
+                                           (if (symbolp idx-place)
+                                               (let* ((c (and ,env-vars (assoc idx-place ,env-vars :test #'eq)))
+                                                      (lcell (and c (not (eq (cdr c) *%feval-special-marker*)) c)))
+                                                 (write-sym-place idx-place lcell (file-position stream)))
+                                               (let ((desc (%feval-eval-place idx-place ,env-vars fns blocks tags)))
+                                                 (%feval-store-place desc (file-position stream)))))
                                          (%feval-progn cforms ,env-vars fns blocks tags))
                                   (%set-stream-open-p stream nil))))
                     (bind-1-var-body var stream (cdr args) run-wifs))))))
@@ -2725,6 +2903,8 @@
                     (smacs nil)
                     (slots-p (eq op 'with-slots)))
                 (dolist (entry entries)
+                  (unless (or slots-p (and (consp entry) (consp (cdr entry)) (null (cddr entry))))
+                    (error 'program-error))
                   (let* ((var (if (consp entry) (car entry) entry))
                          (sname (if (consp entry) (cadr entry) entry)))
                     (unless (and (symbolp var) var (= (%fixnum-logand (%sym-flags var) 3) 0)

@@ -467,12 +467,32 @@
                   (let ((pop (car place)))
                     (cond
                       ((member pop
-                               '(svref aref row-major-aref car cdr first rest cadr second third fourth
-                                 fifth sixth seventh eighth ninth tenth
-                                 caar cdar cddr caddr cadddr fill-pointer
-                                 nth elt char schar bit sbit symbol-value gethash slot-value get subseq)
+                               '(svref aref row-major-aref car cdr first rest
+                                 caar cadr cdar cddr
+                                 caaar caadr cadar caddr cdaar cdadr cddar cdddr
+                                 caaaar caaadr caadar caaddr cadaar cadadr caddar cadddr
+                                 cdaaar cdaadr cdadar cdaddr cddaar cddadr cdddar cddddr
+                                 second third fourth fifth sixth seventh eighth ninth tenth
+                                 fill-pointer nth elt char schar bit sbit
+                                 symbol-value symbol-plist gethash slot-value get subseq)
                                :test #'eq)
                        (walk-list (cdr place) in-loop nil))
+                      ((eq pop 'the)
+                       (and (consp (cdr place)) (consp (cddr place)) (null (cdddr place))
+                            (place-ok-p (caddr place) in-loop)))
+                      ((eq pop 'apply)
+                       (and (consp (cdr place)) (consp (cddr place))
+                            (let ((fn-form (cadr place)))
+                              (and (consp fn-form) (member (car fn-form) '(function quote) :test #'eq)
+                                   (consp (cdr fn-form)) (null (cddr fn-form))
+                                   (let ((fn-name (cadr fn-form)))
+                                     (and (symbolp fn-name) fn-name
+                                          (or (member fn-name '(aref bit sbit) :test #'eq)
+                                              (and (not (macro-function fn-name))
+                                                   (not (let ((s (symbol-name fn-name))) (and (> (length s) 0) (char= (char s 0) #\%))))
+                                                   (not (cl-user::%unboundp (cl-user::%sym-setf-fn fn-name)))))))))
+                            (do ((p (cddr place) (cdr p))) ((null p) t)
+                              (unless (and (consp p) (walk (car p) in-loop nil)) (return nil)))))
                       ((eq pop 'getf)
                        (and (consp (cdr place)) (consp (cddr place))
                             (or (null (cdddr place)) (and (consp (cdddr place)) (null (cddddr place))))
@@ -483,10 +503,10 @@
                             (walk (cadr place) in-loop nil)
                             (place-ok-p (caddr place) in-loop)))
                       ((and (not (macro-function pop))
-                            (not (member pop '(the apply values) :test #'eq))
+                            (not (eq pop 'values))
                             (not (let ((s (symbol-name pop))) (and (> (length s) 0) (char= (char s 0) #\%))))
-                            (not (gethash pop cl-user::*col-setf-expanders*))
-                            (not (cl-user::%unboundp (cl-user::%sym-setf-fn pop))))
+                            (not (cl-user::%unboundp (cl-user::%sym-setf-fn pop)))
+                            (not (gethash pop cl-user::*col-setf-expanders*)))
                        (walk-list (cdr place) in-loop nil)))))))
              (walk-list (lst in-loop in-store)
                (do ((p lst (cdr p))) ((atom p) t)
@@ -581,8 +601,9 @@
                       ((dotimes dolist do do*) (walk-list (cdr x) t nil))
                       ((case ecase ccase typecase etypecase ctypecase)
                        (and (consp (cdr x))
-                            (or (not (eq op 'ctypecase)) (plain-sym-place-p (cadr x)))
-                            (walk (cadr x) in-loop nil)
+                            (if (eq op 'ctypecase)
+                                (place-ok-p (cadr x) in-loop)
+                                (walk (cadr x) in-loop nil))
                             (do ((cs (cddr x) (cdr cs))) ((atom cs) (null cs))
                               (unless (and (consp (car cs)) (walk-list (cdar cs) in-loop in-store)) (return nil)))))
                       ((setq psetq)
@@ -603,6 +624,9 @@
                        (do ((p (cdr x) (cddr p))) ((null p) t)
                          (unless (and (consp p) (consp (cdr p))) (return nil))
                          (let ((place (car p)) (val (cadr p)))
+                           (do () ((not (and (consp place) (eq (car place) 'the)
+                                             (consp (cdr place)) (consp (cddr place)) (null (cdddr place)))))
+                             (setq place (caddr place)))
                            (unless
                                (cond
                                  ((symbolp place)
@@ -676,6 +700,13 @@
                                                  (progn (setq opts-ok nil) (return))))
                                            (and opts-ok (walk-body rest in-loop in-store))))
                                   (return nil))))))
+                      (with-simple-restart
+                       (and (consp (cdr x)) (consp (cadr x))
+                            (let ((spec (cadr x)))
+                              (and (symbolp (car spec)) (consp (cdr spec))
+                                   (do ((p (cdr spec) (cdr p))) ((null p) t)
+                                     (unless (and (consp p) (walk (car p) in-loop nil)) (return nil)))))
+                            (walk-list (cddr x) in-loop in-store)))
                       (with-input-from-string
                        (and (consp (cdr x)) (consp (cadr x))
                             (let ((spec (cadr x)))
@@ -684,7 +715,7 @@
                                    (do ((p (cddr spec) (cddr p))) ((null p) t)
                                      (unless (and (consp p) (consp (cdr p))
                                                   (case (car p)
-                                                    (:index (plain-sym-place-p (cadr p)))
+                                                    (:index (or (null (cadr p)) (place-ok-p (cadr p) in-loop)))
                                                     ((:start :end) (walk (cadr p) in-loop nil))))
                                        (return nil)))
                                    (walk-body (cddr x) in-loop in-store)))))
@@ -890,7 +921,8 @@
 
            ((lambda symbol-macrolet block catch tagbody labels flet multiple-value-bind multiple-value-call
              multiple-value-prog1 unwind-protect dotimes dolist values setq setf
-             rotatef shiftf psetq psetf pushnew remf handler-bind handler-case restart-bind restart-case
+             rotatef shiftf psetq psetf pushnew remf handler-bind handler-case
+             restart-bind restart-case with-simple-restart
              ignore-errors with-open-stream with-output-to-string with-input-from-string
              with-slots with-accessors with-standard-io-syntax
              do-symbols do-external-symbols do-all-symbols

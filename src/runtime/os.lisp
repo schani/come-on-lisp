@@ -38,6 +38,13 @@
 (defsysvar g-argv 8)
 (defsysvar g-rt-table 4096) ; 512 * 8 bytes
 (defsysvar g-thread col-abi::+th-size+)
+;; Local timezone validated-interval cache (4 slots * 32 bytes: [lo, span, east-fix, std-fix]).
+;; Invariant: g-tz-count > 0 implies g-tz-clean = 1 (tzset called for current environment).
+;; std-fix = 1 (odd sentinel, never a tagged fixnum) means standard time (not DST).
+(defsysvar g-tz-clean 8)
+(defsysvar g-tz-count 8)
+(defsysvar g-tz-next 8)
+(defsysvar g-tz-slots 128)
 
 ;;; ============================================================================
 ;;; JIT Code Memory & Non-Local Unwind (replaces runtime/jit.c)
@@ -568,21 +575,85 @@
                    (got-call "_time" 0))))
       (shl (+ sec 2208988800) 1))))
 
-(defsysfun rt-os-local-timezone (th unix-time)
+(defsysfun rt-os-setenv-tz (th name-str val-str)
+  (let ((r (call rt-os-setenv th name-str val-str)))
+    (gset g-tz-count 0)
+    (gset g-tz-clean 0)
+    r))
+
+(defsysfun rt-ffi-call-tz (th fn-sap gp-vec fp-vec stack-vec ret-type-fix)
+  (let ((r (call rt-ffi-call th fn-sap gp-vec fp-vec stack-vec ret-type-fix)))
+    (gset g-tz-count 0)
+    (gset g-tz-clean 0)
+    r))
+
+(defsysfun rt-os-local-timezone-slow (th sec)
+  (when (= (gref g-tz-clean) 0)
+    (got-call "_tzset")
+    (gset g-tz-count 0)
+    (gset g-tz-next 0)
+    (gset g-tz-clean 1))
   (stack-buf clock 8
     (stack-buf tm 56
-      (set-u64 clock 0 (asr unix-time 1))
-      (got-call "_tzset")
-      (when (= (got-call "_localtime_r" clock tm) 0) (return (u64 th +th-nil+)))
-      ;; Darwin struct tm: tm_isdst at 32, tm_gmtoff (seconds east) at 40.
-      (let ((east (u64 tm 40)))
-        (if (> (s32 tm 32) 0)
-            (progn
-              (set-u32 tm 32 0)
-              (let ((standard-clock (got-call "_mktime" tm)))
-                (call col-alloc-cons th (shl east 1)
-                      (shl (+ east (- (u64 clock 0) standard-clock)) 1))))
-            (shl east 1))))))
+      (stack-buf tm2 56
+        (set-u64 clock 0 sec)
+        (when (= (got-call "_localtime_r" clock tm) 0) (return (u64 th +th-nil+)))
+        ;; Darwin struct tm: tm_isdst (s32) at 32, tm_gmtoff (s64) at 40, tm_zone (ptr) at 48.
+        (let ((isdst (s32 tm 32))
+              (east  (u64 tm 40))
+              (zone  (u64 tm 48))
+              (east-fix (shl (u64 tm 40) 1))
+              (std-fix 1))
+          (when (> isdst 0)
+            (set-u32 tm 32 0)
+            (let ((standard-clock (got-call "_mktime" tm)))
+              (setq std-fix (shl (+ east (- sec standard-clock)) 1))))
+          ;; Probe [sec - 2 days, sec + 4 days] (6-day span < 6.92d min TZDB transition gap).
+          ;; Only cache if lo, sec, and hi all share identical (tm_gmtoff, tm_isdst, tm_zone).
+          (when (and (> sec -1000000000000000) (< sec 1000000000000000))
+            (let ((lo (- sec 172800))
+                  (hi (+ sec 345600))
+                  (ok 0))
+              (set-u64 clock 0 lo)
+              (when (/= (got-call "_localtime_r" clock tm2) 0)
+                (when (and (= (u64 tm2 40) east)
+                           (= (s32 tm2 32) isdst)
+                           (= (u64 tm2 48) zone))
+                  (set-u64 clock 0 hi)
+                  (when (/= (got-call "_localtime_r" clock tm2) 0)
+                    (when (and (= (u64 tm2 40) east)
+                               (= (s32 tm2 32) isdst)
+                               (= (u64 tm2 48) zone))
+                      (setq ok 1)))))
+              (when ok
+                (let* ((idx (gref g-tz-next))
+                       (slot (+ (addr g-tz-slots) (shl idx 5))))
+                  (set-u64 slot 0 lo)
+                  (set-u64 slot 8 518400) ; hi - lo = 6 * 86400
+                  (set-u64 slot 16 east-fix)
+                  (set-u64 slot 24 std-fix)
+                  (gset g-tz-next (logand (+ idx 1) 3))
+                  (let ((cnt (gref g-tz-count)))
+                    (when (u< cnt 4)
+                      (gset g-tz-count (+ cnt 1))))))))
+          (if (= std-fix 1)
+              east-fix
+              (call col-alloc-cons th east-fix std-fix)))))))
+
+(defsysfun rt-os-local-timezone (th unix-time)
+  (let* ((sec (asr unix-time 1))
+         (cnt (gref g-tz-count)))
+    (when cnt
+      (let* ((p (addr g-tz-slots))
+             (end (+ p (shl cnt 5))))
+        (while (u< p end)
+          (when (u<= (- sec (u64 p 0)) (u64 p 8))
+            (let ((std (u64 p 24)))
+              (if (= std 1)
+                  (return (u64 p 16))
+                  (return (call col-alloc-cons th (u64 p 16) std)))))
+          (incf p 32))))
+    (call rt-os-local-timezone-slow th sec)))
 
 (defsysfun rt-os-sleep-ns (th ns-fix)
   (let ((ns (asr ns-fix 1)))
@@ -3131,11 +3202,11 @@
    rt-print-debug rt-position-string-code rt-position-eq rt-sha256-blocks
    rt-alloc-filled-halfword rt-find-stream-byte rt-list-saved-values rt-copy-stream-bytes
    rt-read-stream-small-integer rt-next-live-hash-index rt-integral-single-float rt-memcpy-raw
-   rt-memset-raw rt-error-trap rt-os-setenv rt-os-chdir rt-os-rmdir rt-os-chmod rt-os-getpid
+   rt-memset-raw rt-error-trap rt-os-chdir rt-os-rmdir rt-os-chmod rt-os-getpid
    rt-os-gethostname rt-os-isatty rt-os-poll rt-os-pipe rt-os-spawn rt-os-waitpid rt-os-kill
    rt-os-lstat rt-os-readlink rt-ffi-dlopen rt-ffi-dlsym rt-ffi-dlclose rt-ffi-dlerror
    rt-ffi-malloc rt-ffi-free rt-ffi-make-sap rt-ffi-sap-addr rt-ffi-mem-ref rt-ffi-mem-set
-   rt-ffi-call rt-ffi-make-callback rt-ffi-set-cb-handler rt-os-errno rt-thr-create
+   rt-ffi-make-callback rt-ffi-set-cb-handler rt-os-errno rt-thr-create
    rt-thr-current rt-thr-join rt-thr-yield rt-thr-interrupt rt-thr-destroy rt-thr-check-intr
    rt-mutex-create rt-mutex-lock rt-mutex-unlock rt-cond-create rt-cond-wait rt-cond-signal
    rt-ffi-vec-ptr rt-ffi-copy-to-sap rt-equalp-double-vectors)
@@ -3162,7 +3233,9 @@
    (440 rt-decode-utf8-wide) (441 rt-decode-utf8-base) (442 rt-decode-utf8-line)
    (443 rt-encode-utf8) (444 rt-escape-ascii-string) (445 rt-os-regular-file-p)
    (174 rt-copy-ascii-wide) (230 col-copy-instance)
-   (col-abi::+rt-alloc-filled-sv+ col-alloc-filled-sv))
+   (col-abi::+rt-alloc-filled-sv+ col-alloc-filled-sv)
+   (+rt-os-setenv+ rt-os-setenv-tz)
+   (+rt-ffi-call+ rt-ffi-call-tz))
   :raw
   ((+rt-unwind-search+ 0)))
 

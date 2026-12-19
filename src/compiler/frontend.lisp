@@ -258,32 +258,54 @@
                            (= (length (second (second alloc))) 2)
                            (symbolp (second (second (second alloc))))
                            (integerp (third alloc)) (<= 0 (third alloc) 64)
-                           (= (length lbody) (1+ (third alloc))))
+                           (>= (length lbody) 1))
                   (let* ((sname (second (second (second alloc))))
                          (nslots (third alloc))
                          (slot-exprs nil)
                          (slot-ops nil)
+                         (slot-offsets nil)
+                         (word-idx 0)
                          (ok t)
                          (cur lbody))
-                    (dotimes (i nslots)
+                    (loop while (and ok (consp (cdr cur))) do
                       (let* ((sf (car cur))
                              (sop (when (and (consp sf) (= (length sf) 4)
-                                             (eq (second sf) st) (eql (third sf) i))
+                                             (eq (second sf) st) (eql (third sf) word-idx))
                                     (case (car sf)
                                       (cl-user::%inst-set :inst-set)
                                       (cl-user::%inst-set-f64 :inst-set-f64)
                                       (cl-user::%inst-set-u64 :inst-set-u64)
                                       (cl-user::%inst-set-s64 :inst-set-s64)
                                       (cl-user::%inst-set-c64 :inst-set-c64)))))
-                        (if sop
-                            (progn (push (fourth sf) slot-exprs) (push sop slot-ops))
-                            (setf ok nil)))
+                        (cond
+                          (sop
+                           (push (fourth sf) slot-exprs)
+                           (push sop slot-ops)
+                           (push word-idx slot-offsets)
+                           (incf word-idx))
+                          ((and (consp sf) (eq (car sf) 'let) (= (length sf) 4)
+                                (consp (second sf)) (= (length (second sf)) 1)
+                                (consp (caadr sf)) (= (length (caadr sf)) 2)
+                                (symbolp (car (caadr sf)))
+                                (let ((cv (car (caadr sf))) (s1 (third sf)) (s2 (fourth sf)))
+                                  (and (consp s1) (= (length s1) 4) (eq (car s1) 'cl-user::%inst-set-f64)
+                                       (eq (second s1) st) (eql (third s1) word-idx)
+                                       (equal (fourth s1) `(cl:realpart (cl:the (cl:complex cl:double-float) ,cv)))
+                                       (consp s2) (= (length s2) 4) (eq (car s2) 'cl-user::%inst-set-f64)
+                                       (eq (second s2) st) (eql (third s2) (1+ word-idx))
+                                       (equal (fourth s2) `(cl:imagpart (cl:the (cl:complex cl:double-float) ,cv))))))
+                           (push (second (caadr sf)) slot-exprs)
+                           (push :inst-set-c128 slot-ops)
+                           (push word-idx slot-offsets)
+                           (incf word-idx 2))
+                          (t (setf ok nil))))
                       (setf cur (cdr cur)))
-                    (unless (and ok (consp cur) (null (cdr cur)) (eq (car cur) st))
+                    (unless (and ok (= word-idx nslots) (consp cur) (null (cdr cur)) (eq (car cur) st))
                       (setf ok nil))
                     (when ok
                       (setf slot-exprs (nreverse slot-exprs)
-                            slot-ops (nreverse slot-ops))
+                            slot-ops (nreverse slot-ops)
+                            slot-offsets (nreverse slot-offsets))
                       (cond
                         ;; Case A: default &key constructor
                         ((and (consp ll) (eq (car ll) '&key))
@@ -305,20 +327,20 @@
                                         pmap)))
                                (t (setf kok nil))))
                            (when kok
-                             (let ((entries nil) (i 0)
+                             (let ((entries nil) (slot-idx 0)
                                    (origins (cdr (assoc 'col::structure-slot-origins decls))))
-                               (loop for ex in slot-exprs for sop in slot-ops do
+                               (loop for ex in slot-exprs for sop in slot-ops for off in slot-offsets do
                                  (let* ((checked (and (consp ex) (eq (car ex) 'cl-user::%checked-struct-element)
                                                       (= (length ex) 3)
                                                       (member (third ex) '('fixnum 'double-float 'single-float '(unsigned-byte 64) '(signed-byte 64) '(complex double-float) '(complex single-float)) :test #'equal)))
                                         (pe (assoc (if checked (second ex) ex) pmap :test #'eq)))
                                    (if pe
-                                       (push (list i (second pe) (third pe) (fourth pe)
+                                       (push (list off (second pe) (third pe) (fourth pe)
                                                    (when checked (second (third ex)))
-                                                   (unless (third pe) (nth i origins))
-                                                   sop) entries)
+                                                   (unless (third pe) (nth slot-idx origins))
+                                                   sop slot-idx) entries)
                                        (setf kok nil)))
-                                 (incf i))
+                                 (incf slot-idx))
                                (when kok
                                  (setf (gethash fname *compile-struct-constructors*)
                                        (list :key sname nslots (nreverse entries))))))))
@@ -336,7 +358,7 @@
                                                    (find ex (parsed-ll-key parsed) :key #'second)
                                                    (const-initform-p ex))) slot-exprs))
                              (setf (gethash fname *compile-struct-constructors*)
-                                   (list :boa-lambda sname nslots parsed slot-exprs slot-ops)))))
+                                   (list :boa-lambda sname nslots parsed slot-exprs slot-ops slot-offsets)))))
                         ;; Case B: fixed-arity BOA constructor
                         ((and (listp ll)
                               (every (lambda (p)
@@ -345,13 +367,13 @@
                                                              &aux &body &whole &environment)))))
                                      ll))
                          (let ((specs nil) (bok t))
-                           (loop for ex in slot-exprs for sop in slot-ops do
+                           (loop for ex in slot-exprs for sop in slot-ops for off in slot-offsets do
                              (let ((pidx (position ex ll :test #'eq)))
                                (if pidx
-                                   (push (list :param pidx sop) specs)
+                                   (push (list :param pidx sop off) specs)
                                    (multiple-value-bind (cp cv) (const-initform-p ex)
                                      (if cp
-                                         (push (list :const cv sop) specs)
+                                         (push (list :const cv sop off) specs)
                                          (setf bok nil))))))
                            (when bok
                              (setf (gethash fname *compile-struct-constructors*)
@@ -394,6 +416,7 @@
   origin        ; definition-site binding of a lifted capture
   expansion     ; for :symbol-macro
   owner-fn      ; owning ir-func
+  initialized-p ; T when immutable binding is guaranteed from an inlined defstruct constructor
   lambda-info)  ; optional (lam-form vars fns macros blocks tags) for immutable local lambda bindings
 
 (defstruct fn-binding
@@ -1427,8 +1450,10 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                           (member (lexical-var-type (second x))
                                   '(:vec-u64 :vec-i64 :vec-u32 :vec-i32 :vec-u16 :vec-i16
                                     :vec-u8 :vec-i8 :vec-u2 :simple-bit-vec
+                                    :vec-u7-header :vec-u15-header :vec-u31-header :vec-u63-header
                                     :arr1-u64 :arr1-i64 :arr1-u32 :arr1-i32 :arr1-u16 :arr1-i16
-                                    :arr1-u8 :arr1-i8 :arr1-u2 :arr1-bit)))
+                                    :arr1-u8 :arr1-i8 :arr1-u2 :arr1-bit
+                                    :arr1-u7 :arr1-u15 :arr1-u31 :arr1-u63)))
                          (t nil))))
               (let ((arg (second form)))
                 (when (or (and (member (car arg) '(cl:ldb cl:mask-field)) (= (length arg) 3)
@@ -2268,13 +2293,29 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                   (or (eq (ir-val-type init-val) :top)
                       (type-subtypep decl-type (ir-val-type init-val))))
          (setf (ir-val-type init-val) decl-type))
-       (let* ((eff-type (if (and (eq decl-type :top)
-                                 (not (and *mutated-vars* (gethash sym *mutated-vars*))))
+       (let* ((mut-p (and *mutated-vars* (gethash sym *mutated-vars*)))
+              (eff-type (if (and (eq decl-type :top) (not mut-p))
                             (ir-val-type init-val)
                             decl-type))
+              (init-def (ir-val-def init-val))
+              (init-struct-p
+                (and (not mut-p)
+                     (consp eff-type) (eq (car eff-type) :structure)
+                     init-def
+                     (or (eq (ir-insn-op init-def) :alloc-instance)
+                         (and (eq (ir-insn-op init-def) :lexical-get)
+                              (let ((src-vb (find (ir-insn-aux init-def) (comp-env-vars env)
+                                                  :key #'var-binding-var-id :test #'eql)))
+                                (and src-vb (var-binding-initialized-p src-vb))))
+                         (and (eq (ir-insn-op init-def) :env-ref)
+                              (let ((src-vb (find (ir-insn-aux init-def) (comp-env-vars env)
+                                                  :key #'var-binding-var-id :test #'eql)))
+                                (and src-vb (eq (var-binding-kind src-vb) :env)
+                                     (var-binding-initialized-p src-vb)))))))
               (vid (new-local-var-id fn))
               (vb (make-var-binding :name sym :kind :local :var-id vid :val init-val
-                                    :type eff-type :elem-info elem-info :owner-fn fn)))
+                                    :type eff-type :elem-info elem-info :owner-fn fn
+                                    :initialized-p init-struct-p)))
          (ir-emit fn bb :var-set :args (list init-val) :aux vid :has-dst nil)
          (values (env-with-var env vb) nil))))))
 
@@ -3836,17 +3877,34 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
          (values t (if (eq (ir-val-type (first vs)) :fixnum)
                        (emit-const-literal fn bb t)
                        (ir-emit fn bb :fixnump :args vs :rep :tagged :type :symbol)) bb)))
-      ((:simple-vector-p :%otherp-wt :hash-table-p :packagep :readtablep :pathnamep :random-state-p)
+      ((:simple-vector-p :%otherp-wt :complexp :simple-bit-vector-p
+        :hash-table-p :packagep :readtablep :pathnamep :random-state-p)
        (let ((wt (cond
                    ((and (= n 1) (eq op-sym 'cl:simple-vector-p)) +wt-simple-vector+)
                    ((and (= n 2) (eq op-sym 'cl-user::%otherp-wt) (typep (second args) '(integer 0 255))) (second args))
-                   ((and (= n 1) (not (env-notinline-p env op-sym)))
+                   ((and (= n 1) (not (env-notinline-p env op-sym)) (not (eq (ir-func-name fn) op-sym)))
                     (case op-sym
+                      (cl:complexp +wt-complex+)
+                      (cl:simple-bit-vector-p +wt-simple-bit-vector+)
                       (cl:hash-table-p 21) (cl:packagep 22) (cl:readtablep 24)
                       (cl:pathnamep 25) (cl:random-state-p 26))))))
          (when wt
            (multiple-value-bind (obj bb) (compile-form (first args) env nil)
              (values t (ir-emit fn bb :other-widetag-p :args (list obj) :aux wt :type :symbol) bb)))))
+      ((:realp :rationalp :simple-string-p :bit-vector-p :vectorp :arrayp :simple-array-p)
+       (when (and (= n 1)
+                  (eq op-sym (ecase kw
+                               (:realp 'cl:realp)
+                               (:rationalp 'cl:rationalp)
+                               (:simple-string-p 'cl:simple-string-p)
+                               (:bit-vector-p 'cl:bit-vector-p)
+                               (:vectorp 'cl:vectorp)
+                               (:arrayp 'cl:arrayp)
+                               (:simple-array-p 'cl-user::simple-array-p)))
+                  (not (env-notinline-p env op-sym))
+                  (not (eq (ir-func-name fn) op-sym)))
+         (multiple-value-bind (obj bb) (compile-form (first args) env nil)
+           (values t (ir-emit fn bb :type-pred :args (list obj) :aux kw :rep :tagged :type :symbol) bb))))
       (:stringp
        (when (and (= n 1) (eq op-sym 'cl:stringp) (not (eq (ir-func-name fn) 'cl:stringp)))
          (multiple-value-bind (obj bb) (compile-form (first args) env nil)
@@ -4238,7 +4296,9 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                        (values t (ir-emit fn bb :sub-generic :args (list (emit-const-literal fn bb 0) x)
                                           :rep :tagged :type :number) bb))
                       (t
-                       (emit-builtin-helper-call fn bb 'cl-user::%negate (list x) tail-p :number)))
+                       (emit-builtin-helper-call fn bb 'cl-user::%negate (list x)
+                                                 (and tail-p (eq (ir-func-name fn) 'cl-user::%negate))
+                                                 :number)))
                     (let ((one (emit-const-literal fn bb (cond ((eq ty :double-float) 1.0d0)
                                                                ((eq ty :single-float) 1.0f0)
                                                                (t 1)))))
@@ -4483,6 +4543,8 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                             :kind new-kind
                                             :var-id env-idx
                                             :type (var-binding-type vb)
+                                            :initialized-p (and (eq new-kind :env)
+                                                                (var-binding-initialized-p vb))
                                             :owner-fn inner-fn)
                           capture-bindings)
                     (push vb capture-src-bindings)
@@ -4943,20 +5005,28 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
            (dolist (p (parsed-ll-key ll))
              (unless (assoc (second p) params) (bind (second p) (third p))))
            (let ((obj (gensym))
-                 (slot-ops (sixth ctor-info)))
+                 (slot-ops (sixth ctor-info))
+                 (slot-offsets (seventh ctor-info)))
              (multiple-value-bind (v bb)
                  (compile-form
                   `(let* (,@(nreverse bindings)
                           (,obj (cl-user::%alloc-instance (cl-user::%get-struct-layout ',sname) ,nslots)))
                      ,@(loop for ex in (fifth ctor-info) for i from 0
                              for sop = (if slot-ops (nth i slot-ops) :inst-set)
-                             for sym = (ecase sop
-                                         (:inst-set 'cl-user::%inst-set)
-                                         (:inst-set-f64 'cl-user::%inst-set-f64)
-                                         (:inst-set-u64 'cl-user::%inst-set-u64)
-                                         (:inst-set-s64 'cl-user::%inst-set-s64)
-                                         (:inst-set-c64 'cl-user::%inst-set-c64))
-                             collect `(,sym ,obj ,i ,(or (cdr (assoc ex params)) ex)))
+                             for off = (if slot-offsets (nth i slot-offsets) i)
+                             for val-form = (or (cdr (assoc ex params)) ex)
+                             collect (if (eq sop :inst-set-c128)
+                                         (let ((cv (gensym "CV-")))
+                                           `(let ((,cv ,val-form))
+                                              (cl-user::%inst-set-f64 ,obj ,off (cl:realpart (cl:the (cl:complex cl:double-float) ,cv)))
+                                              (cl-user::%inst-set-f64 ,obj ,(1+ off) (cl:imagpart (cl:the (cl:complex cl:double-float) ,cv)))))
+                                         (let ((sym (ecase sop
+                                                      (:inst-set 'cl-user::%inst-set)
+                                                      (:inst-set-f64 'cl-user::%inst-set-f64)
+                                                      (:inst-set-u64 'cl-user::%inst-set-u64)
+                                                      (:inst-set-s64 'cl-user::%inst-set-s64)
+                                                      (:inst-set-c64 'cl-user::%inst-set-c64))))
+                                           `(,sym ,obj ,off ,val-form))))
                      ,obj)
                   env nil)
                (values t v bb))))))
@@ -4970,20 +5040,35 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                  (let* ((lay-v (ir-emit fn cur-bb :struct-layout :aux sname :rep :tagged :type :top))
                         (n-v (emit-const-literal fn cur-bb nslots))
                         (st-v (ir-emit fn cur-bb :alloc-instance :args (list lay-v n-v)
-                                       :rep :tagged :type :instance))
+                                       :rep :tagged :type (list :structure sname)))
                         (idx 0))
                    (dolist (spec specs)
-                     (let ((sop (or (third spec) :inst-set)))
-                       (if (eq (first spec) :param)
-                           (let ((v (nth (second spec) arg-vals)))
-                             (unless (and (eq sop :inst-set) (ir-val-const-p v) (null (ir-val-const-val v)))
-                               (let ((iv (emit-const-literal fn cur-bb idx)))
-                                 (ir-emit fn cur-bb sop :args (list st-v iv v) :has-dst nil))))
-                           (let ((cv (second spec)))
-                             (unless (and (eq sop :inst-set) (null cv))
-                               (let ((iv (emit-const-literal fn cur-bb idx))
-                                     (vv (emit-const-literal fn cur-bb cv)))
-                                 (ir-emit fn cur-bb sop :args (list st-v iv vv) :has-dst nil))))))
+                     (let ((sop (or (third spec) :inst-set))
+                           (off (or (fourth spec) idx)))
+                       (let ((v (if (eq (first spec) :param)
+                                    (nth (second spec) arg-vals)
+                                    (emit-const-literal fn cur-bb (second spec)))))
+                         (cond
+                           ((eq sop :inst-set-c128)
+                            (let* ((re-v (if (and (ir-val-const-p v) (complexp (ir-val-const-val v))
+                                                  (typep (realpart (ir-val-const-val v)) 'double-float))
+                                             (emit-const-literal fn cur-bb (realpart (ir-val-const-val v)))
+                                             (ir-emit fn cur-bb :call-sym
+                                                      :args (list (emit-const-literal fn cur-bb 'cl:realpart) v)
+                                                      :aux 'cl:realpart :rep :tagged :type :double-float)))
+                                   (im-v (if (and (ir-val-const-p v) (complexp (ir-val-const-val v))
+                                                  (typep (imagpart (ir-val-const-val v)) 'double-float))
+                                             (emit-const-literal fn cur-bb (imagpart (ir-val-const-val v)))
+                                             (ir-emit fn cur-bb :call-sym
+                                                      :args (list (emit-const-literal fn cur-bb 'cl:imagpart) v)
+                                                      :aux 'cl:imagpart :rep :tagged :type :double-float))))
+                              (ir-emit fn cur-bb :inst-set-f64
+                                       :args (list st-v (emit-const-literal fn cur-bb off) re-v) :has-dst nil)
+                              (ir-emit fn cur-bb :inst-set-f64
+                                       :args (list st-v (emit-const-literal fn cur-bb (1+ off)) im-v) :has-dst nil)))
+                           ((not (and (eq sop :inst-set) (ir-val-const-p v) (null (ir-val-const-val v))))
+                            (let ((iv (emit-const-literal fn cur-bb off)))
+                              (ir-emit fn cur-bb sop :args (list st-v iv v) :has-dst nil))))))
                      (incf idx))
                    (values t st-v cur-bb)))))))
       (:key
@@ -5026,7 +5111,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                          (setf (svref slot-vals si) v)))))
                  ;; Run omitted slot initializers in definition order, after all actual arguments.
                  (dolist (ent entries)
-                   (let ((si (first ent)) (origin (sixth ent)))
+                   (let ((si (first ent)) (origin (sixth ent)) (lidx (or (eighth ent) (first ent))))
                      (when (and origin (eq (svref slot-vals si) '%kf-unset)
                                 (not (ir-block-terminated-p cur-bb)))
                        (let ((helper 'cl-user::%included-slot-default))
@@ -5034,7 +5119,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                                (ir-emit fn cur-bb :call-sym :aux helper
                                         :args (list (emit-const-literal fn cur-bb helper)
                                                     (emit-const-literal fn cur-bb origin)
-                                                    (emit-const-literal fn cur-bb si))))))))
+                                                    (emit-const-literal fn cur-bb lidx))))))))
                  (if (ir-block-terminated-p cur-bb)
                      (values t (emit-const-literal fn cur-bb nil) cur-bb)
                      (let* ((lay-v (ir-emit fn cur-bb :struct-layout :aux sname :rep :tagged :type :top))
@@ -5042,7 +5127,7 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                             (st-v (ir-emit fn cur-bb :alloc-instance :args (list lay-v n-v)
                                            :aux (when (and entries (every (lambda (e) (eq (fifth e) 'double-float)) entries))
                                                   :double-float)
-                                           :rep :tagged :type :instance)))
+                                           :rep :tagged :type (list :structure sname))))
                        (dolist (ent entries)
                          (let* ((si (the fixnum (first ent)))
                                 (sv (svref slot-vals si))
@@ -5053,13 +5138,33 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                              (let* ((tspec (fifth ent))
                                     (caux (cond ((equal tspec '(unsigned-byte 64)) :u64)
                                                 ((equal tspec '(signed-byte 64)) :s64)
+                                                ((equal tspec '(complex double-float)) :c128)
+                                                ((equal tspec '(complex single-float)) :c64)
                                                 (t tspec))))
                                (ir-emit fn cur-bb :check-slot-type
                                         :args (list sv (emit-const-literal fn cur-bb tspec))
                                         :aux caux :has-dst nil)))
-                           (unless (and (eq sop :inst-set) (ir-val-const-p sv) (null (ir-val-const-val sv)))
-                             (let ((iv (emit-const-literal fn cur-bb si)))
-                               (ir-emit fn cur-bb sop :args (list st-v iv sv) :has-dst nil)))))
+                           (cond
+                             ((eq sop :inst-set-c128)
+                              (let* ((re-v (if (and (ir-val-const-p sv) (complexp (ir-val-const-val sv))
+                                                    (typep (realpart (ir-val-const-val sv)) 'double-float))
+                                               (emit-const-literal fn cur-bb (realpart (ir-val-const-val sv)))
+                                               (ir-emit fn cur-bb :call-sym
+                                                        :args (list (emit-const-literal fn cur-bb 'cl:realpart) sv)
+                                                        :aux 'cl:realpart :rep :tagged :type :double-float)))
+                                     (im-v (if (and (ir-val-const-p sv) (complexp (ir-val-const-val sv))
+                                                    (typep (imagpart (ir-val-const-val sv)) 'double-float))
+                                               (emit-const-literal fn cur-bb (imagpart (ir-val-const-val sv)))
+                                               (ir-emit fn cur-bb :call-sym
+                                                        :args (list (emit-const-literal fn cur-bb 'cl:imagpart) sv)
+                                                        :aux 'cl:imagpart :rep :tagged :type :double-float))))
+                                (ir-emit fn cur-bb :inst-set-f64
+                                         :args (list st-v (emit-const-literal fn cur-bb si) re-v) :has-dst nil)
+                                (ir-emit fn cur-bb :inst-set-f64
+                                         :args (list st-v (emit-const-literal fn cur-bb (1+ si)) im-v) :has-dst nil)))
+                             ((not (and (eq sop :inst-set) (ir-val-const-p sv) (null (ir-val-const-val sv))))
+                              (let ((iv (emit-const-literal fn cur-bb si)))
+                                (ir-emit fn cur-bb sop :args (list st-v iv sv) :has-dst nil))))))
                        (values t st-v cur-bb))))))))))))
 
 (defun ll-bound-var-names (ll)
@@ -6438,6 +6543,19 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                 (setf rv (ir-emit fn rbb :copy :args (list rv) :type ft-ret)))
               (values rv rbb))))))))
 
+(defun specializable-single-value-builtin-p (sym)
+  "Pure single-value standard builtins that optimize.lisp can specialize inline from :call-sym."
+  (and (member sym '(cl:abs cl:signum cl:expt cl:gcd cl-user::%gcd2 cl:lcm cl-user::%lcm2
+                     cl:isqrt cl:logcount cl:integer-length cl:logand cl:logior cl:logxor
+                     cl:lognot cl:logtest cl:ash cl:rem cl:mod cl:min cl:max
+                     cl:sin cl:cos cl:tan cl:atan cl:asin cl:acos cl:sinh cl:cosh cl:tanh
+                     cl:asinh cl:acosh cl:atanh cl:exp cl:log cl:sqrt cl:conjugate
+                     cl:realpart cl:imagpart cl:phase cl:float cl:complex cl:scale-float
+                     cl:float-sign cl:length cl:eql cl:coerce cl:sbit cl:bit
+                     cl-user::%negate col::%aset2 cl-user::%aref3 cl-user::%aset3
+                     cl-user::%aref4 cl-user::%aset4))
+       t))
+
 (defun compile-call-form (exp op op-kw args env fn tail-p)
   "Compile a regular function call (local fn, compiler macro, builtin, inline, self-recursion, global)."
   (declare (optimize (speed 3) (safety 0)))
@@ -6573,13 +6691,180 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
                       (if ch
                           (values cv cbb)
                           (multiple-value-bind (arg-vals cur-bb) (compile-args-list args env)
-                            (let ((sym-v (emit-const-literal fn cur-bb op))
-                                  (ret-ty (ftype-return-compiler-type op)))
-                              (values (prog1 (ir-emit fn cur-bb (if tail-p :tail-call-sym :call-sym)
+                            (let* ((sym-v (emit-const-literal fn cur-bb op))
+                                   (ret-ty (or (and (eq op 'cl:scale-float) (= (length arg-vals) 2)
+                                                    (member (ir-val-type (first arg-vals)) '(:double-float :single-float))
+                                                    (ir-val-type (first arg-vals)))
+                                               (and (eq op 'cl:float) (<= 1 (length arg-vals) 2)
+                                                    (if (= (length arg-vals) 2)
+                                                        (and (member (ir-val-type (second arg-vals)) '(:double-float :single-float))
+                                                             (ir-val-type (second arg-vals)))
+                                                        (if (eq (ir-val-type (first arg-vals)) :double-float)
+                                                            :double-float :single-float)))
+                                               (ftype-return-compiler-type op)))
+                                   (use-tail (and tail-p
+                                                  (not (and (specializable-single-value-builtin-p op)
+                                                            (not (eq op (ir-func-name fn)))
+                                                            (not (env-notinline-p env op)))))))
+                              (values (prog1 (ir-emit fn cur-bb (if use-tail :tail-call-sym :call-sym)
                                                       :args (cons sym-v arg-vals) :aux op
                                                       :rep :tagged :type ret-ty)
-                                        (unless tail-p (emit-call-end fn cur-bb op)))
+                                        (unless use-tail (emit-call-end fn cur-bb op)))
                                       cur-bb)))))))))))))))
+
+(defun try-compile-known-struct-slot-access (form env)
+  "Lower (%cached-slot-access obj name site op [val]) directly to struct slot IR
+   when OBJ has a statically known (:structure SNAME) type and NAME is a constant slot of SNAME."
+  #+col
+  (let* ((obj-form (second form))
+         (name-form (third form))
+         (op (fifth form))
+         (val-form (sixth form))
+         (obj-vb (and (symbolp obj-form) (env-find-var env obj-form)))
+         (obj-ty (or (and obj-vb (var-binding-type obj-vb))
+                     (and (symbolp obj-form) (cdr (assoc obj-form (comp-env-types env) :test #'eq)))))
+         (slot-sym (cond
+                     ((and (consp name-form) (eq (car name-form) 'quote)
+                           (consp (cdr name-form)) (null (cddr name-form))
+                           (symbolp (second name-form)))
+                      (second name-form))
+                     ((symbolp name-form)
+                      (let* ((nvb (env-find-var env name-form))
+                             (nval (and nvb (eq (var-binding-kind nvb) :local) (var-binding-val nvb)))
+                             (ndef (and nval (ir-val-def nval))))
+                        (cond
+                          ((and nval (ir-val-const-p nval) (symbolp (ir-val-const-val nval)))
+                           (ir-val-const-val nval))
+                          ((and ndef (eq (ir-insn-op ndef) :const-pool))
+                           (let ((c (aref (ir-func-consts (comp-env-cur-fn env)) (ir-insn-aux ndef))))
+                             (when (symbolp c) c)))))))))
+    (when (and (consp obj-ty) (eq (car obj-ty) :structure)
+               slot-sym (member op '(:read :write :boundp :exists))
+               (boundp 'cl-user::*col-struct-info*)
+               (hash-table-p cl-user::*col-struct-info*))
+      (let ((info (gethash (second obj-ty) cl-user::*col-struct-info*)))
+        (when (and info (null (fifth info)))
+          (let* ((slots (third info))
+                 (slot-idx (position slot-sym slots :key #'first :test #'eq)))
+            (when slot-idx
+              (let* ((raw-kinds (seventh info))
+                     (w 0)
+                     (kind nil))
+                (if raw-kinds
+                    (loop for rk in raw-kinds for i from 0 do
+                      (when (= i slot-idx) (setf kind rk) (return))
+                      (incf w (if (eq rk :c128) 2 1)))
+                    (setf w slot-idx))
+                (let ((fn (comp-env-cur-fn env))
+                      (bb (comp-env-cur-bb env)))
+                  (case op
+                    (:exists
+                     (values t (emit-const-literal fn bb t) bb))
+                    (:boundp
+                     (if kind
+                         (values t (emit-const-literal fn bb t) bb)
+                         (multiple-value-bind (rv nbb)
+                             (compile-form `(cl:not (cl:eq (cl-user::%inst-ref ,obj-form ,w)
+                                                           cl-user::*%clos-unbound-slot*))
+                                           env nil)
+                           (values t rv nbb))))
+                    (:read
+                     (case kind
+                       ((:f64 :u64 :s64 :c64)
+                        (let* ((obj-v (emit-var-read env obj-form))
+                               (idx-v (emit-const-literal fn bb w))
+                               (rop (ecase kind
+                                      (:f64 :inst-ref-f64) (:u64 :inst-ref-u64)
+                                      (:s64 :inst-ref-s64) (:c64 :inst-ref-c64)))
+                               (rty (ecase kind
+                                      (:f64 :double-float) (:u64 :u64)
+                                      (:s64 :s64) (:c64 :complex-f32)))
+                               (rv (ir-emit fn bb rop :args (list obj-v idx-v) :type rty)))
+                          (case rop
+                            (:inst-ref-u64 (setf (ir-val-lo rv) 0 (ir-val-hi rv) #xffffffffffffffff))
+                            (:inst-ref-s64 (setf (ir-val-lo rv) (- (ash 1 63)) (ir-val-hi rv) (1- (ash 1 63)))))
+                          (values t rv bb)))
+                       (:c128
+                        (multiple-value-bind (rv nbb)
+                            (compile-form `(cl:complex (cl-user::%inst-ref-f64 ,obj-form ,w)
+                                                       (cl-user::%inst-ref-f64 ,obj-form ,(1+ w)))
+                                          env nil)
+                          (values t rv nbb)))
+                       (otherwise
+                        (if (and obj-vb (var-binding-initialized-p obj-vb))
+                            (let* ((obj-v (emit-var-read env obj-form))
+                                   (idx-v (emit-const-literal fn bb w))
+                                   (rv (ir-emit fn bb :inst-ref :args (list obj-v idx-v) :type :top)))
+                              (values t rv bb))
+                            (let ((tmp (gensym "SV")))
+                              (multiple-value-bind (rv nbb)
+                                  (compile-form `(cl:let ((,tmp (cl-user::%inst-ref ,obj-form ,w)))
+                                                   (cl:if (cl:eq ,tmp cl-user::*%clos-unbound-slot*)
+                                                          (cl-user::%struct-slot-unbound ,obj-form ',slot-sym)
+                                                          ,tmp))
+                                                env nil)
+                                (values t rv nbb)))))))
+                    (:write
+                     (multiple-value-bind (val-v cur-bb) (compile-form val-form env nil)
+                       (if (ir-block-terminated-p cur-bb)
+                           (values t (emit-const-literal fn cur-bb nil) cur-bb)
+                           (let ((obj-v (emit-var-read (env-with-bb env cur-bb) obj-form))
+                                 (vty (ir-val-type val-v)))
+                             (case kind
+                               (:f64
+                                (unless (eq vty :double-float)
+                                  (ir-emit fn cur-bb :check-slot-type
+                                           :args (list val-v (emit-const-literal fn cur-bb 'cl:double-float))
+                                           :aux 'cl:double-float :has-dst nil))
+                                (ir-emit fn cur-bb :inst-set-f64
+                                         :args (list obj-v (emit-const-literal fn cur-bb w) val-v) :has-dst nil)
+                                (values t val-v cur-bb))
+                               (:u64
+                                (unless (and (member vty '(:fixnum :u64))
+                                             (ir-val-lo val-v) (>= (ir-val-lo val-v) 0))
+                                  (ir-emit fn cur-bb :check-slot-type
+                                           :args (list val-v (emit-const-literal fn cur-bb '(cl:unsigned-byte 64)))
+                                           :aux :u64 :has-dst nil))
+                                (ir-emit fn cur-bb :inst-set-u64
+                                         :args (list obj-v (emit-const-literal fn cur-bb w) val-v) :has-dst nil)
+                                (values t val-v cur-bb))
+                               (:s64
+                                (unless (member vty '(:fixnum :s64))
+                                  (ir-emit fn cur-bb :check-slot-type
+                                           :args (list val-v (emit-const-literal fn cur-bb '(cl:signed-byte 64)))
+                                           :aux :s64 :has-dst nil))
+                                (ir-emit fn cur-bb :inst-set-s64
+                                         :args (list obj-v (emit-const-literal fn cur-bb w) val-v) :has-dst nil)
+                                (values t val-v cur-bb))
+                               (:c64
+                                (unless (eq vty :complex-f32)
+                                  (ir-emit fn cur-bb :check-slot-type
+                                           :args (list val-v (emit-const-literal fn cur-bb '(cl:complex cl:single-float)))
+                                           :aux :c64 :has-dst nil))
+                                (ir-emit fn cur-bb :inst-set-c64
+                                         :args (list obj-v (emit-const-literal fn cur-bb w) val-v) :has-dst nil)
+                                (values t val-v cur-bb))
+                               (:c128
+                                (unless (eq vty :complex-f64)
+                                  (ir-emit fn cur-bb :check-slot-type
+                                           :args (list val-v (emit-const-literal fn cur-bb '(cl:complex cl:double-float)))
+                                           :aux :c128 :has-dst nil))
+                                (let ((re-v (ir-emit fn cur-bb :call-sym
+                                                     :args (list (emit-const-literal fn cur-bb 'cl:realpart) val-v)
+                                                     :aux 'cl:realpart :rep :tagged :type :double-float))
+                                      (im-v (ir-emit fn cur-bb :call-sym
+                                                     :args (list (emit-const-literal fn cur-bb 'cl:imagpart) val-v)
+                                                     :aux 'cl:imagpart :rep :tagged :type :double-float)))
+                                  (ir-emit fn cur-bb :inst-set-f64
+                                           :args (list obj-v (emit-const-literal fn cur-bb w) re-v) :has-dst nil)
+                                  (ir-emit fn cur-bb :inst-set-f64
+                                           :args (list obj-v (emit-const-literal fn cur-bb (1+ w)) im-v) :has-dst nil))
+                                (values t val-v cur-bb))
+                               (otherwise
+                                (ir-emit fn cur-bb :inst-set
+                                         :args (list obj-v (emit-const-literal fn cur-bb w) val-v) :has-dst nil)
+                                (values t val-v cur-bb))))))))))))))))
+  #-col (locally (declare (ignore form env)) nil))
 
 (defun compile-form (form env tail-p)
   "Compile FORM in ENV; returns (values result-ir-val next-bb)."
@@ -6590,6 +6875,9 @@ CL:MACRO-FUNCTION, CL:MACROEXPAND-1, CL:MACROEXPAND, and GET-SETF-EXPANSION."
     (when (or (null form) (eq form t) (numberp form) (characterp form)
               (stringp form) (keywordp form) (vectorp form))
       (return-from compile-form (values (emit-const-literal fn bb form) bb)))
+    (when (and (consp form) (eq (car form) 'cl-user::%cached-slot-access))
+      (multiple-value-bind (handled rv nbb) (try-compile-known-struct-slot-access form env)
+        (when handled (return-from compile-form (values rv nbb)))))
     (let ((exp (if (and (consp form) (eq (car form) 'cl:multiple-value-bind))
                    form
                    (col-macroexpand form env))))

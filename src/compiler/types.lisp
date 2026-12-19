@@ -184,17 +184,37 @@
   (let ((sp (gethash ty *vec-spec-by-type*)))
     (and sp (eq ty (svref sp 1)))))
 
+(defun narrow-vec-storage-info (kind)
+  "For a narrow-width header vector type, return (values storage-kind width arr1-type)."
+  (case kind
+    (:vec-u7-header  (values :vec-u8  7  :arr1-u7))
+    (:vec-u15-header (values :vec-u16 15 :arr1-u15))
+    (:vec-u31-header (values :vec-u32 31 :arr1-u31))
+    (:vec-u63-header (values :vec-u64 63 :arr1-u63))))
+
+(defun narrow-arr1-info (kind)
+  "For a narrow-width 1D array type (:arr1-u7/u15/u31/u63), return (values backing-wt shift width)."
+  (case kind
+    (:arr1-u7  (values 19 0 7))
+    (:arr1-u15 (values 31 1 15))
+    (:arr1-u31 (values 17 2 31))
+    (:arr1-u63 (values 15 3 63))))
+
 (defun arr1-vec-type-p (ty)
-  (let ((sp (gethash ty *vec-spec-by-type*)))
-    (and sp (svref sp 2) (eq ty (svref sp 2)))))
+  (or (member ty '(:arr1-u7 :arr1-u15 :arr1-u31 :arr1-u63))
+      (let ((sp (gethash ty *vec-spec-by-type*)))
+        (and sp (svref sp 2) (eq ty (svref sp 2))))))
 
 (defun simple-vec-to-arr1-type (skind)
-  (let ((sp (gethash skind *vec-spec-by-type*)))
-    (or (and sp (eq skind (svref sp 1)) (svref sp 2)) :vector)))
+  (or (nth-value 2 (narrow-vec-storage-info skind))
+      (let ((sp (gethash skind *vec-spec-by-type*)))
+        (and sp (eq skind (svref sp 1)) (svref sp 2)))
+      :vector))
 
 (defun vec-type-to-arr1-kind (kind)
-  (let ((sp (gethash kind *vec-spec-by-type*)))
-    (and sp (eq kind (svref sp 1)) (svref sp 2))))
+  (or (nth-value 2 (narrow-vec-storage-info kind))
+      (let ((sp (gethash kind *vec-spec-by-type*)))
+        (and sp (eq kind (svref sp 1)) (svref sp 2)))))
 
 (defun cl-elem-type-to-vec-key (q)
   "Map a quoted CL element-type specifier Q to its *vec-elem-specs* key, or NIL."
@@ -207,7 +227,7 @@
            (return (svref sp 0)))))))
 
 (defun array-elem-kind-valid-p (kind)
-  (and kind (not (member kind '(:array :vector :vec-u7-header :vec-u15-header :vec-u31-header :vec-u63-header)))))
+  (and kind (not (member kind '(:array :vector)))))
 
 (defun parse-cl-type (spec)
   "Normalize a CL type specifier into an internal compiler type keyword."
@@ -311,13 +331,15 @@
                      (kind (and (consp axes) (consp (cdr axes)) (ignore-errors (list-length axes))
                                 (every (lambda (d) (or (typep d '(integer 0 *)) (eq d '*))) axes)
                                 (parse-cl-type (list 'simple-array et '(*))))))
-                (cond ((not (array-elem-kind-valid-p kind)) :array)
-                      ((null (cddr axes)) (list :matrix kind (second axes) (first axes)))
-                      (t (list :shaped kind 0 axes)))))))
+                (multiple-value-bind (storage width) (narrow-vec-storage-info kind)
+                  (cond ((not (array-elem-kind-valid-p kind)) :array)
+                        (storage (list :shaped storage width axes))
+                        ((null (cddr axes)) (list :matrix kind (second axes) (first axes)))
+                        (t (list :shaped kind 0 axes))))))))
        (simple-vector :simple-vector)
        (simple-base-string :simple-bstring)
        (simple-string :any-simple-string)
-       (string :string)
+       ((base-string string) :string)
        (simple-bit-vector :simple-bit-vec)
        (bit-vector :arr1-bit)
        (vector (if (cdr spec) (parse-cl-type (list 'array (second spec) '(*))) :vector))
@@ -404,15 +426,19 @@
         (:number (member a '(:complex-f64 :complex-f32 :fixnum :s64 :u64 :integer :double-float :single-float :float :real)))
         (:list (member a '(:null :cons)))
         (:symbol (eq a :null))
+        (:instance (and (consp a) (eq (car a) :structure)))
         (:any-simple-string (member a '(:simple-bstring :simple-string)))
         (:string (member a '(:simple-bstring :simple-string :any-simple-string)))
         (:vector (or (and (symbolp a) (gethash a *vec-spec-by-type*))
-                     (member a '(:any-simple-string :string))))
+                     (member a '(:any-simple-string :string
+                                 :vec-u7-header :vec-u15-header :vec-u31-header :vec-u63-header
+                                 :arr1-u7 :arr1-u15 :arr1-u31 :arr1-u63))))
         (:array (or (type-subtypep a :vector) (and (consp a) (member (car a) '(:matrix :shaped :arr2 :arr3 :arr4))) (eq a :array)))
-        (t (let ((sb (and (symbolp b) (gethash b *vec-spec-by-type*))))
-             (and sb (eq b (svref sb 2))
-                  (let ((sa (and (symbolp a) (gethash a *vec-spec-by-type*))))
-                    (and sa (eq sa sb) (not (eq a b))))))))))
+        (t (or (and (symbolp a) (eq b (nth-value 2 (narrow-vec-storage-info a))))
+               (let ((sb (and (symbolp b) (gethash b *vec-spec-by-type*))))
+                 (and sb (eq b (svref sb 2))
+                      (let ((sa (and (symbolp a) (gethash a *vec-spec-by-type*))))
+                        (and sa (eq sa sb) (not (eq a b)))))))))))
 
 (defun type-join (a b)
   "Least upper bound of compiler types A and B."
@@ -426,6 +452,7 @@
     ((and (type-subtypep a :real) (type-subtypep b :real)) :real)
     ((and (type-subtypep a :number) (type-subtypep b :number)) :number)
     ((and (type-subtypep a :list) (type-subtypep b :list)) :list)
+    ((and (type-subtypep a :instance) (type-subtypep b :instance)) :instance)
     ((and (type-subtypep a :any-simple-string) (type-subtypep b :any-simple-string)) :any-simple-string)
     ((and (type-subtypep a :string) (type-subtypep b :string)) :string)
     ((and (type-subtypep a :vector) (type-subtypep b :vector)) :vector)
@@ -451,8 +478,8 @@
   (let ((sp (and (symbolp vec-ty) (gethash vec-ty *vec-spec-by-type*))))
     (cond
       (sp (svref sp 7))
-      ((member vec-ty '(:vec-u7-header :vec-u15-header :vec-u31-header)) :fixnum)
-      ((eq vec-ty :vec-u63-header) :u64)
+      ((member vec-ty '(:vec-u7-header :vec-u15-header :vec-u31-header :arr1-u7 :arr1-u15 :arr1-u31)) :fixnum)
+      ((member vec-ty '(:vec-u63-header :arr1-u63)) :u64)
       ((member vec-ty '(:any-simple-string :arr1-char :arr1-bchar)) :character)
       (t :top))))
 
@@ -460,7 +487,7 @@
   (let ((sp (and (symbolp vty) (gethash vty *vec-spec-by-type*))))
     (cond
       ((and sp (svref sp 8)) (values (svref sp 8) (svref sp 9)))
-      ((eq vty :vec-u7-header) (values 0 127))
-      ((eq vty :vec-u15-header) (values 0 32767))
-      ((eq vty :vec-u31-header) (values 0 #x7fffffff))
-      ((eq vty :vec-u63-header) (values 0 #x7fffffffffffffff)))))
+      ((member vty '(:vec-u7-header :arr1-u7)) (values 0 127))
+      ((member vty '(:vec-u15-header :arr1-u15)) (values 0 32767))
+      ((member vty '(:vec-u31-header :arr1-u31)) (values 0 #x7fffffff))
+      ((member vty '(:vec-u63-header :arr1-u63)) (values 0 #x7fffffffffffffff)))))
