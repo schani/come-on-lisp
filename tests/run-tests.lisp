@@ -11539,6 +11539,112 @@ ab!" out :start 1 :end 6)
                               (mk xs))))))
     (check= (funcall fn '(a b)) '(or (null a) (null b)))))
 
+(deftest round25-correctness-regressions
+  ;; 1. :alloc-vec live GC root mask under minor GC pressure
+  (let ((fn (compile nil '(lambda (n)
+                            (let ((bad 0))
+                              (declare (type fixnum n bad))
+                              (dotimes (i n bad)
+                                (declare (type fixnum i))
+                                (let* ((a (cons i 1))
+                                       (b (cons (+ i 1) 2))
+                                       (c (cons (+ i 2) 3))
+                                       (d (cons (+ i 3) 4))
+                                       (v (vector a b c d)))
+                                  (unless (and (= (car (svref v 0)) i)
+                                               (= (car (svref v 1)) (+ i 1))
+                                               (= (car (svref v 2)) (+ i 2))
+                                               (= (car (svref v 3)) (+ i 3)))
+                                    (incf bad)))))))))
+    (check= (funcall fn 20000) 0))
+  ;; 2. C-root stack restoration across slow-path cleanup rethrow & local catch in cleanup
+  (let ((vals63 (loop for i below 63 collect (cons i (+ i 1)))))
+    (dotimes (k 400)
+      (check= (catch 'r25-outer
+                (catch 'r25-inner
+                  (unwind-protect
+                       (throw 'r25-inner (values-list vals63))
+                    (let ((tmp (make-list 32 :initial-element k)))
+                      (throw 'r25-outer (car tmp))))))
+              k))
+    (dotimes (k 50)
+      (let ((res (multiple-value-list
+                  (catch 'r25-outer2
+                    (unwind-protect
+                         (throw 'r25-outer2 (values-list vals63))
+                      (catch 'r25-local
+                        (let ((tmp (make-list 32 :initial-element k)))
+                          (throw 'r25-local (car tmp)))))))))
+        (check= (length res) 63)
+        (check= (car (first res)) 0)
+        (check= (car (nth 62 res)) 62))))
+  ;; 3. copy-symbol on special operator (no crash) and macro (preserves macro-function)
+  (let ((cif (copy-symbol 'if t))
+        (cwhen (copy-symbol 'when t)))
+    (check (symbolp cif))
+    (check (functionp (macro-function cwhen))))
+  ;; 4. exp on single-float complex overflow signals floating-point-overflow
+  (check (handler-case (progn (exp #c(100.0f0 1.0f0)) nil)
+           (floating-point-overflow () t)))
+  ;; 5. adjust-array preserves (array nil (*)) element-type and stringp
+  (let ((a (make-array 0 :element-type nil :adjustable t)))
+    (adjust-array a 0)
+    (check (null (array-element-type a)))
+    (check (stringp a)))
+  ;; 6. name-char matches by string-equal and returns NIL for 1-char strings
+  (check (null (name-char "a")))
+  (check (null (name-char "A")))
+  (check (eql (name-char "Space") (name-char "SPACE")))
+  ;; 7. subseq/reverse/remove/remove-if/remove-duplicates/merge preserve strict base-string
+  (let ((bs (make-string 16 :element-type 'base-char :initial-element #\a))
+        (wch (code-char 955)))
+    (flet ((strict-p (s)
+             (handler-case (progn (setf (char s 0) wch) nil)
+               (type-error () t))))
+      (check (strict-p (subseq bs 0 8)))
+      (check (strict-p (reverse bs)))
+      (check (strict-p (remove #\a bs :count 2)))
+      (check (strict-p (remove-if #'digit-char-p bs)))
+      (check (strict-p (remove-duplicates bs)))
+      (check (strict-p (merge 'base-string (copy-seq bs) (copy-seq bs) #'char<)))))
+  ;; 8. translate-pathname with :directory nil in to-wildcard preserves source directory
+  (let ((out (translate-pathname
+              (make-pathname :directory '(:absolute "alpha" "beta") :name "mod" :type "lisp")
+              (make-pathname :name :wild :type "lisp")
+              (make-pathname :name :wild :type "fasl"))))
+    (check= (pathname-directory out) '(:absolute "alpha" "beta"))
+    (check= (pathname-type out) "fasl"))
+  ;; 9. file-namestring on logical pathnames includes version
+  (let ((old (ignore-errors (logical-pathname-translations "R25REGTEST"))))
+    (unwind-protect
+        (progn
+          (setf (logical-pathname-translations "R25REGTEST")
+                '(("R25REGTEST:**;*.*.*" "/tmp/r25reg/**/*.*")))
+          (check= (file-namestring (logical-pathname "R25REGTEST:SRC;BAR.LISP.3")) "BAR.LISP.3")
+          (check= (file-namestring (logical-pathname "R25REGTEST:SRC;BAZ.LISP.NEWEST")) "BAZ.LISP.NEWEST")
+          ;; 10. translate-pathname physical -> logical upcases components
+          (let ((lp (translate-pathname (pathname "/opt/src/core/module.lisp")
+                                        (pathname "/opt/src/**/*.lisp")
+                                        (logical-pathname "R25REGTEST:OUT;**;*.LISP"))))
+            (check= (pathname-directory lp) '(:absolute "OUT" "CORE"))
+            (check= (pathname-name lp) "MODULE")
+            (check= (pathname-type lp) "LISP")))
+      (when old (setf (logical-pathname-translations "R25REGTEST") old))))
+  ;; 11. coerce accepts built-in class objects (float/complex/character/function)
+  (check= (coerce 5 (find-class 'float)) 5.0f0)
+  (check= (coerce 2.0f0 (find-class 'complex)) #c(2.0f0 0.0f0))
+  (check= (coerce "A" (find-class 'character)) #\A)
+  (check= (funcall (coerce 'car (find-class 'function)) '(7 . 8)) 7)
+  ;; 12. *print-circle* ignores inactive elements past fill-pointer
+  (let* ((shared (list 1 2 3))
+         (fpv1 (make-array 4 :fill-pointer 1 :initial-contents (list shared shared shared shared)))
+         (fpv-self (make-array 4 :fill-pointer 1 :initial-element nil)))
+    (setf (aref fpv-self 0) shared
+          (aref fpv-self 2) fpv-self)
+    (let ((*print-circle* t) (*print-pretty* nil))
+      (check= (write-to-string fpv1) "#((1 2 3))")
+      (check= (write-to-string fpv-self) "#((1 2 3))"))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")

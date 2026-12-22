@@ -474,7 +474,10 @@
     ;; Canonical bignums of the same sign compare first by limb count.
     (let ((cmp (if (= ha hb)
                    (let ((n (lsr (logand ha (lognot +bignum-sign-bit+)) 12)))
-                     (call cmp-mag (+ a 8) n (+ b 8) n))
+                     (if (= n 1)
+                         (let ((la (u64 a 8)) (lb (u64 b 8)))
+                           (if (u< la lb) -1 (if (u> la lb) 1 0)))
+                         (call cmp-mag (+ a 8) n (+ b 8) n)))
                    (if (u< ha hb) -1 1))))
       (shl (if (< ha 0) (- 0 cmp) cmp) 1))))
 
@@ -1469,7 +1472,7 @@
                (set-u64 out (shl (+ i nb) 3) carry))
              (incf i 1))))))
 
-(defsysfun col-bignum-mul (th av bv)
+(defsysfun col-bignum-mul-slow (th av bv)
   (when (or (= av 0) (= bv 0))
     (return 0))
   (when (= (logand (logior av bv) 1) 0)
@@ -1531,6 +1534,143 @@
             (let ((res (call normalize-limbs th out rn (logxor nega negb))))
               (when (/= out sbuf) (got-call "_free" out))
               res)))))))
+
+(defsysasm col-bignum-mul (buf ctx)
+  ;; Leaf ARM64 fast paths for 1x1, 2x1, 1x2, and 2x2 bignum products directly into nursery.
+  (let ((slow (asm-make-label buf)) (not-a1 (asm-make-label buf))
+        (do-2x1 (asm-make-label buf)) (do-2x2 (asm-make-label buf))
+        (two-two-3 (asm-make-label buf)))
+    (emit-sub-imm buf 3 1 +tag-other+)
+    (emit-sub-imm buf 4 2 +tag-other+)
+    (emit-orr-reg buf 5 3 4)
+    (emit-tst-imm buf 5 15)
+    (emit-b-cond buf +cc-ne+ slow)
+    (emit-ldr-imm buf 5 3 0)
+    (emit-ldr-imm buf 6 4 0)
+    (emit-eor-reg buf 9 5 6)
+    (emit-and-imm buf 9 9 #x8000000000000000) ; x9 = result sign bit
+    (emit-and-imm buf 7 5 #x7fffffffffffffff) ; x7 = ha & ~sign
+    (emit-and-imm buf 8 6 #x7fffffffffffffff) ; x8 = hb & ~sign
+    (emit-movz buf 10 (make-hdr +wt-bignum+ 1) 0)
+    (emit-movz buf 11 (make-hdr +wt-bignum+ 2) 0)
+    (emit-cmp-reg buf 7 10)
+    (emit-b-cond buf +cc-ne+ not-a1)
+    ;; a is 1-limb
+    (emit-cmp-reg buf 8 10)
+    (emit-b-cond buf +cc-ne+ do-2x1)          ; if b is 2-limb, check below
+    ;; 1x1 -> always 2 limbs (32 bytes): hi >= 2^60 != 0
+    (emit-ldp buf 14 15 0 +th-alloc-ptr+)
+    (emit-add-imm buf 16 14 32)
+    (emit-cmp-reg buf 16 15)
+    (emit-b-cond buf +cc-hi+ slow)
+    (emit-ldr-imm buf 10 3 8)
+    (emit-ldr-imm buf 12 4 8)
+    (emit-mul buf 13 10 12)
+    (emit-umulh buf 15 10 12)
+    (emit-str-imm buf 16 0 +th-alloc-ptr+)
+    (emit-orr-reg buf 11 11 9)
+    (emit-stp buf 11 13 14 0)
+    (emit-stp buf 15 31 14 16)
+    (emit-add-imm buf 0 14 +tag-other+)
+    (emit-ret buf)
+    ;; a is not 1-limb: check if a is 2-limb
+    (asm-bind-label buf not-a1)
+    (emit-cmp-reg buf 7 11)
+    (emit-b-cond buf +cc-ne+ slow)
+    (emit-cmp-reg buf 8 11)
+    (emit-b-cond buf +cc-eq+ do-2x2)
+    (emit-cmp-reg buf 8 10)
+    (emit-b-cond buf +cc-ne+ slow)
+    ;; 2x1: x3 = 2-limb, x4 = 1-limb -> 2 or 3 limbs (always 32 bytes!)
+    (emit-ldp buf 14 15 0 +th-alloc-ptr+)
+    (emit-add-imm buf 16 14 32)
+    (emit-cmp-reg buf 16 15)
+    (emit-b-cond buf +cc-hi+ slow)
+    (emit-ldp buf 5 6 3 8)                    ; a0, a1
+    (emit-ldr-imm buf 7 4 8)                  ; b0
+    (emit-mul buf 10 5 7)                     ; p0
+    (emit-umulh buf 12 5 7)                   ; c0
+    (emit-mul buf 13 6 7)                     ; p1_lo
+    (emit-umulh buf 15 6 7)                   ; c1
+    (emit-adds-reg buf 13 13 12)              ; p1
+    (emit-adc buf 15 15 31)                   ; p2
+    (emit-str-imm buf 16 0 +th-alloc-ptr+)
+    (emit-movz buf 12 (make-hdr +wt-bignum+ 3) 0)
+    (emit-cmp-imm buf 15 0)
+    (emit-csel buf 11 12 11 +cc-ne+)
+    (emit-orr-reg buf 11 11 9)
+    (emit-stp buf 11 10 14 0)
+    (emit-stp buf 13 15 14 16)
+    (emit-add-imm buf 0 14 +tag-other+)
+    (emit-ret buf)
+    ;; 1x2: a is 1-limb, check if b is 2-limb
+    (asm-bind-label buf do-2x1)
+    (emit-cmp-reg buf 8 11)
+    (emit-b-cond buf +cc-ne+ slow)
+    (emit-ldp buf 14 15 0 +th-alloc-ptr+)
+    (emit-add-imm buf 16 14 32)
+    (emit-cmp-reg buf 16 15)
+    (emit-b-cond buf +cc-hi+ slow)
+    (emit-ldp buf 5 6 4 8)                    ; b0, b1
+    (emit-ldr-imm buf 7 3 8)                  ; a0
+    (emit-mul buf 10 5 7)                     ; p0
+    (emit-umulh buf 12 5 7)                   ; c0
+    (emit-mul buf 13 6 7)                     ; p1_lo
+    (emit-umulh buf 15 6 7)                   ; c1
+    (emit-adds-reg buf 13 13 12)              ; p1
+    (emit-adc buf 15 15 31)                   ; p2
+    (emit-str-imm buf 16 0 +th-alloc-ptr+)
+    (emit-movz buf 12 (make-hdr +wt-bignum+ 3) 0)
+    (emit-cmp-imm buf 15 0)
+    (emit-csel buf 11 12 11 +cc-ne+)
+    (emit-orr-reg buf 11 11 9)
+    (emit-stp buf 11 10 14 0)
+    (emit-stp buf 13 15 14 16)
+    (emit-add-imm buf 0 14 +tag-other+)
+    (emit-ret buf)
+    ;; 2x2: both 2-limb -> 3 limbs (32B) or 4 limbs (48B)
+    (asm-bind-label buf do-2x2)
+    (emit-ldp buf 14 15 0 +th-alloc-ptr+)
+    (emit-add-imm buf 16 14 48)
+    (emit-cmp-reg buf 16 15)
+    (emit-b-cond buf +cc-hi+ slow)
+    (emit-ldp buf 5 6 3 8)                    ; a0, a1
+    (emit-ldp buf 7 8 4 8)                    ; b0, b1
+    (emit-mul buf 10 5 7)                     ; p0
+    (emit-umulh buf 11 5 7)                   ; c0
+    (emit-mul buf 12 5 8)                     ; t1_lo = a0*b1
+    (emit-umulh buf 13 5 8)                   ; t1_hi
+    (emit-mul buf 15 6 8)                     ; h_lo = a1*b1
+    (emit-umulh buf 16 6 8)                   ; h_hi
+    (emit-adds-reg buf 11 11 12)              ; p1 = c0 + t1_lo
+    (emit-adcs buf 12 13 15)                  ; p2 = t1_hi + h_lo + C
+    (emit-adc buf 13 16 31)                   ; p3 = h_hi + C
+    (emit-mul buf 15 6 7)                     ; t2_lo = a1*b0
+    (emit-umulh buf 16 6 7)                   ; t2_hi
+    (emit-adds-reg buf 11 11 15)              ; p1 += t2_lo
+    (emit-adcs buf 12 12 16)                  ; p2 += t2_hi + C
+    (emit-adc buf 13 13 31)                   ; p3 += C
+    (emit-cbz buf 13 two-two-3)
+    (emit-movz buf 5 (make-hdr +wt-bignum+ 4) 0)
+    (emit-orr-reg buf 5 5 9)
+    (emit-stp buf 5 10 14 0)
+    (emit-stp buf 11 12 14 16)
+    (emit-stp buf 13 31 14 32)
+    (emit-add-imm buf 16 14 48)
+    (emit-str-imm buf 16 0 +th-alloc-ptr+)
+    (emit-add-imm buf 0 14 +tag-other+)
+    (emit-ret buf)
+    (asm-bind-label buf two-two-3)
+    (emit-movz buf 5 (make-hdr +wt-bignum+ 3) 0)
+    (emit-orr-reg buf 5 5 9)
+    (emit-stp buf 5 10 14 0)
+    (emit-stp buf 11 12 14 16)
+    (emit-add-imm buf 16 14 32)
+    (emit-str-imm buf 16 0 +th-alloc-ptr+)
+    (emit-add-imm buf 0 14 +tag-other+)
+    (emit-ret buf)
+    (asm-bind-label buf slow)
+    (emit-b buf (sys-get-fn-label ctx 'col-bignum-mul-slow))))
 
 (defsysconst +rt-integer-multiply-add+ col-abi::+rt-integer-multiply-add+)
 (defsysasm rt-integer-multiply-add (buf ctx)
@@ -2372,7 +2512,7 @@
             (call normalize-limbs th root 2 0)))))))
 
 (defsysconst +rt-bignum-isqrt+ 130)
-(defsysfun rt-bignum-isqrt (th value)
+(defsysfun rt-bignum-isqrt-slow (th value)
   (let* ((p (logand value +untag-mask+))
          (n (lsr (u64 p 0) 12))
          (src (+ p 8))
@@ -2405,6 +2545,40 @@
             (let ((res (call normalize-limbs th root nr 0)))
               (when (/= heap 0) (got-call "_free" heap))
               res)))))))
+
+(defsysasm rt-bignum-isqrt (buf ctx)
+  ;; Leaf ARM64 fast path for 1-limb positive u64 bignums -> exact u32 fixnum.
+  (let ((slow (asm-make-label buf))
+        (check-hi (asm-make-label buf))
+        (done (asm-make-label buf)))
+    (emit-ldur buf 4 1 (- +tag-other+))
+    (emit-mov-imm buf 5 (make-hdr +wt-bignum+ 1))
+    (emit-cmp-reg buf 4 5)
+    (emit-b-cond buf +cc-ne+ slow)
+    (emit-ldur buf 2 1 (- 8 +tag-other+))
+    (emit-ucvtf-d buf 0 2)
+    (emit-fsqrt-d buf 0 0)
+    (emit-fcvtzu-d buf 3 0)
+    (emit-mov-imm buf 4 #xffffffff)
+    (emit-cmp-reg buf 3 4)
+    (emit-csel buf 3 4 3 +cc-hi+)
+    (emit-mul buf 5 3 3)
+    (emit-cmp-reg buf 5 2)
+    (emit-b-cond buf +cc-ls+ check-hi)
+    (emit-sub-imm buf 3 3 1)
+    (emit-b buf done)
+    (asm-bind-label buf check-hi)
+    (emit-sub-reg buf 5 2 5)
+    (emit-lsl-imm buf 6 3 1)
+    (emit-add-imm buf 6 6 1)
+    (emit-cmp-reg buf 5 6)
+    (emit-add-imm buf 7 3 1)
+    (emit-csel buf 3 7 3 +cc-hs+)
+    (asm-bind-label buf done)
+    (emit-lsl-imm buf 0 3 1)
+    (emit-ret buf)
+    (asm-bind-label buf slow)
+    (emit-b buf (sys-get-fn-label ctx 'rt-bignum-isqrt-slow))))
 
 ;; Fast quotient-only division: zero remainder computation, zero-copy fast path for bignum/fixnum!
 (defsysfun rt-bignum-quot (th av bv)
@@ -2449,13 +2623,22 @@
 (defsysasm rt-integer-divmod (buf ctx)
   ;; With a two-limb divisor, the high-word estimate needs at most one
   ;; correction when it is no larger than the divisor's high word.
-  (let ((slow (asm-make-label buf)) (two (asm-make-label buf))
-        (two-by-one (asm-make-label buf)) (signed (asm-make-label buf))
+  ;; Mode x3: 0=truncate, 2=floor, 4=ceiling, 6=round (returns NIL on slow fallback for mode 6).
+  (let ((slow (asm-make-label buf)) (slow-general (asm-make-label buf))
+        (two (asm-make-label buf))
+        (two-by-one (asm-make-label buf)) (two-by-one-64 (asm-make-label buf))
+        (t64-no-shift (asm-make-label buf)) (t64-corr-lp (asm-make-label buf))
+        (signed (asm-make-label buf))
         (done (asm-make-label buf)))
     (flet ((emit-mode-adj (wide-q-p)
-             (let ((ceil (asm-make-label buf)) (adj (asm-make-label buf)) (pkg (asm-make-label buf)))
+             (let ((ceil (asm-make-label buf)) (round-lbl (asm-make-label buf))
+                   (round-adj (asm-make-label buf))
+                   (adj (asm-make-label buf)) (pkg (asm-make-label buf)))
                (emit-eor-reg buf 13 6 9)
                (emit-cbz buf 3 pkg)
+               (when (not wide-q-p)
+                 (emit-cmp-imm buf 3 6)
+                 (emit-b-cond buf +cc-eq+ round-lbl))
                (emit-cmp-imm buf 3 4)
                (emit-b-cond buf +cc-eq+ ceil)
                (emit-mov-reg buf 6 9)
@@ -2478,6 +2661,20 @@
                      (emit-add-imm buf 10 10 1)
                      (emit-subs-reg buf 11 7 11)
                      (emit-sbc buf 12 8 12)))
+               (when (not wide-q-p)
+                 (emit-b buf pkg)
+                 (asm-bind-label buf round-lbl)
+                 (emit-cbnz buf 8 slow)
+                 (emit-cbz buf 11 pkg)
+                 (emit-sub-reg buf 16 7 11)
+                 (emit-cmp-reg buf 11 16)
+                 (emit-b-cond buf +cc-lo+ pkg)
+                 (emit-b-cond buf +cc-hi+ round-adj)
+                 (emit-tbz buf 10 0 pkg)
+                 (asm-bind-label buf round-adj)
+                 (emit-add-imm buf 10 10 1)
+                 (emit-mov-reg buf 11 16)
+                 (emit-eor-imm buf 6 6 1))
                (asm-bind-label buf pkg)))
            (emit-box-pair (lo-reg hi-reg sign-reg out-reg ret-now-p)
              (let ((heap (asm-make-label buf)) (one (asm-make-label buf)))
@@ -2523,9 +2720,13 @@
       (emit-mov-reg buf 12 31)
       (emit-b buf signed)
       (asm-bind-label buf two-by-one)
-      ;; Fast 2-limb dividend by 1-limb 32-bit divisor (< 2^32): 3 UDIVs, zero stack frame.
+      ;; Fast 2-limb dividend by 1-limb divisor:
+      ;; (a) 32-bit divisor (< 2^32): 3 UDIVs, zero stack frame (modes 0, 2, 4).
+      ;; (b) 64-bit divisor (>= 2^32) with q < 2^32: 1 UDIV + 128-bit exact check (modes 0, 2, 4, 6).
       (emit-lsr-imm buf 16 7 32)
-      (emit-cbnz buf 16 slow)
+      (emit-cbnz buf 16 two-by-one-64)
+      (emit-cmp-imm buf 3 6)
+      (emit-b-cond buf +cc-eq+ slow)
       (emit-udiv buf 12 5 7)
       (emit-msub buf 11 12 7 5)
       (emit-lsl-imm buf 13 11 32)
@@ -2546,6 +2747,39 @@
       (emit-csel buf 11 16 11 +cc-ne+)
       (emit-lsl-imm buf 11 11 1)
       (emit-box-pair 10 12 13 0 t)
+      (asm-bind-label buf two-by-one-64)
+      (emit-cmp-reg buf 5 7)
+      (emit-b-cond buf +cc-hs+ slow)
+      (emit-clz buf 12 7)                       ; x12 = s in 0..31
+      (emit-lsl-reg buf 13 7 12)                ; x13 = v = x7 << s
+      (emit-lsr-imm buf 14 13 32)               ; x14 = vn1 = v >> 32 (>= 2^31)
+      (emit-mov-reg buf 15 5)                   ; x15 = un32
+      (emit-mov-reg buf 16 4)                   ; x16 = un10
+      (emit-cbz buf 12 t64-no-shift)
+      (emit-lsl-reg buf 15 5 12)
+      (emit-movz buf 13 64 0)
+      (emit-sub-reg buf 13 13 12)               ; x13 = 64 - s
+      (emit-lsr-reg buf 13 4 13)                ; x4 >> (64 - s)
+      (emit-orr-reg buf 15 15 13)               ; un32
+      (emit-lsl-reg buf 16 4 12)                ; un10
+      (asm-bind-label buf t64-no-shift)
+      (emit-cmp-reg buf 15 14)
+      (emit-b-cond buf +cc-hs+ slow)            ; ensure q < 2^32
+      (emit-lsl-imm buf 15 15 32)
+      (emit-lsr-imm buf 16 16 32)
+      (emit-orr-reg buf 15 15 16)               ; un21
+      (emit-udiv buf 10 15 14)                  ; qhat (0 <= qhat - q_true <= 2)
+      (emit-mul buf 13 10 7)                    ; p_lo
+      (emit-umulh buf 14 10 7)                  ; p_hi
+      (emit-subs-reg buf 11 4 13)               ; r_lo
+      (emit-sbcs buf 12 5 14)                   ; r_hi
+      (emit-b-cond buf +cc-hs+ signed)          ; exact if no borrow (x12 == 0)
+      (asm-bind-label buf t64-corr-lp)
+      (emit-sub-imm buf 10 10 1)
+      (emit-adds-reg buf 11 11 7)
+      (emit-adc buf 12 12 31)
+      (emit-cbnz buf 12 t64-corr-lp)
+      (emit-b buf signed)
       (asm-bind-label buf two)
       (emit-udiv buf 10 5 8)
       (emit-mul buf 13 10 7) (emit-umulh buf 14 10 7) (emit-mul buf 15 10 8)
@@ -2569,6 +2803,11 @@
       (emit-lsl-imm buf 0 10 1)
       (emit-ret buf)
       (asm-bind-label buf slow)
+      (emit-cmp-imm buf 3 6)
+      (emit-b-cond buf +cc-ne+ slow-general)
+      (emit-ldr-imm buf 0 0 +th-nil+)
+      (emit-ret buf)
+      (asm-bind-label buf slow-general)
       (emit-b buf (sys-get-fn-label ctx 'integer-divmod-general)))))
 
 (defsysfun integer-divmod-general (th av bv floorp)
@@ -3689,7 +3928,7 @@
     (emit-tbnz buf 3 0 fail)
     (emit-cmp-imm buf 3 30)
     (emit-b-cond buf +cc-hi+ fail)
-    (emit-cmp-imm buf 3 6)
+    (emit-cmp-imm buf 3 10)
     (emit-b-cond buf +cc-ls+ check-const)
     ;; Ultra-fast path 1: both 1-limb positive bignums (combined tag + header check, 4-way ILP ANF).
     (emit-sub-imm buf 7 1 +tag-other+)
@@ -4009,17 +4248,19 @@
         (emit-tbz buf r 0 ok)
         (emit-check-other-bignum buf r 4 5 fail)
         (asm-bind-label buf ok)))
-    (dolist (pair '((0 0) (2 -2) (4 1)))
+    (dolist (pair '((0 0) (2 -2) (4 1) (6 2)))
       (let ((next (asm-make-label buf)))
         (emit-cmp-imm buf 3 (first pair))
         (emit-b-cond buf +cc-ne+ next)
-        (if (= (first pair) 4)
+        (if (>= (first pair) 4)
             (emit-mov-reg buf 0 (second pair))
             (emit-mov-imm buf 0 (second pair)))
         (emit-ret buf)
         (asm-bind-label buf next)))
-    (emit-mov-reg buf 0 2)
-    (emit-ret buf)
+    ;; op = 4 (x3 = 8, boole-c1) or op = 5 (x3 = 10, boole-c2): tail-call col-bignum-lognot!
+    (emit-cmp-imm buf 3 10)
+    (emit-csel buf 1 2 1 +cc-eq+)
+    (emit-b buf (sys-get-fn-label ctx 'col-bignum-lognot))
     (asm-bind-label buf fail)
     (emit-ldr-imm buf 0 0 +th-nil+)
     (emit-ret buf)))
@@ -5087,7 +5328,123 @@
     (asm-bind-label buf slow)
     (emit-mov-imm buf 3 6)
     (emit-b buf (sys-get-fn-label ctx 'bn-logical))))
-(defsysfun col-bignum-lognot (th a)   (call col-bignum-sub th -2 a)) ; box_fixnum(-1) = -2
+(defsysfun col-bignum-lognot-slow (th a) (call col-bignum-sub th -2 a)) ; box_fixnum(-1) = -2
+
+(defsysasm col-bignum-lognot (buf ctx)
+  ;; Direct leaf ARM64 lognot:
+  ;;   fixnum: ~(2n) - 1
+  ;;   +M (bignum): -(M + 1) directly into nursery (never demotes to fixnum)
+  ;;   -M (bignum): +(M - 1) directly into nursery (never demotes to fixnum)
+  (let ((not-fx (asm-make-label buf)) (slow (asm-make-label buf))
+        (neg-bn (asm-make-label buf)) (pos-multi (asm-make-label buf))
+        (pos-lp (asm-make-label buf)) (neg-multi (asm-make-label buf))
+        (neg-lp (asm-make-label buf)) (commit (asm-make-label buf))
+        (unpadded (asm-make-label buf)))
+    (emit-tbnz buf 1 0 not-fx)
+    (emit-mvn buf 0 1)
+    (emit-sub-imm buf 0 0 1)
+    (emit-ret buf)
+    (asm-bind-label buf not-fx)
+    (emit-check-other-bignum buf 1 3 4 slow) ; x4 = header
+    (emit-tbnz buf 4 63 neg-bn)
+    ;; Positive bignum: result is -(M + 1)
+    (emit-lsr-imm buf 6 4 12)                ; x6 = n
+    (emit-cmp-imm buf 6 1)
+    (emit-b-cond buf +cc-ne+ pos-multi)
+    (emit-ldur buf 7 1 (- 8 +tag-other+))
+    (emit-adds-imm buf 7 7 1)
+    (emit-b-cond buf +cc-hs+ slow)           ; 0xffffffffffffffff -> 2 limbs
+    (emit-ldp buf 8 9 0 +th-alloc-ptr+)
+    (emit-add-imm buf 10 8 16)
+    (emit-cmp-reg buf 10 9)
+    (emit-b-cond buf +cc-hi+ slow)
+    (emit-str-imm buf 10 0 +th-alloc-ptr+)
+    (emit-mov-imm buf 5 (logior (make-hdr +wt-bignum+ 1) #x8000000000000000))
+    (emit-stp buf 5 7 8 0)
+    (emit-add-imm buf 0 8 +tag-other+)
+    (emit-ret buf)
+    (asm-bind-label buf pos-multi)
+    (emit-ldp buf 7 8 0 +th-alloc-ptr+)      ; x7 = dst, x8 = alloc_end
+    (emit-add-shifted buf 9 7 6 0 3)
+    (emit-add-imm buf 9 9 24)
+    (emit-cmp-reg buf 9 8)
+    (emit-b-cond buf +cc-hi+ slow)
+    (emit-sub-imm buf 5 1 (- +tag-other+ 8)) ; src data
+    (emit-add-imm buf 10 7 8)                ; dst data
+    (emit-ldr-imm buf 13 5 0)
+    (emit-adds-imm buf 13 13 1)              ; limb 0 + 1, sets Carry
+    (emit-str-imm buf 13 10 0)
+    (emit-movz buf 15 1 0)
+    (emit-sub-imm buf 9 6 1)
+    (asm-bind-label buf pos-lp)
+    (emit-ldr-reg-lsl3 buf 13 5 15)
+    (emit-adcs buf 13 13 31)
+    (emit-str-reg-lsl3 buf 13 10 15)
+    (emit-add-imm buf 15 15 1)
+    (emit-sub-imm buf 9 9 1)
+    (emit-cbnz buf 9 pos-lp)
+    (emit-adc buf 14 31 31)
+    (emit-movz buf 11 1 0)                   ; result sign = 1 (negative)
+    (emit-cbz buf 14 commit)
+    (emit-str-reg-lsl3 buf 14 10 6)
+    (emit-add-imm buf 6 6 1)
+    (emit-b buf commit)
+    ;; Negative bignum: result is +(M - 1)
+    (asm-bind-label buf neg-bn)
+    (emit-and-imm buf 6 4 #x7fffffffffffffff)
+    (emit-lsr-imm buf 6 6 12)                ; x6 = n
+    (emit-cmp-imm buf 6 1)
+    (emit-b-cond buf +cc-ne+ neg-multi)
+    (emit-ldur buf 7 1 (- 8 +tag-other+))
+    (emit-sub-imm buf 7 7 1)                 ; M >= 2^62 + 1 => M - 1 >= 2^62 (still 1-limb bignum)
+    (emit-ldp buf 8 9 0 +th-alloc-ptr+)
+    (emit-add-imm buf 10 8 16)
+    (emit-cmp-reg buf 10 9)
+    (emit-b-cond buf +cc-hi+ slow)
+    (emit-str-imm buf 10 0 +th-alloc-ptr+)
+    (emit-mov-imm buf 5 (make-hdr +wt-bignum+ 1))
+    (emit-stp buf 5 7 8 0)
+    (emit-add-imm buf 0 8 +tag-other+)
+    (emit-ret buf)
+    (asm-bind-label buf neg-multi)
+    (emit-ldp buf 7 8 0 +th-alloc-ptr+)
+    (emit-add-shifted buf 9 7 6 0 3)
+    (emit-add-imm buf 9 9 16)
+    (emit-cmp-reg buf 9 8)
+    (emit-b-cond buf +cc-hi+ slow)
+    (emit-sub-imm buf 5 1 (- +tag-other+ 8))
+    (emit-add-imm buf 10 7 8)
+    (emit-ldr-imm buf 13 5 0)
+    (emit-subs-imm buf 13 13 1)              ; limb 0 - 1, sets Carry (C=0 on borrow)
+    (emit-str-imm buf 13 10 0)
+    (emit-movz buf 15 1 0)
+    (emit-sub-imm buf 9 6 1)
+    (asm-bind-label buf neg-lp)
+    (emit-ldr-reg-lsl3 buf 13 5 15)
+    (emit-sbcs buf 13 13 31)
+    (emit-str-reg-lsl3 buf 13 10 15)
+    (emit-add-imm buf 15 15 1)
+    (emit-sub-imm buf 9 9 1)
+    (emit-cbnz buf 9 neg-lp)
+    (emit-movz buf 11 0 0)                   ; result sign = 0 (positive)
+    (emit-cbnz buf 13 commit)
+    (emit-sub-imm buf 6 6 1)                 ; trim zero top limb
+    (asm-bind-label buf commit)
+    (emit-mov-imm buf 12 (make-hdr +wt-bignum+ 0))
+    (emit-add-shifted buf 12 12 6 0 12)
+    (emit-add-shifted buf 12 12 11 0 63)
+    (emit-str-imm buf 12 7 0)
+    (emit-add-shifted buf 9 7 6 0 3)
+    (emit-add-imm buf 9 9 8)
+    (emit-tbnz buf 6 0 unpadded)
+    (emit-str-imm buf 31 9 0)
+    (emit-add-imm buf 9 9 8)
+    (asm-bind-label buf unpadded)
+    (emit-str-imm buf 9 0 +th-alloc-ptr+)
+    (emit-add-imm buf 0 7 +tag-other+)
+    (emit-ret buf)
+    (asm-bind-label buf slow)
+    (emit-b buf (sys-get-fn-label ctx 'col-bignum-lognot-slow))))
 
 ;;; ============================================================================
 ;;; Bignum <-> IEEE-754 Double Conversion (Pure Bit/FP Math, Zero Libc!)
@@ -6010,10 +6367,12 @@
             (call bignum-double-bits av))))
 
 (defsysasm rt-bignum-to-double (buf ctx)
-  ;; Fast leaf ARM64 path for 2-limb bignums (exact IEEE-754 round-to-nearest-even + nursery alloc).
-  (let ((done-shift (asm-make-label buf))
+  ;; Fast leaf ARM64 paths for 1-limb and 2-limb bignums (exact IEEE-754 RNE + nursery alloc).
+  (let ((two-limb (asm-make-label buf))
+        (done-shift (asm-make-label buf))
         (do-round (asm-make-label buf))
         (no-round (asm-make-label buf))
+        (alloc-df (asm-make-label buf))
         (slow (asm-make-label buf)))
     (emit-and-imm buf 4 1 +tag-mask+)
     (emit-cmp-imm buf 4 +tag-other+)
@@ -6021,6 +6380,16 @@
     (emit-sub-imm buf 3 1 +tag-other+)
     (emit-ldr-imm buf 5 3 0)
     (emit-and-imm buf 6 5 #x7fffffffffffffff)
+    (emit-movz buf 4 (make-hdr +wt-bignum+ 1) 0)
+    (emit-cmp-reg buf 6 4)
+    (emit-b-cond buf +cc-ne+ two-limb)
+    (emit-ldr-imm buf 7 3 8)
+    (emit-ucvtf-d buf 0 7)
+    (emit-fmov-d-to-x buf 14 0)
+    (emit-and-imm buf 5 5 #x8000000000000000)
+    (emit-orr-reg buf 14 14 5)
+    (emit-b buf alloc-df)
+    (asm-bind-label buf two-limb)
     (emit-movz buf 4 (make-hdr +wt-bignum+ 2) 0)
     (emit-cmp-reg buf 6 4)
     (emit-b-cond buf +cc-ne+ slow)
@@ -6054,6 +6423,7 @@
     (emit-and-imm buf 5 5 #x8000000000000000)
     (emit-orr-reg buf 14 14 5)               ; bits |= sign
     ;; Inline 16-byte nursery double-float allocation
+    (asm-bind-label buf alloc-df)
     (emit-ldp buf 10 11 0 +th-alloc-ptr+)
     (emit-add-imm buf 9 10 16)
     (emit-cmp-reg buf 9 11)

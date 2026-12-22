@@ -83,11 +83,14 @@
             `(char-code ,(second form))
             form)))
 (defun code-char (n)
-  (unless (and (integerp n) (>= n 0))
-    (%type-error n '(integer 0)))
-  (if (and (fixnump n) (< n char-code-limit))
-      (%box-char n)
-      nil))
+  (if (%fixnump n)
+      (if (>= (the fixnum n) 0)
+          (when (< (the fixnum n) char-code-limit)
+            (%box-char (the fixnum n)))
+          (%type-error n '(integer 0)))
+      (if (and (integerp n) (>= n 0))
+          nil
+          (%type-error n '(integer 0)))))
 (setf (compiler-macro-function 'code-char)
       (lambda (form env)
         (declare (ignore env))
@@ -1530,8 +1533,7 @@
       (%unwrap-string-desig-inline s (storage start len base)
         (macrolet ((lookup-raw (ref trie-fn)
                      `(cond
-                        ((= len 1) (%box-char (,ref storage start)))
-                        ((= len 0) nil)
+                        ((<= len 1) nil)
                         (t
                          (let ((end (+ start len)))
                            (declare (type fixnum end))
@@ -1553,7 +1555,7 @@
             (t
              (let* ((str (string s)) (n (length str)))
                (cond
-                 ((= n 1) (char str 0))
+                 ((<= n 1) nil)
                  ((let ((entry (assoc str *%character-names* :test #'string-equal)))
                     (when entry (%box-char (cdr entry)))))
                  ((and (>= n 3)

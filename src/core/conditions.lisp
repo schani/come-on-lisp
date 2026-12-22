@@ -10,6 +10,8 @@
 ;;; ============================================================================
 
 (defvar *%handler-clusters* nil) ; clusters of (test . handler) entries
+(defvar *%handler-fast* nil)     ; fast-path single handler-bind slot (fn or (fn . nil) for pure-body)
+(defvar *%handler-fast-base* nil) ; *%handler-clusters* snapshot when *%handler-fast* was installed
 (defvar *%restart-clusters* nil) ; list of lists of restarts
 (defvar *break-on-signals* nil)
 (defvar *debugger-hook* nil)
@@ -49,6 +51,22 @@
 (defvar *condition-reports* (make-hash-table :test 'eq))
 
 (defclass condition () ())
+
+(defvar *%condition-class* (find-class 'condition))
+
+(defun %condition-p (x)
+  (declare (optimize (speed 3) (safety 0)))
+  (when (%instancep x)
+    (let ((lay (%inst-layout x)))
+      (when (and (%otherp-wt lay 8) (eq (%svref lay 0) :%clos-class))
+        (let ((cc *%condition-class*))
+          (or (eq lay cc)
+              (let ((cpl (%svref lay 3)))
+                (if cpl
+                    (do ((p cpl (%cdr p)))
+                        ((null p) nil)
+                      (when (eq (%car p) cc) (return t)))
+                    (%clos-subclassp lay cc)))))))))
 
 (defmethod print-object ((c condition) stream)
   (if (or *print-escape* *print-readably*)
@@ -212,7 +230,7 @@
   (cond
     ((stringp datum)
      (%make-format-condition default-type datum args))
-    ((typep datum 'condition)
+    ((%condition-p datum)
      (when args (%type-error args 'null))
      datum)
     ((functionp datum)
@@ -221,22 +239,39 @@
      (apply #'make-condition datum args))
     (t (%type-error datum '(or condition string function symbol)))))
 
-(defun %signal-condition (cond-obj)
-  (let ((clusters *%handler-clusters*))
-    (when (and *break-on-signals* (typep cond-obj *break-on-signals*))
-      (break "Condition ~S matches *BREAK-ON-SIGNALS* (~S)." cond-obj *break-on-signals*))
+(defun %signal-condition (cond-obj &optional error-p)
+  (declare (optimize (speed 3) (safety 1)))
+  (when (and *break-on-signals* (typep cond-obj *break-on-signals*))
+    (break "Condition ~S matches *BREAK-ON-SIGNALS* (~S)." cond-obj *break-on-signals*))
+  (let ((clusters *%handler-clusters*)
+        (fast (locally (declare (optimize (speed 3) (safety 0))) (%sym-val '*%handler-fast*)))
+        (fast-base (locally (declare (optimize (speed 3) (safety 0))) (%sym-val '*%handler-fast-base*)))
+        (cleared-fast nil))
     (tagbody
      lp
-       (when (null clusters) (return-from %signal-condition nil))
-       (let ((cluster (car clusters))
-             (rest (cdr clusters)))
+       (when (and fast (eq clusters fast-base))
+         (let ((h fast))
+           (setq fast nil
+                 cleared-fast h)
+           (locally (declare (optimize (speed 3) (safety 0)))
+             (%sym-set-val '*%handler-fast* nil))
+           (funcall (if (consp h) (%car h) h) cond-obj clusters)))
+       (when (null clusters)
+         (when (and cleared-fast (not (and error-p (consp cleared-fast))))
+           (locally (declare (optimize (speed 3) (safety 0)))
+             (%sym-set-val '*%handler-fast* cleared-fast)))
+         (return-from %signal-condition nil))
+       (let ((cluster (%car clusters))
+             (rest (%cdr clusters)))
          (cond
            ((functionp cluster)
             (funcall cluster cond-obj rest))
-           ((and cluster (functionp (car cluster)))
-            (when (funcall (car cluster) cond-obj)
+           ((%otherp-wt cluster 8)
+            (funcall (%svref cluster 0) cond-obj clusters))
+           ((and (consp cluster) (functionp (%car cluster)))
+            (when (funcall (%car cluster) cond-obj)
               (let ((*%handler-clusters* rest))
-                (funcall (cdr cluster) cond-obj))))
+                (funcall (%cdr cluster) cond-obj))))
            (t
             (dolist (entry cluster)
               (when (if (functionp (car entry))
@@ -250,8 +285,24 @@
          (setq clusters rest)
          (go lp)))))
 
+(defun %signal-1 (datum)
+  (declare (optimize (speed 3) (safety 1)))
+  (%signal-condition (if (%condition-p datum)
+                         datum
+                         (%coerce-condition 'simple-condition datum nil))))
+
 (defun signal (datum &rest args)
   (%signal-condition (%coerce-condition 'simple-condition datum args)))
+
+(setf (compiler-macro-function 'signal)
+      (lambda (form env)
+        (if (and (consp form) (eq (car form) 'signal)
+                 (consp (cdr form)) (null (cddr form))
+                 (not (and (consp env) (eq (car env) :%col-env)
+                           (or (member 'signal (second env) :test #'eq)
+                               (assoc 'signal (caddr env) :test #'eq)))))
+            `(%signal-1 ,(second form))
+            form)))
 
 (defun %default-debugger (cond-obj)
   (when *debugger-hook*
@@ -279,11 +330,29 @@
       nil)))
 
 (defun %error-condition (condition)
-  (%signal-condition condition)
+  (%signal-condition condition t)
   (invoke-debugger condition))
+
+(defun %error-1 (datum)
+  (declare (optimize (speed 3) (safety 1)))
+  (let ((cond (if (%condition-p datum)
+                  datum
+                  (%coerce-condition 'simple-error datum nil))))
+    (%signal-condition cond t)
+    (invoke-debugger cond)))
 
 (defun error (datum &rest args)
   (%error-condition (%coerce-condition 'simple-error datum args)))
+
+(setf (compiler-macro-function 'error)
+      (lambda (form env)
+        (if (and (consp form) (eq (car form) 'error)
+                 (consp (cdr form)) (null (cddr form))
+                 (not (and (consp env) (eq (car env) :%col-env)
+                           (or (member 'error (second env) :test #'eq)
+                               (assoc 'error (caddr env) :test #'eq)))))
+            `(%error-1 ,(second form))
+            form)))
 
 ;; Upgrade boot.lisp's early error hook!
 (setq *error-hook* (lambda (datum &rest args) (apply #'error datum args)))
@@ -293,34 +362,83 @@
 ;;; ============================================================================
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %handler-env-known-p (env)
+    (or (null env)
+        (and (consp env) (eq (car env) :%col-env))))
+
+  (defun %handler-env-local-fn-or-macro-p (sym env)
+    (and (consp env) (eq (car env) :%col-env)
+         (or (member sym (second env) :test #'eq)
+             (assoc sym (caddr env) :test #'eq))))
+
+  (defun %handler-env-local-smac-p (sym env)
+    (and (consp env) (eq (car env) :%col-env)
+         (assoc sym (cadddr env) :test #'eq)))
+
   (defun %handler-expr-closed-p (form param env)
-    (cond
-      ((or (null form) (eq form t) (keywordp form) (numberp form)
-           (stringp form) (characterp form) (eq form param))
-       t)
-      ((symbolp form) nil)
-      ((consp form)
-       (let ((op (car form)))
-         (cond
-           ((eq op 'quote) t)
-           ((member op '(progn values if when unless cond and or not) :test #'eq)
-            (if (eq op 'cond)
-                (every (lambda (cl)
-                         (and (consp cl)
-                              (every (lambda (x) (%handler-expr-closed-p x param env)) cl)))
-                       (cdr form))
-                (every (lambda (x) (%handler-expr-closed-p x param env)) (cdr form))))
-           ((and (symbolp op)
-                 (member op '(continue muffle-warning abort use-value store-value
-                              invoke-restart find-restart signal error warn
-                              null eq eql equal typep list cons car cdr)
-                         :test #'eq)
-                 (not (and (consp env) (eq (car env) :%col-env)
-                           (or (member op (second env) :test #'eq)
-                               (assoc op (caddr env) :test #'eq)))))
-            (every (lambda (x) (%handler-expr-closed-p x param env)) (cdr form)))
-           (t nil))))
-      (t nil)))
+    (let ((bound (if (listp param) param (list param))))
+      (labels ((walk (f b)
+                 (cond
+                   ((or (null f) (eq f t) (keywordp f) (numberp f)
+                        (stringp f) (characterp f))
+                    t)
+                   ((symbolp f)
+                    (or (member f b :test #'eq)
+                        (and (%handler-env-known-p env)
+                             (not (%handler-env-local-smac-p f env))
+                             (or (constantp f)
+                                 (and (fboundp '%sym-flags)
+                                      (not (zerop (logand (%sym-flags f) 1))))))))
+                   ((consp f)
+                    (let ((op (car f)))
+                      (cond
+                        ((eq op 'quote) t)
+                        ((eq op 'function)
+                         (and (consp (cdr f)) (null (cddr f))
+                              (let ((fn (cadr f)))
+                                (cond
+                                  ((symbolp fn)
+                                   (and (%handler-env-known-p env)
+                                        (not (%handler-env-local-fn-or-macro-p fn env))
+                                        (not (special-operator-p fn))
+                                        (not (macro-function fn env))))
+                                  ((and (consp fn) (eq (car fn) 'lambda) (consp (cdr fn))
+                                        (%simple-required-ll-p (cadr fn)))
+                                   (let ((body (cddr fn)))
+                                     (loop while (and (consp body) (consp (car body)) (eq (caar body) 'declare))
+                                           do (setq body (cdr body)))
+                                     (every (lambda (x) (walk x (append (cadr fn) b))) body)))
+                                  (t nil)))))
+                        ((and (symbolp op)
+                              (member op '(progn values if when unless cond and or not locally multiple-value-prog1)
+                                      :test #'eq)
+                              (not (%handler-env-local-fn-or-macro-p op env)))
+                         (cond
+                           ((eq op 'cond)
+                            (every (lambda (cl)
+                                     (and (consp cl)
+                                          (every (lambda (x) (walk x b)) cl)))
+                                   (cdr f)))
+                           ((eq op 'locally)
+                            (let ((body (cdr f)))
+                              (loop while (and (consp body) (consp (car body)) (eq (caar body) 'declare))
+                                    do (setq body (cdr body)))
+                              (every (lambda (x) (walk x b)) body)))
+                           (t
+                            (every (lambda (x) (walk x b)) (cdr f)))))
+                        ((and (eq op 'the)
+                              (consp (cdr f)) (consp (cddr f)) (null (cdddr f)))
+                         (walk (third f) b))
+                        ((and (symbolp op)
+                              (%handler-env-known-p env)
+                              (not (null op)) (not (eq op t)) (not (keywordp op))
+                              (not (%handler-env-local-fn-or-macro-p op env))
+                              (not (special-operator-p op))
+                              (not (macro-function op env)))
+                         (every (lambda (x) (walk x b)) (cdr f)))
+                        (t nil))))
+                   (t nil))))
+        (walk form bound))))
 
   (defun %closed-handler-lambda-p (form env)
     (let ((lam (if (and (consp form) (eq (car form) 'function)
@@ -432,6 +550,88 @@
                      ,call))))
             layer))
 
+  (defun %handler-body-pure-non-escaping-p (forms env)
+    "True when FORMS (in COL compile ENV) are small and can only exit non-locally via a serious ERROR."
+    (and (consp env) (eq (car env) :%col-env)
+         (let ((budget 32))
+           (labels ((not-smac-p (sym)
+                      (and (symbolp sym)
+                           (not (assoc sym (cadddr env) :test #'eq))
+                           (not (and (fboundp '%symbol-macro-expansion)
+                                     (nth-value 1 (%symbol-macro-expansion sym env))))))
+                    (walk (f)
+                      (when (<= budget 0) (return-from walk nil))
+                      (setq budget (1- budget))
+                      (cond
+                        ((or (null f) (eq f t) (keywordp f) (numberp f)
+                             (stringp f) (characterp f))
+                         t)
+                        ((symbolp f) (not-smac-p f))
+                        ((consp f)
+                         (let ((op (car f)))
+                           (cond
+                             ((eq op 'quote) (and (consp (cdr f)) (null (cddr f))))
+                             ((eq op 'setq)
+                              (let ((p (cdr f)))
+                                (loop while (consp p) do
+                                  (unless (and (symbolp (car p))
+                                               (not (null (car p))) (not (eq (car p) t))
+                                               (not (keywordp (car p)))
+                                               (not-smac-p (car p))
+                                               (consp (cdr p))
+                                               (walk (cadr p)))
+                                    (return-from walk nil))
+                                  (setq p (cddr p)))
+                                (null p)))
+                             ((eq op 'the)
+                              (and (consp (cdr f)) (consp (cddr f)) (null (cdddr f))
+                                   (walk (third f))))
+                             ((and (symbolp op)
+                                   (member op '(progn if when unless and or not) :test #'eq)
+                                   (not (%handler-env-local-fn-or-macro-p op env)))
+                              (every #'walk (cdr f)))
+                             ((and (eq op 'cond)
+                                   (not (%handler-env-local-fn-or-macro-p op env)))
+                              (every (lambda (cl) (and (consp cl) (every #'walk cl))) (cdr f)))
+                             ((and (symbolp op)
+                                   (member op '(+ - * / 1+ 1- logand logior logxor lognot
+                                                logandc1 logandc2 ash = /= < <= > >=
+                                                zerop plusp minusp evenp oddp min max abs
+                                                mod rem floor ceiling truncate round
+                                                svref aref schar char car cdr caar cadr cdar cddr
+                                                cons list null eq eql equal length)
+                                           :test #'eq)
+                                   (not (%handler-env-local-fn-or-macro-p op env)))
+                              (every #'walk (cdr f)))
+                             (t nil))))
+                        (t nil))))
+             (every #'walk forms)))))
+
+  (defun %handler-body-single-value-p (forms)
+    (let ((last (car (last forms))))
+      (or (atom last)
+          (and (consp last)
+               (member (car last)
+                       '(quote setq + - * / 1+ 1- logand logior logxor lognot
+                         logandc1 logandc2 ash = /= < <= > >= zerop plusp minusp
+                         evenp oddp min max abs mod rem svref aref schar char
+                         car cdr caar cadr cdar cddr cons list null eq eql equal length not)
+                       :test #'eq)))))
+
+  (defun %handler-body-small-p (forms limit)
+    (labels ((walk (f rem)
+               (cond
+                 ((<= rem 0) -1)
+                 ((atom f) (1- rem))
+                 ((member (car f) '(quote function) :test #'eq) (1- rem))
+                 ((member (car f) '(load-time-value lambda defun labels flet defmacro) :test #'eq) -1)
+                 (t (let ((r (1- rem)))
+                      (do ((p f (cdr p)))
+                          ((not (consp p)) (if p (walk p r) r))
+                        (setq r (walk (car p) r))
+                        (when (< r 0) (return -1))))))))
+      (>= (walk forms limit) 0)))
+
   (defun %build-handler-dispatch-lambda (layers)
     (let ((cond-var (gensym "HCOND-"))
           (rest-var (gensym "HREST-")))
@@ -517,8 +717,42 @@
                (rev-eager (nreverse eager-bindings)))
           (cond
             (all-closed
-             `(let ((*%handler-clusters* (cons (load-time-value ,dispatch-lam) *%handler-clusters*)))
-                ,@body))
+             (cond
+               ((%handler-body-pure-non-escaping-p body env)
+                (let ((cur (gensym "HCUR-"))
+                      (wrap (if (%handler-body-single-value-p body) 'prog1 'multiple-value-prog1)))
+                  `(let ((,cur (locally (declare (optimize (speed 3) (safety 0)))
+                                 (%sym-val '*%handler-clusters*))))
+                     (if (and ,cur (null (locally (declare (optimize (speed 3) (safety 0)))
+                                           (%sym-val '*%handler-fast*))))
+                         (progn
+                           (locally (declare (optimize (speed 3) (safety 0)))
+                             (%sym-set-val '*%handler-fast-base* ,cur)
+                             (%sym-set-val '*%handler-fast*
+                                           (load-time-value (cons ,dispatch-lam nil))))
+                           (,wrap (progn ,@body)
+                             (locally (declare (optimize (speed 3) (safety 0)))
+                               (%sym-set-val '*%handler-fast* nil))))
+                         (let ((*%handler-clusters* (cons (load-time-value ,dispatch-lam) ,cur)))
+                           ,@body)))))
+               ((and (consp env) (eq (car env) :%col-env) (%handler-body-small-p body 24))
+                (let ((cur (gensym "HCUR-")))
+                  `(let ((,cur (locally (declare (optimize (speed 3) (safety 0)))
+                                 (%sym-val '*%handler-clusters*))))
+                     (if (and ,cur (null (locally (declare (optimize (speed 3) (safety 0)))
+                                           (%sym-val '*%handler-fast*))))
+                         (progn
+                           (locally (declare (optimize (speed 3) (safety 0)))
+                             (%sym-set-val '*%handler-fast-base* ,cur)
+                             (%sym-set-val '*%handler-fast* (load-time-value ,dispatch-lam)))
+                           (unwind-protect (progn ,@body)
+                             (locally (declare (optimize (speed 3) (safety 0)))
+                               (%sym-set-val '*%handler-fast* nil))))
+                         (let ((*%handler-clusters* (cons (load-time-value ,dispatch-lam) ,cur)))
+                           ,@body)))))
+               (t
+                `(let ((*%handler-clusters* (cons (load-time-value ,dispatch-lam) *%handler-clusters*)))
+                   ,@body))))
             ((and rev-eager (not has-capturing-lambda) (<= (length rev-eager) 8))
              (let* ((n (length rev-eager))
                     (cache (gensym "HCACHE-"))
@@ -552,14 +786,18 @@
          (clauses (remove :no-error cases :key #'car))
          (single (null (cdr clauses)))
          (cluster (gensym "CLUSTER-"))
+         (idx (gensym "IDX-"))
          (result (gensym "RESULT-"))
          (done (gensym "DONE-"))
-         (entries nil)
+         (match-clauses nil)
          (dispatch nil))
     (loop for (type vars . body) in clauses for i from 0 do
-      (push `(cons (lambda (condition) (typep condition ',type)) ,(unless single i)) entries)
+      (push (if single
+                `((typep condition ',type) (throw tag ,(if vars 'condition nil)))
+                `((typep condition ',type) (throw tag (values ,i ,(if vars 'condition nil)))))
+            match-clauses)
       (push (if vars
-                `(let ((,(car vars) ,(if single result `(cdr ,result)))) ,@body)
+                `(let ((,(car vars) ,result)) ,@body)
                 `(locally ,@body))
             dispatch))
     (let* ((protected (if clauses `(let ((*%handler-clusters* ,cluster)) ,form) form))
@@ -577,14 +815,27 @@
                       `(multiple-value-call (lambda ,(second no-err) ,@(cddr no-err)) ,protected))
                      (t protected))))
       (if clauses
-          `(block ,done
-             (let* ((,cluster (cons (load-time-value (list ,@(nreverse entries)))
-                                    *%handler-clusters*))
-                    (,result (catch ,cluster (return-from ,done ,normal))))
-               ,(if single (car dispatch)
-                    `(case (car ,result)
-                       ,@(loop for branch in (nreverse dispatch) for i from 0
-                               collect `(,i ,branch))))))
+          (let ((matcher `(load-time-value
+                           (vector (lambda (condition tag)
+                                     (cond ,@(nreverse match-clauses)))))))
+            (if single
+                (if (second (car clauses))
+                    `(block ,done
+                       (let* ((,cluster (cons ,matcher *%handler-clusters*))
+                              (,result (catch ,cluster (return-from ,done ,normal))))
+                         ,(car dispatch)))
+                    `(block ,done
+                       (let ((,cluster (cons ,matcher *%handler-clusters*)))
+                         (catch ,cluster (return-from ,done ,normal))
+                         ,(car dispatch))))
+                `(block ,done
+                   (let ((,cluster (cons ,matcher *%handler-clusters*)))
+                     (multiple-value-bind (,idx ,result)
+                         (catch ,cluster (return-from ,done ,normal))
+                       (declare (ignorable ,result))
+                       (case ,idx
+                         ,@(loop for branch in (nreverse dispatch) for i from 0
+                                 collect `(,i ,branch))))))))
           normal))))
 
 (defmacro ignore-errors (&body forms)

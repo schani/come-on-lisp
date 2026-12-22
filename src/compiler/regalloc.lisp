@@ -70,10 +70,10 @@
       :sfloat->dfloat :df-add :df-sub :df-mul :df-div
       :df-sqrt :df-abs :df-neg
       :alloc-small-string :alloc-instance :alloc-symbol :alloc-ratio :alloc-complex :alloc-func :short-list-vector
-      :alloc-wide-string-for-overwrite
-      :rest-list :call-c-f64 :alloc-small-array :alloc-list-vector :alloc-bit-vec :alloc-narrow-integer :f64-round-integer :s64-neg-checked :f64-rem-from-q :f64-int-from-q :f64-fround-div-q :vector-push-raw :fexp-checked :guarded-libm :box-known-high :alloc-vector-elements :prime-fixnum-quotient :fixnum-quotient)
+      :alloc-wide-string-for-overwrite :alloc-vec
+      :rest-list :call-c-f64 :alloc-small-array :alloc-list-vector :alloc-bit-vec :alloc-narrow-integer :f64-round-integer :f64->f32-checked :s64-neg-checked :f64-rem-from-q :f64-int-from-q :f64-fround-div-q :vector-push-raw :fexp-checked :guarded-libm :box-known-high :alloc-vector-elements :prime-fixnum-quotient :fixnum-quotient)
      t)
-    (:alloc-sized-sv (inline-simple-vector-length args))
+    ((:alloc-sized-sv :alloc-sized-f64) (inline-simple-vector-length args))
     ((:add-generic :sub-generic)
      (or (integer-offset-p op args) (possible-double-operands-p args)))
     (:sqrt-generic (possible-double-operands-p args))
@@ -1067,9 +1067,24 @@
                                   (when phi-hints
                                     (let* ((pdst (gethash v phi-hints))
                                            (ploc (and pdst (ir-val-loc pdst))))
-                                      (when (and ploc (eq (car ploc) :gp))
-                                        (let ((r (the fixnum (cadr ploc))))
-                                          (when (or (not mv-prot) (< r 1) (> r 3)) r)))))
+                                      (cond
+                                        ((and ploc (eq (car ploc) :gp))
+                                         (let ((r (the fixnum (cadr ploc))))
+                                           (when (or (not mv-prot) (< r 1) (> r 3)) r)))
+                                        ;; Forward-join phi not allocated yet: coalesce with any
+                                        ;; already-allocated sibling incoming value of the same phi!
+                                        ((and pdst (null ploc) (ir-val-def pdst)
+                                              (eq (ir-insn-op (ir-val-def pdst)) :phi))
+                                         (dolist (pair (ir-insn-aux (ir-val-def pdst)))
+                                           (let* ((sib (cdr pair))
+                                                  (sloc (and sib (not (eq sib v)) (ir-val-loc sib))))
+                                             (when (and sloc (eq (car sloc) :gp))
+                                               (let ((r (the fixnum (cadr sloc))))
+                                                 (when (and (reg-compatible-p r rc crosses mv-prot)
+                                                            (member r (if crosses
+                                                                          (if (eq rc :tagged) free-ct free-cu)
+                                                                          free-caller)))
+                                                   (return r))))))))))
                                   (when (and def (eq (ir-insn-op def) :phi))
                                     (dolist (pair (ir-insn-aux def))
                                       (let* ((inv (cdr pair))
