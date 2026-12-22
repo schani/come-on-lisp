@@ -238,6 +238,14 @@
 (defvar *%feval-fn-tag* (cons :feval-fn nil))
 (defvar *%feval-loop-k* (make-symbol "K"))
 (defvar *%feval-loop-a* (make-symbol "ACC"))
+(defvar *%feval-loop-s* (make-symbol "STATE"))
+(defvar *%feval-loop-v* (make-symbol "VAL"))
+(defvar *%feval-loop-c* (make-symbol "CELL"))
+(defvar *%feval-loop-sf* (make-symbol "STEP-FN"))
+(defvar *%feval-loop-p0* (make-symbol "P0"))
+(defvar *%feval-loop-a0* (make-symbol "A0"))
+(defvar *%feval-loop-s0* (make-symbol "S0"))
+(defvar *%feval-loop-sf0* (make-symbol "SF0"))
 (defvar *%feval-loop-next* (make-symbol "NEXT"))
 (defvar *%feval-loop-end* (make-symbol "END"))
 (defvar *%feval-loop-lp* (make-symbol "LP"))
@@ -1211,24 +1219,117 @@
                (when action
                  (values limit-kind var start-expr limit-expr step-expr action body-expr cond-kind cond-expr))))))))))
 
-(defun %feval-rest-of-loop (action body-expr var start below-p limit step acc)
-  "A form that runs the iterations from START of a numeric LOOP whose value so far is ACC.
-   It steps the existing binding of VAR, which closures may share."
-  (let ((k *%feval-loop-k*) (a *%feval-loop-a*) (next *%feval-loop-next*) (end *%feval-loop-end*))
-    `(let ((,a ',acc) (,k ',start))
-       (tagbody
-          ,next
-          (if (,(if below-p '>= '>) ,k ',limit) (go ,end))
-          (setq ,var ,k)
-          ,(case action
+(defun %feval-loop-env-vars (action vars acc seen)
+  (case action
+    ((:sum :count) (cons (cons *%feval-loop-a0* acc) vars))
+    ((:minimize :maximize)
+     (cons (cons *%feval-loop-a0* acc)
+           (cons (cons *%feval-loop-s0* seen) vars)))
+    (otherwise vars)))
+
+(defun %feval-loop-action-parts (action body-expr cond-kind cond-expr a s end)
+  "Return (values init-bindings step-form return-form) for compiled loop tier-up."
+  (let* ((v *%feval-loop-v*)
+         (c *%feval-loop-c*)
+         (lp *%feval-loop-lp*)
+         (a0 *%feval-loop-a0*)
+         (s0 *%feval-loop-s0*)
+         (step-core
+           (case action
              (:sum `(setq ,a (+ ,a ,body-expr)))
              (:count `(when ,body-expr (setq ,a (+ ,a 1))))
              (:collect `(setq ,a (cons ,body-expr ,a)))
-             (otherwise `(progn ,body-expr)))
-          (setq ,k (+ ,k ',step))
-          (go ,next)
-          ,end)
-       ,(if (eq action :collect) `(nreverse ,a) a))))
+             (:append
+              `(let ((,v ,body-expr))
+                 (tagbody
+                    ,lp
+                    (when (consp ,v)
+                      (let ((,c (cons (car ,v) nil)))
+                        (rplacd ,s ,c)
+                        (setq ,s ,c ,v (cdr ,v))
+                        (go ,lp)))
+                    (when ,v (rplacd ,s ,v)))))
+             (:nconc
+              `(let ((,v ,body-expr))
+                 (when ,v
+                   (rplacd ,s ,v)
+                   (setq ,s (if (consp ,v) (last ,v) ,v)))))
+             (:minimize
+              `(let ((,v ,body-expr))
+                 (when (or (null ,s) (< ,v ,a))
+                   (setq ,a ,v ,s t))))
+             (:maximize
+              `(let ((,v ,body-expr))
+                 (when (or (null ,s) (> ,v ,a))
+                   (setq ,a ,v ,s t))))
+             (:thereis
+              `(let ((,v ,body-expr))
+                 (when ,v (setq ,a ,v) (go ,end))))
+             (:always `(unless ,body-expr (setq ,a nil) (go ,end)))
+             (:never `(when ,body-expr (setq ,a nil) (go ,end)))
+             (otherwise `(progn ,body-expr))))
+         (step-form
+           (cond ((eq cond-kind :when) `(when ,cond-expr ,step-core))
+                 ((eq cond-kind :unless) `(unless ,cond-expr ,step-core))
+                 (t step-core)))
+         (init-bindings
+           (case action
+             ((:sum :count) `((,a ,a0)))
+             (:collect `((,a nil)))
+             ((:append :nconc) `((,a (cons nil nil)) (,s ,a)))
+             ((:minimize :maximize) `((,a ,a0) (,s ,s0)))
+             (:thereis `((,a nil)))
+             ((:always :never) `((,a t)))
+             (otherwise nil)))
+         (return-form
+           (case action
+             (:collect `(nreverse ,a))
+             ((:append :nconc) `(cdr ,a))
+             ((:sum :count :minimize :maximize :thereis :always :never) a)
+             (otherwise nil))))
+    (values init-bindings step-form return-form)))
+
+(defun %feval-rest-of-loop (action body-expr var start below-p limit step
+                            &optional cond-kind cond-expr)
+  "A form that runs the iterations from START of a numeric LOOP.
+   It steps the existing binding of VAR, which closures may share."
+  (let ((k *%feval-loop-k*) (a *%feval-loop-a*) (s *%feval-loop-s*)
+        (next *%feval-loop-next*) (end *%feval-loop-end*))
+    (multiple-value-bind (inits step-form ret-form)
+        (%feval-loop-action-parts action body-expr cond-kind cond-expr a s end)
+      `(let* (,@inits (,k ',start))
+         (tagbody
+            ,next
+            (if (,(if below-p '>= '>) ,k ',limit) (go ,end))
+            (setq ,var ,k)
+            ,step-form
+            (setq ,k (+ ,k ',step))
+            (go ,next)
+            ,end)
+         ,ret-form))))
+
+(defun %feval-rest-of-list-loop (action body-expr cond-kind cond-expr var on-p has-step-fn)
+  "A form that runs the remaining iterations of a list LOOP or DOLIST from *%FEVAL-LOOP-P0*.
+   It steps the existing binding of VAR, which closures may share."
+  (let ((p *%feval-loop-k*) (a *%feval-loop-a*) (s *%feval-loop-s*)
+        (sf *%feval-loop-sf*) (next *%feval-loop-next*) (end *%feval-loop-end*))
+    (multiple-value-bind (inits step-form ret-form)
+        (%feval-loop-action-parts action body-expr cond-kind cond-expr a s end)
+      `(let* (,@inits
+              (,p ,*%feval-loop-p0*)
+              ,@(when has-step-fn `((,sf ,*%feval-loop-sf0*))))
+         (tagbody
+            ,next
+            (when (atom ,p)
+              ,@(unless on-p
+                  `((when ,p (error 'type-error :datum ,p :expected-type 'list))))
+              (go ,end))
+            (setq ,var ,(if on-p p `(car ,p)))
+            ,step-form
+            (setq ,p ,(if has-step-fn `(funcall ,sf ,p) `(cdr ,p)))
+            (go ,next)
+            ,end)
+         ,ret-form))))
 
 (defun %feval-simple-loop (limit-kind var start-expr limit-expr step-expr action body-expr
                            cond-kind cond-expr vars fns blocks tags)
@@ -1241,22 +1342,23 @@
                `(when (cond-ok) ,form))
              (body ()
                '(%feval-hot-step native hot-start body-forms loop-vars fns loop-blocks tags))
-             ;; ITER-MAC takes a step, the loop's value, the value accumulated so far, and the
-             ;; loop's value if native code ran the remaining iterations and returned RESULT.
+             ;; ITER-MAC takes a step, the loop's value, the value accumulated so far, the
+             ;; secondary state (SEEN for min/max), and the loop's value if native code ran
+             ;; the remaining iterations and returned RESULT.
              (run-action (iter-mac fixnum-count-p)
                `(case action
                   (:sum
                    (let ((acc 0))
-                     (,iter-mac (guarded (setq acc (+ acc (body)))) acc acc result)))
+                     (,iter-mac (guarded (setq acc (+ acc (body)))) acc acc nil result)))
                   (:count
                    (let ((acc 0))
                      ,@(when fixnum-count-p '((declare (fixnum acc))))
-                     (,iter-mac (guarded (when (body) (setq acc (+ acc 1)))) acc acc result)))
+                     (,iter-mac (guarded (when (body) (setq acc (+ acc 1)))) acc acc nil result)))
                   (:collect
                    (let* ((head (cons nil nil)) (tail head))
                      (,iter-mac (guarded (let ((c (cons (body) nil)))
                                            (rplacd tail c) (setq tail c)))
-                                (cdr head) nil (progn (rplacd tail result) (cdr head)))))
+                                (cdr head) nil nil (progn (rplacd tail result) (cdr head)))))
                   (:append
                    (let* ((head (cons nil nil)) (tail head))
                      (,iter-mac (guarded
@@ -1269,7 +1371,7 @@
                                            (setq tail c src (cdr src))
                                            (go alp)))
                                        (when src (rplacd tail src)))))
-                                (cdr head) nil nil)))
+                                (cdr head) nil nil (progn (when result (rplacd tail result)) (cdr head)))))
                   (:nconc
                    (let* ((head (cons nil nil)) (tail head))
                      (,iter-mac (guarded
@@ -1279,36 +1381,36 @@
                                       (if (consp chunk)
                                           (setq tail (last chunk))
                                           (setq tail chunk)))))
-                                (cdr head) nil nil)))
+                                (cdr head) nil nil (progn (when result (rplacd tail result)) (cdr head)))))
                   (:minimize
                    (let ((acc nil) (seen nil))
                      (,iter-mac (guarded
                                   (let ((v (body)))
                                     (when (or (null seen) (< v acc))
                                       (setq acc v seen t))))
-                                acc nil nil)))
+                                acc acc seen result)))
                   (:maximize
                    (let ((acc nil) (seen nil))
                      (,iter-mac (guarded
                                   (let ((v (body)))
                                     (when (or (null seen) (> v acc))
                                       (setq acc v seen t))))
-                                acc nil nil)))
+                                acc acc seen result)))
                   (:thereis
                    (,iter-mac (guarded
                                 (let ((v (body)))
                                   (when v (return-from %feval-simple-loop v))))
-                              nil nil nil))
+                              nil nil nil result))
                   (:always
                    (,iter-mac (guarded
                                 (unless (body) (return-from %feval-simple-loop nil)))
-                              t nil nil))
+                              t nil nil result))
                   (:never
                    (,iter-mac (guarded
                                 (when (body) (return-from %feval-simple-loop nil)))
-                              t nil nil))
+                              t nil nil result))
                   (otherwise
-                   (,iter-mac (guarded (body)) nil nil result)))))
+                   (,iter-mac (guarded (body)) nil nil nil result)))))
     (let* ((btag (cons nil nil))
            (loop-blocks (cons btag blocks))
            (body-forms (list body-expr))
@@ -1323,10 +1425,23 @@
                (let* ((cell (cons var nil))
                       (loop-vars (cons cell vars)))
                  (catch btag
-                   (macrolet ((iter (step-body ret-expr &rest native)
-                                (declare (ignore native))
+                   (macrolet ((body () '(%feval body-expr loop-vars fns loop-blocks tags))
+                              (iter (step-body ret-expr acc-expr state-expr native-ret-expr)
                                 `(do ((p lst (if step-fn (funcall step-fn p) (cdr p))))
                                      ((atom p) (when (and p (not on-p)) (%type-error p 'list)) ,ret-expr)
+                                   (when (%feval-hot-p hot-start)
+                                     (setq hot-start (%feval-restart-tick))
+                                     (let* ((ev-vars (cons (cons *%feval-loop-p0* p)
+                                                           (%feval-loop-env-vars action loop-vars ,acc-expr ,state-expr)))
+                                            (ev-vars (if step-fn (cons (cons *%feval-loop-sf0* step-fn) ev-vars) ev-vars))
+                                            (rest (%feval-compile
+                                                   (%feval-rest-of-list-loop action body-expr cond-kind cond-expr
+                                                                             var on-p (not (null step-fn)))
+                                                   ev-vars fns loop-blocks tags)))
+                                       (when rest
+                                         (return (let ((result (funcall (the function rest))))
+                                                   (declare (ignorable result))
+                                                   ,native-ret-expr)))))
                                    (rplacd cell (if on-p p (car p)))
                                    ,step-body)))
                      (run-action iter t))))
@@ -1378,20 +1493,19 @@
                 (step (if (eql step-expr 1) 1 (%feval step-expr vars fns blocks tags)))
                 (cell (cons var start))
                 (loop-vars (cons cell vars))
-                (below-p (eq limit-kind :below))
-                (can-tier-up (and (null cond-kind)
-                                  (member action '(:sum :count :collect :do) :test #'eq))))
+                (below-p (eq limit-kind :below)))
            (macrolet ((run-num (j-var lim-var stp-var fixnum-p)
                         `(macrolet ((body () '(%feval body-expr loop-vars fns loop-blocks tags))
-                                    (iter (step-body ret-expr acc-expr native-ret-expr)
+                                    (iter (step-body ret-expr acc-expr state-expr native-ret-expr)
                                       `(do () ((if below-p (>= ,',j-var ,',lim-var) (> ,',j-var ,',lim-var)) ,ret-expr)
                                          (rplacd cell ,',j-var)
-                                         (when (and can-tier-up (%feval-hot-p hot-start))
+                                         (when (%feval-hot-p hot-start)
                                            (setq hot-start (%feval-restart-tick))
                                            (let ((rest (%feval-compile
                                                         (%feval-rest-of-loop action body-expr var ,',j-var below-p
-                                                                             ,',lim-var ,',stp-var ,acc-expr)
-                                                        loop-vars fns loop-blocks tags)))
+                                                                             ,',lim-var ,',stp-var cond-kind cond-expr)
+                                                        (%feval-loop-env-vars action loop-vars ,acc-expr ,state-expr)
+                                                        fns loop-blocks tags)))
                                              (when rest
                                                (return (let ((result (funcall (the function rest))))
                                                          (declare (ignorable result))
@@ -3419,7 +3533,7 @@
                                           (when (%feval-hot-p hot-start)
                                             (setq hot-start (%feval-restart-tick)
                                                   native (%feval-compile
-                                                          (%feval-rest-of-loop :do (cons 'progn forms) var k t n 1 nil)
+                                                          (%feval-rest-of-loop :do (cons 'progn forms) var k t n 1)
                                                           loop-vars fns loop-blocks tags))
                                             (when native (return (funcall (the function native)))))
                                           (rplacd cell k) (%feval-progn forms loop-vars fns loop-blocks tags))
@@ -3431,7 +3545,13 @@
                                 (progn
                                   (do ((p bound (cdr p))) ((null p))
                                     (unless (consp p) (%type-error p 'list))
-                                    (rplacd cell (car p)) (%feval-hot-step native hot-start forms loop-vars fns loop-blocks tags))
+                                    (when (%feval-hot-p hot-start)
+                                      (setq hot-start (%feval-restart-tick)
+                                            native (%feval-compile
+                                                    (%feval-rest-of-list-loop :do (cons 'progn forms) nil nil var nil nil)
+                                                    (cons (cons *%feval-loop-p0* p) loop-vars) fns loop-blocks tags))
+                                      (when native (return (funcall (the function native)))))
+                                    (rplacd cell (car p)) (%feval-progn forms loop-vars fns loop-blocks tags))
                                   (rplacd cell nil)))
                             (if has-res (%feval res-form loop-vars fns loop-blocks tags) nil))))
                       (ev-mexp form))))))
@@ -3512,15 +3632,23 @@
                              (loop-blocks (cons btag blocks))
                              (cell (cons var nil))
                              (loop-vars (cons cell vars))
-                             (has-tags (do ((p forms (cdr p))) ((null p) nil) (when (atom (car p)) (return t)))))
+                             (has-tags (do ((p forms (cdr p))) ((null p) nil) (when (atom (car p)) (return t))))
+                             (native nil)
+                             (hot-start *%feval-ticks*))
                         (dolist (sp decl-sp) (push (cons sp *%feval-special-marker*) loop-vars))
                         (catch btag
                           (macrolet ((run-sym-body ()
                                        `(progn
                                           (rplacd cell %sym)
                                           (if has-tags
-                                              (%feval-tagbody forms loop-vars fns loop-blocks tags)
-                                              (%feval-progn forms loop-vars fns loop-blocks tags)))))
+                                              (progn
+                                                (when (and (null native) (%feval-hot-p hot-start))
+                                                  (setq hot-start (%feval-restart-tick)
+                                                        native (%feval-compile (cons 'tagbody forms) loop-vars fns loop-blocks tags)))
+                                                (if native
+                                                    (funcall (the function native))
+                                                    (%feval-tagbody forms loop-vars fns loop-blocks tags)))
+                                              (%feval-hot-step native hot-start forms loop-vars fns loop-blocks tags)))))
                             (locally (declare (optimize (safety 1)))
                               (case op
                                 (do-external-symbols (do-external-symbols (%sym pkg-val) (run-sym-body)))

@@ -66,8 +66,8 @@
       (or (and (realp lo) (>= lo 0))
           (and (consp lo) (null (cdr lo)) (realp (car lo)) (>= (car lo) 0))))))
 
-(defun cl-type-fixnum-bounds (spec)
-  "If CL type specifier SPEC is a bounded fixnum subtype, return (values lo hi), else (values nil nil)."
+(defun cl-type-int-interval (spec)
+  "Extract inclusive integer interval (values lo hi) from SPEC, where LO or HI may be NIL (unbounded)."
   #+col
   (when (and (boundp 'cl-user::*deftype-expanders*)
              (gethash (if (consp spec) (car spec) spec) cl-user::*deftype-expanders*))
@@ -76,34 +76,36 @@
         (fmax (1- (ash 1 62))))
     (cond
       ((eq spec 'bit) (values 0 1))
+      ((eq spec 'fixnum) (values fmin fmax))
+      ((eq spec 'unsigned-byte) (values 0 nil))
       ((not (consp spec)) (values nil nil))
       (t
        (case (car spec)
          (integer
           (multiple-value-bind (lo hi) (parse-int-interval-bounds spec)
-            (if (and (integerp lo) (integerp hi) (<= fmin lo hi fmax))
-                (values lo hi) (values nil nil))))
+            (values (and (integerp lo) lo) (and (integerp hi) hi))))
          (mod
           (let ((n (second spec)))
-            (if (and (integerp n) (<= 1 n (ash 1 62)))
+            (if (and (integerp n) (>= n 1))
                 (values 0 (1- n)) (values nil nil))))
          (unsigned-byte
           (let ((bits (second spec)))
-            (if (and (integerp bits) (<= 1 bits 62))
-                (values 0 (1- (ash 1 bits))) (values nil nil))))
+            (cond
+              ((and (integerp bits) (>= bits 1)) (values 0 (1- (ash 1 bits))))
+              ((or (null (cdr spec)) (eq bits '*)) (values 0 nil))
+              (t (values nil nil)))))
          (signed-byte
           (let ((bits (second spec)))
-            (if (and (integerp bits) (<= 1 bits 63))
+            (if (and (integerp bits) (>= bits 1))
                 (let ((half (ash 1 (1- bits))))
                   (values (- half) (1- half)))
                 (values nil nil))))
          (eql
           (let ((x (second spec)))
-            (if (and (integerp x) (<= fmin x fmax))
-                (values x x) (values nil nil))))
+            (if (integerp x) (values x x) (values nil nil))))
          (member
           (let ((elts (cdr spec)))
-            (if (and elts (every (lambda (x) (and (integerp x) (<= fmin x fmax))) elts))
+            (if (and elts (every #'integerp elts))
                 (let ((lo (first elts)) (hi (first elts)))
                   (dolist (x (cdr elts) (values lo hi))
                     (when (< x lo) (setf lo x))
@@ -112,12 +114,31 @@
          (and
           (let ((lo nil) (hi nil))
             (dolist (sub (cdr spec))
-              (multiple-value-bind (slo shi) (cl-type-fixnum-bounds sub)
-                (when (and slo shi)
-                  (setf lo (if lo (max lo slo) slo)
-                        hi (if hi (min hi shi) shi)))))
-            (if (and lo hi (<= lo hi)) (values lo hi) (values nil nil))))
+              (multiple-value-bind (slo shi) (cl-type-int-interval sub)
+                (when slo (setf lo (if lo (max lo slo) slo)))
+                (when shi (setf hi (if hi (min hi shi) shi)))))
+            (values lo hi)))
          (t (values nil nil)))))))
+
+(defun cl-type-fixnum-bounds (spec)
+  "If CL type specifier SPEC is a bounded fixnum subtype, return (values lo hi), else (values nil nil)."
+  (when (eq spec 'fixnum)
+    (return-from cl-type-fixnum-bounds (values nil nil)))
+  (let ((fmin (- (ash 1 62)))
+        (fmax (1- (ash 1 62))))
+    (multiple-value-bind (lo hi) (cl-type-int-interval spec)
+      (if (and lo hi (<= fmin lo hi fmax)
+               (not (and (= lo fmin) (= hi fmax))))
+          (values lo hi)
+          (values nil nil)))))
+
+(defun cl-type-u64-bounds (spec)
+  "If CL type specifier SPEC is a bounded unsigned 64-bit subtype (above fixnum range), return (values lo hi)."
+  (multiple-value-bind (lo hi) (cl-type-int-interval spec)
+    (if (and lo hi (<= 0 lo hi #xffffffffffffffff)
+             (> hi (1- (ash 1 62))))
+        (values lo hi)
+        (values nil nil))))
 
 (defun upgrade-int-range-vec-type (lo hi)
   "Map an integer element-type range [LO, HI] to its upgraded COL 1D simple-array compiler type."
@@ -291,13 +312,13 @@
           (cond ((eql bits 64) :s64) ((and (integerp bits) (<= bits 63)) :fixnum) (t :integer))))
        (unsigned-byte
         (let ((bits (second spec)))
-          (cond ((eql bits 64) :u64) ((and (integerp bits) (<= bits 62)) :fixnum) (t :integer))))
+          (cond ((member bits '(63 64)) :u64) ((and (integerp bits) (<= 1 bits 62)) :fixnum) (t :integer))))
        (complex (case (second spec)
                   ((double-float long-float) :complex-f64)
                   ((single-float short-float) :complex-f32)
                   (t :number)))
-       (double-float :double-float)
-       (single-float :single-float)
+       ((double-float long-float) :double-float)
+       ((single-float short-float) :single-float)
        (float :float)
        (real :real)
        (simple-array

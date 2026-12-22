@@ -168,6 +168,53 @@
                (%loop-dvar-bindings (cdr pat) `(when (consp ,g) (cdr ,g))))))
     (t nil)))
 
+(defun %loop-flat-proper-dvar-p (pat)
+  (and (consp pat)
+       (do ((p pat (cdr p)))
+           ((null p) t)
+         (unless (and (consp p) (symbolp (car p)))
+           (return nil)))))
+
+(defun %loop-list-deforest-p (pat expr env)
+  (and (%loop-flat-proper-dvar-p pat)
+       (consp expr)
+       (eq (car expr) 'list)
+       (>= (length (cdr expr)) (length pat))
+       (not (and (consp env) (eq (car env) :%col-env)
+                 (or (member 'list (second env) :test #'eq)
+                     (assoc 'list (caddr env) :test #'eq))))))
+
+(defun %loop-dvar-list-assign (pat expr &optional tspec)
+  (let ((bindings nil)
+        (decls nil)
+        (setqs nil)
+        (p pat)
+        (ts tspec))
+    (dolist (arg (cdr expr))
+      (let* ((v (when (consp p) (prog1 (car p) (setq p (cdr p)))))
+             (vt (when v
+                   (if (consp ts)
+                       (prog1 (car ts) (setq ts (cdr ts)))
+                       ts)))
+             (decl-vt (when (and v vt (%loop-declarable-type-p vt)) vt))
+             (tmp (gensym "LDV-")))
+        (when (and (null v) (consp ts))
+          (setq ts (cdr ts)))
+        (push (list tmp (if decl-vt `(the ,decl-vt ,arg) arg)) bindings)
+        (cond
+          (decl-vt
+           (push `(type ,decl-vt ,tmp) decls)
+           (push v setqs)
+           (push tmp setqs))
+          (v
+           (push v setqs)
+           (push tmp setqs))
+          (t
+           (push `(ignore ,tmp) decls)))))
+    `(let ,(nreverse bindings)
+       ,@(when decls `((declare ,@(nreverse decls))))
+       ,@(if setqs `((setq ,@(nreverse setqs))) '(nil)))))
+
 (defun %loop-dvar-assign (pat val-expr &optional tspec)
   "Return a form assigning VAL-EXPR to destructuring pattern PAT."
   (cond
@@ -613,13 +660,20 @@
                                        :format-arguments (list kw))))))
 
                (assign-driver (var expr &optional var-type)
-                 (let ((temp (gensym "LDRIVER-")))
-                   (add-binding temp nil)
-                   (push `(setq ,temp ,expr) pre-tests)
-                   (push (%loop-dvar-assign var
-                                            (if (and var-type (symbolp var)) `(the ,var-type ,temp) temp)
-                                            (when (consp var) var-type))
-                         driver-assignments)))
+                 (let ((temp (gensym "LDRIVER-"))
+                       (typed-sym (and var-type (symbolp var) (not (null var))
+                                       (%loop-declarable-type-p var-type))))
+                   (if typed-sym
+                       (progn
+                         (add-binding temp (%loop-default-init-for-type var-type))
+                         (push `(type ,var-type ,temp) loop-decls)
+                         (push `(setq ,temp (the ,var-type ,expr)) pre-tests)
+                         (push `(setq ,var ,temp) driver-assignments))
+                       (progn
+                         (add-binding temp nil)
+                         (push `(setq ,temp ,expr) pre-tests)
+                         (push (%loop-dvar-assign var temp (when (consp var) var-type))
+                               driver-assignments)))))
 
                (parse-for-clause (&optional parallelp)
                  "Parse a single FOR/AS variable driver (supports AND parallel stepping)."
@@ -725,10 +779,11 @@
                        ((%loop-kw-p prep "=")
                         (let* ((init-expr (next))
                                (has-then (%loop-kw-p (peek) "THEN"))
-                               (step-expr (when has-then (next) (next))))
+                               (step-expr (when has-then (next) (next)))
+                               (is-par (or parallelp (%loop-kw-p (peek) "AND"))))
                           (cond
                             ((and has-then (symbolp var) (not (null var))
-                                  (not parallelp) (not (%loop-kw-p (peek) "AND"))
+                                  (not is-par)
                                   (null pre-tests) (null driver-limits) (null driver-assignments))
                              (register-user-var var)
                              (push (list var init-expr) driver-bindings)
@@ -736,23 +791,54 @@
                                (push `(type ,var-type ,var) loop-decls))
                              (push `(setq ,var ,step-expr) step-forms))
                             (t
-                             (let ((first-flag (when has-then (gensym "LFIRST-"))))
+                             (let ((first-flag (when has-then (gensym "LFIRST-")))
+                                   (typed-sym (and (symbolp var) (not (null var))
+                                                   (%loop-declarable-type-p var-type)))
+                                   (dvar-decls (when (and (consp var) var-type)
+                                                 (%loop-dvar-type-decls var var-type t))))
                                (dolist (v (%loop-dvar-vars var))
-                                 (register-user-var v)
-                                 (push (list v (%loop-default-init-for-type var-type)) driver-bindings))
-                               (when (and (symbolp var) (not (null var))
-                                          (%loop-declarable-type-p var-type))
-                                 (push `(type ,var-type ,var) loop-decls))
+                                 (register-user-var v))
+                               (cond
+                                 (typed-sym
+                                  (push (list var (%loop-default-init-for-type var-type)) driver-bindings)
+                                  (push `(type ,var-type ,var) loop-decls))
+                                 (dvar-decls
+                                  (dolist (binding (%loop-dvar-typed-bindings var var-type))
+                                    (push binding driver-bindings))
+                                  (dolist (d dvar-decls)
+                                    (push d loop-decls)))
+                                 (t
+                                  (dolist (binding (%loop-dvar-typed-bindings var var-type))
+                                    (push binding driver-bindings))))
                                (when has-then
                                  (add-binding first-flag t))
-                               (let ((val-expr (if has-then
-                                                   `(if ,first-flag
-                                                        (progn (setq ,first-flag nil) ,init-expr)
-                                                        ,step-expr)
-                                                   init-expr)))
-                                 (if (or parallelp (%loop-kw-p (peek) "AND"))
-                                     (assign-driver var val-expr)
-                                     (push (%loop-dvar-assign var val-expr) driver-assignments))))))))
+                               (let ((eff-type (when (or typed-sym dvar-decls) var-type)))
+                                 (if is-par
+                                     (let ((val-expr (if has-then
+                                                         `(if ,first-flag
+                                                              (progn (setq ,first-flag nil) ,init-expr)
+                                                              ,step-expr)
+                                                         init-expr)))
+                                       (assign-driver var val-expr eff-type))
+                                     (if (and has-then (consp var)
+                                              (%loop-list-deforest-p var init-expr env)
+                                              (%loop-list-deforest-p var step-expr env))
+                                         (push `(if ,first-flag
+                                                    (progn
+                                                      (setq ,first-flag nil)
+                                                      ,(%loop-dvar-list-assign var init-expr eff-type))
+                                                    ,(%loop-dvar-list-assign var step-expr eff-type))
+                                               driver-assignments)
+                                         (let ((val-expr (if has-then
+                                                             `(if ,first-flag
+                                                                  (progn (setq ,first-flag nil) ,init-expr)
+                                                                  ,step-expr)
+                                                             init-expr)))
+                                           (push (if (and (consp var) (not has-then)
+                                                          (%loop-list-deforest-p var val-expr env))
+                                                     (%loop-dvar-list-assign var val-expr eff-type)
+                                                     (%loop-dvar-assign var val-expr eff-type))
+                                                 driver-assignments))))))))))
 
                        ;; FOR v BEING {THE|EACH} {HASH-KEYS|HASH-VALUES|SYMBOLS...} [OF/IN obj] [USING ...]
                        ((%loop-kw-p prep "BEING")

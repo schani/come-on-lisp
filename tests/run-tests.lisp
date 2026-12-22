@@ -11453,6 +11453,92 @@ ab!" out :start 1 :end 6)
         (check (eq (svref xs i) st))
         (check= (char-code (char (svref xs i) 0)) #x03b1)))))
 
+(declaim (inline %r24-uwp-pair)
+         (ftype (function (fixnum) (values fixnum fixnum)) %r24-uwp-pair))
+(defun %r24-uwp-pair (x)
+  (values (1+ x) (* 2 x)))
+
+(define-condition %r24-doc-cond (warning)
+  ()
+  (:documentation "Round 24 condition documentation"))
+
+(deftest round24-correctness-regressions
+  ;; 1. unwind-protect preserves secondary values of inlined ftype functions
+  (let ((fn (compile nil '(lambda (x)
+                            (let ((cleaned 0))
+                              (multiple-value-bind (a b)
+                                  (unwind-protect (%r24-uwp-pair x)
+                                    (incf cleaned))
+                                (list a b cleaned)))))))
+    (check= (funcall fn 10) '(11 20 1)))
+  ;; 2. Displaced 4D :view preserves array-displacement under Tier-2
+  (let ((fn (compile nil '(lambda (bg)
+                            (let ((d4 (make-array '(2 2 4 4) :element-type 'bit
+                                                  :displaced-to bg :displaced-index-offset 8)))
+                              (multiple-value-bind (tgt off) (array-displacement d4)
+                                (list (eq tgt bg) off (bit d4 0 0 0 0) (array-total-size d4)))))))
+        (bg (make-array 256 :element-type 'bit :initial-element 0)))
+    (setf (sbit bg 8) 1)
+    (check= (funcall fn bg) '(t 8 1 64)))
+  ;; 3. make-array base-char :initial-contents strictly rejects non-base-char under Tier-2
+  (let ((fn (compile nil '(lambda (ch)
+                            (let ((s (make-array 4 :element-type 'base-char
+                                                 :initial-contents '(#\a #\b #\c #\d))))
+                              (list (eq (array-element-type s) 'base-char)
+                                    (handler-case (progn (setf (char s 0) ch) :widened)
+                                      (type-error () :type-error))))))))
+    (check= (funcall fn (code-char #x03b1)) '(t :type-error)))
+  ;; 4. bit-ops on offset-0 displaced bit-vector do not clobber backing tail bits
+  (let* ((bg (make-array 64 :element-type 'bit :initial-element 1))
+         (a (make-array 20 :element-type 'bit :initial-element 0))
+         (b (make-array 20 :element-type 'bit :initial-element 1))
+         (dst (make-array 20 :element-type 'bit :displaced-to bg :displaced-index-offset 0)))
+    (bit-and a b dst)
+    (check= (sbit bg 0) 0)
+    (check= (sbit bg 19) 0)
+    (check= (sbit bg 20) 1)
+    (check= (sbit bg 31) 1)
+    (check= (sbit bg 63) 1))
+  ;; 5. adjust-array with :initial-contents from self or displaced view does not wipe source
+  (let* ((a1 (make-array 4 :adjustable t :initial-contents '(10 20 30 40)))
+         (a2 (make-array '(2 3) :adjustable t :initial-contents '((1 2 3) (4 5 6))))
+         (r0 (make-array 3 :displaced-to a2 :displaced-index-offset 0)))
+    (adjust-array a1 4 :initial-contents a1)
+    (adjust-array a2 '(2 3) :initial-contents (list r0 '(7 8 9)))
+    (check= (list (aref a1 0) (aref a1 3) (aref a2 0 0) (aref a2 0 2) (aref a2 1 0))
+            '(10 40 1 3 7)))
+  ;; 6. substitute on strict base-string with non-base-char and 0 matches stays base-string
+  (let* ((s (make-array 4 :element-type 'base-char :initial-contents '(#\a #\b #\c #\d)))
+         (r (substitute (code-char #x03b1) #\z s)))
+    (check (eq (array-element-type r) 'base-char))
+    (check= r "abcd"))
+  ;; 7. define-condition preserves :documentation
+  (check= (documentation '%r24-doc-cond 'type) "Round 24 condition documentation")
+  ;; 8. format ~:^ inside ~(...~) flushes and case-converts buffered output
+  (check= (format nil "~:{~@(~A~:^ ~)~}" '((ALPHA) (BETA) (GAMMA)))
+          "Alpha Beta Gamma")
+  ;; 9. ensure-directories-exist signals file-error when a parent component is a regular file
+  (let ((f "/tmp/col-r24-ede-file-test"))
+    (with-open-file (out f :direction :output :if-exists :supersede)
+      (write-line "x" out))
+    (unwind-protect
+        (check (handler-case
+                   (progn (ensure-directories-exist "/tmp/col-r24-ede-file-test/sub/file.txt") nil)
+                 (file-error () t)))
+      (ignore-errors (delete-file f))))
+  ;; 10. namestring canonicalizes registered logical pathname string designators
+  (let ((old (ignore-errors (logical-pathname-translations "R24TESTHOST"))))
+    (unwind-protect
+        (progn
+          (setf (logical-pathname-translations "R24TESTHOST") '(("**;*.*.*" "/tmp/**/*.*")))
+          (check= (namestring "r24testhost:dir;file.lisp") "R24TESTHOST:DIR;FILE.LISP"))
+      (when old (setf (logical-pathname-translations "R24TESTHOST") old))))
+  ;; 11. FLET body with closure + quasiquote dotted pairs (%bq-unquote . sym)
+  (let ((fn (compile nil '(lambda (xs)
+                            (flet ((mk (vs) `(or ,@(mapcar (lambda (v) `(null ,v)) vs))))
+                              (mk xs))))))
+    (check= (funcall fn '(a b)) '(or (null a) (null b)))))
+
 ;;; Summary
 ;;; ----------------------------------------------------------------------------
 (format t "~&------------------------------------------------------------~%")
