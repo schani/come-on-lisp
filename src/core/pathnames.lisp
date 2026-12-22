@@ -132,8 +132,35 @@
                   (t s))))
       s))
 
+(defun %pathname-compact-string (x)
+  "Convert an all-base-char wide string X into a compact simple-base-string (matching SBCL)."
+  (declare (optimize (speed 3) (safety 0)))
+  (if (%otherp-wt x 10)
+      (let ((n (the fixnum (%hdr-data x))))
+        (declare (fixnum n))
+        (dotimes (i n)
+          (declare (fixnum i))
+          (when (>= (the fixnum (%raw-u32-ref x i)) 256)
+            (return-from %pathname-compact-string x)))
+        (let ((out (%alloc-vec 9 n 1)))
+          (dotimes (i n out)
+            (declare (fixnum i))
+            (%raw-u8-set out i (%raw-u32-ref x i)))))
+      x))
+
+(defun %pathname-compact-dir (d)
+  (declare (optimize (speed 3) (safety 0)))
+  (if (consp d)
+      (let ((needs nil))
+        (dolist (el (%cdr d))
+          (when (%otherp-wt el 10) (setq needs t) (return)))
+        (if needs
+            (cons (%car d) (mapcar #'%pathname-compact-string (%cdr d)))
+            d))
+      d))
+
 (defun %pathname-logical-upcase (x)
-  (if (stringp x) (string-upcase x) x))
+  (if (stringp x) (%pathname-compact-string (string-upcase x)) x))
 
 (defun make-pathname (&key (host nil host-p) (device nil device-p)
                            (directory nil dir-p) (name nil name-p)
@@ -149,17 +176,18 @@
                             (when dpd
                               (%obj-ref (if (%otherp-wt dpd 25) dpd (pathname dpd)) 0))))))
          (logical-p (stringp raw-host))
-         (eff-host (if logical-p (string-upcase raw-host) raw-host))
+         (eff-host (if logical-p (%pathname-compact-string (string-upcase raw-host)) raw-host))
          (common-p (and (eq case :common) (not logical-p)))
          (conv (cond (logical-p #'%pathname-logical-upcase)
-                     (common-p #'%pathname-common-to-local)
-                     (t #'identity))))
+                     (common-p (lambda (x) (%pathname-compact-string (%pathname-common-to-local x))))
+                     (t #'%pathname-compact-string))))
     (let ((d (if dir-p
                  (cond
                    ((stringp directory) (list :absolute (funcall conv directory)))
                    ((eq directory :wild) (list :absolute :wild-inferiors))
                    ((and (or common-p logical-p) (consp directory))
                     (cons (car directory) (mapcar conv (cdr directory))))
+                   ((consp directory) (%pathname-compact-dir directory))
                    (t directory))
                  (when def (%obj-ref def 2)))))
       (%alloc-pathname
@@ -176,12 +204,25 @@
   (declare (ignore env))
   (let ((keys '(:device :directory :name :type :version))
         (bindings nil) (fields nil))
-    (do ((tail (cdr form) (cddr tail))) ((null tail))
-      (let ((key (car tail)) (var (gensym)))
-        (unless (and (cdr tail) (member key keys) (not (assoc key fields)))
-          (return-from %make-pathname-compiler-macro form))
-        (push (list var (cadr tail)) bindings)
-        (push (cons key var) fields)))
+    (flet ((compact-lit (x)
+             (if (and (stringp x) (not (simple-base-string-p x))
+                      (every (lambda (c) (< (char-code c) 256)) x))
+                 (let* ((n (length x)) (b (%alloc-vec 9 n 1)))
+                   (dotimes (i n b) (%raw-u8-set b i (char-code (char x i)))))
+                 x)))
+      (do ((tail (cdr form) (cddr tail))) ((null tail))
+        (let ((key (car tail)) (var (gensym)))
+          (unless (and (cdr tail) (member key keys) (not (assoc key fields)))
+            (return-from %make-pathname-compiler-macro form))
+          (let ((expr (cadr tail)))
+            (cond
+              ((stringp expr) (setq expr (compact-lit expr)))
+              ((and (eq key :directory) (consp expr) (eq (car expr) 'list))
+               (setq expr (cons 'list (mapcar (lambda (a) (if (stringp a) (compact-lit a) a)) (cdr expr)))))
+              ((and (eq key :directory) (consp expr) (eq (car expr) 'quote) (consp (cadr expr)))
+               (setq expr (list 'quote (mapcar (lambda (a) (if (stringp a) (compact-lit a) a)) (cadr expr))))))
+            (push (list var expr) bindings)
+            (push (cons key var) fields)))))
     (let* ((fields (nreverse fields))
            (dir (cdr (assoc :directory fields)))
            (dpd (gensym "DPD-"))
@@ -198,11 +239,14 @@
                (%alloc-pathname ,host
                                 ,@(mapcar (lambda (key)
                                             (let ((v (cdr (assoc key fields))))
-                                              (if (and (eq key :directory) dir)
-                                                  `(cond ((stringp ,dir) (list :absolute ,dir))
-                                                         ((eq ,dir :wild) (list :absolute :wild-inferiors))
-                                                         (t ,dir))
-                                                  v)))
+                                              (cond
+                                                ((and (eq key :directory) dir)
+                                                 `(cond ((stringp ,dir) (list :absolute (%pathname-compact-string ,dir)))
+                                                        ((eq ,dir :wild) (list :absolute :wild-inferiors))
+                                                        (t (%pathname-compact-dir ,dir))))
+                                                ((and v (member key '(:device :name :type)))
+                                                 `(%pathname-compact-string ,v))
+                                                (t v))))
                                           keys))))))))
 
 (setf (compiler-macro-function 'make-pathname) #'%make-pathname-compiler-macro)
@@ -1228,12 +1272,25 @@
            (want-type (pathname-type p)))
       (nreverse (%directory-walk prefix rem want-name want-type nil)))))
 
+(defvar *%user-homedir-cache*
+  (let ((cell (cons nil #x484F4D45444952)))
+    (%set-global-roots (cons cell (%global-roots)))
+    cell))
+
+(defun %refresh-user-homedir-pathname ()
+  (let* ((h (%rt-call 52 "HOME")) ; RT_OS_GETENV
+         (p (if h
+                (pathname (%concatenate-two-strings h "/"))
+                (pathname "/"))))
+    (rplaca *%user-homedir-cache* p)
+    p))
+
 (defun user-homedir-pathname (&optional host)
   (declare (ignore host))
-  (let ((h (%rt-call 52 "HOME"))) ; RT_OS_GETENV
-    (if h
-        (pathname (%concatenate-two-strings h "/"))
-        (pathname "/"))))
+  (let ((cached (%car *%user-homedir-cache*)))
+    (if cached
+        cached
+        (%refresh-user-homedir-pathname))))
 
 (defun %getcwd-pathname ()
   (let ((cwd (%rt-call 47))) ; RT_OS_GETCWD

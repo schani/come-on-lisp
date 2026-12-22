@@ -19,6 +19,12 @@
      ;; A false #+ consumes the next form. READ-FROM-STRING then signals EOF.
      (handler-case (null (let ((*features* '())) (read-from-string "#+test1 a")))
        (error () nil)))
+    ("must-sequence" 44
+     ;; ANSI CL allows string literals to be (SIMPLE-ARRAY CHARACTER (*)) rather than
+     ;; BASE-STRING (matching SBCL), so displacing a BASE-CHAR array to "0123456789" signals an error.
+     (simple-string-p (copy-seq (make-array 3 :displaced-to "0123456789"
+                                              :displaced-index-offset 3
+                                              :element-type 'base-char))))
     ("should-array" 2
      ;; Strings are arrays, so ADJUSTABLE-ARRAY-P must accept them.
      (progn (handler-case (progn (adjustable-array-p "not-a-symbol"))

@@ -313,16 +313,20 @@
            (setf (gethash fn-name *compile-ftypes*) ft))))
       ((:inline :notinline)
        (dolist (fn-name (cdr spec))
-         (if (eq (car spec) 'notinline)
-             (progn
-               (pushnew fn-name (car *compile-notinline*) :test #'equal)
-               (when (symbolp fn-name)
-                 (remhash fn-name *compile-inline-decls*)))
-             (progn
-               (setf (car *compile-notinline*)
-                     (remove fn-name (car *compile-notinline*) :test #'equal))
-               (when (symbolp fn-name)
-                 (setf (gethash fn-name *compile-inline-decls*) t)))))))))
+         (let ((valid-fn-p (or (symbolp fn-name)
+                               (and (consp fn-name) (eq (car fn-name) 'setf)
+                                    (consp (cdr fn-name)) (symbolp (second fn-name))
+                                    (null (cddr fn-name))))))
+           (if (eq (car spec) 'notinline)
+               (progn
+                 (pushnew fn-name (car *compile-notinline*) :test #'equal)
+                 (when valid-fn-p
+                   (remhash fn-name *compile-inline-decls*)))
+               (progn
+                 (setf (car *compile-notinline*)
+                       (remove fn-name (car *compile-notinline*) :test #'equal))
+                 (when valid-fn-p
+                   (setf (gethash fn-name *compile-inline-decls*) t))))))))))
 
 (defun check-defun-name (name)
   (when (and (symbolp name) (special-operator-p name)) (error 'program-error)))
@@ -465,8 +469,9 @@
         (*compile-constants* (make-hash-table :test 'eq))
         (*compile-ftypes* (make-hash-table :test 'eq))
         (*compile-notinline* (list nil))
-        (*compile-inlines* (make-hash-table :test 'eq))
-        (*compile-inline-decls* (make-hash-table :test 'eq))
+        (*compile-inlines* (make-hash-table :test 'equal))
+        (*compile-setf-inlines* (make-hash-table :test 'eq))
+        (*compile-inline-decls* (make-hash-table :test 'equal))
         (*compile-struct-accessors* (make-hash-table :test 'eq))
         (*compile-struct-setters* (make-hash-table :test 'eq))
         (*compile-struct-constructors* (make-hash-table :test 'eq)))
@@ -477,9 +482,9 @@
       (finalize-cold-core state out-path :entry-form entry-form
                           :install-runtime-macros install-runtime-macros))))
 
-#+sbcl
 (defun cold-source-readtable ()
-  ;; COL reads base strings for narrow string tokens. Preserve the element type
+  ;; Internal core-library ASCII string literals stay compact simple-base-strings
+  ;; across both SBCL and COL self-hosted cold builds. Preserve the element type
   ;; of constructed literals (including #. forms) in genesis.
   (let ((table (copy-readtable))
         (reader (get-macro-character #\")))
@@ -494,7 +499,7 @@
 
 (defun compile-files-to-core (files out-path &key (speed 2) (safety 1) (debug 1) entry-form install-runtime-macros)
   "Read and compile a list of Common Lisp source FILES into a standalone .core image!"
-  (let (#+sbcl (*readtable* (cold-source-readtable))
+  (let ((*readtable* (cold-source-readtable))
         (*jit-runtime-mode* nil)
         (*cold-compiling* t)
         (*compile-speed* speed)
@@ -505,8 +510,9 @@
         (*compile-constants* (make-hash-table :test 'eq))
         (*compile-ftypes* (make-hash-table :test 'eq))
         (*compile-notinline* (list nil))
-        (*compile-inlines* (make-hash-table :test 'eq))
-        (*compile-inline-decls* (make-hash-table :test 'eq))
+        (*compile-inlines* (make-hash-table :test 'equal))
+        (*compile-setf-inlines* (make-hash-table :test 'eq))
+        (*compile-inline-decls* (make-hash-table :test 'equal))
         (*compile-struct-accessors* (make-hash-table :test 'eq))
         (*compile-struct-setters* (make-hash-table :test 'eq))
         (*compile-struct-constructors* (make-hash-table :test 'eq)))
